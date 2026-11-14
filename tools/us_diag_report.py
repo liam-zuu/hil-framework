@@ -26,7 +26,9 @@ Prints per sensor (f front, b back, l left, r right):
     last '#usr' before it (G1: nv = 1 means one lone sample went straight through the old filter);
   - with --csv, the stop chain of each opening: first short sample of the episode -> flag (#usb) ->
     first CSV row with all PWM = 0 -> first row after that with every |rpm| < --rpm-stop. The sample time
-    is when the echo pulse ended (t_trig + rise + w), the moment the firmware could know it.
+    is when the firmware decided it ('#usp': t_trig + dec; '#usr': pulse end t_trig + rise + w); CSV rows
+    carry the start time of their control tick (--tick-us); 'DIAG LOST' marks an episode around which
+    diagnosis records were dropped (US2-8, Codex round 2).
 
 All times are ESP32 esp_timer microseconds (the CSV timestamp_us uses the same clock).
 Whether a short sample is FALSE depends on the test (no object within 50 cm): the operator knows,
@@ -184,8 +186,14 @@ def raw_cm(s):
 
 
 def sample_end_us(s):
-    """When the firmware knew the sample: echo pulse end (t_trig + rise + w)."""
+    """Echo pulse end (t_trig + rise + w)."""
     return s['t_trig'] + s['rise'] + s['w']
+
+
+def sample_known_us(s):
+    """When the firmware decided the sample (US2-8, Codex round 2): '#usp' t_trig + dec (collect time);
+    '#usr' has no decision time, the pulse end is used."""
+    return s['t_trig'] + s['dec'] if 'dec' in s else sample_end_us(s)
 
 
 def flatten_usr(usr):
@@ -252,12 +260,30 @@ def _is_far(s, args):
     return s['res'] in ('far', 'tmo') or (s['res'] == 'ok' and raw_cm(s) > args.far_cm)
 
 
-def stop_chains(samples, usb, rows, args):
+def _diag_lost(diag, t0, t1):
+    """True when diagnosis records were lost around [t0, t1] (US2-8): the 'drop' counter (records lost
+    before this one) of the first record after t1 (or the last one) exceeds that of the last record before
+    t0 (or 0). diag: '#usb' + '#usp' / '#usr' records sorted by t."""
+    before = [r['drop'] for r in diag if r['t'] < t0]
+    after = [r['drop'] for r in diag if r['t'] > t1]
+    inside = [r['drop'] for r in diag if t0 <= r['t'] <= t1]
+    d0 = before[-1] if before else 0
+    d1 = after[0] if after else (inside[-1] if inside else d0)
+    return d1 > d0
+
+
+def stop_chains(samples, usb, rows, args, diag=None):
     """For each flag opening (0 -> 1) of a sensor: short sample -> flag -> PWM 0 -> wheels stopped (ms).
     US-14 (Codex round 1): PWM 0 and the stop are searched only inside the lock episode (until that sensor's
     flag goes back to 0, at most --episode-s); rows with PWM != 0 after the first PWM 0 inside the episode
-    are counted (a lock that does not hold the brake); 'far' is a really far sample (_is_far)."""
+    are counted (a lock that does not hold the brake); 'far' is a really far sample (_is_far).
+    US2-8 (Codex round 2): sample times are decision times (sample_known_us); 'lock_to_flag_ms' is from the
+    last short sample before the flag (the one that locked); a CSV row carries the START time of its control
+    tick, so the episode rows are t_flag - tick < t, and when the flag goes back to 0 at t_unlock, t <=
+    t_unlock - tick (the row of the unlock tick already has the released command); 'diag_lost' = diagnosis
+    records lost around the episode (an opening or a closing '#usb' may be missing)."""
     times = [r['t'] for r in rows]
+    tick = getattr(args, 'tick_us', 10000)
     prev = {k: 0 for k in SENSORS}
     out = []
     for n_ev, ev in enumerate(usb):
@@ -265,29 +291,34 @@ def stop_chains(samples, usb, rows, args):
             if not (prev[k] == 0 and ev['blk'][k] == 1):
                 continue
             t_end = ev['t'] + int(args.episode_s * 1e6)
+            unlocked = False
             for later in usb[n_ev + 1:]:
                 if later['blk'][k] == 0:
-                    t_end = min(t_end, later['t'])
+                    if later['t'] <= t_end:
+                        t_end, unlocked = later['t'], True
                     break
             # first short sample of the episode: walk back from the flag over short ok samples
             # ('#usp' unknown samples do not break the episode, like us_guard)
-            sk = [s for s in samples[k] if sample_end_us(s) <= ev['t']]
+            sk = [s for s in samples[k] if sample_known_us(s) <= ev['t']]
             j = len(sk) - 1
-            first = None
+            first = last_short = None
             while j >= 0 and (_is_short(sk[j], args) or sk[j]['res'] == 'unk'):
                 if _is_short(sk[j], args):
                     first = sk[j]
+                    if last_short is None:
+                        last_short = sk[j]
                 j -= 1
             while j >= 0 and not _is_far(sk[j], args):
                 j -= 1
             last_far = sk[j] if j >= 0 else None
-            ch = {'sensor': k, 't_flag': ev['t'], 't_end': t_end, 'pwm_rebound_rows': None,
-                  'raw_to_flag_ms': round((ev['t'] - sample_end_us(first)) / 1000.0, 1) if first else None,
-                  'far_to_flag_ms': round((ev['t'] - sample_end_us(last_far)) / 1000.0, 1) if last_far else None,
-                  'pwm0_ms': None, 'stop_ms': None}
+            ms = lambda s: round((ev['t'] - sample_known_us(s)) / 1000.0, 1) if s else None  # noqa: E731
+            ch = {'sensor': k, 't_flag': ev['t'], 't_end': t_end, 'unlocked': unlocked, 'pwm_rebound_rows': None,
+                  'raw_to_flag_ms': ms(first), 'lock_to_flag_ms': ms(last_short), 'far_to_flag_ms': ms(last_far),
+                  'pwm0_ms': None, 'stop_ms': None,
+                  'diag_lost': _diag_lost(diag, ev['t'], t_end) if diag is not None else None}
             if rows:
-                i = bisect.bisect_left(times, ev['t'])
-                i_end = bisect.bisect_right(times, t_end)
+                i = bisect.bisect_right(times, ev['t'] - tick)
+                i_end = bisect.bisect_right(times, t_end - tick if unlocked else t_end)
                 t_pwm0 = next((rows[n]['t'] for n in range(i, i_end) if all(p == 0 for p in rows[n]['pwm'])),
                               None)
                 if t_pwm0 is not None:
@@ -367,7 +398,8 @@ def report(args):
     res['flag_openings'] = op
     res['openings_nv1'] = sum(1 for o in op if o['nv'] == 1)
     if rows:
-        res['stop_chains'] = stop_chains(samples, usb, rows, args)
+        diag = sorted(usb + (usp if version == 'usp' else usr), key=lambda r: r['t'])
+        res['stop_chains'] = stop_chains(samples, usb, rows, args, diag)
     return res
 
 
@@ -390,9 +422,10 @@ def print_text(res, out=sys.stdout):
     for o in res['flag_openings'][:30]:
         p(f"    t={o['t']} [{o['sensor']}] d={o['d']} nv={o['nv']}")
     for c in res.get('stop_chains', []):
-        p(f"    stop [{c['sensor']}] t={c['t_flag']} short->flag {c['raw_to_flag_ms']} ms, far->flag "
-          f"{c['far_to_flag_ms']} ms, flag->pwm0 {c['pwm0_ms']} ms, flag->stop {c['stop_ms']} ms,"
-          f" PWM rebound rows {c['pwm_rebound_rows']}")
+        p(f"    stop [{c['sensor']}] t={c['t_flag']} short->flag {c['raw_to_flag_ms']} ms, lock sample->flag "
+          f"{c['lock_to_flag_ms']} ms, far->flag {c['far_to_flag_ms']} ms, flag->pwm0 {c['pwm0_ms']} ms,"
+          f" flag->stop {c['stop_ms']} ms, PWM rebound rows {c['pwm_rebound_rows']}"
+          f"{' DIAG LOST (missing evidence)' if c['diag_lost'] else ''}")
 
 
 def main(argv=None):
@@ -405,6 +438,7 @@ def main(argv=None):
     ap.add_argument('--rpm-stop', type=float, default=5.0)
     ap.add_argument('--far-cm', type=float, default=40.0, help='really far: beyond this (unlock 40 cm)')
     ap.add_argument('--episode-s', type=float, default=2.0, help='stop chain search limit after the flag')
+    ap.add_argument('--tick-us', type=int, default=10000, help='control tick (CSV row = tick start)')
     ap.add_argument('--json', help='write the full result here')
     args = ap.parse_args(argv)
     try:

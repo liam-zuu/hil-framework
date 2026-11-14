@@ -34,7 +34,29 @@ int64_t esp_timer_get_time(void) { return s_now; }
 void esp_rom_delay_us(uint32_t us) { s_now += us; }
 void shim_enter_critical(portMUX_TYPE *m) { (void)m; s_crit++; }
 void shim_exit_critical(portMUX_TYPE *m) { (void)m; s_crit--; }
-void vTaskDelay(TickType_t t) { s_now += (int64_t)t * 10000; }
+/* Scheduled ECHO edges for code that waits inside ultrasonic.c (read_all): applied, at their own time,
+ * when the clock passes them during vTaskDelay. */
+typedef struct { int64_t t; int pin, level, done; } shim_ev_t;
+static shim_ev_t s_ev[8];
+static int       s_n_ev;
+static void shim_apply_events(void) {
+    int64_t now = s_now;
+    for (int k = 0; k < s_n_ev; k++) {
+        if (s_ev[k].done || s_ev[k].t > now) continue;
+        s_now = s_ev[k].t;
+        s_level[s_ev[k].pin] = s_ev[k].level;
+        if (s_intr[s_ev[k].pin] && s_h[s_ev[k].pin]) s_h[s_ev[k].pin](s_arg[s_ev[k].pin]);
+        s_ev[k].done = 1;
+    }
+    s_now = now;
+}
+/* Tick 100 Hz; like FreeRTOS the first tick of a delay is partial: vTaskDelay(n) wakes at the n-th tick
+ * boundary, i.e. between (n - 1) and n ticks later (US2-9, Codex round 2). */
+void vTaskDelay(TickType_t t) {
+    if (t == 0) return;
+    s_now = (s_now / 10000 + 1) * 10000 + (int64_t)(t - 1) * 10000;
+    shim_apply_events();
+}
 void shim_set_time(int64_t t) { s_now = t; }
 void shim_set_level(int pin, int level) {
     s_level[pin] = level;
@@ -142,14 +164,18 @@ int main(void) {
     CHECK(M[US_BACK].kind == US_K_UNKNOWN && M[US_BACK].why == US_WHY_LATE, "late_rise_unknown_t");
     col(US_COLLECT2_US, true);
 
-    /* 7. pulse longer than 400 cm that falls before the final collect: FAR; 399 cm still DIST */
+    /* 7. pulse longer than 400 cm that falls before the final collect: FAR; 399 cm still DIST. Codex round 2:
+     *    the clock only moves forward (rise, 10 ms collect while still high, fall, final collect). */
     ping_at(7000000);
-    pulse(F, 450, 450 + US_W_MAX_US + 10);
-    pulse(B, 450, 450 + 23260);
-    col(US_COLLECT1_US, false);
+    edge(F, 450, 1);
+    edge(B, 450, 1);
+    uint8_t m7 = col(US_COLLECT1_US, false);
+    CHECK(!(m7 & 0x3), "long_pulses_undecided_at_stage1");
+    edge(F, 450 + US_W_MAX_US + 10, 0);
+    edge(B, 450 + 23260, 0);
     col(US_COLLECT2_US, true);
-    CHECK(M[US_FRONT].kind == US_K_FAR, "beyond_400cm_far");
-    CHECK(M[US_BACK].kind == US_K_DIST && M[US_BACK].cm > 398.0f, "just_below_400cm_dist");
+    CHECK(M[US_FRONT].kind == US_K_FAR && M[US_FRONT].stage == 2, "beyond_400cm_far");
+    CHECK(M[US_BACK].kind == US_K_DIST && M[US_BACK].cm > 398.0f && M[US_BACK].stage == 2, "just_below_400cm_dist");
 
     /* 8. still high at the 10 ms collect but below 400 cm so far: not decided yet; decided at final */
     ping_at(8000000);
@@ -177,6 +203,25 @@ int main(void) {
     col(US_COLLECT1_US, false);
     CHECK(M[US_RIGHT].kind == US_K_UNKNOWN && M[US_RIGHT].why == US_WHY_BUSY, "busy_after_dist_unknown");
     col(US_COLLECT2_US, true);
+
+    /* 11. US2-9 (Codex round 2): ultrasonic_read_all waits by esp_timer, not by a tick count. The call starts
+     *     9 ms into a tick; a 394 cm echo on the back falls 23.45 ms after the ping. vTaskDelay(3) of the old
+     *     code woke 21 ms after the ping and took the back sensor for FAR (no distance). */
+    shim_set_time(11009000);
+    {
+        const int64_t t0 = 11009000;
+        shim_ev_t ev[] = { { t0 + 450, F, 1, 0 }, { t0 + 450 + 1166, F, 0, 0 },
+                           { t0 + 450, B, 1, 0 }, { t0 + 450 + 23000, B, 0, 0 } };
+        memcpy(s_ev, ev, sizeof(ev));
+        s_n_ev = 4;
+    }
+    us_data_t rd;
+    ultrasonic_read_all(&rd);
+    CHECK(rd.valid[US_FRONT] && near_cm(rd.distance_cm[US_FRONT], 20.0f), "us29_read_all_front_20cm");
+    CHECK(rd.valid[US_BACK] && rd.distance_cm[US_BACK] > 390.0f, "us29_read_all_waits_full_window");
+    CHECK(esp_timer_get_time() >= 11009000 + US_COLLECT2_US && !rd.valid[US_LEFT], "us29_read_all_after_29ms");
+    CHECK(!shim_intr_enabled(B), "us29_read_all_intr_off");
+    s_n_ev = 0;
 
     printf("SUMMARY pass=%d fail=%d trig=%d\n", n_pass, n_fail, shim_trig_pulses());
     return n_fail ? 1 : 0;

@@ -6,6 +6,7 @@ the report's classification and stop chain on synthetic events + CSV.
 Firmware tree: $AGV_FW (e.g. D:/HIL_WT/AGV_us-diag), else ../AGV_FIRMWARE next to this repo.
 The C check is skipped when that tree has no src/ultrasonic/us_diag.c or gcc is missing;
 FWSIM_REQUIRE=1 turns that skip into a failure. Run: python -m pytest tools/tests/test_us_diag.py"""
+import io
 import os
 import shutil
 import subprocess
@@ -236,10 +237,15 @@ def test_agv_logger_keeps_diag_lines_as_dut_events():
 
 # ── fix firmware '#usp' (synthetic) ───────────────────────────────────────
 
-def _usp(t, seq, f, b='f/-1.0/0/2/1/480/29000', l='f/-1.0/0/2/1/480/29000', r='f/-1.0/0/2/1/480/29000'):
-    """Samples given with 7 fields get dec 10000 / why '-' / gl 0 appended (format of 3b392e7 + US-16)."""
-    fix = lambda x: x + '/10000/-/0' if x.count('/') == 6 else x  # noqa: E731
-    return f'#usp,t={t},seq={seq},drop=0,f={fix(f)},b={fix(b)},l={fix(l)},r={fix(r)}'
+def _usp(t, seq, f, b='f/-1.0/0/2/1/480/29000', l='f/-1.0/0/2/1/480/29000', r='f/-1.0/0/2/1/480/29000',
+         drop=0):
+    """Samples given with 7 fields get dec / why '-' / gl 0 appended (format of 3b392e7 + US-16); dec is the
+    collect time of the stage (stage 2: 29000, else 10000), as the firmware decides (US2-8 uses it)."""
+    def fix(x):
+        if x.count('/') != 6:
+            return x
+        return x + ('/29000' if x.split('/')[3] == '2' else '/10000') + '/-/0'
+    return f'#usp,t={t},seq={seq},drop={drop},f={fix(f)},b={fix(b)},l={fix(l)},r={fix(r)}'
 
 
 def test_usp_default_short_is_lock_distance_and_noise_class(tmp_path):
@@ -271,9 +277,11 @@ def test_usp_stop_chain_skips_unknown_inside_episode(tmp_path):
     a.short_cm = None
     res = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))
     ch = res['stop_chains'][0]
-    assert ch['raw_to_flag_ms'] == round((1_160_000 - (1_050_000 + 450 + 1166)) / 1000, 1)
-    assert ch['far_to_flag_ms'] == round((1_160_000 - (1_000_000 + 480 + 29000)) / 1000, 1)
-    assert ch['pwm0_ms'] == 0.0 and ch['stop_ms'] == 40.0
+    # US2-8: decision times (t_trig + dec), not the echo pulse end
+    assert ch['raw_to_flag_ms'] == round((1_160_000 - (1_050_000 + 10000)) / 1000, 1)
+    assert ch['lock_to_flag_ms'] == round((1_160_000 - (1_150_000 + 10000)) / 1000, 1)
+    assert ch['far_to_flag_ms'] == round((1_160_000 - (1_000_000 + 29000)) / 1000, 1)
+    assert ch['pwm0_ms'] == 0.0 and ch['stop_ms'] == 40.0 and ch['diag_lost'] is False
     assert res['flag_openings'][0]['nv'] is None
 
 
@@ -310,7 +318,63 @@ def test_us14_chain_bounded_to_lock_episode_and_rebound_counted(tmp_path):
     ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
     assert ch['t_end'] == 1_300_000 and ch['pwm0_ms'] == 10.0 and ch['pwm_rebound_rows'] == 1
     assert ch['stop_ms'] is None                                   # no stop inside the episode
-    assert ch['far_to_flag_ms'] == round((1_160_000 - (1_000_000 + 480 + 29000)) / 1000, 1)  # skips 35 cm
+    assert ch['far_to_flag_ms'] == round((1_160_000 - (1_000_000 + 29000)) / 1000, 1)  # skips 35 cm
+    assert ch['unlocked'] is True
+
+
+def _lock_events(drop_after=0):
+    return [_usp(1_000_000, 1, 'f/-1.0/0/2/1/480/29000'),
+            _usp(1_100_000, 2, 'd/20.0/0/1/2/450/1166'),
+            _usp(1_150_000, 3, 'd/20.0/0/1/2/450/1166'),
+            '#usb,t=1163000,seq=10,drop=0,blk=1000,d=20.0/1000.0/1000.0/1000.0',
+            '#usb,t=1304000,seq=20,drop=0,blk=0000,d=1000.0/1000.0/1000.0/1000.0',
+            _usp(1_400_000, 6, 'f/-1.0/0/2/1/480/29000', drop=drop_after)]
+
+
+def test_us28_row_of_the_lock_tick_counts(tmp_path):
+    """US2-8: the CSV row of the tick that set the flag carries the tick START time (before the flag): it is
+    part of the episode; the row one full tick earlier is not."""
+    rows = [(1_153_000, (0, 0, 0, 0), (50, 50, 50, 50)),     # previous tick (t_flag - 10 ms): outside
+            (1_160_000, (0, 0, 0, 0), (40, 40, 40, 40)),     # lock tick (starts 3 ms before the flag)
+            (1_170_000, (0, 0, 0, 0), (2, 2, 2, 2))]
+    e, c = _write(tmp_path, _lock_events(), rows)
+    a = _args()
+    a.short_cm = None
+    ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
+    assert ch['pwm0_ms'] == -3.0 and ch['stop_ms'] == 7.0
+    assert ch['lock_to_flag_ms'] == round((1_163_000 - (1_150_000 + 10000)) / 1000, 1)
+
+
+def test_us28_row_of_the_unlock_tick_excluded(tmp_path):
+    """US2-8: the row of the tick that cleared the flag already has the released command: not a rebound."""
+    rows = [(1_160_000, (0, 0, 0, 0), (40, 40, 40, 40)),
+            (1_290_000, (0, 0, 0, 0), (0, 0, 0, 0)),
+            (1_294_000, (0, 0, 0, 0), (0, 0, 0, 0)),         # t_unlock - 10 ms: still inside
+            (1_300_000, (90, 90, 90, 90), (0, 0, 0, 0))]     # unlock tick (starts before 1_304_000): outside
+    e, c = _write(tmp_path, _lock_events(), rows)
+    a = _args()
+    a.short_cm = None
+    ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
+    assert ch['unlocked'] is True and ch['pwm_rebound_rows'] == 0
+    rows[2] = (1_294_000, (90, 90, 90, 90), (0, 0, 0, 0))   # a real rebound inside the episode is counted
+    e, c = _write(tmp_path, _lock_events(), rows)
+    ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
+    assert ch['pwm_rebound_rows'] == 1
+
+
+def test_us28_diag_lost_marks_missing_evidence(tmp_path):
+    """US2-8: the drop counter of the next diagnosis record rose: a '#usb' (e.g. the unlock) may be missing."""
+    rows = [(1_160_000, (0, 0, 0, 0), (40, 40, 40, 40))]
+    a = _args()
+    a.short_cm = None
+    e, c = _write(tmp_path, _lock_events(drop_after=0), rows)
+    assert ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]['diag_lost'] is False
+    e, c = _write(tmp_path, _lock_events(drop_after=2), rows)
+    res = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))
+    assert res['stop_chains'][0]['diag_lost'] is True
+    out = io.StringIO()
+    ur.print_text(res, out)
+    assert 'DIAG LOST' in out.getvalue()
 
 
 def test_usp_why_and_dec_counted(tmp_path):

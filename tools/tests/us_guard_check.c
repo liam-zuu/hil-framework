@@ -184,6 +184,65 @@ int main(void) {
     d(&g, 0, 20.0f);
     CHECK(g.locked[0], "near_unknown_unknown_near_locks");
 
+    /* ── US2-1 (Codex round 2): us_feed_* — queue items carry the ping time and number ───────────── */
+    us_feed_t f;
+    const int64_t P = 50000;                          /* ping period */
+#define ITEM(i, kind, cm, n, tnow) us_feed_item(&f, &g, &C, (i), (kind), (cm), (int64_t)(n) * P, (n), (tnow))
+
+    /* 20. normal flow: consecutive pings, taken out 30 ms after the ping: lock, then 6 far + release unlock */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    ITEM(0, US_K_DIST, 20.0f, 1, 1 * P + 30000); ITEM(0, US_K_DIST, 20.0f, 2, 2 * P + 30000);
+    CHECK(g.locked[0], "us21_feed_locks");
+    for (int n = 3; n <= 8; n++) { ITEM(0, US_K_FAR, 0.0f, n, n * P + 30000); us_guard_intent(&g, &C, NONE); }
+    CHECK(!g.locked[0] && f.n_gap == 0 && f.n_old == 0, "us21_feed_normal_unlocks");
+
+    /* 21. overflow counter changed: UNKNOWN for all 4 BEFORE the queued items, so 5 far + overflow + 1 far
+     *     (queued, fresh) is not six far in a row */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    ITEM(0, US_K_DIST, 20.0f, 1, 1 * P + 30000); ITEM(0, US_K_DIST, 20.0f, 2, 2 * P + 30000);
+    for (int n = 3; n <= 7; n++) { ITEM(0, US_K_FAR, 0.0f, n, n * P + 30000); us_guard_intent(&g, &C, NONE); }
+    CHECK(us_feed_overflow(&f, &g, &C, 1, 8 * P + 30000), "us21_overflow_reported");
+    CHECK(!us_feed_overflow(&f, &g, &C, 1, 8 * P + 40000), "us21_overflow_once_per_change");
+    ITEM(0, US_K_FAR, 0.0f, 8, 8 * P + 30000); us_guard_intent(&g, &C, NONE);
+    CHECK(g.locked[0] && f.n_ovf == 1, "us21_overflow_cuts_far_run");
+
+    /* 22. ping gap (item of ping 8 lost): UNKNOWN before ping 9, no unlock from 5 far + 1 far */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    ITEM(0, US_K_DIST, 20.0f, 1, 1 * P + 30000); ITEM(0, US_K_DIST, 20.0f, 2, 2 * P + 30000);
+    for (int n = 3; n <= 7; n++) { ITEM(0, US_K_FAR, 0.0f, n, n * P + 30000); us_guard_intent(&g, &C, NONE); }
+    ITEM(0, US_K_FAR, 0.0f, 9, 9 * P + 30000); us_guard_intent(&g, &C, NONE);
+    CHECK(g.locked[0] && f.n_gap == 1, "us21_ping_gap_cuts_far_run");
+    for (int n = 10; n <= 14; n++) { ITEM(0, US_K_FAR, 0.0f, n, n * P + 30000); us_guard_intent(&g, &C, NONE); }
+    CHECK(!g.locked[0], "us21_six_far_after_gap_unlocks");
+
+    /* 23. item taken out 150 ms after its ping (control stalled): used as UNKNOWN */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    ITEM(0, US_K_DIST, 20.0f, 1, 1 * P + 30000); ITEM(0, US_K_DIST, 20.0f, 2, 2 * P + 30000);
+    for (int n = 3; n <= 7; n++) { ITEM(0, US_K_FAR, 0.0f, n, n * P + 30000); us_guard_intent(&g, &C, NONE); }
+    ITEM(0, US_K_FAR, 0.0f, 8, 8 * P + 150000); us_guard_intent(&g, &C, NONE);
+    CHECK(g.locked[0] && f.n_old == 1, "us21_old_item_unknown");
+    ITEM(0, US_K_FAR, 0.0f, 9, 9 * P + US_ITEM_MAX_AGE_US);   /* exactly the limit: still fresh */
+    CHECK(f.n_old == 1, "us21_age_limit_inclusive");
+
+    /* 24. sensor age by the PING time, not by the take-out time: ping at 0.05 s taken out at 0.14 s,
+     *     stale at 0.26 s (> 200 ms after the ping) although only 120 ms after the take-out */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    us_feed_item(&f, &g, &C, 0, US_K_FAR, 0.0f, 50000, 1, 140000);
+    for (int i = 1; i < 4; i++) us_feed_item(&f, &g, &C, i, US_K_FAR, 0.0f, 250000, 5, 255000);
+    us_feed_stale(&f, &g, &C, 240000, false);
+    CHECK(f.n_stale == 0, "us21_not_stale_at_190ms");
+    us_feed_stale(&f, &g, &C, 260000, false);
+    CHECK(f.n_stale == 1 && g.unk_run[0] == 1 && g.unk_run[1] == 0, "us21_stale_by_ping_time");
+    us_feed_stale(&f, &g, &C, 270000, true);
+    CHECK(f.n_stale == 5, "us21_no_queue_all_unknown");
+
+    /* 25. first item after a reset: no gap whatever its ping number; out-of-range sensor ignored */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    ITEM(2, US_K_FAR, 0.0f, 77, 77 * P + 30000);
+    CHECK(f.n_gap == 0 && g.far_run[2] == 1, "us21_first_item_no_gap");
+    CHECK(!us_feed_item(&f, &g, &C, 4, US_K_DIST, 5.0f, 0, 1, 0) && f.n_gap == 0, "us21_bad_index_ignored");
+#undef ITEM
+
     printf("SUMMARY pass=%d fail=%d\n", n_pass, n_fail);
     return n_fail ? 1 : 0;
 }
