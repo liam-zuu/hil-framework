@@ -25,8 +25,8 @@ REQUIRE = os.environ.get('FWSIM_REQUIRE') == '1'
 
 EXP_CYCLE = ('#usr,t=1234567890123,cyc=7,cyc_us=85123,drop=2,f=0/ok/512/8700/35/22000/149.2/3,'
              'b=1/norise/0/0/5002/15001/-1.0/0,l=0/tmo/480/12001/7/22500/12.3/1,r=0/rng/470/50/4/13000/-1.0/2\n')
-EXP_PING = ('#usp,t=1234567890123,seq=7,drop=2,f=d/149.2/0/1/2/512/8700,b=u/-1.0/1/0/0/0/0,'
-            'l=f/-1.0/0/2/1/480/29500,r=d/12.3/0/1/6/470/717\n')
+EXP_PING = ('#usp,t=1234567890123,seq=7,drop=2,f=d/149.25/0/1/2/512/8700/10010/-/0,'
+            'b=u/-1.00/1/0/0/0/0/10010/b/0,l=f/-1.00/1/0/0/0/0/10010/r/0,r=d/12.30/0/1/4/470/717/10010/-/1\n')
 EXP_BLK = '#usb,t=99000001,seq=4321,drop=0,blk=1001,d=15.0/1000.0/230.5/19.9\n'
 
 
@@ -87,10 +87,11 @@ def test_firmware_lines_parse(check_out):
     rec = ur.parse_usp(_line(check_out, 'PING').split(' ', 2)[2])
     assert rec['t'] == 1234567890123 and rec['seq'] == 7 and rec['drop'] == 2
     f = rec['samples']['f']
-    assert (f['res'], f['cm'], f['pre'], f['stage'], f['edges'], f['rise'], f['w']) == \
-        ('ok', 149.2, 0, 1, 2, 512, 8700)
-    assert rec['samples']['b']['res'] == 'unk' and rec['samples']['b']['pre'] == 1
-    assert rec['samples']['l']['res'] == 'far' and rec['samples']['r']['edges'] == 6
+    assert (f['res'], f['cm_log'], f['pre'], f['stage'], f['edges'], f['rise'], f['w'], f['dec'], f['why'],
+            f['glitch']) == ('ok', 149.25, 0, 1, 2, 512, 8700, 10010, '-', 0)
+    assert rec['samples']['b']['res'] == 'unk' and rec['samples']['b']['why'] == 'b'
+    assert rec['samples']['l']['res'] == 'far' and rec['samples']['l']['why'] == 'r'
+    assert rec['samples']['r']['edges'] == 4 and rec['samples']['r']['glitch'] == 1
     b = ur.parse_usb(_line(check_out, 'BLK').split(' ', 2)[2])
     assert b['blk'] == {'f': 1, 'b': 0, 'l': 0, 'r': 1} and b['d']['l'] == 230.5
 
@@ -126,7 +127,7 @@ def _usr(t, cyc, f, b='0/tmo/480/12001/3/22000/-1.0/0', l='0/tmo/480/12001/3/220
 
 
 def _args(**kw):
-    a = dict(short_cm=20.0, gap_us=500, dtp_us=25000, rpm_stop=5.0)
+    a = dict(short_cm=20.0, gap_us=500, dtp_us=25000, rpm_stop=5.0, far_cm=40.0, episode_s=2.0)
     a.update(kw)
     return types.SimpleNamespace(**a)
 
@@ -236,7 +237,9 @@ def test_agv_logger_keeps_diag_lines_as_dut_events():
 # ── fix firmware '#usp' (synthetic) ───────────────────────────────────────
 
 def _usp(t, seq, f, b='f/-1.0/0/2/1/480/29000', l='f/-1.0/0/2/1/480/29000', r='f/-1.0/0/2/1/480/29000'):
-    return f'#usp,t={t},seq={seq},drop=0,f={f},b={b},l={l},r={r}'
+    """Samples given with 7 fields get dec 10000 / why '-' / gl 0 appended (format of 3b392e7 + US-16)."""
+    fix = lambda x: x + '/10000/-/0' if x.count('/') == 6 else x  # noqa: E731
+    return f'#usp,t={t},seq={seq},drop=0,f={fix(f)},b={fix(b)},l={fix(l)},r={fix(r)}'
 
 
 def test_usp_default_short_is_lock_distance_and_noise_class(tmp_path):
@@ -277,3 +280,45 @@ def test_usp_stop_chain_skips_unknown_inside_episode(tmp_path):
 def test_mixed_versions_is_an_input_error(tmp_path):
     e, _ = _write(tmp_path, [_usr(1, 1, '0/ok/1/2/3/4/5.0/1'), _usp(2, 1, 'd/25.0/0/1/2/450/1458')])
     assert ur.main(['--events', e]) == 2
+
+
+def test_us15_boundary_1749us_is_short_from_w(tmp_path):
+    """1749 us -> 29.995 cm in float32: firmware treats it as near (< 30) although the log rounds to 30.00."""
+    assert ur.fw_cm(1749) < 30.0 and ur.fw_cm(1750) >= 30.0
+    e, _ = _write(tmp_path, [_usp(1_000_000, 1, 'd/30.00/0/1/2/450/1749')])
+    a = _args()
+    a.short_cm = None
+    res = ur.report(types.SimpleNamespace(events=e, csv=None, **vars(a)))
+    assert res['sensors']['f']['short'] == 1
+
+
+def test_us14_chain_bounded_to_lock_episode_and_rebound_counted(tmp_path):
+    ev = [_usp(1_000_000, 1, 'f/-1.0/0/2/1/480/29000'),
+          _usp(1_050_000, 2, 'd/35.0/0/1/2/450/2041'),            # mid-band: not far, not short
+          _usp(1_100_000, 3, 'd/20.0/0/1/2/450/1166'),
+          _usp(1_150_000, 4, 'd/20.0/0/1/2/450/1166'),
+          '#usb,t=1160000,seq=10,drop=0,blk=1000,d=20.0/1000.0/1000.0/1000.0',
+          '#usb,t=1300000,seq=20,drop=0,blk=0000,d=1000.0/1000.0/1000.0/1000.0']
+    rows = [(1_160_000, (100, 100, 100, 100), (50, 50, 50, 50)),
+            (1_170_000, (0, 0, 0, 0), (40, 40, 40, 40)),
+            (1_180_000, (80, 80, 80, 80), (40, 40, 40, 40)),   # brake not held
+            (1_190_000, (0, 0, 0, 0), (30, 30, 30, 30)),
+            (5_000_000, (0, 0, 0, 0), (0, 0, 0, 0))]           # stop long after the flag cleared
+    e, c = _write(tmp_path, ev, rows)
+    a = _args()
+    a.short_cm = None
+    ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
+    assert ch['t_end'] == 1_300_000 and ch['pwm0_ms'] == 10.0 and ch['pwm_rebound_rows'] == 1
+    assert ch['stop_ms'] is None                                   # no stop inside the episode
+    assert ch['far_to_flag_ms'] == round((1_160_000 - (1_000_000 + 480 + 29000)) / 1000, 1)  # skips 35 cm
+
+
+def test_usp_why_and_dec_counted(tmp_path):
+    e, _ = _write(tmp_path, [_usp(1_000_000, 1, 'u/-1.00/1/0/0/0/0/10010/b/0'),
+                             _usp(1_050_000, 2, 'f/-1.00/1/0/0/0/0/10010/r/0'),
+                             _usp(1_100_000, 3, 'u/-1.00/0/1/20/0/0/10010/e/0')])
+    a = _args()
+    a.short_cm = None
+    f = ur.report(types.SimpleNamespace(events=e, csv=None, **vars(a)))['sensors']['f']
+    assert f['why']['b'] == 1 and f['why']['r'] == 1 and f['why']['e'] == 1 and f['dec_ms']['med'] == 10.0
+    assert f['far_high_ms'] is None                               # reused FAR is not a measured high time

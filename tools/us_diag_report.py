@@ -39,6 +39,7 @@ import bisect
 import csv
 import json
 import re
+import struct
 import sys
 
 SENSORS = ('f', 'b', 'l', 'r')
@@ -48,7 +49,7 @@ RES_USP = ('ok', 'far', 'unk')
 CLASSES = ('G2', 'G4', 'G3', 'NOISE', 'G5', 'UNX')
 
 _SAMPLE = re.compile(r'^(\d)/(ok|norise|tmo|rng|bad)/(\d+)/(\d+)/(\d+)/(\d+)/(-?\d+(?:\.\d+)?)/(\d+)$')
-_USP = re.compile(r'^([dfu])/(-?\d+(?:\.\d+)?)/([01])/([012])/(\d+)/(\d+)/(\d+)$')
+_USP = re.compile(r'^([dfu])/(-?\d+(?:\.\d+)?)/([01])/([012])/(\d+)/(\d+)/(\d+)/(\d+)/([-rbntxe])/(\d+)$')
 _USP_KIND = {'d': 'ok', 'f': 'far', 'u': 'unk'}
 
 
@@ -92,8 +93,19 @@ def parse_usr(line):
     return rec
 
 
+def _f32(x):
+    return struct.unpack('<f', struct.pack('<f', x))[0]
+
+
+def fw_cm(w_us):
+    """Distance as the firmware computes it in float32: (float)w * 0.0343f / 2.0f (ultrasonic.c)."""
+    return _f32(_f32(_f32(float(w_us)) * _f32(0.0343)) / 2.0)
+
+
 def parse_usp(line):
-    """'#usp,t=..,seq=..,drop=..,f=k/cm/pre/stage/edges/rise/w,b=..,l=..,r=..' -> dict (fix firmware)."""
+    """'#usp,t=..,seq=..,drop=..,f=k/cm/pre/stage/edges/rise/w/dec/why/gl,b=..,l=..,r=..' -> dict (fix
+    firmware). 'cm' of a 'd' sample is recomputed from w like the firmware (US-15: the logged value is
+    rounded); the logged value is kept as 'cm_log'."""
     s = _strip_prefix(line)
     if not s.startswith('#usp,'):
         raise ValueError('not a #usp line')
@@ -106,9 +118,11 @@ def parse_usp(line):
         m = _USP.match(kv[k])
         if not m:
             raise ValueError(f'bad sample {k}={kv[k]!r}')
-        kind, cm, pre, stage, edges, rise, w = m.groups()
-        rec['samples'][k] = {'res': _USP_KIND[kind], 'cm': float(cm), 'pre': int(pre), 'stage': int(stage),
-                             'edges': int(edges), 'rise': int(rise), 'w': int(w)}
+        kind, cm, pre, stage, edges, rise, w, dec, why, gl = m.groups()
+        rec['samples'][k] = {'res': _USP_KIND[kind], 'cm_log': float(cm),
+                             'cm': fw_cm(int(w)) if kind == 'd' else float(cm), 'pre': int(pre),
+                             'stage': int(stage), 'edges': int(edges), 'rise': int(rise), 'w': int(w),
+                             'dec': int(dec), 'why': why, 'glitch': int(gl)}
     return rec
 
 
@@ -233,15 +247,28 @@ def _is_short(s, args):
     return s['res'] == 'ok' and raw_cm(s) < args.short_cm
 
 
+def _is_far(s, args):
+    """A sample that is really far: no echo in range, or a distance beyond --far-cm (unlock distance)."""
+    return s['res'] in ('far', 'tmo') or (s['res'] == 'ok' and raw_cm(s) > args.far_cm)
+
+
 def stop_chains(samples, usb, rows, args):
-    """For each flag opening (0 -> 1) of a sensor: short sample -> flag -> PWM 0 -> wheels stopped (ms)."""
+    """For each flag opening (0 -> 1) of a sensor: short sample -> flag -> PWM 0 -> wheels stopped (ms).
+    US-14 (Codex round 1): PWM 0 and the stop are searched only inside the lock episode (until that sensor's
+    flag goes back to 0, at most --episode-s); rows with PWM != 0 after the first PWM 0 inside the episode
+    are counted (a lock that does not hold the brake); 'far' is a really far sample (_is_far)."""
     times = [r['t'] for r in rows]
     prev = {k: 0 for k in SENSORS}
     out = []
-    for ev in usb:
+    for n_ev, ev in enumerate(usb):
         for k in SENSORS:
             if not (prev[k] == 0 and ev['blk'][k] == 1):
                 continue
+            t_end = ev['t'] + int(args.episode_s * 1e6)
+            for later in usb[n_ev + 1:]:
+                if later['blk'][k] == 0:
+                    t_end = min(t_end, later['t'])
+                    break
             # first short sample of the episode: walk back from the flag over short ok samples
             # ('#usp' unknown samples do not break the episode, like us_guard)
             sk = [s for s in samples[k] if sample_end_us(s) <= ev['t']]
@@ -251,19 +278,23 @@ def stop_chains(samples, usb, rows, args):
                 if _is_short(sk[j], args):
                     first = sk[j]
                 j -= 1
+            while j >= 0 and not _is_far(sk[j], args):
+                j -= 1
             last_far = sk[j] if j >= 0 else None
-            ch = {'sensor': k, 't_flag': ev['t'],
+            ch = {'sensor': k, 't_flag': ev['t'], 't_end': t_end, 'pwm_rebound_rows': None,
                   'raw_to_flag_ms': round((ev['t'] - sample_end_us(first)) / 1000.0, 1) if first else None,
                   'far_to_flag_ms': round((ev['t'] - sample_end_us(last_far)) / 1000.0, 1) if last_far else None,
                   'pwm0_ms': None, 'stop_ms': None}
             if rows:
                 i = bisect.bisect_left(times, ev['t'])
-                t_pwm0 = next((rows[n]['t'] for n in range(i, len(rows)) if all(p == 0 for p in rows[n]['pwm'])),
+                i_end = bisect.bisect_right(times, t_end)
+                t_pwm0 = next((rows[n]['t'] for n in range(i, i_end) if all(p == 0 for p in rows[n]['pwm'])),
                               None)
                 if t_pwm0 is not None:
                     ch['pwm0_ms'] = round((t_pwm0 - ev['t']) / 1000.0, 1)
                     i0 = bisect.bisect_left(times, t_pwm0)
-                    t_stop = next((rows[n]['t'] for n in range(i0, len(rows))
+                    ch['pwm_rebound_rows'] = sum(1 for n in range(i0, i_end) if any(p != 0 for p in rows[n]['pwm']))
+                    t_stop = next((rows[n]['t'] for n in range(i0, i_end)
                                    if all(abs(x) < args.rpm_stop for x in rows[n]['rpm'])), None)
                     if t_stop is not None:
                         ch['stop_ms'] = round((t_stop - ev['t']) / 1000.0, 1)
@@ -305,7 +336,7 @@ def report(args):
            'diag_drop_max': max([r['drop'] for r in usr + usb + usp], default=0),
            'cyc_ms': _spread(cyc),
            'params': {'short_cm': args.short_cm, 'gap_us': args.gap_us, 'dtp_us': args.dtp_us,
-                      'rpm_stop': args.rpm_stop},
+                      'rpm_stop': args.rpm_stop, 'far_cm': args.far_cm, 'episode_s': args.episode_s},
            'sensors': {}}
     results = RES_USP if version == 'usp' else RES_USR
     for k in SENSORS:
@@ -327,7 +358,10 @@ def report(args):
             'gap_us': _spread([s['gap'] for s in ss]) if version == 'usr' else None,
             'dtp_ms': _spread([s['dtp'] / 1000.0 for s in ss if s['dtp'] > 0]) if version == 'usr' else None,
             'noisy': sum(1 for s in ss if s.get('edges', 0) > 2),
-            'far_high_ms': _spread([s['w'] / 1000.0 for s in ss if s['res'] == 'far']) if version == 'usp' else None,
+            'far_high_ms': (_spread([s['w'] / 1000.0 for s in ss if s['res'] == 'far' and s.get('why') == '-'])
+                            if version == 'usp' else None),
+            'why': ({w: sum(1 for s in ss if s.get('why') == w) for w in '-rbntxe'} if version == 'usp' else None),
+            'dec_ms': _spread([s['dec'] / 1000.0 for s in ss]) if version == 'usp' else None,
             'short': len(short), 'short_by_class': cls, 'short_detail': detail}
     op = openings(usr, usb)
     res['flag_openings'] = op
@@ -357,7 +391,8 @@ def print_text(res, out=sys.stdout):
         p(f"    t={o['t']} [{o['sensor']}] d={o['d']} nv={o['nv']}")
     for c in res.get('stop_chains', []):
         p(f"    stop [{c['sensor']}] t={c['t_flag']} short->flag {c['raw_to_flag_ms']} ms, far->flag "
-          f"{c['far_to_flag_ms']} ms, flag->pwm0 {c['pwm0_ms']} ms, flag->stop {c['stop_ms']} ms")
+          f"{c['far_to_flag_ms']} ms, flag->pwm0 {c['pwm0_ms']} ms, flag->stop {c['stop_ms']} ms,"
+          f" PWM rebound rows {c['pwm_rebound_rows']}")
 
 
 def main(argv=None):
@@ -368,6 +403,8 @@ def main(argv=None):
     ap.add_argument('--gap-us', type=int, default=500)
     ap.add_argument('--dtp-us', type=int, default=25000)
     ap.add_argument('--rpm-stop', type=float, default=5.0)
+    ap.add_argument('--far-cm', type=float, default=40.0, help='really far: beyond this (unlock 40 cm)')
+    ap.add_argument('--episode-s', type=float, default=2.0, help='stop chain search limit after the flag')
     ap.add_argument('--json', help='write the full result here')
     args = ap.parse_args(argv)
     try:

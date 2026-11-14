@@ -158,6 +158,32 @@ int main(void) {
     for (int k = 0; k < 6; k++) { far(&g, 0); us_guard_intent(&g, &C, FWD); }
     CHECK(g.locked[0], "release_does_not_carry_over_broken_run");
 
+    /* 17. US-3 (Codex round 1): six FAR while the throttle is held, then UNKNOWN, release at that tick:
+     *     no unlock (no six far in a row any more) */
+    us_guard_reset(&g);
+    d(&g, 0, 20.0f); d(&g, 0, 20.0f);
+    for (int k = 0; k < 6; k++) { far(&g, 0); us_guard_intent(&g, &C, FWD); }
+    unk(&g, 0);
+    us_guard_intent(&g, &C, NONE);
+    CHECK(g.locked[0], "us3_unknown_cuts_far_run_no_unlock_on_release");
+
+    /* 18. US-3: FAR x5, UNKNOWN, FAR with release every tick is not six far in a row */
+    us_guard_reset(&g);
+    d(&g, 0, 20.0f); d(&g, 0, 20.0f);
+    for (int k = 0; k < 5; k++) { far(&g, 0); us_guard_intent(&g, &C, NONE); }
+    unk(&g, 0); us_guard_intent(&g, &C, NONE);
+    far(&g, 0); us_guard_intent(&g, &C, NONE);
+    CHECK(g.locked[0], "us3_five_far_unknown_far_not_six");
+    for (int k = 0; k < 5; k++) { far(&g, 0); us_guard_intent(&g, &C, NONE); }
+    CHECK(!g.locked[0], "us3_six_far_after_unknown_unlock");
+
+    /* 19. US-3: UNKNOWN still does not break the NEAR run (case 4 kept) and does not count as near */
+    us_guard_reset(&g);
+    d(&g, 0, 20.0f); unk(&g, 0); unk(&g, 0);
+    CHECK(!g.locked[0], "unknown_not_counted_as_near");
+    d(&g, 0, 20.0f);
+    CHECK(g.locked[0], "near_unknown_unknown_near_locks");
+
     printf("SUMMARY pass=%d fail=%d\n", n_pass, n_fail);
     return n_fail ? 1 : 0;
 }
