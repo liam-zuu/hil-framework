@@ -1,6 +1,7 @@
 """CODE_US ultrasonic diagnosis (Liam 14/11 session CODE_US 'Duyet, code luon (Recommended)'):
-host check of AGV src/ultrasonic/us_diag.c (#usr / #usb format, error returns) round-tripped through
-tools/us_diag_report.py, and the report's classification and stop chain on synthetic events + CSV.
+host check of AGV src/ultrasonic/us_diag.c of the edge-capture fix (#usp / #usb format, error returns)
+round-tripped through tools/us_diag_report.py; the old busy-wait '#usr' line (feat/us-diag f841c43) and
+the report's classification and stop chain on synthetic events + CSV.
 
 Firmware tree: $AGV_FW (e.g. D:/HIL_WT/AGV_us-diag), else ../AGV_FIRMWARE next to this repo.
 The C check is skipped when that tree has no src/ultrasonic/us_diag.c or gcc is missing;
@@ -24,7 +25,9 @@ REQUIRE = os.environ.get('FWSIM_REQUIRE') == '1'
 
 EXP_CYCLE = ('#usr,t=1234567890123,cyc=7,cyc_us=85123,drop=2,f=0/ok/512/8700/35/22000/149.2/3,'
              'b=1/norise/0/0/5002/15001/-1.0/0,l=0/tmo/480/12001/7/22500/12.3/1,r=0/rng/470/50/4/13000/-1.0/2\n')
-EXP_BLK = '#usb,t=99000001,seq=4321,drop=0,blk=1001,d=15.0/-1.0/230.5/19.9\n'
+EXP_PING = ('#usp,t=1234567890123,seq=7,drop=2,f=d/149.2/0/1/2/512/8700,b=u/-1.0/1/0/0/0/0,'
+            'l=f/-1.0/0/2/1/480/29500,r=d/12.3/0/1/6/470/717\n')
+EXP_BLK = '#usb,t=99000001,seq=4321,drop=0,blk=1001,d=15.0/1000.0/230.5/19.9\n'
 
 
 def _need_fw():
@@ -41,6 +44,8 @@ def check_out(tmp_path_factory):
     exe = str(tmp_path_factory.mktemp('usd') / 'us_diag_check.exe')
     cmd = ['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-I', US_DIR,
            os.path.join(US_DIR, 'us_diag.c'), os.path.join(HERE, 'us_diag_check.c'), '-o', exe]
+    if not os.path.isfile(os.path.join(US_DIR, 'us_guard.h')):
+        pytest.skip(f'{US_DIR} is the old busy-wait firmware (no us_guard.h)')
     r = subprocess.run(cmd, capture_output=True, text=True)
     assert r.returncode == 0, f'gcc failed:\n{r.stderr}'
     assert 'us_diag.c' not in r.stderr, f'warnings in us_diag.c:\n{r.stderr}'
@@ -57,11 +62,11 @@ def _line(out, tag):
     raise AssertionError(f'no {tag} in output:\n{out}')
 
 
-def test_cycle_line_exact(check_out):
-    l = _line(check_out, 'CYCLE')
+def test_ping_line_exact(check_out):
+    l = _line(check_out, 'PING')
     _, n, rest = l.split(' ', 2)
-    assert rest == EXP_CYCLE
-    assert int(n) == len(EXP_CYCLE)
+    assert rest == EXP_PING
+    assert int(n) == len(EXP_PING)
 
 
 def test_blk_line_exact(check_out):
@@ -75,16 +80,17 @@ def test_errors_and_names(check_out):
     assert _line(check_out, 'ERR_NULL').split()[1] == '-1'
     assert _line(check_out, 'ERR_SMALL').split()[1] == '-1'
     assert _line(check_out, 'ERR_SMALL_TAIL').split()[1] == '-1'
-    assert _line(check_out, 'RES').split()[1:] == ['ok', 'norise', 'tmo', 'rng', 'bad']
+    assert _line(check_out, 'KIND').split()[1:] == ['u', 'd', 'f', '?']
 
 
 def test_firmware_lines_parse(check_out):
-    rec = ur.parse_usr(_line(check_out, 'CYCLE').split(' ', 2)[2])
-    assert rec['t'] == 1234567890123 and rec['cyc'] == 7 and rec['drop'] == 2
+    rec = ur.parse_usp(_line(check_out, 'PING').split(' ', 2)[2])
+    assert rec['t'] == 1234567890123 and rec['seq'] == 7 and rec['drop'] == 2
     f = rec['samples']['f']
-    assert (f['pre'], f['res'], f['rise'], f['w'], f['gap'], f['dtp'], f['d_f'], f['nv']) == \
-        (0, 'ok', 512, 8700, 35, 22000, 149.2, 3)
-    assert rec['samples']['b']['res'] == 'norise' and rec['samples']['b']['pre'] == 1
+    assert (f['res'], f['cm'], f['pre'], f['stage'], f['edges'], f['rise'], f['w']) == \
+        ('ok', 149.2, 0, 1, 2, 512, 8700)
+    assert rec['samples']['b']['res'] == 'unk' and rec['samples']['b']['pre'] == 1
+    assert rec['samples']['l']['res'] == 'far' and rec['samples']['r']['edges'] == 6
     b = ur.parse_usb(_line(check_out, 'BLK').split(' ', 2)[2])
     assert b['blk'] == {'f': 1, 'b': 0, 'l': 0, 'r': 1} and b['d']['l'] == 230.5
 
@@ -154,7 +160,7 @@ def test_classes_in_design_order(tmp_path):
     f = res['sensors']['f']
     assert f['short'] == 5
     assert [d['class'] for d in f['short_detail']] == ['G2', 'G4', 'G3', 'G5', 'UNX']
-    assert f['short_by_class'] == {'G2': 1, 'G4': 1, 'G3': 1, 'G5': 1, 'UNX': 1}
+    assert f['short_by_class'] == {'G2': 1, 'G4': 1, 'G3': 1, 'NOISE': 0, 'G5': 1, 'UNX': 1}
     assert res['sensors']['b']['by_result']['tmo'] == 6
     # no CSV: the PWM case falls to UNX
     res2 = ur.report(types.SimpleNamespace(events=e, csv=None, **vars(_args())))
@@ -222,5 +228,52 @@ def test_agv_logger_keeps_diag_lines_as_dut_events():
     import agv_logger as al
     core = al.LoggerCore(strict=True, src_ip='first')
     assert core.feed(EXP_CYCLE.rstrip('\n'), '10.0.0.2') == ('dut_event', EXP_CYCLE.rstrip('\n'))
+    assert core.feed(EXP_PING.rstrip('\n'), '10.0.0.2') == ('dut_event', EXP_PING.rstrip('\n'))
     assert core.feed(EXP_BLK.rstrip('\n'), '10.0.0.2')[0] == 'dut_event'
     assert core.summary().get('rejects', {}) == {}
+
+
+# ── fix firmware '#usp' (synthetic) ───────────────────────────────────────
+
+def _usp(t, seq, f, b='f/-1.0/0/2/1/480/29000', l='f/-1.0/0/2/1/480/29000', r='f/-1.0/0/2/1/480/29000'):
+    return f'#usp,t={t},seq={seq},drop=0,f={f},b={b},l={l},r={r}'
+
+
+def test_usp_default_short_is_lock_distance_and_noise_class(tmp_path):
+    ev = [_usp(1_000_000, 1, 'd/25.0/0/1/2/450/1458'),      # 25 cm: short for the fix (< 30), clean
+          _usp(1_050_000, 2, 'd/25.0/0/1/5/450/1458'),      # 5 edges -> NOISE
+          _usp(1_100_000, 3, 'd/35.0/0/1/2/450/2041'),      # 35 cm: not short
+          _usp(1_150_000, 4, 'u/-1.0/1/0/0/0/0')]           # busy, unknown
+    e, c = _write(tmp_path, ev, [(900_000, (0, 0, 0, 0), (0, 0, 0, 0))])
+    a = _args()
+    a.short_cm = None
+    res = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))
+    assert res['version'] == 'usp' and res['params']['short_cm'] == 30.0
+    f = res['sensors']['f']
+    assert f['by_result'] == {'ok': 3, 'far': 0, 'unk': 1} and f['noisy'] == 1
+    assert [d['class'] for d in f['short_detail']] == ['UNX', 'NOISE']
+    assert res['sensors']['b']['far_high_ms']['med'] == 29.0
+    assert res['cyc_ms']['med'] == 50.0
+
+
+def test_usp_stop_chain_skips_unknown_inside_episode(tmp_path):
+    ev = [_usp(1_000_000, 1, 'f/-1.0/0/2/1/480/29000'),
+          _usp(1_050_000, 2, 'd/20.0/0/1/2/450/1166'),
+          _usp(1_100_000, 3, 'u/-1.0/1/0/0/0/0'),
+          _usp(1_150_000, 4, 'd/19.0/0/1/2/450/1108'),
+          '#usb,t=1160000,seq=10,drop=0,blk=1000,d=19.0/1000.0/1000.0/1000.0']
+    e, c = _write(tmp_path, ev, [(1_160_000, (0, 0, 0, 0), (30, 30, 30, 30)),
+                                 (1_200_000, (0, 0, 0, 0), (1, 1, 1, 1))])
+    a = _args()
+    a.short_cm = None
+    res = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))
+    ch = res['stop_chains'][0]
+    assert ch['raw_to_flag_ms'] == round((1_160_000 - (1_050_000 + 450 + 1166)) / 1000, 1)
+    assert ch['far_to_flag_ms'] == round((1_160_000 - (1_000_000 + 480 + 29000)) / 1000, 1)
+    assert ch['pwm0_ms'] == 0.0 and ch['stop_ms'] == 40.0
+    assert res['flag_openings'][0]['nv'] is None
+
+
+def test_mixed_versions_is_an_input_error(tmp_path):
+    e, _ = _write(tmp_path, [_usr(1, 1, '0/ok/1/2/3/4/5.0/1'), _usp(2, 1, 'd/25.0/0/1/2/450/1458')])
+    assert ur.main(['--events', e]) == 2

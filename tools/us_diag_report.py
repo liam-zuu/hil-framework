@@ -1,24 +1,32 @@
-"""Ultrasonic diagnosis report (CODE_US, Liam 14/11 session CODE_US 'Duyet, code luon (Recommended)';
-design: CLAUDE_THESIS 03_CODE/docs/2026-11-14_Thiet_ke_CODE_US_v1.md sec. 5, 7).
+"""Ultrasonic diagnosis report (CODE_US, Liam 14/11 session CODE_US 'Duyet, code luon (Recommended)',
+'Gop, sua luon (Recommended)'; design: CLAUDE_THESIS 03_CODE/docs/2026-11-14_Thiet_ke_CODE_US_v1.md
+sec. 5, 7, 11).
 
-Reads the '#usr' / '#usb' lines that the AGV env us_diag / ladrc_us_diag sends (AGV_MECANUM
-feat/us-diag, src/ultrasonic/us_diag.h; agv_logger keeps them in <name>.csv.events.txt, each line
-optionally prefixed by the PC time and a space), and optionally the data CSV of the same run.
+Reads the diagnosis lines that the AGV env us_diag / ladrc_us_diag sends (AGV_MECANUM feat/us-diag,
+src/ultrasonic/us_diag.h; agv_logger keeps them in <name>.csv.events.txt, each line optionally prefixed
+by the PC time and a space), and optionally the data CSV of the same run:
+  '#usr' one line per read_all cycle of the OLD busy-wait measuring (feat/us-diag f841c43 = 5bde4c5 code);
+  '#usp' one line per ping of the edge-capture fix (all 4 sensors heard from the same shared TRIG);
+  '#usb' one line when a blocked / locked flag changes (both versions).
+One file holds one version; both '#usr' and '#usp' in one file is an input error.
 
 Prints per sensor (f front, b back, l left, r right):
-  - sample counts by result (ok / norise / tmo / rng) and the ok distance spread;
-  - SHORT samples (ok and raw distance < --short-cm, default 20 = OBSTACLE_CM of main.c) sorted into
-    exactly one class, in this order (design sec. 7):
-      G2  pre = 1 (echo already high before TRIG: sensor still busy, tail of an old pulse measured)
-      G4  gap >= --gap-us (a poll gap that long means the task was preempted while polling)
-      G3  dtp < --dtp-us (TRIG shortly after the previous one: late echo of the previous ping)
-      G5  none of the above and the CSV row at that time has a PWM != 0 (motor noise)
-      UNX none of the above (or no CSV);
-  - flag openings from '#usb' (a sensor's blocked flag going 0 -> 1) with the filter state nv of the
-    last '#usr' before it (G1: nv = 1 means one lone sample went straight through the filter);
-  - with --csv, the stop chain of each opening: first short raw sample of the episode -> flag
-    (#usb) -> first CSV row with all PWM = 0 -> first row after that with every |rpm| < --rpm-stop.
-    The raw sample time is when the echo pulse ended (t_trig + rise + w), the moment firmware knew it.
+  - sample counts by result (ok / norise / tmo / rng for '#usr'; ok / far / unk for '#usp') and the ok
+    distance spread; '#usp' also: samples with more than 2 ECHO edges (noise) and how long ECHO stayed
+    high on 'far' samples;
+  - SHORT samples (ok and distance < --short-cm; default 20 = OBSTACLE_CM of 5bde4c5 for '#usr', 30 =
+    lock distance of the fix for '#usp') sorted into exactly one class, in this order (design sec. 7):
+      G2    pre = 1 (echo already high before TRIG: sensor still busy, tail of an old pulse measured)
+      G4    gap >= --gap-us (a poll gap that long means the task was preempted while polling)
+      G3    0 < dtp < --dtp-us (TRIG shortly after the previous one: late echo of the previous ping)
+      NOISE edges > 2 between TRIG and decision ('#usp' only: extra pulses on the ECHO wire)
+      G5    none of the above and the CSV row at that time has a PWM != 0 (motor noise)
+      UNX   none of the above (or no CSV);
+  - flag openings from '#usb' (a sensor's flag going 0 -> 1); for '#usr' with the filter state nv of the
+    last '#usr' before it (G1: nv = 1 means one lone sample went straight through the old filter);
+  - with --csv, the stop chain of each opening: first short sample of the episode -> flag (#usb) ->
+    first CSV row with all PWM = 0 -> first row after that with every |rpm| < --rpm-stop. The sample time
+    is when the echo pulse ended (t_trig + rise + w), the moment the firmware could know it.
 
 All times are ESP32 esp_timer microseconds (the CSV timestamp_us uses the same clock).
 Whether a short sample is FALSE depends on the test (no object within 50 cm): the operator knows,
@@ -35,9 +43,13 @@ import sys
 
 SENSORS = ('f', 'b', 'l', 'r')
 SOUND_CM_PER_US = 0.0343 / 2.0          # ultrasonic.c: d = w * 0.0343 / 2
-RES = ('ok', 'norise', 'tmo', 'rng')
+RES_USR = ('ok', 'norise', 'tmo', 'rng')
+RES_USP = ('ok', 'far', 'unk')
+CLASSES = ('G2', 'G4', 'G3', 'NOISE', 'G5', 'UNX')
 
 _SAMPLE = re.compile(r'^(\d)/(ok|norise|tmo|rng|bad)/(\d+)/(\d+)/(\d+)/(\d+)/(-?\d+(?:\.\d+)?)/(\d+)$')
+_USP = re.compile(r'^([dfu])/(-?\d+(?:\.\d+)?)/([01])/([012])/(\d+)/(\d+)/(\d+)$')
+_USP_KIND = {'d': 'ok', 'f': 'far', 'u': 'unk'}
 
 
 def _strip_prefix(line):
@@ -80,6 +92,26 @@ def parse_usr(line):
     return rec
 
 
+def parse_usp(line):
+    """'#usp,t=..,seq=..,drop=..,f=k/cm/pre/stage/edges/rise/w,b=..,l=..,r=..' -> dict (fix firmware)."""
+    s = _strip_prefix(line)
+    if not s.startswith('#usp,'):
+        raise ValueError('not a #usp line')
+    kv = _kv(s[len('#usp,'):])
+    need = ('t', 'seq', 'drop') + SENSORS
+    if set(kv) != set(need):
+        raise ValueError(f'#usp fields {sorted(kv)} != {sorted(need)}')
+    rec = {'t': int(kv['t']), 'seq': int(kv['seq']), 'drop': int(kv['drop']), 'samples': {}}
+    for k in SENSORS:
+        m = _USP.match(kv[k])
+        if not m:
+            raise ValueError(f'bad sample {k}={kv[k]!r}')
+        kind, cm, pre, stage, edges, rise, w = m.groups()
+        rec['samples'][k] = {'res': _USP_KIND[kind], 'cm': float(cm), 'pre': int(pre), 'stage': int(stage),
+                             'edges': int(edges), 'rise': int(rise), 'w': int(w)}
+    return rec
+
+
 def parse_usb(line):
     """'#usb,t=..,seq=..,drop=..,blk=FBLR,d=f/b/l/r' -> dict; ValueError when malformed."""
     s = _strip_prefix(line)
@@ -98,32 +130,34 @@ def parse_usb(line):
 
 
 def read_events(path):
-    usr, usb, bad = [], [], []
+    """-> (usr, usb, usp, bad); each list sorted by t."""
+    usr, usb, usp, bad = [], [], [], []
     with open(path, encoding='utf-8', errors='replace') as fh:
         for n, line in enumerate(fh, 1):
             s = _strip_prefix(line)
             try:
                 if s.startswith('#usr,'):
                     usr.append(parse_usr(s))
+                elif s.startswith('#usp,'):
+                    usp.append(parse_usp(s))
                 elif s.startswith('#usb,'):
                     usb.append(parse_usb(s))
             except ValueError as e:
                 bad.append((n, str(e)))
-    usr.sort(key=lambda r: r['t'])
-    usb.sort(key=lambda r: r['t'])
-    return usr, usb, bad
+    for lst in (usr, usb, usp):
+        lst.sort(key=lambda r: r['t'])
+    return usr, usb, usp, bad
 
 
 def read_csv(path):
-    """Rows of the data CSV with motor_on, the 4 PWM and the 4 rpm, sorted by timestamp_us."""
+    """Rows of the data CSV with the 4 PWM and the 4 rpm, sorted by timestamp_us."""
     rows = []
     with open(path, newline='', encoding='utf-8', errors='replace') as fh:
         for r in csv.DictReader(fh):
             try:
                 rows.append({'t': int(float(r['timestamp_us'])),
                              'pwm': [int(float(r[f'pwm_{w}'])) for w in ('fl', 'fr', 'rl', 'rr')],
-                             'rpm': [float(r[f'{w}_rpm']) for w in ('fl', 'fr', 'rl', 'rr')],
-                             'motor_on': r.get('motor_on', '')})
+                             'rpm': [float(r[f'{w}_rpm']) for w in ('fl', 'fr', 'rl', 'rr')]})
             except (KeyError, ValueError, TypeError):
                 continue
     rows.sort(key=lambda r: r['t'])
@@ -131,7 +165,8 @@ def read_csv(path):
 
 
 def raw_cm(s):
-    return s['w'] * SOUND_CM_PER_US
+    """Distance of a sample: '#usp' carries it, '#usr' has the pulse width."""
+    return s['cm'] if 'cm' in s else s['w'] * SOUND_CM_PER_US
 
 
 def sample_end_us(s):
@@ -139,7 +174,7 @@ def sample_end_us(s):
     return s['t_trig'] + s['rise'] + s['w']
 
 
-def flatten(usr):
+def flatten_usr(usr):
     """One entry per sensor sample, with its own TRIG time (t of the cycle + sum of the earlier dtp)."""
     out = {k: [] for k in SENSORS}
     for rec in usr:
@@ -150,6 +185,17 @@ def flatten(usr):
                 t += s['dtp']                 # TRIG of sensor i = TRIG of sensor i-1 + dtp
             s['t_trig'] = t
             s['cyc'] = rec['cyc']
+            out[k].append(s)
+    return out
+
+
+def flatten_usp(usp):
+    """One entry per sensor sample of the fix firmware; all 4 share the ping time."""
+    out = {k: [] for k in SENSORS}
+    for rec in usp:
+        for k in SENSORS:
+            s = dict(rec['samples'][k])
+            s.update(t_trig=rec['t'], cyc=rec['seq'], gap=0, dtp=0, nv=None)
             out[k].append(s)
     return out
 
@@ -167,6 +213,8 @@ def classify(s, args, rows=None, times=None):
         return 'G4'
     if 0 < s['dtp'] < args.dtp_us:
         return 'G3'
+    if s.get('edges', 0) > 2:
+        return 'NOISE'
     if rows:
         row = csv_row_at(rows, times, s['t_trig'])
         if row is not None and any(p != 0 for p in row['pwm']):
@@ -181,8 +229,12 @@ def _spread(vals):
     return {'n': len(v), 'min': round(v[0], 1), 'med': round(v[len(v) // 2], 1), 'max': round(v[-1], 1)}
 
 
+def _is_short(s, args):
+    return s['res'] == 'ok' and raw_cm(s) < args.short_cm
+
+
 def stop_chains(samples, usb, rows, args):
-    """For each flag opening (0 -> 1) of a sensor: raw short -> flag -> PWM 0 -> wheels stopped (ms)."""
+    """For each flag opening (0 -> 1) of a sensor: short sample -> flag -> PWM 0 -> wheels stopped (ms)."""
     times = [r['t'] for r in rows]
     prev = {k: 0 for k in SENSORS}
     out = []
@@ -191,11 +243,13 @@ def stop_chains(samples, usb, rows, args):
             if not (prev[k] == 0 and ev['blk'][k] == 1):
                 continue
             # first short sample of the episode: walk back from the flag over short ok samples
+            # ('#usp' unknown samples do not break the episode, like us_guard)
             sk = [s for s in samples[k] if sample_end_us(s) <= ev['t']]
             j = len(sk) - 1
             first = None
-            while j >= 0 and sk[j]['res'] == 'ok' and raw_cm(sk[j]) < args.short_cm:
-                first = sk[j]
+            while j >= 0 and (_is_short(sk[j], args) or sk[j]['res'] == 'unk'):
+                if _is_short(sk[j], args):
+                    first = sk[j]
                 j -= 1
             last_far = sk[j] if j >= 0 else None
             ch = {'sensor': k, 't_flag': ev['t'],
@@ -219,7 +273,7 @@ def stop_chains(samples, usb, rows, args):
 
 
 def openings(usr, usb):
-    """Flag openings with the filter state (d_f, nv) of the last #usr before the flag (G1)."""
+    """Flag openings; with '#usr' the filter state (d_f, nv) of the last '#usr' before the flag (G1)."""
     t_usr = [r['t'] for r in usr]
     prev = {k: 0 for k in SENSORS}
     out = []
@@ -235,20 +289,29 @@ def openings(usr, usb):
 
 
 def report(args):
-    usr, usb, bad = read_events(args.events)
+    usr, usb, usp, bad = read_events(args.events)
+    if usr and usp:
+        raise ValueError('both #usr (old firmware) and #usp (fix) lines in one events file')
+    version = 'usp' if usp else 'usr'
+    if getattr(args, 'short_cm', None) is None:
+        args.short_cm = 30.0 if version == 'usp' else 20.0
     rows = read_csv(args.csv) if args.csv else []
     times = [r['t'] for r in rows]
-    samples = flatten(usr)
-    res = {'events': args.events, 'csv': args.csv, 'usr_lines': len(usr), 'usb_lines': len(usb),
-           'bad_lines': bad, 'diag_drop_max': max([r['drop'] for r in usr + usb], default=0),
-           'cyc_ms': _spread([r['cyc_us'] / 1000.0 for r in usr if r['cyc_us'] > 0]),
+    samples = flatten_usp(usp) if version == 'usp' else flatten_usr(usr)
+    cyc = ([(b['t'] - a['t']) / 1000.0 for a, b in zip(usp, usp[1:])] if version == 'usp'
+           else [r['cyc_us'] / 1000.0 for r in usr if r['cyc_us'] > 0])
+    res = {'events': args.events, 'csv': args.csv, 'version': version, 'usr_lines': len(usr),
+           'usp_lines': len(usp), 'usb_lines': len(usb), 'bad_lines': bad,
+           'diag_drop_max': max([r['drop'] for r in usr + usb + usp], default=0),
+           'cyc_ms': _spread(cyc),
            'params': {'short_cm': args.short_cm, 'gap_us': args.gap_us, 'dtp_us': args.dtp_us,
                       'rpm_stop': args.rpm_stop},
            'sensors': {}}
+    results = RES_USP if version == 'usp' else RES_USR
     for k in SENSORS:
         ss = samples[k]
-        short = [s for s in ss if s['res'] == 'ok' and raw_cm(s) < args.short_cm]
-        cls = {c: 0 for c in ('G2', 'G4', 'G3', 'G5', 'UNX')}
+        short = [s for s in ss if _is_short(s, args)]
+        cls = {c: 0 for c in CLASSES}
         detail = []
         for s in short:
             c = classify(s, args, rows, times)
@@ -256,13 +319,15 @@ def report(args):
             row = csv_row_at(rows, times, s['t_trig']) if rows else None
             detail.append({'t_trig': s['t_trig'], 'cm': round(raw_cm(s), 1), 'class': c, 'pre': s['pre'],
                            'rise': s['rise'], 'gap': s['gap'], 'dtp': s['dtp'], 'nv': s['nv'],
-                           'pwm': row['pwm'] if row else None})
+                           'edges': s.get('edges'), 'pwm': row['pwm'] if row else None})
         res['sensors'][k] = {
             'samples': len(ss),
-            'by_result': {r: sum(1 for s in ss if s['res'] == r) for r in RES},
+            'by_result': {r: sum(1 for s in ss if s['res'] == r) for r in results},
             'ok_cm': _spread([raw_cm(s) for s in ss if s['res'] == 'ok']),
-            'gap_us': _spread([s['gap'] for s in ss]),
-            'dtp_ms': _spread([s['dtp'] / 1000.0 for s in ss if s['dtp'] > 0]),
+            'gap_us': _spread([s['gap'] for s in ss]) if version == 'usr' else None,
+            'dtp_ms': _spread([s['dtp'] / 1000.0 for s in ss if s['dtp'] > 0]) if version == 'usr' else None,
+            'noisy': sum(1 for s in ss if s.get('edges', 0) > 2),
+            'far_high_ms': _spread([s['w'] / 1000.0 for s in ss if s['res'] == 'far']) if version == 'usp' else None,
             'short': len(short), 'short_by_class': cls, 'short_detail': detail}
     op = openings(usr, usb)
     res['flag_openings'] = op
@@ -274,22 +339,24 @@ def report(args):
 
 def print_text(res, out=sys.stdout):
     p = lambda *a: print(*a, file=out)  # noqa: E731
-    p(f"events {res['events']}: #usr {res['usr_lines']}, #usb {res['usb_lines']}, bad {len(res['bad_lines'])},"
-      f" diag drop max {res['diag_drop_max']}; cycle ms {res['cyc_ms']}")
+    p(f"events {res['events']} ({res['version']}): #usr {res['usr_lines']}, #usp {res['usp_lines']},"
+      f" #usb {res['usb_lines']}, bad {len(res['bad_lines'])}, diag drop max {res['diag_drop_max']};"
+      f" cycle ms {res['cyc_ms']}")
     for n, why in res['bad_lines'][:10]:
         p(f'  bad line {n}: {why}')
     p(f"params {res['params']}")
     for k, s in res['sensors'].items():
-        p(f"[{k}] samples {s['samples']} {s['by_result']} ok_cm {s['ok_cm']} gap_us {s['gap_us']} dtp_ms {s['dtp_ms']}")
+        p(f"[{k}] samples {s['samples']} {s['by_result']} ok_cm {s['ok_cm']} gap_us {s['gap_us']}"
+          f" dtp_ms {s['dtp_ms']} noisy {s['noisy']} far_high_ms {s['far_high_ms']}")
         p(f"    short < {res['params']['short_cm']} cm: {s['short']} {s['short_by_class']}")
         for d in s['short_detail'][:20]:
             p(f"      t={d['t_trig']} {d['cm']} cm {d['class']} pre={d['pre']} rise={d['rise']} gap={d['gap']}"
-              f" dtp={d['dtp']} nv={d['nv']} pwm={d['pwm']}")
+              f" dtp={d['dtp']} nv={d['nv']} edges={d['edges']} pwm={d['pwm']}")
     p(f"flag openings {len(res['flag_openings'])}, with nv=1 {res['openings_nv1']}")
     for o in res['flag_openings'][:30]:
         p(f"    t={o['t']} [{o['sensor']}] d={o['d']} nv={o['nv']}")
     for c in res.get('stop_chains', []):
-        p(f"    stop [{c['sensor']}] t={c['t_flag']} raw->flag {c['raw_to_flag_ms']} ms, far->flag "
+        p(f"    stop [{c['sensor']}] t={c['t_flag']} short->flag {c['raw_to_flag_ms']} ms, far->flag "
           f"{c['far_to_flag_ms']} ms, flag->pwm0 {c['pwm0_ms']} ms, flag->stop {c['stop_ms']} ms")
 
 
@@ -297,7 +364,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--events', required=True, help='<name>.csv.events.txt from agv_logger')
     ap.add_argument('--csv', help='data CSV of the same run (PWM, rpm)')
-    ap.add_argument('--short-cm', type=float, default=20.0)
+    ap.add_argument('--short-cm', type=float, default=None, help='default 20 (#usr) / 30 (#usp)')
     ap.add_argument('--gap-us', type=int, default=500)
     ap.add_argument('--dtp-us', type=int, default=25000)
     ap.add_argument('--rpm-stop', type=float, default=5.0)
