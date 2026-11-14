@@ -1,0 +1,226 @@
+"""CODE_US ultrasonic diagnosis (Liam 14/11 session CODE_US 'Duyet, code luon (Recommended)'):
+host check of AGV src/ultrasonic/us_diag.c (#usr / #usb format, error returns) round-tripped through
+tools/us_diag_report.py, and the report's classification and stop chain on synthetic events + CSV.
+
+Firmware tree: $AGV_FW (e.g. D:/HIL_WT/AGV_us-diag), else ../AGV_FIRMWARE next to this repo.
+The C check is skipped when that tree has no src/ultrasonic/us_diag.c or gcc is missing;
+FWSIM_REQUIRE=1 turns that skip into a failure. Run: python -m pytest tools/tests/test_us_diag.py"""
+import os
+import shutil
+import subprocess
+import sys
+import types
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..'))
+import us_diag_report as ur  # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(HERE))
+FW = os.path.abspath(os.environ.get('AGV_FW', os.path.join(REPO, '..', 'AGV_FIRMWARE')))
+US_DIR = os.path.join(FW, 'src', 'ultrasonic')
+REQUIRE = os.environ.get('FWSIM_REQUIRE') == '1'
+
+EXP_CYCLE = ('#usr,t=1234567890123,cyc=7,cyc_us=85123,drop=2,f=0/ok/512/8700/35/22000/149.2/3,'
+             'b=1/norise/0/0/5002/15001/-1.0/0,l=0/tmo/480/12001/7/22500/12.3/1,r=0/rng/470/50/4/13000/-1.0/2\n')
+EXP_BLK = '#usb,t=99000001,seq=4321,drop=0,blk=1001,d=15.0/-1.0/230.5/19.9\n'
+
+
+def _need_fw():
+    ok = os.path.isfile(os.path.join(US_DIR, 'us_diag.c')) and shutil.which('gcc') is not None
+    if not ok:
+        if REQUIRE:
+            pytest.fail(f'no us_diag.c in {US_DIR} or no gcc (FWSIM_REQUIRE=1)')
+        pytest.skip(f'no us_diag.c in {US_DIR} or no gcc')
+
+
+@pytest.fixture(scope='module')
+def check_out(tmp_path_factory):
+    _need_fw()
+    exe = str(tmp_path_factory.mktemp('usd') / 'us_diag_check.exe')
+    cmd = ['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-I', US_DIR,
+           os.path.join(US_DIR, 'us_diag.c'), os.path.join(HERE, 'us_diag_check.c'), '-o', exe]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, f'gcc failed:\n{r.stderr}'
+    assert 'us_diag.c' not in r.stderr, f'warnings in us_diag.c:\n{r.stderr}'
+    run = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    print('firmware tree', FW)
+    return run.stdout
+
+
+def _line(out, tag):
+    for l in out.splitlines(keepends=True):
+        if l.startswith(tag + ' '):
+            return l
+    raise AssertionError(f'no {tag} in output:\n{out}')
+
+
+def test_cycle_line_exact(check_out):
+    l = _line(check_out, 'CYCLE')
+    _, n, rest = l.split(' ', 2)
+    assert rest == EXP_CYCLE
+    assert int(n) == len(EXP_CYCLE)
+
+
+def test_blk_line_exact(check_out):
+    l = _line(check_out, 'BLK')
+    _, n, rest = l.split(' ', 2)
+    assert rest == EXP_BLK
+    assert int(n) == len(EXP_BLK)
+
+
+def test_errors_and_names(check_out):
+    assert _line(check_out, 'ERR_NULL').split()[1] == '-1'
+    assert _line(check_out, 'ERR_SMALL').split()[1] == '-1'
+    assert _line(check_out, 'ERR_SMALL_TAIL').split()[1] == '-1'
+    assert _line(check_out, 'RES').split()[1:] == ['ok', 'norise', 'tmo', 'rng', 'bad']
+
+
+def test_firmware_lines_parse(check_out):
+    rec = ur.parse_usr(_line(check_out, 'CYCLE').split(' ', 2)[2])
+    assert rec['t'] == 1234567890123 and rec['cyc'] == 7 and rec['drop'] == 2
+    f = rec['samples']['f']
+    assert (f['pre'], f['res'], f['rise'], f['w'], f['gap'], f['dtp'], f['d_f'], f['nv']) == \
+        (0, 'ok', 512, 8700, 35, 22000, 149.2, 3)
+    assert rec['samples']['b']['res'] == 'norise' and rec['samples']['b']['pre'] == 1
+    b = ur.parse_usb(_line(check_out, 'BLK').split(' ', 2)[2])
+    assert b['blk'] == {'f': 1, 'b': 0, 'l': 0, 'r': 1} and b['d']['l'] == 230.5
+
+
+# ── parser strictness ──────────────────────────────────────────────────────
+
+def test_parse_accepts_pc_time_prefix():
+    rec = ur.parse_usr('2026-11-14T16:30:49.744651 ' + EXP_CYCLE)
+    assert rec['cyc'] == 7
+
+
+@pytest.mark.parametrize('bad', [
+    EXP_CYCLE.replace(',r=0/rng/470/50/4/13000/-1.0/2', ''),          # missing sensor
+    EXP_CYCLE.replace('f=0/ok/', 'f=0/okk/'),                          # bad result name
+    EXP_CYCLE.replace('cyc=7', 'cyc=7,cyc=8'),                         # duplicate field
+    EXP_CYCLE.replace('/149.2/3', '/149.2'),                           # short sample
+])
+def test_parse_rejects(bad):
+    with pytest.raises(ValueError):
+        ur.parse_usr(bad)
+
+
+def test_usb_rejects_bad_blk():
+    with pytest.raises(ValueError):
+        ur.parse_usb(EXP_BLK.replace('blk=1001', 'blk=102'))
+
+
+# ── classification, openings, stop chain (synthetic) ──────────────────────
+
+def _usr(t, cyc, f, b='0/tmo/480/12001/3/22000/-1.0/0', l='0/tmo/480/12001/3/22000/-1.0/0',
+         r='0/tmo/480/12001/3/22000/-1.0/0', cyc_us=90000):
+    return f'#usr,t={t},cyc={cyc},cyc_us={cyc_us},drop=0,f={f},b={b},l={l},r={r}'
+
+
+def _args(**kw):
+    a = dict(short_cm=20.0, gap_us=500, dtp_us=25000, rpm_stop=5.0)
+    a.update(kw)
+    return types.SimpleNamespace(**a)
+
+
+def _write(tmp_path, events, csv_rows=None):
+    ev = tmp_path / 'x.csv.events.txt'
+    ev.write_text('\n'.join(events) + '\n', encoding='utf-8')
+    cp = None
+    if csv_rows is not None:
+        cp = tmp_path / 'x.csv'
+        lines = ['timestamp_us,fl_rpm,fr_rpm,rl_rpm,rr_rpm,pwm_fl,pwm_fr,pwm_rl,pwm_rr,motor_on']
+        for t, pwm, rpm in csv_rows:
+            lines.append(','.join(map(str, [t] + list(rpm) + list(pwm) + [1])))
+        cp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return str(ev), (str(cp) if cp else None)
+
+
+def test_classes_in_design_order(tmp_path):
+    # w = 583 us -> 10.0 cm (short). pre wins over gap, gap over dtp; dtp 0 means "no previous TRIG".
+    ev = [
+        _usr(1_000_000, 1, '1/ok/0/583/900/1000/10.0/1'),        # G2 (pre, though gap and dtp too)
+        _usr(2_000_000, 2, '0/ok/400/583/900/1000/10.0/1'),      # G4 (gap)
+        _usr(3_000_000, 3, '0/ok/400/583/40/1000/10.0/1'),       # G3 (dtp < 25 ms)
+        _usr(4_000_000, 4, '0/ok/400/583/40/40000/10.0/1'),      # G5 with PWM != 0, else UNX
+        _usr(5_000_000, 5, '0/ok/400/583/40/0/10.0/1'),          # dtp 0 not G3 -> PWM 0 -> UNX
+        _usr(6_000_000, 6, '0/ok/400/2915/40/40000/50.0/3'),     # 50 cm: not short
+    ]
+    e, c = _write(tmp_path, ev, [(3_900_000, (100, 100, 100, 100), (50, 50, 50, 50)),
+                                 (4_900_000, (0, 0, 0, 0), (0, 0, 0, 0))])
+    res = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(_args())))
+    f = res['sensors']['f']
+    assert f['short'] == 5
+    assert [d['class'] for d in f['short_detail']] == ['G2', 'G4', 'G3', 'G5', 'UNX']
+    assert f['short_by_class'] == {'G2': 1, 'G4': 1, 'G3': 1, 'G5': 1, 'UNX': 1}
+    assert res['sensors']['b']['by_result']['tmo'] == 6
+    # no CSV: the PWM case falls to UNX
+    res2 = ur.report(types.SimpleNamespace(events=e, csv=None, **vars(_args())))
+    assert res2['sensors']['f']['short_by_class']['G5'] == 0 and res2['sensors']['f']['short_by_class']['UNX'] == 2
+
+
+def test_openings_count_nv1_and_stop_chain(tmp_path):
+    # f: far, far, short (episode starts), short; flag opens after the 2nd short; PWM 0 one tick later,
+    # wheels stop 3 ticks after that.
+    ev = [
+        _usr(1_000_000, 1, '0/ok/400/5830/40/40000/100.0/3'),
+        _usr(1_090_000, 2, '0/ok/400/5830/40/40000/100.0/3'),
+        _usr(1_180_000, 3, '0/ok/400/583/40/40000/100.0/3'),
+        _usr(1_270_000, 4, '0/ok/400/583/40/40000/10.0/3'),
+        '#usb,t=1300000,seq=10,drop=0,blk=1000,d=10.0/-1.0/-1.0/-1.0',
+        _usr(1_360_000, 5, '0/ok/400/5830/40/40000/10.0/1', l='0/ok/400/583/40/40000/10.0/1'),
+        '#usb,t=1400000,seq=20,drop=0,blk=1010,d=10.0/-1.0/10.0/-1.0',   # l opens, f already open
+        '#usb,t=1500000,seq=30,drop=0,blk=0000,d=100.0/-1.0/100.0/-1.0',
+    ]
+    rows = [(1_300_000, (120, 120, 120, 120), (60, 60, 60, 60)),
+            (1_310_000, (0, 0, 0, 0), (40, 40, 40, 40)),
+            (1_320_000, (0, 0, 0, 0), (20, 20, 20, 20)),
+            (1_330_000, (0, 0, 0, 0), (8, 8, 8, 8)),
+            (1_340_000, (0, 0, 0, 0), (2, -3, 1, 0))]
+    e, c = _write(tmp_path, ev, rows)
+    res = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(_args())))
+    op = res['flag_openings']
+    assert [(o['sensor'], o['t']) for o in op] == [('f', 1_300_000), ('l', 1_400_000)]
+    assert [o['nv'] for o in op] == [3, 1] and res['openings_nv1'] == 1
+    ch = res['stop_chains'][0]
+    assert ch['sensor'] == 'f'
+    # first short of the episode = cycle 3, f TRIG at t + 0 (f is sensor 0): end = 1_180_000 + 400 + 583
+    assert ch['raw_to_flag_ms'] == round((1_300_000 - 1_180_983) / 1000, 1)
+    assert ch['far_to_flag_ms'] == round((1_300_000 - (1_090_000 + 400 + 5830)) / 1000, 1)
+    assert ch['pwm0_ms'] == 10.0 and ch['stop_ms'] == 40.0
+
+
+def test_trig_time_of_later_sensors_uses_dtp(tmp_path):
+    ev = [_usr(1_000_000, 1, '0/ok/400/583/40/40000/10.0/1', b='0/ok/400/583/40/23000/10.0/1',
+               l='0/ok/400/583/40/24000/10.0/1', r='0/ok/400/583/40/25000/10.0/1')]
+    e, _ = _write(tmp_path, ev)
+    res = ur.report(types.SimpleNamespace(events=e, csv=None, **vars(_args())))
+    t = {k: res['sensors'][k]['short_detail'][0]['t_trig'] for k in ur.SENSORS}
+    assert t == {'f': 1_000_000, 'b': 1_023_000, 'l': 1_047_000, 'r': 1_072_000}
+    # dtp 23 and 24 ms are < 25 ms -> G3; 25 ms is not
+    cls = {k: res['sensors'][k]['short_detail'][0]['class'] for k in ur.SENSORS}
+    assert cls == {'f': 'UNX', 'b': 'G3', 'l': 'G3', 'r': 'UNX'}
+
+
+def test_bad_lines_are_reported_not_fatal(tmp_path):
+    e, _ = _write(tmp_path, [_usr(1, 1, '0/ok/1/2/3/4/5.0/1'), '#usr,t=x', '#us,ev=start,boot=1'])
+    res = ur.report(types.SimpleNamespace(events=e, csv=None, **vars(_args())))
+    assert res['usr_lines'] == 1 and len(res['bad_lines']) == 1
+
+
+def test_cli_exit_codes(tmp_path, capsys):
+    e, _ = _write(tmp_path, [_usr(1, 1, '0/ok/1/2/3/4/5.0/1')])
+    assert ur.main(['--events', e, '--json', str(tmp_path / 'o.json')]) == 0
+    assert (tmp_path / 'o.json').is_file()
+    assert ur.main(['--events', str(tmp_path / 'missing.txt')]) == 2
+
+
+def test_agv_logger_keeps_diag_lines_as_dut_events():
+    """agv_logger (unchanged) files #usr / #usb as DUT events, not CSV data or rejects."""
+    import agv_logger as al
+    core = al.LoggerCore(strict=True, src_ip='first')
+    assert core.feed(EXP_CYCLE.rstrip('\n'), '10.0.0.2') == ('dut_event', EXP_CYCLE.rstrip('\n'))
+    assert core.feed(EXP_BLK.rstrip('\n'), '10.0.0.2')[0] == 'dut_event'
+    assert core.summary().get('rejects', {}) == {}
