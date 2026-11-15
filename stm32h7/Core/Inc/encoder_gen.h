@@ -125,4 +125,9 @@ void EncoderGen_OC_Callback(TIM_HandleTypeDef *htim);
 /* Fill dbg[ENC_NUM_WHEELS] with current per-wheel debug/verification data. */
 void EncoderGen_GetDebug(EncoderGenDebug_t *dbg);
 
+/* S06 T3 (i): PF3 toggles once per re-time (same-direction speed change), after the new
+ * CCR values are written, interrupts off; every build (Liam 15/11, CODE_S06 "Mọi build").
+ * Returns the number of toggles since EncoderGen_Init. */
+uint32_t EncoderGen_RetimeMarks(void);
+
 #endif /* ENCODER_GEN_H */

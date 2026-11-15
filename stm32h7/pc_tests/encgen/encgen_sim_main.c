@@ -35,8 +35,24 @@
 int  fake_irq_disabled = 0;
 long fake_irq_sections = 0;
 
+/* S06 T3 (i) PF3 mark (stm32h7xx_hal.h here maps ENC_RETIME_MARK / ENC_RETIME_PIN_INIT to these) */
+static long     mark_n[4];
+static uint32_t mark_ccr[4][2];
+static int      mark_cur = -1, mark_bad_irq, mark_bad_wheel, pin_init_n;
+static TIM_TypeDef T[4];
+void fake_retime_pin_init(void) { pin_init_n++; }
+void fake_retime_mark(int wheel)
+{
+    if (wheel < 0 || wheel > 3) { mark_bad_wheel = 1; return; }
+    if (!fake_irq_disabled) mark_bad_irq = 1;
+    if (mark_cur >= 0 && wheel != mark_cur) mark_bad_wheel = 1;
+    mark_n[wheel]++;
+    mark_ccr[wheel][0] = T[wheel].CCR1;
+    mark_ccr[wheel][1] = T[wheel].CCR2;
+}
+
 #define LAT_MAX 6
-static TIM_TypeDef       T[4];
+/* T[4] (the fake timers) is defined above, next to the PF3 mark hooks that read it */
 static TIM_HandleTypeDef H[4];
 static const int SIGN[4] = { +1, -1, +1, -1 };       /* encoder_gen.c ENC_DIR_SIGN */
 static const int WSIGN[4] = { +1, -1, +1, -1 };      /* wheel command sign in the scenarios */
@@ -216,6 +232,41 @@ int main(int argc, char **argv)
         return ok ? 0 : 1;
     }
 #endif
+
+    /* 15/11 (S06 T3 (i), CODE_S06): PF3 toggles exactly once per same-direction speed change
+     * (_retime), never on a start, stop, reverse or an unchanged omega; inside the interrupts-off
+     * section; after the last CCR write (the CCR values at the mark are the ones SetOmega leaves). */
+    if (!strcmp(sc, "marks")) {
+        /* per wheel: start 20 (no mark), 39.2 / 2 / 39.2 / 10 (4 marks), 10 again (none),
+         * -10 reverse (none), -2 (1 mark), 0 stop (none), 0.1 stays stopped (none), 5 start (none) */
+        static const float seqm[] = { 20.0f, 39.2f, 2.0f, 39.2f, 10.0f, 10.0f, -10.0f, -2.0f, 0.0f, 0.1f, 5.0f };
+        static const int   wantm[] = { 0,     1,     1,    1,     1,     0,     0,      1,     0,    0,    0 };
+        int ok = 1;
+        for (int w = 0; w < 4; w++) {
+            for (unsigned k = 0; k < sizeof seqm / sizeof seqm[0]; k++) {
+                T[w].CNT = (uint32_t)(rand() & 0xFFFF);
+                long m0 = mark_n[w];
+                mark_bad_irq = mark_bad_wheel = 0;
+                mark_cur = w;
+                EncoderGen_SetOmega((uint8_t)w, seqm[k]);
+                long got = mark_n[w] - m0;
+                if (got != wantm[k]) {
+                    printf("MARKS FAIL wheel %d step %u (%.1f): %ld toggles, want %d\n", w, k, seqm[k], got, wantm[k]);
+                    ok = 0;
+                }
+                if (mark_bad_irq) { printf("MARKS FAIL wheel %d step %u: toggle with interrupts on\n", w, k); ok = 0; }
+                if (mark_bad_wheel) { printf("MARKS FAIL wheel %d step %u: toggle for another wheel\n", w, k); ok = 0; }
+                if (got == 1 && (mark_ccr[w][0] != T[w].CCR1 || mark_ccr[w][1] != T[w].CCR2)) {
+                    printf("MARKS FAIL wheel %d step %u: a CCR written after the toggle\n", w, k); ok = 0;
+                }
+            }
+        }
+        long total = mark_n[0] + mark_n[1] + mark_n[2] + mark_n[3];
+        if (pin_init_n != 1) { printf("MARKS FAIL PF3 init called %d times\n", pin_init_n); ok = 0; }
+        printf("M %ld\n", total);
+        if (ok) printf("MARKS ok\n");
+        return ok ? 0 : 1;
+    }
 
     long n = prof_mode ? prof_t[prof_n - 1] + 50000 : (long)(duration(sc) * 1e6);
     long next_frame = prof_mode ? prof_t[0] : rand() % 300;

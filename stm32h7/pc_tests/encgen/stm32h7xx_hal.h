@@ -51,4 +51,16 @@ static inline uint32_t __get_PRIMASK(void) { return (uint32_t)fake_irq_disabled;
 static inline void __disable_irq(void) { fake_irq_disabled = 1; fake_irq_sections++; }
 static inline void __set_PRIMASK(uint32_t m) { fake_irq_disabled = (int)m; }
 
+/* S06 T3 (i) debug pin PF3 (encoder_gen.c, 15/11): the sim records the toggle instead of a
+ * GPIO write; files built without a definition (encgen_t3b_main.c) get no-op stand-ins */
+#ifdef ENCGEN_SIM_MARKS
+void fake_retime_pin_init(void);
+void fake_retime_mark(int wheel);
+#define ENC_RETIME_PIN_INIT() fake_retime_pin_init()
+#define ENC_RETIME_MARK(i)    fake_retime_mark((int)(i))
+#else
+#define ENC_RETIME_PIN_INIT() ((void)0)
+#define ENC_RETIME_MARK(i)    ((void)(i))
+#endif
+
 #endif

@@ -42,9 +42,24 @@ def build(tmp, src_c, defines=()):
     return exe
 
 
+PRE_PF3_REV = 'b907d98'      # int/h7v6-rs4, encoder_gen.c before the S06 T3 (i) PF3 mark (15/11)
+
+
 @pytest.fixture(scope='module')
 def sim_new(tmp_path_factory):
-    return build(tmp_path_factory.mktemp('encgen_new'), os.path.join(H7, 'Core', 'Src', 'encoder_gen.c'))
+    return build(tmp_path_factory.mktemp('encgen_new'), os.path.join(H7, 'Core', 'Src', 'encoder_gen.c'),
+                 ['-DENCGEN_SIM_MARKS'])
+
+
+@pytest.fixture(scope='module')
+def sim_pre_pf3(tmp_path_factory):
+    d = tmp_path_factory.mktemp('encgen_pre_pf3')
+    src = subprocess.run(['git', 'show', f'{PRE_PF3_REV}:stm32h7/Core/Src/encoder_gen.c'], cwd=ROOT,
+                         capture_output=True, text=True, check=True).stdout
+    p = os.path.join(d, 'encoder_gen_pre_pf3.c')
+    with open(p, 'w', newline='\n') as f:
+        f.write(src)
+    return build(d, p, ['-DENCGEN_SIM_MARKS'])
 
 
 @pytest.fixture(scope='module')
@@ -124,3 +139,18 @@ def test_start_stop_events_reach_hook(sim_new):
     for w in range(4):
         kinds = ''.join(e[2] for e in ev if e[1] == str(w))
         assert kinds == 'SPSPSPS', kinds       # start, flip (stop + start), stop, start, stop, start
+
+
+def test_retime_toggles_pf3_once(sim_new):
+    """S06 T3 (i) (Liam 15/11, CODE_S06 "Duyệt, code luôn", "Mọi build"): PF3 toggles exactly once per
+    same-direction speed change (_retime), inside the interrupts-off section and after the CCR writes;
+    never on a start, stop, reverse or an unchanged omega (encgen_sim_main.c 'marks')."""
+    r = subprocess.run([sim_new, 'marks', '1'], capture_output=True, text=True)
+    assert r.returncode == 0 and 'MARKS ok' in r.stdout, r.stdout
+    assert 'M 20' in r.stdout.splitlines()          # 5 marks per wheel x 4 wheels
+
+
+def test_pre_pf3_code_has_no_mark(sim_pre_pf3):
+    """The same check fails on encoder_gen.c before the change (b907d98): no PF3 toggle at all."""
+    r = subprocess.run([sim_pre_pf3, 'marks', '1'], capture_output=True, text=True)
+    assert r.returncode == 1 and 'MARKS FAIL' in r.stdout and 'M 0' in r.stdout.splitlines(), r.stdout

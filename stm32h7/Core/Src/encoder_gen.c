@@ -32,6 +32,30 @@ typedef struct {
 static Wheel_t _w[ENC_NUM_WHEELS];
 static EncoderGen_EventHook_t _hook;
 
+/* ── S06 T3 (i) debug pin PF3 (Liam 15/11, CODE_S06 "Duyệt, code luôn", "Mọi build") ──
+ * PF3 (ZIO CN7-20 D8, Morpho CN12-58; not in the .ioc, docs/2026-10-29_Thiet_ke_H7_S06.md §4)
+ * toggles once in _retime, right after the new CCR1/CCR2 are written and still with
+ * interrupts off: the mark "H7 has re-timed the edges for the new omega" of S06 T3 (i).
+ * The ESP32 (env s06_load, GPIO36) takes both edges. Every build, no flag: one GPIO read
+ * and one BSRR write. The PC test (pc_tests/encgen) overrides both macros. */
+#ifndef ENC_RETIME_PIN_INIT
+#define ENC_RETIME_PIN_INIT() do {                                            \
+        GPIO_InitTypeDef g = {0};                                             \
+        __HAL_RCC_GPIOF_CLK_ENABLE();                                         \
+        HAL_GPIO_WritePin(GPIOF, GPIO_PIN_3, GPIO_PIN_RESET);                 \
+        g.Pin = GPIO_PIN_3; g.Mode = GPIO_MODE_OUTPUT_PP;                     \
+        g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;                  \
+        HAL_GPIO_Init(GPIOF, &g);                                             \
+    } while (0)
+#endif
+#ifndef ENC_RETIME_MARK
+#define ENC_RETIME_MARK(i) \
+    (GPIOF->BSRR = (GPIOF->ODR & GPIO_PIN_3) ? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)
+#endif
+static uint32_t _n_retime_mark;   /* PF3 toggles so far (EncoderGen_RetimeMarks) */
+
+uint32_t EncoderGen_RetimeMarks(void) { return _n_retime_mark; }
+
 void EncoderGen_SetEventHook(EncoderGen_EventHook_t hook) { _hook = hook; }
 
 /* ── half_period from |omega| ───────────────────────────────────────────── */
@@ -170,6 +194,8 @@ static void _retime(uint8_t i, uint32_t hp)
     t->CCR1 = a_first ? n_at : f_at;
     t->CCR2 = a_first ? f_at : n_at;
     if (sr) t->SR = ~sr;               /* rc_w0: drop only the flags handled here */
+    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */
+    _n_retime_mark++;
     _w[i].half_period  = hp;
     _w[i].ch1_has_last = 0;            /* the next CH1 interval is not one half period */
 
@@ -184,6 +210,8 @@ void EncoderGen_Init(TIM_HandleTypeDef *ht1,
                      TIM_HandleTypeDef *ht4)
 {
     memset(_w, 0, sizeof(_w));
+    _n_retime_mark = 0;
+    ENC_RETIME_PIN_INIT();             /* PF3 output, low (S06 T3 (i)) */
     _w[0].htim = ht1;
     _w[1].htim = ht2;
     _w[2].htim = ht3;
