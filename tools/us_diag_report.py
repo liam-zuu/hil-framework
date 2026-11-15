@@ -152,12 +152,16 @@ def read_events(path):
         for n, line in enumerate(fh, 1):
             s = _strip_prefix(line)
             try:
+                rec, dst = None, None
                 if s.startswith('#usr,'):
-                    usr.append(parse_usr(s))
+                    rec, dst = parse_usr(s), usr
                 elif s.startswith('#usp,'):
-                    usp.append(parse_usp(s))
+                    rec, dst = parse_usp(s), usp
                 elif s.startswith('#usb,'):
-                    usb.append(parse_usb(s))
+                    rec, dst = parse_usb(s), usb
+                if rec is not None:
+                    rec['line'] = n            # file order = order the firmware queued the records (US3-5)
+                    dst.append(rec)
             except ValueError as e:
                 bad.append((n, str(e)))
     for lst in (usr, usb, usp):
@@ -166,12 +170,15 @@ def read_events(path):
 
 
 def read_csv(path):
-    """Rows of the data CSV with the 4 PWM and the 4 rpm, sorted by timestamp_us."""
+    """Rows of the data CSV with the 4 PWM, the 4 rpm and log_seq (None when the column is missing), sorted
+    by timestamp_us."""
     rows = []
     with open(path, newline='', encoding='utf-8', errors='replace') as fh:
         for r in csv.DictReader(fh):
             try:
+                seq = r.get('log_seq')
                 rows.append({'t': int(float(r['timestamp_us'])),
+                             'seq': int(float(seq)) if seq not in (None, '') else None,
                              'pwm': [int(float(r[f'pwm_{w}'])) for w in ('fl', 'fr', 'rl', 'rr')],
                              'rpm': [float(r[f'{w}_rpm']) for w in ('fl', 'fr', 'rl', 'rr')]})
             except (KeyError, ValueError, TypeError):
@@ -260,16 +267,45 @@ def _is_far(s, args):
     return s['res'] in ('far', 'tmo') or (s['res'] == 'ok' and raw_cm(s) > args.far_cm)
 
 
-def _diag_lost(diag, t0, t1):
-    """True when diagnosis records were lost around [t0, t1] (US2-8): the 'drop' counter (records lost
-    before this one) of the first record after t1 (or the last one) exceeds that of the last record before
-    t0 (or 0). diag: '#usb' + '#usp' / '#usr' records sorted by t."""
-    before = [r['drop'] for r in diag if r['t'] < t0]
-    after = [r['drop'] for r in diag if r['t'] > t1]
-    inside = [r['drop'] for r in diag if t0 <= r['t'] <= t1]
+def _diag_lost(diag, line0, line1):
+    """Diagnosis-queue drops seen around the file lines [line0, line1] (US2-8, US3-5 Codex round 3).
+    'drop' (records the firmware could not queue before this one) is taken in FILE order, the order the
+    records were queued ('#usp.t' is the ping time, earlier than its queueing, so time order is not used):
+    True when the first record after line1 (or the last one up to it) has a larger drop than the last record
+    before line0 (or 0); None when drop goes down somewhere up to there (order not trusted). False only means
+    'no queue drop seen': lost UDP datagrams or CSV rows are checked separately (csv_gap)."""
+    upto = [r for r in diag if r['line'] <= line1]
+    after = [r for r in diag if r['line'] > line1]
+    seq = [r['drop'] for r in upto + after[:1]]
+    if any(b < a for a, b in zip(seq, seq[1:])):
+        return None
+    before = [r['drop'] for r in diag if r['line'] < line0]
     d0 = before[-1] if before else 0
-    d1 = after[0] if after else (inside[-1] if inside else d0)
+    d1 = after[0]['drop'] if after else (upto[-1]['drop'] if upto else d0)
     return d1 > d0
+
+
+def _episode_rows(rows, times, ev, ev_end, t_end, tick):
+    """(i, i_end, rows_by, csv_gap) of the CSV rows inside a lock episode (US3-3, Codex round 3).
+    With log_seq in the CSV: '#usb.seq' is the log_seq of the next data row, i.e. the row of the tick that
+    changed the flag (motor on: one row per tick), so the episode is seq(lock) <= log_seq < seq(unlock);
+    csv_gap = the lock-tick row is missing or log_seq has a hole inside (lost UDP / queue). Without log_seq
+    (old CSV): by time, rows t_flag - tick < t (<= t_unlock - tick when unlocked), which is wrong when the
+    flag changed more than one tick after the tick start; rows_by = 'time' marks it, csv_gap None."""
+    if rows and all(r['seq'] is not None for r in rows) and 'seq' in ev:
+        seqs = [r['seq'] for r in rows]
+        i = next((n for n, s in enumerate(seqs) if s >= ev['seq']), len(rows))
+        if ev_end is not None:
+            i_end = next((n for n in range(i, len(rows)) if seqs[n] >= ev_end['seq']), len(rows))
+        else:
+            i_end = bisect.bisect_right(times, t_end)
+        gap = (i >= len(rows) or seqs[i] != ev['seq'] or
+               any(b - a != 1 for a, b in zip(seqs[i:i_end], seqs[i + 1:i_end])) or
+               (ev_end is not None and i_end < len(rows) and seqs[i_end] != ev_end['seq']))
+        return i, max(i, i_end), 'seq', gap
+    i = bisect.bisect_right(times, ev['t'] - tick)
+    i_end = bisect.bisect_right(times, t_end - tick if ev_end is not None else t_end)
+    return i, i_end, 'time', None
 
 
 def stop_chains(samples, usb, rows, args, diag=None):
@@ -277,13 +313,16 @@ def stop_chains(samples, usb, rows, args, diag=None):
     US-14 (Codex round 1): PWM 0 and the stop are searched only inside the lock episode (until that sensor's
     flag goes back to 0, at most --episode-s); rows with PWM != 0 after the first PWM 0 inside the episode
     are counted (a lock that does not hold the brake); 'far' is a really far sample (_is_far).
-    US2-8 (Codex round 2): sample times are decision times (sample_known_us); 'lock_to_flag_ms' is from the
-    last short sample before the flag (the one that locked); a CSV row carries the START time of its control
-    tick, so the episode rows are t_flag - tick < t, and when the flag goes back to 0 at t_unlock, t <=
-    t_unlock - tick (the row of the unlock tick already has the released command); 'diag_lost' = diagnosis
-    records lost around the episode (an opening or a closing '#usb' may be missing)."""
+    US2-8 (Codex round 2): sample times are decision times (sample_known_us).
+    Codex round 3 (Liam 15/11 'Sua, do, vong 4 sau'): episode rows by log_seq (_episode_rows, US3-3);
+    'lock_to_flag_ms' is from the lock_n-th (2nd) short sample of the run, the one us_guard locks on (US3-4;
+    a fault lock after UNKNOWN samples has none); 'pwm0_ticks' = rows from the lock-tick row to the first
+    all-PWM-0 row (0 = same tick), 'pwm0_ms' the same from the START time of the lock-tick row (not a PWM
+    latency); 'stop_ms' from the flag, resolution one tick; 'diag_lost' (_diag_lost, file order) and
+    'csv_gap' mark missing evidence; 'evidence_ok' = rows by log_seq, no CSV gap, no diagnosis drop seen."""
     times = [r['t'] for r in rows]
     tick = getattr(args, 'tick_us', 10000)
+    lock_n = getattr(args, 'lock_n', 2)
     prev = {k: 0 for k in SENSORS}
     out = []
     for n_ev, ev in enumerate(usb):
@@ -291,39 +330,47 @@ def stop_chains(samples, usb, rows, args, diag=None):
             if not (prev[k] == 0 and ev['blk'][k] == 1):
                 continue
             t_end = ev['t'] + int(args.episode_s * 1e6)
-            unlocked = False
+            ev_end = None
             for later in usb[n_ev + 1:]:
                 if later['blk'][k] == 0:
                     if later['t'] <= t_end:
-                        t_end, unlocked = later['t'], True
+                        t_end, ev_end = later['t'], later
                     break
-            # first short sample of the episode: walk back from the flag over short ok samples
-            # ('#usp' unknown samples do not break the episode, like us_guard)
+            # short samples of the run before the flag: walk back over short ok samples
+            # ('#usp' unknown samples do not break the run, like us_guard)
             sk = [s for s in samples[k] if sample_known_us(s) <= ev['t']]
             j = len(sk) - 1
-            first = last_short = None
+            run = []
             while j >= 0 and (_is_short(sk[j], args) or sk[j]['res'] == 'unk'):
                 if _is_short(sk[j], args):
-                    first = sk[j]
-                    if last_short is None:
-                        last_short = sk[j]
+                    run.append(sk[j])
                 j -= 1
+            run.reverse()
+            first = run[0] if run else None
+            lock_s = run[lock_n - 1] if len(run) >= lock_n else None
             while j >= 0 and not _is_far(sk[j], args):
                 j -= 1
             last_far = sk[j] if j >= 0 else None
             ms = lambda s: round((ev['t'] - sample_known_us(s)) / 1000.0, 1) if s else None  # noqa: E731
-            ch = {'sensor': k, 't_flag': ev['t'], 't_end': t_end, 'unlocked': unlocked, 'pwm_rebound_rows': None,
-                  'raw_to_flag_ms': ms(first), 'lock_to_flag_ms': ms(last_short), 'far_to_flag_ms': ms(last_far),
-                  'pwm0_ms': None, 'stop_ms': None,
-                  'diag_lost': _diag_lost(diag, ev['t'], t_end) if diag is not None else None}
+            if diag is not None:
+                line1 = ev_end['line'] if ev_end is not None else max(
+                    [r['line'] for r in diag if r['t'] <= t_end] + [ev['line']])
+                lost = _diag_lost(diag, ev['line'], line1)
+            else:
+                lost = None
+            ch = {'sensor': k, 't_flag': ev['t'], 't_end': t_end, 'unlocked': ev_end is not None,
+                  'pwm_rebound_rows': None, 'raw_to_flag_ms': ms(first), 'lock_to_flag_ms': ms(lock_s),
+                  'far_to_flag_ms': ms(last_far), 'pwm0_ticks': None, 'pwm0_ms': None, 'stop_ms': None,
+                  'rows_by': None, 'csv_gap': None, 'diag_lost': lost, 'evidence_ok': False}
             if rows:
-                i = bisect.bisect_right(times, ev['t'] - tick)
-                i_end = bisect.bisect_right(times, t_end - tick if unlocked else t_end)
-                t_pwm0 = next((rows[n]['t'] for n in range(i, i_end) if all(p == 0 for p in rows[n]['pwm'])),
-                              None)
-                if t_pwm0 is not None:
-                    ch['pwm0_ms'] = round((t_pwm0 - ev['t']) / 1000.0, 1)
-                    i0 = bisect.bisect_left(times, t_pwm0)
+                i, i_end, ch['rows_by'], ch['csv_gap'] = _episode_rows(rows, times, ev, ev_end, t_end, tick)
+                ch['evidence_ok'] = ch['rows_by'] == 'seq' and ch['csv_gap'] is False and lost is False
+                n0 = next((n for n in range(i, i_end) if all(p == 0 for p in rows[n]['pwm'])), None)
+                if n0 is not None:
+                    t_pwm0 = rows[n0]['t']
+                    ch['pwm0_ticks'] = n0 - i
+                    ch['pwm0_ms'] = round((t_pwm0 - rows[i]['t']) / 1000.0, 1)
+                    i0 = n0
                     ch['pwm_rebound_rows'] = sum(1 for n in range(i0, i_end) if any(p != 0 for p in rows[n]['pwm']))
                     t_stop = next((rows[n]['t'] for n in range(i0, i_end)
                                    if all(abs(x) < args.rpm_stop for x in rows[n]['rpm'])), None)
@@ -398,7 +445,7 @@ def report(args):
     res['flag_openings'] = op
     res['openings_nv1'] = sum(1 for o in op if o['nv'] == 1)
     if rows:
-        diag = sorted(usb + (usp if version == 'usp' else usr), key=lambda r: r['t'])
+        diag = sorted(usb + (usp if version == 'usp' else usr), key=lambda r: r['line'])   # file order (US3-5)
         res['stop_chains'] = stop_chains(samples, usb, rows, args, diag)
     return res
 
@@ -423,9 +470,12 @@ def print_text(res, out=sys.stdout):
         p(f"    t={o['t']} [{o['sensor']}] d={o['d']} nv={o['nv']}")
     for c in res.get('stop_chains', []):
         p(f"    stop [{c['sensor']}] t={c['t_flag']} short->flag {c['raw_to_flag_ms']} ms, lock sample->flag "
-          f"{c['lock_to_flag_ms']} ms, far->flag {c['far_to_flag_ms']} ms, flag->pwm0 {c['pwm0_ms']} ms,"
-          f" flag->stop {c['stop_ms']} ms, PWM rebound rows {c['pwm_rebound_rows']}"
-          f"{' DIAG LOST (missing evidence)' if c['diag_lost'] else ''}")
+          f"{c['lock_to_flag_ms']} ms, far->flag {c['far_to_flag_ms']} ms, lock tick->pwm0 {c['pwm0_ticks']} ticks"
+          f" ({c['pwm0_ms']} ms from tick start), flag->stop {c['stop_ms']} ms, PWM rebound rows "
+          f"{c['pwm_rebound_rows']}, rows by {c['rows_by']}"
+          f"{' DIAG LOST (missing evidence)' if c['diag_lost'] else ''}"
+          f"{' DIAG ORDER?' if c['diag_lost'] is None and c['rows_by'] else ''}"
+          f"{' CSV GAP (missing rows)' if c['csv_gap'] else ''}")
 
 
 def main(argv=None):

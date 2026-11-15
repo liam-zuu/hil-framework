@@ -41,8 +41,11 @@ static shim_ev_t s_ev[8];
 static int       s_n_ev;
 static void shim_apply_events(void) {
     int64_t now = s_now;
-    for (int k = 0; k < s_n_ev; k++) {
-        if (s_ev[k].done || s_ev[k].t > now) continue;
+    for (;;) {                                   /* earliest pending event first (US3-6, Codex round 3) */
+        int k = -1;
+        for (int n = 0; n < s_n_ev; n++)
+            if (!s_ev[n].done && s_ev[n].t <= now && (k < 0 || s_ev[n].t < s_ev[k].t)) k = n;
+        if (k < 0) break;
         s_now = s_ev[k].t;
         s_level[s_ev[k].pin] = s_ev[k].level;
         if (s_intr[s_ev[k].pin] && s_h[s_ev[k].pin]) s_h[s_ev[k].pin](s_arg[s_ev[k].pin]);
@@ -79,10 +82,14 @@ static int n_fail = 0, n_pass = 0;
 static int64_t T;   /* time of the current ping */
 static us_meas_t M[ULTRASONIC_COUNT];
 
-static void ping_at(int64_t t) { shim_set_time(t); T = ultrasonic_ping(); memset(M, 0, sizeof(M)); }
-static void edge(int pin, int64_t dt, int level) { shim_set_time(T + dt); shim_set_level(pin, level); }
+/* US3-6 (Codex round 3): every time the test sets must not go back; counted and checked at the end */
+static int64_t s_t_last;
+static int     s_t_back;
+static void set_t(int64_t t) { if (t < s_t_last) s_t_back++; s_t_last = t; shim_set_time(t); }
+static void ping_at(int64_t t) { set_t(t); T = ultrasonic_ping(); memset(M, 0, sizeof(M)); }
+static void edge(int pin, int64_t dt, int level) { set_t(T + dt); shim_set_level(pin, level); }
 static void pulse(int pin, int64_t up, int64_t down) { edge(pin, up, 1); edge(pin, down, 0); }
-static uint8_t col(int64_t dt, bool final) { shim_set_time(T + dt); return ultrasonic_collect(M, final); }
+static uint8_t col(int64_t dt, bool final) { set_t(T + dt); return ultrasonic_collect(M, final); }
 static bool near_cm(float a, float b) { return fabsf(a - b) < 0.05f; }
 
 int main(void) {
@@ -122,7 +129,7 @@ int main(void) {
     col(US_COLLECT1_US, false);
     CHECK(M[US_FRONT].kind == US_K_UNKNOWN, "us1_busy_keeps_unknown");
     col(US_COLLECT2_US, true);
-    shim_set_time(2190000); shim_set_level(F, 0);        /* finally falls (intr off: ignored) */
+    set_t(2190000); shim_set_level(F, 0);                /* finally falls (intr off: ignored) */
     ping_at(2200000);
     pulse(F, 450, 450 + 2915);                          /* fresh 50 cm */
     col(US_COLLECT1_US, false);
@@ -171,8 +178,8 @@ int main(void) {
     edge(B, 450, 1);
     uint8_t m7 = col(US_COLLECT1_US, false);
     CHECK(!(m7 & 0x3), "long_pulses_undecided_at_stage1");
+    edge(B, 450 + 23260, 0);                             /* 23 710 us, then the front at 23 784 us */
     edge(F, 450 + US_W_MAX_US + 10, 0);
-    edge(B, 450 + 23260, 0);
     col(US_COLLECT2_US, true);
     CHECK(M[US_FRONT].kind == US_K_FAR && M[US_FRONT].stage == 2, "beyond_400cm_far");
     CHECK(M[US_BACK].kind == US_K_DIST && M[US_BACK].cm > 398.0f && M[US_BACK].stage == 2, "just_below_400cm_dist");
@@ -207,7 +214,7 @@ int main(void) {
     /* 11. US2-9 (Codex round 2): ultrasonic_read_all waits by esp_timer, not by a tick count. The call starts
      *     9 ms into a tick; a 394 cm echo on the back falls 23.45 ms after the ping. vTaskDelay(3) of the old
      *     code woke 21 ms after the ping and took the back sensor for FAR (no distance). */
-    shim_set_time(11009000);
+    set_t(11009000);
     {
         const int64_t t0 = 11009000;
         shim_ev_t ev[] = { { t0 + 450, F, 1, 0 }, { t0 + 450 + 1166, F, 0, 0 },
@@ -223,6 +230,7 @@ int main(void) {
     CHECK(!shim_intr_enabled(B), "us29_read_all_intr_off");
     s_n_ev = 0;
 
+    CHECK(s_t_back == 0, "us36_test_clock_never_goes_back");
     printf("SUMMARY pass=%d fail=%d trig=%d\n", n_pass, n_fail, shim_trig_pulses());
     return n_fail ? 1 : 0;
 }

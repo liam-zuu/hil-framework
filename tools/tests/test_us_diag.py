@@ -139,9 +139,12 @@ def _write(tmp_path, events, csv_rows=None):
     cp = None
     if csv_rows is not None:
         cp = tmp_path / 'x.csv'
-        lines = ['timestamp_us,fl_rpm,fr_rpm,rl_rpm,rr_rpm,pwm_fl,pwm_fr,pwm_rl,pwm_rr,motor_on']
-        for t, pwm, rpm in csv_rows:
-            lines.append(','.join(map(str, [t] + list(rpm) + list(pwm) + [1])))
+        with_seq = all(len(r) == 4 for r in csv_rows) and csv_rows
+        lines = ['timestamp_us,fl_rpm,fr_rpm,rl_rpm,rr_rpm,pwm_fl,pwm_fr,pwm_rl,pwm_rr,motor_on'
+                 + (',log_seq' if with_seq else '')]
+        for row in csv_rows:
+            t, pwm, rpm = row[:3]
+            lines.append(','.join(map(str, [t] + list(rpm) + list(pwm) + [1] + ([row[3]] if with_seq else []))))
         cp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return str(ev), (str(cp) if cp else None)
 
@@ -332,8 +335,9 @@ def _lock_events(drop_after=0):
 
 
 def test_us28_row_of_the_lock_tick_counts(tmp_path):
-    """US2-8: the CSV row of the tick that set the flag carries the tick START time (before the flag): it is
-    part of the episode; the row one full tick earlier is not."""
+    """US2-8, time fallback (CSV without log_seq): the CSV row of the tick that set the flag carries the tick
+    START time (before the flag): it is part of the episode; the row one full tick earlier is not. US3-3:
+    pwm0 is counted from the lock-tick row (0 ticks, 0 ms from its start), not as a negative latency."""
     rows = [(1_153_000, (0, 0, 0, 0), (50, 50, 50, 50)),     # previous tick (t_flag - 10 ms): outside
             (1_160_000, (0, 0, 0, 0), (40, 40, 40, 40)),     # lock tick (starts 3 ms before the flag)
             (1_170_000, (0, 0, 0, 0), (2, 2, 2, 2))]
@@ -341,7 +345,8 @@ def test_us28_row_of_the_lock_tick_counts(tmp_path):
     a = _args()
     a.short_cm = None
     ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
-    assert ch['pwm0_ms'] == -3.0 and ch['stop_ms'] == 7.0
+    assert ch['pwm0_ticks'] == 0 and ch['pwm0_ms'] == 0.0 and ch['stop_ms'] == 7.0
+    assert ch['rows_by'] == 'time' and ch['csv_gap'] is None and ch['evidence_ok'] is False
     assert ch['lock_to_flag_ms'] == round((1_163_000 - (1_150_000 + 10000)) / 1000, 1)
 
 
@@ -360,6 +365,81 @@ def test_us28_row_of_the_unlock_tick_excluded(tmp_path):
     e, c = _write(tmp_path, _lock_events(), rows)
     ch = ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
     assert ch['pwm_rebound_rows'] == 1
+
+
+def _seq_events():
+    """Lock flag 12 ms into its tick (seq 101 = row of that tick), unlock 12 ms into its tick (seq 115)."""
+    return [_usp(1_000_000, 1, 'f/-1.0/0/2/1/480/29000'),
+            _usp(1_100_000, 2, 'd/20.0/0/1/2/450/1166'),
+            _usp(1_150_000, 3, 'd/20.0/0/1/2/450/1166'),
+            '#usb,t=1172000,seq=101,drop=0,blk=1000,d=20.0/1000.0/1000.0/1000.0',
+            '#usb,t=1312000,seq=115,drop=0,blk=0000,d=1000.0/1000.0/1000.0/1000.0',
+            _usp(1_400_000, 6, 'f/-1.0/0/2/1/480/29000')]
+
+
+def _seq_rows():
+    rows = [(1_150_000, (80, 80, 80, 80), (40, 40, 40, 40), 100)]
+    rows += [(1_160_000 + 10_000 * n, (0, 0, 0, 0), (max(0, 30 - 10 * n),) * 4, 101 + n) for n in range(14)]
+    rows += [(1_300_000, (90, 90, 90, 90), (0, 0, 0, 0), 115)]      # unlock tick: released command
+    return rows
+
+
+def _chain(tmp_path, events, rows):
+    a = _args()
+    a.short_cm = None
+    e, c = _write(tmp_path, events, rows)
+    return ur.report(types.SimpleNamespace(events=e, csv=c, **vars(a)))['stop_chains'][0]
+
+
+def test_us33_rows_by_log_seq_when_flag_late_in_tick(tmp_path):
+    """US3-3 (Codex round 3): flag 12 ms after its tick start. By log_seq the lock-tick row (seq 101) is in,
+    the unlock-tick row (seq 115) is out; by time both would be wrong."""
+    ch = _chain(tmp_path, _seq_events(), _seq_rows())
+    assert ch['rows_by'] == 'seq' and ch['csv_gap'] is False and ch['diag_lost'] is False
+    assert ch['pwm0_ticks'] == 0 and ch['pwm_rebound_rows'] == 0 and ch['evidence_ok'] is True
+    assert ch['stop_ms'] == round((1_190_000 - 1_172_000) / 1000, 1)
+    rows = _seq_rows()
+    rows[8] = (rows[8][0], (50, 50, 50, 50), rows[8][2], rows[8][3])    # brake not held inside the episode
+    assert _chain(tmp_path, _seq_events(), rows)['pwm_rebound_rows'] == 1
+
+
+def test_us33_csv_gap_is_missing_evidence(tmp_path):
+    rows = _seq_rows()
+    del rows[6]                                                         # lost row inside the episode
+    ch = _chain(tmp_path, _seq_events(), rows)
+    assert ch['csv_gap'] is True and ch['evidence_ok'] is False
+    rows = _seq_rows()
+    del rows[1]                                                         # the lock-tick row itself lost
+    assert _chain(tmp_path, _seq_events(), rows)['csv_gap'] is True
+    rows = _seq_rows()
+    del rows[-1]                                                        # the unlock-tick row (seq 115) lost
+    rows.append((1_310_000, (0, 0, 0, 0), (0, 0, 0, 0), 116))
+    assert _chain(tmp_path, _seq_events(), rows)['csv_gap'] is True
+
+
+def test_us34_lock_sample_is_the_second_short_of_the_run(tmp_path):
+    """US3-4 (Codex round 3): three short samples taken in one control tick; us_guard locks on the 2nd."""
+    ev = [_usp(950_000, 1, 'f/-1.0/0/2/1/480/29000'),
+          _usp(1_000_000, 2, 'd/20.0/0/1/2/450/1166'),
+          _usp(1_050_000, 3, 'd/20.0/0/1/2/450/1166'),
+          _usp(1_100_000, 4, 'd/20.0/0/1/2/450/1166'),
+          '#usb,t=1120500,seq=10,drop=0,blk=1000,d=20.0/1000.0/1000.0/1000.0']
+    ch = _chain(tmp_path, ev, [(1_120_000, (0, 0, 0, 0), (0, 0, 0, 0))])
+    assert ch['lock_to_flag_ms'] == 60.5
+    assert ch['raw_to_flag_ms'] == round((1_120_500 - 1_010_000) / 1000, 1)
+
+
+def test_us35_diag_drop_in_file_order(tmp_path):
+    """US3-5 (Codex round 3): the '#usp' of an earlier ping is queued after the lock '#usb' and carries the
+    drop of a lost unlock '#usb'. In time order that record would be the baseline (no loss seen)."""
+    ev = [_usp(1_100_000, 2, 'd/20.0/0/1/2/450/1166'),
+          '#usb,t=1163000,seq=10,drop=0,blk=1000,d=20.0/1000.0/1000.0/1000.0',
+          _usp(1_150_000, 3, 'd/20.0/0/1/2/450/1166', drop=1),
+          _usp(1_200_000, 4, 'f/-1.0/0/2/1/480/29000', drop=1)]
+    ch = _chain(tmp_path, ev, [(1_160_000, (0, 0, 0, 0), (0, 0, 0, 0))])
+    assert ch['diag_lost'] is True
+    ev[3] = _usp(1_200_000, 4, 'f/-1.0/0/2/1/480/29000', drop=0)       # counter goes down: order not trusted
+    assert _chain(tmp_path, ev, [(1_160_000, (0, 0, 0, 0), (0, 0, 0, 0))])['diag_lost'] is None
 
 
 def test_us28_diag_lost_marks_missing_evidence(tmp_path):

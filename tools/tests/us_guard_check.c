@@ -203,7 +203,7 @@ int main(void) {
     for (int n = 3; n <= 7; n++) { ITEM(0, US_K_FAR, 0.0f, n, n * P + 30000); us_guard_intent(&g, &C, NONE); }
     CHECK(us_feed_overflow(&f, &g, &C, 1, 8 * P + 30000), "us21_overflow_reported");
     CHECK(!us_feed_overflow(&f, &g, &C, 1, 8 * P + 40000), "us21_overflow_once_per_change");
-    ITEM(0, US_K_FAR, 0.0f, 8, 8 * P + 30000); us_guard_intent(&g, &C, NONE);
+    ITEM(0, US_K_FAR, 0.0f, 8, 8 * P + 40000); us_guard_intent(&g, &C, NONE);
     CHECK(g.locked[0] && f.n_ovf == 1, "us21_overflow_cuts_far_run");
 
     /* 22. ping gap (item of ping 8 lost): UNKNOWN before ping 9, no unlock from 5 far + 1 far */
@@ -228,7 +228,7 @@ int main(void) {
      *     stale at 0.26 s (> 200 ms after the ping) although only 120 ms after the take-out */
     us_guard_reset(&g); us_feed_reset(&f, 0, 0);
     us_feed_item(&f, &g, &C, 0, US_K_FAR, 0.0f, 50000, 1, 140000);
-    for (int i = 1; i < 4; i++) us_feed_item(&f, &g, &C, i, US_K_FAR, 0.0f, 250000, 5, 255000);
+    for (int i = 1; i < 4; i++) us_feed_item(&f, &g, &C, i, US_K_FAR, 0.0f, 230000, 5, 235000);
     us_feed_stale(&f, &g, &C, 240000, false);
     CHECK(f.n_stale == 0, "us21_not_stale_at_190ms");
     us_feed_stale(&f, &g, &C, 260000, false);
@@ -242,6 +242,47 @@ int main(void) {
     CHECK(f.n_gap == 0 && g.far_run[2] == 1, "us21_first_item_no_gap");
     CHECK(!us_feed_item(&f, &g, &C, 4, US_K_DIST, 5.0f, 0, 1, 0) && f.n_gap == 0, "us21_bad_index_ignored");
 #undef ITEM
+
+    /* ── Codex round 3 (Liam 15/11 'Sua, do, vong 4 sau') ─────────────────────────────────────────── */
+#define FEED(i, kind, cm, t, n) us_feed_item(&f, &g, &C, (i), (kind), (cm), (int64_t)(t), (uint32_t)(n), \
+                                             (int64_t)(t) + 30000)
+    /* 26. US3-2: ping numbers wrap; ping 0 is a real ping, the lost ping 1 is still a gap */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    FEED(0, US_K_DIST, 20.0f, 1 * P, 0xFFFFFFFEu); FEED(0, US_K_DIST, 20.0f, 2 * P, 0xFFFFFFFFu);
+    FEED(0, US_K_FAR, 0.0f, 3 * P, 0u); us_guard_intent(&g, &C, NONE);
+    for (int n = 2; n <= 6; n++) { FEED(0, US_K_FAR, 0.0f, (n + 2) * P, n); us_guard_intent(&g, &C, NONE); }
+    CHECK(g.locked[0] && f.n_gap == 1, "us32_wrap_gap_after_ping0");
+    FEED(0, US_K_FAR, 0.0f, 9 * P, 7u); us_guard_intent(&g, &C, NONE);
+    CHECK(!g.locked[0], "us32_six_far_after_wrap_gap_unlocks");
+
+    /* 27. US3-1: negative age (item newer than the time given) is UNKNOWN */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    us_feed_item(&f, &g, &C, 1, US_K_FAR, 0.0f, 150000, 1, 100000);
+    CHECK(f.n_old == 1 && g.far_run[1] == 0, "us31_negative_age_unknown");
+
+    /* 28. US3-1: both cores stalled: consecutive ping numbers but 350 ms between the pings -> UNKNOWN first */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    FEED(0, US_K_DIST, 20.0f, 1 * P, 1); FEED(0, US_K_DIST, 20.0f, 2 * P, 2);
+    for (int n = 3; n <= 7; n++) { FEED(0, US_K_FAR, 0.0f, n * P, n); us_guard_intent(&g, &C, NONE); }
+    FEED(0, US_K_FAR, 0.0f, 7 * P + 350000, 8); us_guard_intent(&g, &C, NONE);
+    CHECK(g.locked[0] && f.n_silent == 1 && f.n_gap == 0, "us31_silence_between_pings_cuts_far_run");
+
+    /* 29. producer dead: UNKNOWN every 50 ms after 200 ms of silence, fault lock at about 0.7 s (was 2.3 s) */
+    us_guard_reset(&g); us_feed_reset(&f, 0, 0);
+    int64_t t_lock = -1;
+    for (int64_t t = 10000; t <= 3000000 && t_lock < 0; t += 10000) {
+        us_feed_stale(&f, &g, &C, t, false);
+        if (g.locked[0]) t_lock = t;
+    }
+    CHECK(t_lock == 700000 && g.fault[0], "us3x_dead_producer_fault_lock_0_7s");
+
+    /* 30. item pinged before the reset (SWB) is dropped; one pinged after is used */
+    us_guard_reset(&g); us_feed_reset(&f, 1000000, 0);
+    CHECK(!us_feed_item(&f, &g, &C, 0, US_K_FAR, 0.0f, 990000, 5, 1005000) && f.n_pre_reset == 1 &&
+          g.far_run[0] == 0, "us3x_pre_reset_item_dropped");
+    us_feed_item(&f, &g, &C, 0, US_K_FAR, 0.0f, 1010000, 6, 1040000);
+    CHECK(g.far_run[0] == 1 && f.n_gap == 0, "us3x_post_reset_item_used");
+#undef FEED
 
     printf("SUMMARY pass=%d fail=%d\n", n_pass, n_fail);
     return n_fail ? 1 : 0;

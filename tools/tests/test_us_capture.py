@@ -35,4 +35,4 @@ def test_us_capture_checks(tmp_path):
     lines = run.stdout.splitlines()
     fails = [l for l in lines if l.startswith('FAIL')]
     assert run.returncode == 0 and not fails, '\n'.join(fails) or run.stdout + run.stderr
-    assert sum(l.startswith('PASS') for l in lines) >= 30, run.stdout
+    assert sum(l.startswith('PASS') for l in lines) >= 31, run.stdout
