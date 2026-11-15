@@ -52,3 +52,15 @@ def test_check(result, name):
 def test_exit_code(result):
     code, _, out = result
     assert code == 0, out
+
+
+def test_t10_header_window_number_and_start(result):
+    """T10U-R3-1 (Liam 15/11, CODE_S06 'H7 in so cua so + vong 6'): every 'T10:' header ends with wn (window
+    number since boot) and t0_ms (HAL tick at the window start): Report at 10 s, snapshots at 20 s, 30 s."""
+    import re
+    _, _, out = result
+    heads = [ln for ln in out.splitlines() if ln.startswith('T10:')]
+    got = [tuple(int(x) for x in re.search(r' wn=(\d+) t0_ms=(\d+)\s*$', h).groups()) for h in heads]
+    assert got == [(1, 0), (2, 10000), (3, 20000)], heads
+    assert all(re.match(r'T10: win_ms=\d+ isr_us=\d+ idle_pass=\d+ idle_us_est=\d+ cal=\d+/\d+ ovh_cyc=\d+ ', h)
+               for h in heads)                                         # older parsers still match the prefix

@@ -70,6 +70,11 @@ void S06Load_SetIdleCal(uint32_t n_pass, uint32_t cycles)
  * one main-loop pass held the SPI1 reply 1-2 ms every 10 s) */
 static _irq_stat_t _snap[S06_IRQ_N];
 static uint32_t    _snap_win_ms, _snap_n_idle;
+/* T10U-R3-1 (Codex rounds 3-5; Liam 15/11, CODE_S06 'H7 in so cua so + vong 6'): window number since boot and
+ * HAL tick at the window start, printed at the END of the 'T10:' header (older parsers still match the prefix).
+ * With the 'SPI link up at t=' tick (also HAL_GetTick) the PC tool tells a window partly before link up from one
+ * wholly inside the link period, and sees a lost header as a gap in wn. */
+static uint32_t    _wn, _snap_wn, _snap_t0_ms;
 static int         _snap_next = -2;         /* -2 nothing to print, -1 header next, else IRQ index */
 
 void S06Load_Snapshot(void)
@@ -85,6 +90,8 @@ void S06Load_Snapshot(void)
     /* window from the HAL ms tick: 10 s is longer than one CYCCNT wrap (8.9 s) */
     _snap_win_ms = now_ms - _win_ms0;
     _snap_n_idle = idle - _win_idle0;
+    _snap_t0_ms = _win_ms0;
+    _snap_wn = ++_wn;
     _win_ms0 = now_ms;
     _win_idle0 = idle;
     _snap_next = -1;
@@ -99,10 +106,10 @@ int S06Load_PrintNext(void)
         for (int i = 0; i < S06_IRQ_N; i++) isr_sum += _snap[i].sum;
         /* idle time estimate: passes x calibrated cycles per pass */
         uint64_t idle_cyc = (_cal_n > 0u) ? (uint64_t)_snap_n_idle * _cal_cyc / _cal_n : 0u;
-        printf("T10: win_ms=%lu isr_us=%lu idle_pass=%lu idle_us_est=%lu cal=%lu/%lu ovh_cyc=%lu\r\n",
+        printf("T10: win_ms=%lu isr_us=%lu idle_pass=%lu idle_us_est=%lu cal=%lu/%lu ovh_cyc=%lu wn=%lu t0_ms=%lu\r\n",
                (unsigned long)_snap_win_ms, (unsigned long)(isr_sum / cpu), (unsigned long)_snap_n_idle,
                (unsigned long)(idle_cyc / cpu), (unsigned long)_cal_n, (unsigned long)_cal_cyc,
-               (unsigned long)_ovh_cyc);
+               (unsigned long)_ovh_cyc, (unsigned long)_snap_wn, (unsigned long)_snap_t0_ms);
         _snap_next = 0;
     } else {
         int i = _snap_next;
