@@ -80,9 +80,13 @@ static uint32_t    _wn, _snap_wn, _snap_t0_ms;
  * link lost and up again inside a run even when both 'SPI link' lines are lost; a header with wn but no lk is the
  * unflashed 60c69df build, which the tool does not accept. */
 static uint32_t    _snap_lk;
-static int         _snap_next = -2;         /* -2 nothing to print, -1 header next, else IRQ index */
+/* T10U-R6-3, round 7 (Liam 15/11, CODE_S06 'Sua hep + vong 8'): tick of the first frame of the current (or last)
+ * link period at the snapshot (main.c _up_first_ms, 0 before the first link up), printed last as ' up_ms=<tick>'.
+ * The PC tool ties every header of a run to the run's 'SPI link up at t=' tick even when link lines are lost. */
+static uint32_t    _snap_up_ms;
+static int        _snap_next = -2;         /* -2 nothing to print, -1 header next, else IRQ index */
 
-int S06Load_PollSnapshot(uint32_t lk, int printing)
+int S06Load_PollSnapshot(uint32_t lk, uint32_t up_ms, int printing)
 {
     /* T10U-R6-2: the old main loop read HAL_GetTick() for the 10 s test, again for _t10_last, and the snapshot read
      * it a third time, so a window could be 9 999 ms. Here the window start is the tick the snapshot itself read
@@ -90,11 +94,11 @@ int S06Load_PollSnapshot(uint32_t lk, int printing)
      * and the next one starts exactly where it ended. No snapshot while the previous block is still being printed
      * (the snapshot would overwrite it); the window then runs longer and the PC tool flags it past WIN_MS_OK. */
     if (printing || (HAL_GetTick() - _win_ms0) < S06_WIN_MS) return 0;
-    S06Load_Snapshot(lk);
+    S06Load_Snapshot(lk, up_ms);
     return 1;
 }
 
-void S06Load_Snapshot(uint32_t lk)
+void S06Load_Snapshot(uint32_t lk, uint32_t up_ms)
 {
     uint32_t pm = __get_PRIMASK();
     __disable_irq();
@@ -110,6 +114,7 @@ void S06Load_Snapshot(uint32_t lk)
     _snap_t0_ms = _win_ms0;
     _snap_wn = ++_wn;
     _snap_lk = lk;
+    _snap_up_ms = up_ms;
     _win_ms0 = now_ms;
     _win_idle0 = idle;
     _snap_next = -1;
@@ -124,11 +129,11 @@ int S06Load_PrintNext(void)
         for (int i = 0; i < S06_IRQ_N; i++) isr_sum += _snap[i].sum;
         /* idle time estimate: passes x calibrated cycles per pass */
         uint64_t idle_cyc = (_cal_n > 0u) ? (uint64_t)_snap_n_idle * _cal_cyc / _cal_n : 0u;
-        printf("T10: win_ms=%lu isr_us=%lu idle_pass=%lu idle_us_est=%lu cal=%lu/%lu ovh_cyc=%lu wn=%lu t0_ms=%lu lk=%lu\r\n",
+        printf("T10: win_ms=%lu isr_us=%lu idle_pass=%lu idle_us_est=%lu cal=%lu/%lu ovh_cyc=%lu wn=%lu t0_ms=%lu lk=%lu up_ms=%lu\r\n",
                (unsigned long)_snap_win_ms, (unsigned long)(isr_sum / cpu), (unsigned long)_snap_n_idle,
                (unsigned long)(idle_cyc / cpu), (unsigned long)_cal_n, (unsigned long)_cal_cyc,
                (unsigned long)_ovh_cyc, (unsigned long)_snap_wn, (unsigned long)_snap_t0_ms,
-               (unsigned long)_snap_lk);
+               (unsigned long)_snap_lk, (unsigned long)_snap_up_ms);
         _snap_next = 0;
     } else {
         int i = _snap_next;
@@ -143,8 +148,8 @@ int S06Load_PrintNext(void)
     return 1;
 }
 
-void S06Load_Report(uint32_t lk)
+void S06Load_Report(uint32_t lk, uint32_t up_ms)
 {
-    S06Load_Snapshot(lk);
+    S06Load_Snapshot(lk, up_ms);
     while (S06Load_PrintNext()) {}
 }

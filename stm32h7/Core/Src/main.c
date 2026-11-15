@@ -678,10 +678,13 @@ int main(void)
                (unsigned long)SPI_LINK_TIMEOUT_MS);
         /* Clock check: H7 ms between the first and the last frame of this
          * period vs frame intervals (= Pi ms at 1 kHz) */
-        printf("Link period: %lu frames, H7 %lu ms from first to last frame (Pi: %lu ms at 1 kHz)\r\n",
+        /* T10U round 7 (Liam 15/11, CODE_S06 'Sua hep + vong 8'): ' up_ms=' = the
+         * first-frame tick of this period (as 'SPI link up at t='), so the PC tool
+         * pairs the line with its own link period even when lines are lost */
+        printf("Link period: %lu frames, H7 %lu ms from first to last frame (Pi: %lu ms at 1 kHz) up_ms=%lu\r\n",
                (unsigned long)(s1.frames - _up_first_frames + 1u),
                (unsigned long)(s1.last_frame_ms - _up_first_ms),
-               (unsigned long)(s1.frames - _up_first_frames));
+               (unsigned long)(s1.frames - _up_first_frames), (unsigned long)_up_first_ms);
     } else if (!_link_up && _n_link_lost > 0u
                && (HAL_GetTick() - _down_restart_ms) >= SPI_DOWN_RESTART_MS) {
         _busy = 1;
@@ -754,7 +757,7 @@ int main(void)
     /* S06 T10, every 10 s: the window is taken once the previous block is out
      * (T10U-R6-2: one tick read is the end of this window and the start of the
      * next, see S06Load_PollSnapshot); lines printed below */
-    if (S06Load_PollSnapshot(_n_link_up, _t10_pend)) {
+    if (S06Load_PollSnapshot(_n_link_up, _up_first_ms, _t10_pend)) {
         _busy = 1;
         _prn = 1;
         _t10_pend = 1;

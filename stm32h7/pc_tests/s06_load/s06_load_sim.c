@@ -69,7 +69,7 @@ int main(void)
     for (int i = 0; i < 7; i++) S06Load_CountIdle();
     S06Load_SetIdleCal(1000u, 48000u);
     fake_tick_ms = 10000u;
-    S06Load_Report(0u);
+    S06Load_Report(0u, 0u);
     s06_test_get(S06_IRQ_TIM1, &sum, &n, &max);
     check(n == 0 && sum == 0 && max == 0, "report_restarts_window", "stats not cleared by the report");
     check(S06Load_IdleCount() == 7u, "idle_counted", "idle passes not counted");
@@ -81,7 +81,7 @@ int main(void)
     handler(S06_IRQ_SYSTICK, 3000, 3010, NULL);
     handler(S06_IRQ_USART3, 3100, 3130, NULL);
     fake_tick_ms = 20000u;
-    S06Load_Snapshot(0u);
+    S06Load_Snapshot(0u, 0u);
     s06_test_get(S06_IRQ_USART3, &sum, &n, &max);
     int snap_cleared = (n == 0);
     handler(S06_IRQ_TIM1, 3200, 3210, NULL);   /* after the snapshot: next window */
@@ -93,7 +93,7 @@ int main(void)
     s06_test_get(S06_IRQ_TIM1, &sum, &n, &max);
     check(n == 1, "print_keeps_next_window", "printing touched the running window");
     fake_tick_ms = 30000u;
-    S06Load_Snapshot(0u);                      /* TIM1 only */
+    S06Load_Snapshot(0u, 0u);                  /* TIM1 only */
     lines = 0;
     while (S06Load_PrintNext() && lines < 50) lines++;
     check(lines == 2, "print_next_one_handler", "expected header + 1 handler line");
@@ -103,16 +103,16 @@ int main(void)
      * every read. Window 30000 -> ... must be >= 10 000 ms and the next one start where it ended. */
     fake_tick_step = 1u;
     fake_tick_ms = 40005u;
-    check(S06Load_PollSnapshot(7u, 1) == 0, "poll_waits_print", "snapshot taken while a block is printing");
-    check(S06Load_PollSnapshot(7u, 0) == 1, "poll_takes_due", "no snapshot 10 s after the last one");
+    check(S06Load_PollSnapshot(7u, 12345u, 1) == 0, "poll_waits_print", "snapshot taken while a block is printing");
+    check(S06Load_PollSnapshot(7u, 12345u, 0) == 1, "poll_takes_due", "no snapshot 10 s after the last one");
     lines = 0;
-    while (S06Load_PrintNext() && lines < 50) lines++;      /* header wn=4 t0_ms=30000 */
-    check(S06Load_PollSnapshot(7u, 0) == 0, "poll_not_twice", "second snapshot right after the first");
+    while (S06Load_PrintNext() && lines < 50) lines++;      /* header wn=4 t0_ms=30000 lk=7 up_ms=12345 */
+    check(S06Load_PollSnapshot(7u, 12345u, 0) == 0, "poll_not_twice", "second snapshot right after the first");
     fake_tick_ms = 50005u;                   /* 9 999 ms after the tick the last snapshot read (40006) */
-    check(S06Load_PollSnapshot(8u, 0) == 0, "poll_not_early", "snapshot before 10 000 ms");
-    check(S06Load_PollSnapshot(8u, 0) == 1, "poll_takes_at_10000", "no snapshot at 10 000 ms");
+    check(S06Load_PollSnapshot(8u, 45678u, 0) == 0, "poll_not_early", "snapshot before 10 000 ms");
+    check(S06Load_PollSnapshot(8u, 45678u, 0) == 1, "poll_takes_at_10000", "no snapshot at 10 000 ms");
     lines = 0;
-    while (S06Load_PrintNext() && lines < 50) lines++;      /* header wn=5 t0_ms=40006 lk=8 */
+    while (S06Load_PrintNext() && lines < 50) lines++;      /* header wn=5 t0_ms=40006 lk=8 up_ms=45678 */
     check(fake_irq_disabled == 0, "poll_restores_primask", "PRIMASK left set");
     fake_tick_step = 0u;
     return _fails ? 1 : 0;
