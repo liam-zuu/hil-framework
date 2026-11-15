@@ -540,8 +540,10 @@ int main(void)
    * idle pass, measured on this very loop with every interrupt masked for
    * 100 ms (no frame, no tick, so every pass is idle). Debug print turns
    * non-blocking after that. */
-  static uint32_t _t10_last = 0;
   static uint8_t  _t10_pend = 0;       /* T10 window taken, lines not all printed */
+  /* T10U-R6-3 (Liam 15/11, CODE_S06 'Sua du + vong 7'): link-up count since
+   * boot, printed in every T10 header (S06Load_PollSnapshot) */
+  static uint32_t _n_link_up = 0;
   /* debug block state, kept across blocks (were statics inside the block) */
   static uint32_t _edges_last[PWM_NUM_CHANNELS];
   static uint32_t _pwm_dbg_ms = 0;
@@ -552,7 +554,7 @@ int main(void)
   ibus_swa_filter_reset(&_swa_f);
   S06Load_CalibrateOverhead();
   uint8_t  _cal_on = 1;
-  _dbg_last = _t10_last = HAL_GetTick();
+  _dbg_last = HAL_GetTick();
   __disable_irq();
   uint32_t _cal_t0 = DWT->CYCCNT;
   uint32_t _cal_idle0 = S06Load_IdleCount();
@@ -585,6 +587,7 @@ int main(void)
             SPI1_Stats_t s0;
             SPI1_GetStats(&s0);
             _link_up = 1;
+            _n_link_up++;
             IbusPort_SetEnabled(1);
             _up_first_ms = s0.last_frame_ms;
             _up_first_frames = s0.frames;
@@ -748,11 +751,12 @@ int main(void)
 
         HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_0);
     }
-    if ((HAL_GetTick() - _t10_last) >= 10000u) {   /* S06 T10, every 10 s */
+    /* S06 T10, every 10 s: the window is taken once the previous block is out
+     * (T10U-R6-2: one tick read is the end of this window and the start of the
+     * next, see S06Load_PollSnapshot); lines printed below */
+    if (S06Load_PollSnapshot(_n_link_up, _t10_pend)) {
         _busy = 1;
         _prn = 1;
-        _t10_last = HAL_GetTick();
-        S06Load_Snapshot();      /* window taken on time, lines printed below */
         _t10_pend = 1;
     }
     /* At most one debug line per pass, and none while an SPI1 frame waits

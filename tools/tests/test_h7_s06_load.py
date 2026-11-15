@@ -20,7 +20,10 @@ CHECKS = ['outer_exclusive', 'middle_exclusive', 'inner_exclusive', 'sibling_exc
           'idle_counted', 'report_restores_primask',
           # 08/11 (L51): one T10 line per call
           'print_next_idle', 'snapshot_restarts_window', 'print_next_lines', 'print_next_done',
-          'print_keeps_next_window', 'print_next_one_handler', 'snapshot_restores_primask']
+          'print_keeps_next_window', 'print_next_one_handler', 'snapshot_restores_primask',
+          # T10U-R6-2 (Liam 15/11, CODE_S06 'Sua du + vong 7'): main-loop poll
+          'poll_waits_print', 'poll_takes_due', 'poll_not_twice', 'poll_not_early', 'poll_takes_at_10000',
+          'poll_restores_primask']
 
 
 @pytest.fixture(scope='module')
@@ -60,7 +63,22 @@ def test_t10_header_window_number_and_start(result):
     import re
     _, _, out = result
     heads = [ln for ln in out.splitlines() if ln.startswith('T10:')]
-    got = [tuple(int(x) for x in re.search(r' wn=(\d+) t0_ms=(\d+)\s*$', h).groups()) for h in heads]
-    assert got == [(1, 0), (2, 10000), (3, 20000)], heads
+    got = [tuple(int(x) for x in re.search(r' wn=(\d+) t0_ms=(\d+) lk=\d+\s*$', h).groups()) for h in heads]
+    assert got[:3] == [(1, 0), (2, 10000), (3, 20000)], heads
     assert all(re.match(r'T10: win_ms=\d+ isr_us=\d+ idle_pass=\d+ idle_us_est=\d+ cal=\d+/\d+ ovh_cyc=\d+ ', h)
                for h in heads)                                         # older parsers still match the prefix
+
+
+def test_t10_poll_window_tiles_and_link_count(result):
+    """T10U-R6-2, R6-3 (Codex round 6; Liam 15/11, CODE_S06 'Sua du + vong 7'): with the tick advancing 1 ms per read,
+    the polled windows are >= 10 000 ms, each starts where the previous one ended, and the header ends with
+    lk = the link-up count passed in (fails on 60c69df: no S06Load_PollSnapshot, no lk)."""
+    import re
+    _, _, out = result
+    rx = re.compile(r'T10: win_ms=(\d+) .* wn=(\d+) t0_ms=(\d+) lk=(\d+)\s*$')
+    got = [tuple(int(x) for x in rx.search(ln).groups()) for ln in out.splitlines() if ln.startswith('T10:')]
+    assert [g[3] for g in got] == [0, 0, 0, 7, 8], got
+    assert got[3:] == [(10006, 4, 30000, 7), (10001, 5, 40006, 8)], got
+    for p, q in zip(got[2:], got[3:]):
+        assert q[2] == p[2] + p[0]                                       # windows tile
+    assert all(g[0] >= 10000 for g in got[1:])
