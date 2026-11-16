@@ -59,7 +59,9 @@ One row per (controller, fault case), each against the baseline of the same cont
     both cases of design section 3 (30 ms and 1000 ms) can stop the motors; they are records (Liam 17/11 "Giu
     30 ms, chi ghi so"). A run whose schedule has an ibus_loss row is read by esp_gap_rows (Codex FH1-1): rows
     by timestamp_us, the firmware's own log pattern while the motors are off, #gain groups of read_gain(restarts);
-    ticks / tick_gaps there count rows with the motors on. Any other run is read as before.
+    ticks / tick_gaps there count rows with the motors on. Any other run is read as before. Every bench run
+    with an ibus_loss row also needs bench_summary.json h7.offon_rise = its number of ibus_loss rows, and a run
+    without one 0 or no such key (check_h7_ibus, Codex FH1-5: the H7 really turned its iBUS port off).
 Exit 0 = table written, 2 = the folder cannot be tabled.
 
 Bench folders (HIL bench, a tools/hil_bench_session.py session: session.json at the top; design 10.2 step 6):
@@ -901,6 +903,18 @@ def bench_row(mode, case, f, base, H_fwd):
     return out
 
 
+def check_h7_ibus(f, h7):
+    """Codex FH1-5: an ibus_loss run counts only if the H7 shows its iBUS port turned off by the schedule:
+    bench_summary.json h7.offon_rise (hil_bench_session: rise of the cumulative offon of the H7 'IBUS:' lines
+    inside the run) = the number of ibus_loss rows. A H7 without the iBUS loss part ignores MOSI bit 4 and
+    prints no offon, so such a run is refused. Any other run with an offon_rise must show 0."""
+    n = sum(1 for r in ((f['faults'] or {}).get('rows') or []) if r.get('fault') == 'ibus_loss')
+    got = h7.get('offon_rise')
+    if (n or got is not None) and got != n:
+        raise TableError(f'{f["name"]}: H7 offon_rise {got} in bench_summary.json, want {n} (ibus_loss rows; the '
+                         f'H7 must show its iBUS port turned off by the schedule)')
+
+
 def bench_table(run_dir):
     with open(os.path.join(run_dir, 'session.json')) as fh:
         session = json.load(fh)
@@ -917,6 +931,9 @@ def bench_table(run_dir):
         runs[(mode, case)] = load_bench_run(run_dir, srun, clean)
     if not runs:
         raise TableError(f'{run_dir}: session.json has no run')
+    h7 = {r.get('name'): r.get('h7') or {} for r in summary}
+    for f in runs.values():
+        check_h7_ibus(f, h7.get(f['name']) or {})
     import params as _params
     H_fwd = _params.MecanumParams().H_fwd
     rows = []

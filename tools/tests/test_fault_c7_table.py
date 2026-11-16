@@ -772,8 +772,13 @@ def bench_ibus(d, variant='ok'):
     'no_footer' no '#run_end' lines; 'no_gain2' no #gain group when the motors come back; 'gain2_diff' that group
     with another kp_xy; 'lost_row' a row with the motors on lost after the stop; 'lost_idle' a 10 Hz row lost;
     'end_early' the log ends at 8 s on the ESP32 clock; 'short_no_footer', 'short_no_gain2' as 'short' with those
-    breaks."""
+    breaks. bench_summary.json: H7 offon_rise 1 in the fault run, 0 in the baseline (FH1-5); 'h7_none' no H7
+    record, 'h7_old' a H7 without offon, 'h7_zero' 0 in the fault run, 'h7_base1' 1 in the baseline."""
     write_bench(d)
+    h7f = {'h7_none': None, 'h7_old': dict(lines=9, offon_rise=None), 'h7_zero': dict(lines=9, offon_rise=0)}
+    with open(os.path.join(d, 'bench_summary.json'), 'w') as fh:
+        json.dump([dict(name='PID_base', clean=True, h7=dict(lines=9, offon_rise=1 if variant == 'h7_base1' else 0)),
+                   dict(name='PID_enc_FL', clean=True, h7=h7f.get(variant, dict(lines=9, offon_rise=1)))], fh)
     if variant != 'no_row':
         npz = os.path.join(d, 'frames', 'PID_enc_FL_frames.npz')
         z = np.load(npz)
@@ -864,6 +869,10 @@ def test_bench_without_motor_columns_leaves_them_blank(tmp_path, fake_check):
     ('lost_row', 'does not fit the firmware'),
     ('lost_idle', 'does not fit the firmware'),
     ('end_early', 'ends before t0 + duration'),
+    ('h7_none', 'H7 offon_rise None'),
+    ('h7_old', 'H7 offon_rise None'),
+    ('h7_zero', 'H7 offon_rise 0'),
+    ('h7_base1', 'PID_base: H7 offon_rise 1'),
 ])
 def test_bench_ibus_log_refused_unless_as_the_firmware(tmp_path, fake_check, capsys, variant, msg):
     bench_ibus(str(tmp_path), variant)
