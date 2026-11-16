@@ -46,9 +46,16 @@ One row per (controller, fault case), each against the baseline of the same cont
       step each side enters, design 11.4), from the plant record (fwsim faults_plant.csv, steps from 0; bench
       <frames>_plant_faults.npz, steps - t0) and the hub positions of rpi5/fault_plant.contact_points with the
       nominal lx, ly of rpi5/params.py.
-    The iBUS loss columns (t_motor_off / t_motor_on against the window) come with the H7 part of ibus_loss: the
-    firmware sets run_active = motor on && AUTO && trajectory fresh (AGV 5bde4c5 src/main.c:611), so a loss
-    longer than 50 ms drops run_active inside [0, duration) and this bench table refuses such a run today.
+  * batch 2 iBUS loss (bench only; design section 7.2, H7 part on feat/fault-inj-2-h7): every bench row has
+    t_motor_off, t_motor_on (ESP32 clock: first fall of motor_on at or after the window start, a motor already
+    off there counts as falling there, then the first rise after it; None: no edge), base_t_motor_off (the same
+    in the baseline, not the fault's), pos_resets, base_pos_resets (pos_reset_n at the last row of [0, duration)
+    minus at the first: the firmware restarts its pose when run_active rises again), all None when the ESP32 log
+    has no motor_on / pos_reset_n column. The firmware sets run_active = motor_on && AUTO && trajectory fresh
+    (AGV 5bde4c5 src/main.c:611) and motor_on falls when the last good iBUS frame is older than
+    IBUS_FRAME_MAX_AGE_US (50 ms), so a run whose schedule has an ibus_loss row may have run_active 0 inside
+    [0, duration), only on rows with motor_on 0 (the column must be there, 0 / 1); any other run still needs
+    run_active 1 on every row. The 30 ms case reads as t_motor_off None (motor_on held), a record, no verdict.
 Exit 0 = table written, 2 = the folder cannot be tabled.
 
 Bench folders (HIL bench, a tools/hil_bench_session.py session: session.json at the top; design 10.2 step 6):
@@ -372,6 +379,7 @@ ESP_COLS = ('timestamp_us', 'tick', 'log_seq', 'run_active', 'wz_src', 'slip_fla
             'gyro_n', 'pwm_fl', 'pwm_fr', 'pwm_rl', 'pwm_rr', 'sp_vx', 'sp_vy', 'sp_wz')
 ESP_FLAGS = ('run_active', 'wz_src', 'slip_flag', 'ws_flag')          # 0 / 1
 ESP_COUNTERS = ('tick', 'log_seq', 'gyro_n')                          # whole numbers
+IBUS_COLS = ('motor_on', 'pos_reset_n')                               # batch 2 iBUS loss columns (if present)
 GAIN_SKIP = ('first_seq', 'line_drop', 'boot')                        # differ run to run, not the gains
 MAN_SAME = ('imu_source', 'imu_noise', 'plant_src', 'proto', 'frame_len', 'plant')
 
@@ -499,9 +507,10 @@ def check_frames(name, man, mosi, true):
         raise TableError(f'{name}: mosi and mosi_true run_id differ')
 
 
-def esp_run_rows(name, esp_all, n_ticks, first_seq):
+def esp_run_rows(name, esp_all, n_ticks, first_seq, motor_gap=False):
     """C7T1-2, C7T1-6: (rows of [0, duration), the row just before the run) of the ESP32 log, or TableError
-    when the log does not show the start of the run or holds a gap or a bad value in the span."""
+    when the log does not show the start of the run or holds a gap or a bad value in the span. motor_gap (a
+    schedule with an ibus_loss row, batch 2): run_active may be 0 inside, on rows with motor_on 0 only."""
     on = np.nonzero(esp_all['run_active'] >= 0.5)[0]
     if not len(on):
         raise TableError(f'{name}: no ESP32 row with run_active = 1')
@@ -517,6 +526,15 @@ def esp_run_rows(name, esp_all, n_ticks, first_seq):
             raise TableError(f'{name}: ESP32 {c} not 0 / 1 near the run')
         if c in ESP_COUNTERS and not np.all(v == np.round(v)):
             raise TableError(f'{name}: ESP32 {c} not a whole number near the run')
+    if motor_gap and 'motor_on' not in esp_all:
+        raise TableError(f'{name}: ibus_loss run without the ESP32 motor_on column')
+    for c in IBUS_COLS:
+        if c in esp_all:
+            v = esp_all[c][sel]
+            if not np.all(np.isfinite(v)) or not np.all(v == np.round(v)) or np.any(v < 0):
+                raise TableError(f'{name}: ESP32 {c} not a whole number near the run')
+            if c == 'motor_on' and not np.all((v == 0) | (v == 1)):
+                raise TableError(f'{name}: ESP32 motor_on not 0 / 1 near the run')
     pre = {c: esp_all[c][i0 - 1] for c in ESP_COLS}
     rows = {c: v[i0:i0 + n_ticks] for c, v in esp_all.items()}
     if (pre['run_active'] != 0 or rows['tick'][0] != pre['tick'] + 1 or rows['log_seq'][0] != pre['log_seq'] + 1
@@ -524,8 +542,11 @@ def esp_run_rows(name, esp_all, n_ticks, first_seq):
         raise TableError(f'{name}: start of the run not shown (row before: run_active {pre["run_active"]:g}, tick '
                          f'{pre["tick"]:g}, log_seq {pre["log_seq"]:g}; first run row: tick {rows["tick"][0]:g}, '
                          f'log_seq {rows["log_seq"][0]:g}; #gain first_seq {first_seq})')
+    ra_bad = rows['run_active'] != 1
+    if motor_gap:
+        ra_bad = ra_bad & (rows['motor_on'] != 0)                       # batch 2: run_active 0 with the motors off
     if (len(rows['tick']) != n_ticks or np.any(np.diff(rows['tick']) != 1) or np.any(np.diff(rows['log_seq']) != 1)
-            or np.any(np.diff(rows['timestamp_us']) <= 0) or np.any(rows['run_active'] != 1)):
+            or np.any(np.diff(rows['timestamp_us']) <= 0) or np.any(ra_bad)):
         raise TableError(f'{name}: ESP32 rows of [0, duration): {len(rows["tick"])} of {n_ticks}, or a tick / '
                          f'log_seq gap, or run_active 0 inside')
     if np.any(np.diff(np.r_[pre['gyro_n'], rows['gyro_n']]) < 0):        # C7T2-2: no wrap is handled
@@ -575,7 +596,9 @@ def load_bench_run(run_dir, srun, clean):
     # ESP32 clock = the firmware tick counter from the first run_active row; rows of [0, duration) only
     # (the fwsim run ends at duration; the ESP32 log goes on through the motor-off switch)
     n_ticks = int(round(dur / TICK_S))
-    esp, pre = esp_run_rows(name, read_esp(os.path.join(run_dir, 'pi', f'{name}.csv')), n_ticks, first_seq)
+    motor_gap = any(r.get('fault') == 'ibus_loss' for r in ((faults or {}).get('rows') or []))
+    esp, pre = esp_run_rows(name, read_esp(os.path.join(run_dir, 'pi', f'{name}.csv')), n_ticks, first_seq,
+                            motor_gap)
     te = np.round((esp['tick'] - esp['tick'][0]) * TICK_S, 6)
     plant = None
     pr = (faults or {}).get('plant_record')
@@ -673,6 +696,19 @@ def _first_change(t, cols, after=0.0):
     return float(t[sel[d[0]]]) if len(d) else None
 
 
+def ibus_cols(f, base, start):
+    """Batch 2 iBUS loss columns of a bench row (docstring), None without the ESP32 columns."""
+    out = dict.fromkeys(('t_motor_off', 't_motor_on', 'base_t_motor_off', 'pos_resets', 'base_pos_resets'))
+    e, eb = f['esp'], base['esp']
+    if 'motor_on' in e and 'motor_on' in eb:
+        out['t_motor_off'], out['t_motor_on'] = edges(f['te'], 1.0 - e['motor_on'], start)
+        out['base_t_motor_off'] = edges(base['te'], 1.0 - eb['motor_on'], start)[0]
+    if 'pos_reset_n' in e and 'pos_reset_n' in eb:
+        out['pos_resets'] = int(e['pos_reset_n'][-1] - e['pos_reset_n'][0])
+        out['base_pos_resets'] = int(eb['pos_reset_n'][-1] - eb['pos_reset_n'][0])
+    return out
+
+
 def bench_row(mode, case, f, base, H_fwd):
     rows = f['faults'].get('rows') or []
     if not rows:
@@ -746,8 +782,9 @@ def bench_row(mode, case, f, base, H_fwd):
     out.update(run_s=f['run_s'], tick_gaps=cnt['']['gaps'],
                esp_gyro_n=cnt['']['gyro'], base_esp_gyro_n=cnt['base_']['gyro'],
                ref_first_s=_first_change(f['k'] / 1000.0, f['R']),
-               esp_sp_first_s=_first_change(te, np.column_stack([e['sp_vx'], e['sp_vy'], e['sp_wz']])),
-               blank=';'.join(BENCH_BLANK))
+               esp_sp_first_s=_first_change(te, np.column_stack([e['sp_vx'], e['sp_vy'], e['sp_wz']])))
+    out.update(ibus_cols(f, base, start))
+    out['blank'] = ';'.join(BENCH_BLANK)
     return out
 
 
