@@ -100,10 +100,12 @@ ALL_WHEELS_OK = ('mu_time',)                              # also target 'all' = 
 # names kept for later parts of batch 2, refused for now: body_drag, load_dist (s14) come after the main S04
 # run (Liam 11/11, 15/11 Q3 "Giu sau S04")
 BATCH2 = ('body_drag', 'load_dist')
-# The H7 firmware of today ignores byte 20 bit 4, so an ibus_loss row on the bench would change nothing the DUT
-# sees. run_hil.py refuses ibus_loss on the bench (not --mock) while this is False; the H7 branch of the iBUS
-# loss (hil_protocol.h HIL_CMD_IBUS_OFF, main.c filter; merged after feat/s06-pf3, after C8) sets it True.
-IBUS_LOSS_H7 = False
+# An H7 firmware without the iBUS loss part ignores byte 20 bit 4, so an ibus_loss row on the bench would change
+# nothing the DUT sees. run_hil.py refuses ibus_loss on the bench (not --mock) while this is False. True from the
+# H7 part (branch feat/fault-inj-2-h7: hil_protocol.h HIL_CMD_IBUS_OFF, ibus_gen.c ibus_off_gate, main.c gate;
+# merged after feat/s06-pf3): the bench must then run an H7 built from this tree (#fw line, hil_bench_session.py
+# --expect-h7); its IBUS line shows off / offon counts once bit 4 reached the gate.
+IBUS_LOSS_H7 = True
 IMU_SOURCES = ('plant', 'static', 'profile', None)
 PLANT_SOURCES = ('traction', None)   # 'traction': MecanumPlant on the ground with ground_model 'traction'
 

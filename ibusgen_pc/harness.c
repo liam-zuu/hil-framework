@@ -101,6 +101,23 @@ int main(int argc, char **argv)
         printf("],\"n\":%u}\n", (unsigned)IBUS_SWA_FILTER_N);
         return 0;
     }
+    if (argc >= 3 && strcmp(argv[1], "gate") == 0) {
+        /* Fault injection batch 2: harness gate <bit-4 values per applied frame> [r@K ...]
+         * -> iBUS port gate per frame (ibus_off_gate, 1 = frames may start); r@K resets
+         * the off filter before frame K (link lost / timeout) */
+        ibus_swa_filter_t f;
+        ibus_swa_filter_reset(&f);
+        printf("{\"gate\":[");
+        for (int k = 0; argv[2][k]; k++) {
+            for (int i = 3; i < argc; i++) {
+                int r;
+                if (sscanf(argv[i], "r@%d", &r) == 1 && r == k) ibus_swa_filter_reset(&f);
+            }
+            printf(k ? ",%d" : "%d", ibus_off_gate(&f, argv[2][k] == '1'));
+        }
+        printf("]}\n");
+        return 0;
+    }
     if (argc < 3 || strcmp(argv[1], "run") != 0) {
         fprintf(stderr, "usage: harness frame | harness run <ticks> [events]\n");
         return 2;

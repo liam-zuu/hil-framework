@@ -340,3 +340,61 @@ def test_swa_filter_two_corrupt_frames_change_nothing(harness):
 def test_swa_filter_reset_restarts_from_off(harness):
     # link lost / gap after the filter was on: output 0 again, 3 new frames needed
     assert _filt(harness, '11111111', 4) == '0011' + '0011'
+
+
+
+# ── Fault injection batch 2: iBUS port off from MOSI byte 20 bit 4 (CODE_FAULT2, design 2026-11-15 sec 5) ──
+
+def _gate(harness, bits, *resets):
+    r = run(harness, 'gate', bits, *[f'r@{k}' for k in resets])
+    return ''.join(str(x) for x in r['gate'])
+
+
+def test_ibus_off_gate_needs_three_frames_both_ways(harness):
+    assert _gate(harness, '0001111000') == '1111100001'
+    assert _gate(harness, '0000') == '1111'                 # no bit: the port stays allowed
+
+
+def test_ibus_off_gate_one_or_two_corrupt_frames_change_nothing(harness):
+    assert _gate(harness, '0001000') == '1111111'
+    assert _gate(harness, '00110000') == '11111111'
+    assert _gate(harness, '11111011111') == '11000000000'   # one 0 inside the off run: stays off
+
+
+def test_ibus_off_gate_reset_allows_the_port_again(harness):
+    # link lost / timeout while off: allowed at once, 3 new frames to turn off again
+    assert _gate(harness, '11111111', 4) == '1100' + '1100'
+
+
+def _h7(*parts):
+    with open(os.path.join(REPO, 'stm32h7', 'Core', *parts), encoding='utf-8') as fh:
+        return fh.read()
+
+
+def test_ibus_off_bit_matches_the_pi_and_no_other_bit():
+    import re
+    h = _h7('Inc', 'hil_protocol.h')
+    bits = {m.group(1): 1 << int(m.group(2))
+            for m in re.finditer(r'#define\s+(HIL_(?:CMD|FAULT)_\w+)\s+\(1u << (\d+)\)', h)}
+    assert bits['HIL_CMD_IBUS_OFF'] == 16
+    assert sum(1 for v in bits.values() if v == 16) == 1
+    with open(os.path.join(REPO, 'rpi5', 'protocol.py'), encoding='utf-8') as fh:
+        m = re.search(r'^CMD_IBUS_OFF\s*=\s*1\s*<<\s*(\d+)', fh.read(), re.M)
+    assert m and 1 << int(m.group(1)) == bits['HIL_CMD_IBUS_OFF']
+
+
+def test_main_loop_wiring_of_the_off_gate():
+    """main.c (not compiled on the PC): the gate comes from bit 4 of every applied frame, after the link-up
+    SetEnabled(1) and before the link-lost branch; the off filter is reset wherever the SWA filter is."""
+    m = _h7('Src', 'main.c')
+    call = 'ibus_off_gate(&_off_f, (g_state.fault_flags & HIL_CMD_IBUS_OFF) != 0u)'
+    assert m.count(call) == 1
+    i_up, i_gate = m.index('IbusPort_SetEnabled(1);'), m.index(call)
+    i_set, i_lost = m.index('IbusPort_SetEnabled(ibus_gate);'), m.index('SPI link lost (no frame')
+    assert i_up < i_gate < i_set < i_lost
+    assert m.index('if (SPI1_IsFrameReady())') < i_up
+    assert m.count('ibus_swa_filter_reset(&_off_f);') == m.count('ibus_swa_filter_reset(&_swa_f);') == 3
+    lost = m[m.index('IbusPort_SetEnabled(0);'):i_lost]
+    assert 'ibus_swa_filter_reset(&_off_f);' in lost
+    take = m[m.index('if (IbusPort_TakeTimeout())'):i_up]
+    assert 'ibus_swa_filter_reset(&_off_f);' in take

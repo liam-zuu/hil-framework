@@ -303,4 +303,4 @@ def test_ibus_constants():
     from protocol import CMD_IBUS_OFF, CMD_SWA_ON
     assert CMD_IBUS_OFF == 16 and CMD_IBUS_OFF & (CMD_SWA_ON | fs.FAULT_IMU_LOSS) == 0
     assert 'ibus_loss' in fs.FRAME_FAULTS and 'ibus_loss' not in fs.BATCH2 + fs.PLANT_FAULTS
-    assert fs.IBUS_LOSS_H7 is False                 # the H7 part is not merged: set True on its branch only
+    assert fs.IBUS_LOSS_H7 is True                  # the H7 part is on this branch (feat/fault-inj-2-h7)
