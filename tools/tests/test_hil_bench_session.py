@@ -557,3 +557,44 @@ def test_campaign_env_flag_parsed():
     assert 'campaign_env' in inspect.signature(hb.lifted_env_problem).parameters
     src = inspect.getsource(hb)
     assert "'--campaign-env'" in src and "r['campaign_env'] = bool(a.campaign_env)" in src
+
+
+# ── fault injection batch 2, iBUS loss (CODE_FAULT2, Codex FH1-3, FH1-5; CODE 17/11: judge and IBUS offon only) ──
+IBUS_LINE = ('IBUS: win=5 on=5 frames=700 P=7.00..7.01 ms n=700 late=0 tgap=10 us en=1 total=7000 swa=700/700 chg=0 '
+             'now=1 off={} offon={} offcyc=60..120')
+MAN_I = dict(faults=dict(rows=[dict(id='I1', fault='ibus_loss', target='ibus', start_ms=5000, end_ms=6000)]))
+ONE_STOP = [(0, 'I (1) MOTOR: Motor enabled'), (1, 'I (2) MOTOR: Motor disabled'), (2, 'I (3) MOTOR: Motor enabled'),
+            (3, 'I (4) MOTOR: Motor disabled')]
+SW = dict(cmd_on_frames=100, held_mismatch=0, unfollowed=0, unobserved=0, settle_frames=20)
+
+
+def test_h7_window_offon_rise_only_with_the_field():
+    L = [(0, IBUS_LINE.format(0, 2)), (1, IBUS_LINE.format(1000, 3)), (2, IBUS_LINE.format(1000, 3))]
+    assert hb.h7_window(L)['offon_rise'] == 1
+    assert 'offon_rise' not in hb.h7_window([(0, IBUS_LINE.split(' off=')[0])])    # H7 without the part
+
+
+def test_judge_ibus_loss_stop_allowed_with_h7_evidence():
+    e = hb.esp_window(ONE_STOP)
+    for i8, sw in ((False, None), (True, SW)):
+        assert hb.judge([], dict(offon_rise=1), e, sw, i8=i8, man=MAN_I) == (True, [])
+        ok, why = hb.judge([], None, e, sw, i8=i8, man=MAN_I)                    # no H7 log
+        assert not ok and 'H7 offon tăng None' in why[0]
+        ok, why = hb.judge([], dict(offon_rise=0), e, sw, i8=i8, man=MAN_I)      # H7 ignored bit 4
+        assert not ok and 'H7 offon tăng 0' in why[0]
+        two = hb.esp_window(ONE_STOP[:2] + ONE_STOP)                              # 2 stops, schedule allows 1
+        ok, why = hb.judge([], dict(offon_rise=1), two, sw, i8=i8, man=MAN_I)
+        assert not ok and 'Motor disabled giữa lượt 2 lần (lịch mất iBUS cho tối đa 1)' in why[0]
+    # I8: one Motor enabled more than the stops allow
+    ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[:1] + ONE_STOP), SW, i8=True, man=MAN_I)
+    assert not ok and 'Motor enabled 3 lần (cần 2)' in why[0]
+
+
+def test_judge_without_ibus_loss_unchanged():
+    e = hb.esp_window(ONE_STOP)
+    for h7 in (None, dict(stuck_rise=0, skipped_rise=0), dict(offon_rise=0)):
+        ok, why = hb.judge([], h7, e, man={})
+        assert why == ['ESP32 Motor disabled giữa lượt 1 lần']
+        assert hb.judge([], h7, hb.esp_window(ONE_STOP[2:]), SW, i8=True, man={}) == (True, [])
+    ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[2:]), man={})
+    assert not ok and why == ['H7 offon tăng 1 khi lịch không có mất iBUS']
