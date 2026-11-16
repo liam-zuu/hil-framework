@@ -35,15 +35,23 @@
 int  fake_irq_disabled = 0;
 long fake_irq_sections = 0;
 
-/* S06 T3 (i) PF3 pin model (PF3-1, Codex 15/11; Liam 'Sua ca 4 + vong 2'): encoder_gen.c runs its
- * own init sequence and toggle logic; only the HAL GPIO calls and the ODR read / BSRR write land
- * here (stm32h7xx_hal.h). An edge = a write that changes the modelled level; a write that leaves
- * it unchanged is a lost mark. Init must enable the clock, drive PF3 low, then set it up as a
- * push-pull output without pull, low speed. */
+/* S06 T3 (i) PF3 pin model (PF3-1, Codex 15/11, 16/11; Liam 'Sua ca 4 + vong 2', 'Sua ca 4 +
+ * vong 3'): encoder_gen.c runs its own init sequence and toggle logic (mask, BSRR half); only the
+ * HAL GPIO calls and the raw GPIOF ODR read / BSRR write land here (stm32h7xx_hal.h), on a model
+ * of the two registers: BSRR low half sets, high half resets (RM0433: a bit in both halves, set
+ * wins); the other pins of GPIOF hold a pattern a PF3 write must keep. An edge = a write that
+ * changes ODR bit 3; a write that leaves it unchanged is a lost mark; a write with any bit but
+ * PF3's, both halves or none is a wrong write. Init must enable the clock, drive PF3 low, then set
+ * it up as a push-pull output without pull, low speed. */
+long fake_op_seq, fake_primask_set_at;      /* PF3-2 round 2: order of BSRR writes / PRIMASK restores */
 static long     mark_n[4];                  /* PF3 edges while wheel w was being set */
 static uint32_t mark_ccr[4][2];
-static int      mark_cur = -1, mark_bad_irq, mark_bad_wheel, mark_flat, pin_init_n, pin_init_bad;
-static int      pf3_level = -1;             /* -1 = not driven yet */
+static long     mark_at;                    /* fake_op_seq of the last PF3 edge */
+static int      mark_cur = -1, mark_bad_irq, mark_bad_wheel, mark_bad_bits, mark_flat, pin_init_n, pin_init_bad;
+static int      pf3_driven;                 /* HAL_GPIO_WritePin has driven PF3 */
+#define ODR_OTHERS 0x0000A5F4u              /* the other GPIOF outputs (bit 3 clear); bit 2 set */
+static uint32_t gpiof_odr = ODR_OTHERS;
+#define PF3_LEVEL() ((int)((gpiof_odr >> 3) & 1u))
 static TIM_TypeDef T[4];
 #ifdef ENCGEN_SIM_MARKS
 static int      pin_clk;
@@ -52,24 +60,28 @@ void fake_rcc_gpiof_enable(void) { pin_clk = 1; }
 void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
 {
     if (port != GPIOF || pin != GPIO_PIN_3 || !pin_clk) pin_init_bad = 1;
-    pf3_level = (state == GPIO_PIN_SET);
+    gpiof_odr = state == GPIO_PIN_SET ? (gpiof_odr | pin) : (gpiof_odr & ~(uint32_t)pin);
+    pf3_driven = 1;
 }
 void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *g)
 {
     pin_init_n++;
     if (port != GPIOF || !pin_clk || g->Pin != GPIO_PIN_3 || g->Mode != GPIO_MODE_OUTPUT_PP
-        || g->Pull != GPIO_NOPULL || g->Speed != GPIO_SPEED_FREQ_LOW || pf3_level != 0)
+        || g->Pull != GPIO_NOPULL || g->Speed != GPIO_SPEED_FREQ_LOW || !pf3_driven || PF3_LEVEL() != 0)
         pin_init_bad = 1;
 }
-int fake_pf3_read(void) { return pf3_level == 1; }
-void fake_pf3_write(int hi)
+uint32_t fake_gpiof_odr_load(void) { return gpiof_odr; }
+void fake_gpiof_bsrr_store(uint32_t wd)
 {
-    int w = mark_cur, lv = hi ? 1 : 0;
+    int w = mark_cur;
+    uint32_t set = wd & 0xFFFFu, rst = wd >> 16, old = gpiof_odr;
     if (w < 0 || w > 3 || pin_init_n == 0) { mark_bad_wheel = 1; return; }
     if (!fake_irq_disabled) mark_bad_irq = 1;
-    if (lv == pf3_level) { mark_flat++; return; }
-    pf3_level = lv;
+    if (((set | rst) & ~(uint32_t)GPIO_PIN_3) || (set & rst) || !(set | rst)) mark_bad_bits = 1;
+    gpiof_odr = (gpiof_odr | set) & ~(rst & ~set);
+    if (gpiof_odr == old) { mark_flat++; return; }
     mark_n[w]++;
+    mark_at = ++fake_op_seq;
     mark_ccr[w][0] = T[w].CCR1;
     mark_ccr[w][1] = T[w].CCR2;
 }
@@ -266,18 +278,27 @@ int main(int argc, char **argv)
         static const float seqm[] = { 20.0f, 39.2f, 2.0f, 39.2f, 10.0f, 10.0f, -10.0f, -2.0f, 0.0f, 0.1f, 5.0f };
         static const int   wantm[] = { 0,     1,     1,    1,     1,     0,     0,      1,     0,    0,    0 };
         int ok = 1;
-        long md = 0;       /* PF3-2: marks where the CCRs changed, so "after the CCR writes" is really tested */
-        if (pin_init_n != 1 || pin_init_bad || pf3_level != 0) {
-            printf("MARKS FAIL PF3 init: %d calls, bad %d, level %d (want 1 call, clock on, low, output PP)\n",
-                   pin_init_n, pin_init_bad, pf3_level);
+        /* PF3-2 (round 2, Codex 16/11; Liam 'Sua ca 4 + vong 3'): at a mark, a CCR equal to its final value
+         * and unlike its value before the call proves that write came before the toggle. MD counts marks
+         * where at least one CCR changed, MD1 / MD2 marks where CCR1 / CCR2 changed; the test wants MD at
+         * every mark and MD1, MD2 at many. A CCR written back with its own value (the leading channel keeps
+         * its edge, _retime step 2) cannot show its order, on the pin either. */
+        long md = 0, md1 = 0, md2 = 0;
+        if (pin_init_n != 1 || pin_init_bad || !pf3_driven || PF3_LEVEL() != 0
+            || (gpiof_odr & ~(uint32_t)GPIO_PIN_3) != ODR_OTHERS) {
+            printf("MARKS FAIL PF3 init: %d calls, bad %d, ODR 0x%04x (want 1 call, clock on, low, output PP, "
+                   "other pins kept)\n", pin_init_n, pin_init_bad, (unsigned)gpiof_odr);
             ok = 0;
         }
         for (int w = 0; w < 4; w++) {
             for (unsigned k = 0; k < sizeof seqm / sizeof seqm[0]; k++) {
+                int pm = (int)(k & 1u);         /* PF3-2 round 2: every other call enters with interrupts off */
                 T[w].CNT = (uint32_t)(rand() & 0xFFFF);
-                long m0 = mark_n[w];
+                long m0 = mark_n[w], seq0 = fake_op_seq;
                 uint32_t c0 = T[w].CCR1, c1 = T[w].CCR2;
-                mark_bad_irq = mark_bad_wheel = mark_flat = 0;
+                mark_bad_irq = mark_bad_wheel = mark_bad_bits = mark_flat = 0;
+                fake_primask_set_at = 0;
+                fake_irq_disabled = pm;
                 mark_cur = w;
                 EncoderGen_SetOmega((uint8_t)w, seqm[k]);
                 long got = mark_n[w] - m0;
@@ -287,17 +308,32 @@ int main(int argc, char **argv)
                 }
                 if (mark_bad_irq) { printf("MARKS FAIL wheel %d step %u: toggle with interrupts on\n", w, k); ok = 0; }
                 if (mark_bad_wheel) { printf("MARKS FAIL wheel %d step %u: PF3 written outside SetOmega\n", w, k); ok = 0; }
+                if (mark_bad_bits) { printf("MARKS FAIL wheel %d step %u: BSRR word not PF3 set or reset only\n", w, k); ok = 0; }
                 if (mark_flat) { printf("MARKS FAIL wheel %d step %u: PF3 written without an edge\n", w, k); ok = 0; }
-                if (fake_irq_disabled) { printf("MARKS FAIL wheel %d step %u: interrupts left off\n", w, k); ok = 0; }
+                if ((gpiof_odr & ~(uint32_t)GPIO_PIN_3) != ODR_OTHERS) {
+                    printf("MARKS FAIL wheel %d step %u: another GPIOF pin changed\n", w, k); ok = 0;
+                }
+                if (fake_irq_disabled != pm) {
+                    printf("MARKS FAIL wheel %d step %u: PRIMASK %d after the call, %d before\n", w, k, fake_irq_disabled, pm);
+                    ok = 0;
+                }
+                fake_irq_disabled = 0;
+                if (got == 1 && !(mark_at > seq0 && fake_primask_set_at > mark_at)) {
+                    printf("MARKS FAIL wheel %d step %u: PRIMASK not restored after the toggle\n", w, k); ok = 0;
+                }
                 if (got == 1 && (mark_ccr[w][0] != T[w].CCR1 || mark_ccr[w][1] != T[w].CCR2)) {
                     printf("MARKS FAIL wheel %d step %u: a CCR written after the toggle\n", w, k); ok = 0;
                 }
-                if (got == 1 && (mark_ccr[w][0] != c0 || mark_ccr[w][1] != c1)) md++;
+                if (got == 1) {
+                    md  += mark_ccr[w][0] != c0 || mark_ccr[w][1] != c1;
+                    md1 += mark_ccr[w][0] != c0;
+                    md2 += mark_ccr[w][1] != c1;
+                }
             }
         }
         long total = mark_n[0] + mark_n[1] + mark_n[2] + mark_n[3];
         printf("M %ld\n", total);
-        printf("MD %ld\n", md);
+        printf("MD %ld\nMD1 %ld\nMD2 %ld\n", md, md1, md2);
         if (ok) printf("MARKS ok\n");
         return ok ? 0 : 1;
     }

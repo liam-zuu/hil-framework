@@ -40,13 +40,18 @@ static EncoderGen_EventHook_t _hook;
  * and one BSRR write.
  * PF3-1 (Codex 15/11; Liam 'Sua ca 4 + vong 2'): the toggle logic (write the opposite of the
  * level read) and the init sequence stay here; the PC test (pc_tests/encgen, ENCGEN_SIM_MARKS)
- * replaces only the register access ENC_RETIME_PIN_READ / _WRITE and the HAL GPIO calls with a
- * pin model, so a wrong level, a missing toggle or a wrong init shows up as a wrong edge.
+ * replaces only the HAL GPIO calls and the two raw register accesses ENC_RETIME_ODR_LOAD (read
+ * GPIOF->ODR) / ENC_RETIME_BSRR_STORE (write GPIOF->BSRR) with a model of those registers, so a
+ * wrong level, a missing toggle, a wrong mask, a wrong SET/RESET half or a wrong init shows up.
+ * PF3-1 round 2 (Codex 16/11; Liam 'Sua ca 4 + vong 3'): the choice of the BSRR word (bit 3 of
+ * ODR set -> reset half, PF3 << 16; else set half, PF3) is in ENC_RETIME_MARK, not in a macro the
+ * PC test replaces.
  * PF3-4: EncoderGen_Init drives PF3 low, so it is called once at boot (main.c), before any
- * S06 T3 run; a later Init would add an edge outside _retime. */
-#ifndef ENC_RETIME_PIN_READ
-#define ENC_RETIME_PIN_READ()     ((GPIOF->ODR & GPIO_PIN_3) != 0u)
-#define ENC_RETIME_PIN_WRITE(hi)  (GPIOF->BSRR = (hi) ? (uint32_t)GPIO_PIN_3 : ((uint32_t)GPIO_PIN_3 << 16))
+ * S06 T3 run; a later Init would add an edge outside _retime. The S06 T3 tools drop every PF3
+ * edge before the #run_start of the first run (the H7 may boot while the ESP32 already listens). */
+#ifndef ENC_RETIME_ODR_LOAD
+#define ENC_RETIME_ODR_LOAD()     (GPIOF->ODR)
+#define ENC_RETIME_BSRR_STORE(w)  (GPIOF->BSRR = (w))
 #endif
 #ifndef ENC_RETIME_PIN_INIT
 #define ENC_RETIME_PIN_INIT() do {                                            \
@@ -58,7 +63,9 @@ static EncoderGen_EventHook_t _hook;
         HAL_GPIO_Init(GPIOF, &g);                                             \
     } while (0)
 #endif
-#define ENC_RETIME_MARK(i) ENC_RETIME_PIN_WRITE(!ENC_RETIME_PIN_READ())
+/* toggle PF3 only: BSRR low half sets, high half resets, the other pins of GPIOF are not touched */
+#define ENC_RETIME_MARK(i) ENC_RETIME_BSRR_STORE((ENC_RETIME_ODR_LOAD() & (uint32_t)GPIO_PIN_3) \
+                                                 ? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)
 static uint32_t _n_retime_mark;   /* PF3 toggles so far (EncoderGen_RetimeMarks) */
 
 uint32_t EncoderGen_RetimeMarks(void) { return _n_retime_mark; }

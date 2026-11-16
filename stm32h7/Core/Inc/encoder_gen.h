@@ -103,7 +103,11 @@ void EncoderGen_SetEventHook(EncoderGen_EventHook_t hook);
 
 /* Initialise — pass timer handles in wheel order 1-4.
  * Does NOT call HAL_TIM_Base_Start/OC_Start_IT: those set HAL state=BUSY
- * and block the direct-register arming used by EncoderGen_SetOmega(). */
+ * and block the direct-register arming used by EncoderGen_SetOmega().
+ * Also sets PF3 (S06 T3 (i) mark) as a push-pull output and drives it low: an edge
+ * outside a re-time when PF3 was high. Call it once, at boot, before any S06 T3 run;
+ * the S06 T3 tools drop every PF3 edge before the #run_start of the first run
+ * (PF3-4, Codex 15/11, 16/11; Liam 'Sua ca 4 + vong 3'). */
 void EncoderGen_Init(TIM_HandleTypeDef *ht1,
                      TIM_HandleTypeDef *ht2,
                      TIM_HandleTypeDef *ht3,

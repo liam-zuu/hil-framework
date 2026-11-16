@@ -148,8 +148,9 @@ def test_retime_toggles_pf3_once(sim_new):
     r = subprocess.run([sim_new, 'marks', '1'], capture_output=True, text=True)
     assert r.returncode == 0 and 'MARKS ok' in r.stdout, r.stdout
     assert 'M 20' in r.stdout.splitlines()          # 5 edges per wheel x 4 wheels
-    md = int(next(ln for ln in r.stdout.splitlines() if ln.startswith('MD '))[3:])
-    assert md >= 16, r.stdout                       # PF3-2: the CCRs changed at (almost) every mark
+    val = {ln.split()[0]: int(ln.split()[1]) for ln in r.stdout.splitlines() if ln.startswith('MD')}
+    # PF3-2 round 2: a CCR changed at every mark, and each CCR at most marks, so each write is seen before it
+    assert val['MD'] == 20 and val['MD1'] >= 15 and val['MD2'] >= 15, r.stdout
 
 
 def test_pre_pf3_code_has_no_mark(sim_pre_pf3):
@@ -159,13 +160,23 @@ def test_pre_pf3_code_has_no_mark(sim_pre_pf3):
 
 
 @pytest.mark.parametrize('name, old, new', [
-    # PF3-1 (Codex 15/11; Liam 'Sua ca 4 + vong 2'): the pin model sees what the old hook count did not
-    ('always_set', 'ENC_RETIME_PIN_WRITE(!ENC_RETIME_PIN_READ())', 'ENC_RETIME_PIN_WRITE(1)'),
+    # PF3-1 (Codex 15/11, 16/11; Liam 'Sua ca 4 + vong 2', 'Sua ca 4 + vong 3'): the ODR/BSRR model sees
+    # the BSRR word the H7 code itself builds (round 2: a9c9f15 replaced that choice in the PC test)
+    ('always_set', '? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)', '? (uint32_t)GPIO_PIN_3 : (uint32_t)GPIO_PIN_3)'),
+    ('always_reset', '? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)',
+     '? ((uint32_t)GPIO_PIN_3 << 16) : ((uint32_t)GPIO_PIN_3 << 16))'),
+    ('read_wrong_bit', '(ENC_RETIME_ODR_LOAD() & (uint32_t)GPIO_PIN_3)', '(ENC_RETIME_ODR_LOAD() & 0x4u)'),
+    ('reset_wrong_half', '? ((uint32_t)GPIO_PIN_3 << 16) :', '? ((uint32_t)GPIO_PIN_3 << 15) :'),
     ('no_low_at_init', 'HAL_GPIO_WritePin(GPIOF, GPIO_PIN_3, GPIO_PIN_RESET);', ';'),
     ('pull_up', 'g.Pull = GPIO_NOPULL;', 'g.Pull = 1u;'),
     # PF3-2: the toggle moved before the CCR writes
     ('mark_before_ccr', '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n',
      ''),
+    # PF3-2 round 2: PRIMASK set to 0 in place of the value read on entry; restored before the toggle
+    ('primask_zero', '__set_PRIMASK(primask);', '__set_PRIMASK(primask & 0u);'),
+    ('mark_between_ccr', '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n',
+     ''),
+    ('restore_before_mark', '    __set_PRIMASK(primask);\n', ''),
 ])
 def test_pf3_mutants_fail(tmp_path, name, old, new):
     """Each mutant of encoder_gen.c must fail the 'marks' check (fails nothing on the code as it is)."""
@@ -176,6 +187,14 @@ def test_pf3_mutants_fail(tmp_path, name, old, new):
         anchor = '    t->CCR1 = a_first ? n_at : f_at;\n'
         assert src.count(anchor) == 1
         src = src.replace(anchor, '    ENC_RETIME_MARK(i);\n' + anchor)
+    if name == 'mark_between_ccr':
+        anchor = '    t->CCR2 = a_first ? f_at : n_at;\n'
+        assert src.count(anchor) == 1
+        src = src.replace(anchor, '    ENC_RETIME_MARK(i);\n' + anchor)
+    if name == 'restore_before_mark':
+        anchor = '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n'
+        assert src.count(anchor) == 1
+        src = src.replace(anchor, '    __set_PRIMASK(primask);\n' + anchor)
     p = tmp_path / 'encoder_gen_mut.c'
     p.write_text(src, encoding='utf-8')
     exe = build(str(tmp_path), str(p), ['-DENCGEN_SIM_MARKS'])
