@@ -147,10 +147,37 @@ def test_retime_toggles_pf3_once(sim_new):
     never on a start, stop, reverse or an unchanged omega (encgen_sim_main.c 'marks')."""
     r = subprocess.run([sim_new, 'marks', '1'], capture_output=True, text=True)
     assert r.returncode == 0 and 'MARKS ok' in r.stdout, r.stdout
-    assert 'M 20' in r.stdout.splitlines()          # 5 marks per wheel x 4 wheels
+    assert 'M 20' in r.stdout.splitlines()          # 5 edges per wheel x 4 wheels
+    md = int(next(ln for ln in r.stdout.splitlines() if ln.startswith('MD '))[3:])
+    assert md >= 16, r.stdout                       # PF3-2: the CCRs changed at (almost) every mark
 
 
 def test_pre_pf3_code_has_no_mark(sim_pre_pf3):
     """The same check fails on encoder_gen.c before the change (b907d98): no PF3 toggle at all."""
     r = subprocess.run([sim_pre_pf3, 'marks', '1'], capture_output=True, text=True)
     assert r.returncode == 1 and 'MARKS FAIL' in r.stdout and 'M 0' in r.stdout.splitlines(), r.stdout
+
+
+@pytest.mark.parametrize('name, old, new', [
+    # PF3-1 (Codex 15/11; Liam 'Sua ca 4 + vong 2'): the pin model sees what the old hook count did not
+    ('always_set', 'ENC_RETIME_PIN_WRITE(!ENC_RETIME_PIN_READ())', 'ENC_RETIME_PIN_WRITE(1)'),
+    ('no_low_at_init', 'HAL_GPIO_WritePin(GPIOF, GPIO_PIN_3, GPIO_PIN_RESET);', ';'),
+    ('pull_up', 'g.Pull = GPIO_NOPULL;', 'g.Pull = 1u;'),
+    # PF3-2: the toggle moved before the CCR writes
+    ('mark_before_ccr', '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n',
+     ''),
+])
+def test_pf3_mutants_fail(tmp_path, name, old, new):
+    """Each mutant of encoder_gen.c must fail the 'marks' check (fails nothing on the code as it is)."""
+    src = open(os.path.join(H7, 'Core', 'Src', 'encoder_gen.c'), encoding='utf-8').read()
+    assert src.count(old) == 1, name
+    src = src.replace(old, new)
+    if name == 'mark_before_ccr':
+        anchor = '    t->CCR1 = a_first ? n_at : f_at;\n'
+        assert src.count(anchor) == 1
+        src = src.replace(anchor, '    ENC_RETIME_MARK(i);\n' + anchor)
+    p = tmp_path / 'encoder_gen_mut.c'
+    p.write_text(src, encoding='utf-8')
+    exe = build(str(tmp_path), str(p), ['-DENCGEN_SIM_MARKS'])
+    r = subprocess.run([exe, 'marks', '1'], capture_output=True, text=True)
+    assert r.returncode == 1 and 'MARKS FAIL' in r.stdout, (name, r.stdout)

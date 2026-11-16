@@ -51,16 +51,33 @@ static inline uint32_t __get_PRIMASK(void) { return (uint32_t)fake_irq_disabled;
 static inline void __disable_irq(void) { fake_irq_disabled = 1; fake_irq_sections++; }
 static inline void __set_PRIMASK(uint32_t m) { fake_irq_disabled = (int)m; }
 
-/* S06 T3 (i) debug pin PF3 (encoder_gen.c, 15/11): the sim records the toggle instead of a
- * GPIO write; files built without a definition (encgen_t3b_main.c) get no-op stand-ins */
+/* S06 T3 (i) debug pin PF3 (encoder_gen.c). PF3-1 (Codex 15/11; Liam 'Sua ca 4 + vong 2'):
+ * with ENCGEN_SIM_MARKS the real init sequence and the real toggle logic of encoder_gen.c run
+ * on a pin model in encgen_sim_main.c: the HAL GPIO calls below and the two register accesses
+ * ENC_RETIME_PIN_READ / _WRITE (ODR read, BSRR write) are the only stand-ins. Files built
+ * without it (encgen_t3b_main.c) get no-op stand-ins. */
 #ifdef ENCGEN_SIM_MARKS
-void fake_retime_pin_init(void);
-void fake_retime_mark(int wheel);
-#define ENC_RETIME_PIN_INIT() fake_retime_pin_init()
-#define ENC_RETIME_MARK(i)    fake_retime_mark((int)(i))
+typedef struct { uint32_t Pin, Mode, Pull, Speed, Alternate; } GPIO_InitTypeDef;
+typedef struct { int id; } GPIO_TypeDef;
+typedef enum { GPIO_PIN_RESET = 0, GPIO_PIN_SET } GPIO_PinState;
+extern GPIO_TypeDef fake_gpiof;
+#define GPIOF                 (&fake_gpiof)
+#define GPIO_PIN_3            ((uint16_t)0x0008u)
+#define GPIO_MODE_OUTPUT_PP   0x00000001u
+#define GPIO_NOPULL           0x00000000u
+#define GPIO_SPEED_FREQ_LOW   0x00000000u
+void fake_rcc_gpiof_enable(void);
+#define __HAL_RCC_GPIOF_CLK_ENABLE() fake_rcc_gpiof_enable()
+void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state);
+void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *init);
+int  fake_pf3_read(void);
+void fake_pf3_write(int hi);
+#define ENC_RETIME_PIN_READ()     fake_pf3_read()
+#define ENC_RETIME_PIN_WRITE(hi)  fake_pf3_write(hi)
 #else
-#define ENC_RETIME_PIN_INIT() ((void)0)
-#define ENC_RETIME_MARK(i)    ((void)(i))
+#define ENC_RETIME_PIN_INIT()     ((void)0)
+#define ENC_RETIME_PIN_READ()     0
+#define ENC_RETIME_PIN_WRITE(hi)  ((void)(hi))
 #endif
 
 #endif

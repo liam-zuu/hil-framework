@@ -35,21 +35,45 @@
 int  fake_irq_disabled = 0;
 long fake_irq_sections = 0;
 
-/* S06 T3 (i) PF3 mark (stm32h7xx_hal.h here maps ENC_RETIME_MARK / ENC_RETIME_PIN_INIT to these) */
-static long     mark_n[4];
+/* S06 T3 (i) PF3 pin model (PF3-1, Codex 15/11; Liam 'Sua ca 4 + vong 2'): encoder_gen.c runs its
+ * own init sequence and toggle logic; only the HAL GPIO calls and the ODR read / BSRR write land
+ * here (stm32h7xx_hal.h). An edge = a write that changes the modelled level; a write that leaves
+ * it unchanged is a lost mark. Init must enable the clock, drive PF3 low, then set it up as a
+ * push-pull output without pull, low speed. */
+static long     mark_n[4];                  /* PF3 edges while wheel w was being set */
 static uint32_t mark_ccr[4][2];
-static int      mark_cur = -1, mark_bad_irq, mark_bad_wheel, pin_init_n;
+static int      mark_cur = -1, mark_bad_irq, mark_bad_wheel, mark_flat, pin_init_n, pin_init_bad;
+static int      pf3_level = -1;             /* -1 = not driven yet */
 static TIM_TypeDef T[4];
-void fake_retime_pin_init(void) { pin_init_n++; }
-void fake_retime_mark(int wheel)
+#ifdef ENCGEN_SIM_MARKS
+static int      pin_clk;
+GPIO_TypeDef fake_gpiof = { 6 };
+void fake_rcc_gpiof_enable(void) { pin_clk = 1; }
+void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
 {
-    if (wheel < 0 || wheel > 3) { mark_bad_wheel = 1; return; }
-    if (!fake_irq_disabled) mark_bad_irq = 1;
-    if (mark_cur >= 0 && wheel != mark_cur) mark_bad_wheel = 1;
-    mark_n[wheel]++;
-    mark_ccr[wheel][0] = T[wheel].CCR1;
-    mark_ccr[wheel][1] = T[wheel].CCR2;
+    if (port != GPIOF || pin != GPIO_PIN_3 || !pin_clk) pin_init_bad = 1;
+    pf3_level = (state == GPIO_PIN_SET);
 }
+void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *g)
+{
+    pin_init_n++;
+    if (port != GPIOF || !pin_clk || g->Pin != GPIO_PIN_3 || g->Mode != GPIO_MODE_OUTPUT_PP
+        || g->Pull != GPIO_NOPULL || g->Speed != GPIO_SPEED_FREQ_LOW || pf3_level != 0)
+        pin_init_bad = 1;
+}
+int fake_pf3_read(void) { return pf3_level == 1; }
+void fake_pf3_write(int hi)
+{
+    int w = mark_cur, lv = hi ? 1 : 0;
+    if (w < 0 || w > 3 || pin_init_n == 0) { mark_bad_wheel = 1; return; }
+    if (!fake_irq_disabled) mark_bad_irq = 1;
+    if (lv == pf3_level) { mark_flat++; return; }
+    pf3_level = lv;
+    mark_n[w]++;
+    mark_ccr[w][0] = T[w].CCR1;
+    mark_ccr[w][1] = T[w].CCR2;
+}
+#endif
 
 #define LAT_MAX 6
 /* T[4] (the fake timers) is defined above, next to the PF3 mark hooks that read it */
@@ -242,28 +266,38 @@ int main(int argc, char **argv)
         static const float seqm[] = { 20.0f, 39.2f, 2.0f, 39.2f, 10.0f, 10.0f, -10.0f, -2.0f, 0.0f, 0.1f, 5.0f };
         static const int   wantm[] = { 0,     1,     1,    1,     1,     0,     0,      1,     0,    0,    0 };
         int ok = 1;
+        long md = 0;       /* PF3-2: marks where the CCRs changed, so "after the CCR writes" is really tested */
+        if (pin_init_n != 1 || pin_init_bad || pf3_level != 0) {
+            printf("MARKS FAIL PF3 init: %d calls, bad %d, level %d (want 1 call, clock on, low, output PP)\n",
+                   pin_init_n, pin_init_bad, pf3_level);
+            ok = 0;
+        }
         for (int w = 0; w < 4; w++) {
             for (unsigned k = 0; k < sizeof seqm / sizeof seqm[0]; k++) {
                 T[w].CNT = (uint32_t)(rand() & 0xFFFF);
                 long m0 = mark_n[w];
-                mark_bad_irq = mark_bad_wheel = 0;
+                uint32_t c0 = T[w].CCR1, c1 = T[w].CCR2;
+                mark_bad_irq = mark_bad_wheel = mark_flat = 0;
                 mark_cur = w;
                 EncoderGen_SetOmega((uint8_t)w, seqm[k]);
                 long got = mark_n[w] - m0;
                 if (got != wantm[k]) {
-                    printf("MARKS FAIL wheel %d step %u (%.1f): %ld toggles, want %d\n", w, k, seqm[k], got, wantm[k]);
+                    printf("MARKS FAIL wheel %d step %u (%.1f): %ld edges, want %d\n", w, k, seqm[k], got, wantm[k]);
                     ok = 0;
                 }
                 if (mark_bad_irq) { printf("MARKS FAIL wheel %d step %u: toggle with interrupts on\n", w, k); ok = 0; }
-                if (mark_bad_wheel) { printf("MARKS FAIL wheel %d step %u: toggle for another wheel\n", w, k); ok = 0; }
+                if (mark_bad_wheel) { printf("MARKS FAIL wheel %d step %u: PF3 written outside SetOmega\n", w, k); ok = 0; }
+                if (mark_flat) { printf("MARKS FAIL wheel %d step %u: PF3 written without an edge\n", w, k); ok = 0; }
+                if (fake_irq_disabled) { printf("MARKS FAIL wheel %d step %u: interrupts left off\n", w, k); ok = 0; }
                 if (got == 1 && (mark_ccr[w][0] != T[w].CCR1 || mark_ccr[w][1] != T[w].CCR2)) {
                     printf("MARKS FAIL wheel %d step %u: a CCR written after the toggle\n", w, k); ok = 0;
                 }
+                if (got == 1 && (mark_ccr[w][0] != c0 || mark_ccr[w][1] != c1)) md++;
             }
         }
         long total = mark_n[0] + mark_n[1] + mark_n[2] + mark_n[3];
-        if (pin_init_n != 1) { printf("MARKS FAIL PF3 init called %d times\n", pin_init_n); ok = 0; }
         printf("M %ld\n", total);
+        printf("MD %ld\n", md);
         if (ok) printf("MARKS ok\n");
         return ok ? 0 : 1;
     }

@@ -37,7 +37,17 @@ static EncoderGen_EventHook_t _hook;
  * toggles once in _retime, right after the new CCR1/CCR2 are written and still with
  * interrupts off: the mark "H7 has re-timed the edges for the new omega" of S06 T3 (i).
  * The ESP32 (env s06_load, GPIO36) takes both edges. Every build, no flag: one GPIO read
- * and one BSRR write. The PC test (pc_tests/encgen) overrides both macros. */
+ * and one BSRR write.
+ * PF3-1 (Codex 15/11; Liam 'Sua ca 4 + vong 2'): the toggle logic (write the opposite of the
+ * level read) and the init sequence stay here; the PC test (pc_tests/encgen, ENCGEN_SIM_MARKS)
+ * replaces only the register access ENC_RETIME_PIN_READ / _WRITE and the HAL GPIO calls with a
+ * pin model, so a wrong level, a missing toggle or a wrong init shows up as a wrong edge.
+ * PF3-4: EncoderGen_Init drives PF3 low, so it is called once at boot (main.c), before any
+ * S06 T3 run; a later Init would add an edge outside _retime. */
+#ifndef ENC_RETIME_PIN_READ
+#define ENC_RETIME_PIN_READ()     ((GPIOF->ODR & GPIO_PIN_3) != 0u)
+#define ENC_RETIME_PIN_WRITE(hi)  (GPIOF->BSRR = (hi) ? (uint32_t)GPIO_PIN_3 : ((uint32_t)GPIO_PIN_3 << 16))
+#endif
 #ifndef ENC_RETIME_PIN_INIT
 #define ENC_RETIME_PIN_INIT() do {                                            \
         GPIO_InitTypeDef g = {0};                                             \
@@ -48,10 +58,7 @@ static EncoderGen_EventHook_t _hook;
         HAL_GPIO_Init(GPIOF, &g);                                             \
     } while (0)
 #endif
-#ifndef ENC_RETIME_MARK
-#define ENC_RETIME_MARK(i) \
-    (GPIOF->BSRR = (GPIOF->ODR & GPIO_PIN_3) ? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)
-#endif
+#define ENC_RETIME_MARK(i) ENC_RETIME_PIN_WRITE(!ENC_RETIME_PIN_READ())
 static uint32_t _n_retime_mark;   /* PF3 toggles so far (EncoderGen_RetimeMarks) */
 
 uint32_t EncoderGen_RetimeMarks(void) { return _n_retime_mark; }
