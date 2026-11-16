@@ -398,3 +398,33 @@ def test_main_loop_wiring_of_the_off_gate():
     assert 'ibus_swa_filter_reset(&_off_f);' in lost
     take = m[m.index('if (IbusPort_TakeTimeout())'):i_up]
     assert 'ibus_swa_filter_reset(&_off_f);' in take
+
+
+def _code_lines(seg):
+    """Lines of a C segment without comments or blank lines."""
+    import re
+    seg = re.sub(r'/\*.*?\*/', '', seg, flags=re.S)
+    seg = re.sub(r'//[^\n]*', '', seg)
+    return [ln for ln in seg.split('\n') if ln.strip()]
+
+
+def test_main_loop_gate_code_runs_every_applied_frame():
+    """Codex FH1-7: from the SWA filter call to the gate bookkeeping, the code is one run of statements at the
+    same level as IbusPort_SetSwa (same indent, no brace, no preprocessor line, no if / for / while / else / do
+    whose statement is on the next line), so it cannot sit under a condition such as 'if (0) { ... }'."""
+    import re
+    m = _h7('Src', 'main.c')
+    a = m.index('IbusPort_SetSwa(ibus_swa_filter_step(&_swa_f,')
+    a = m.rindex('\n', 0, a) + 1
+    end = '_ibus_gate_last = (uint8_t)ibus_gate;'
+    b = m.index(end) + len(end)
+    lines = _code_lines(m[a:b])
+    ind = len(lines[0]) - len(lines[0].lstrip())
+    assert any('IbusPort_SetEnabled(ibus_gate);' in ln for ln in lines)
+    for ln in lines:
+        assert len(ln) - len(ln.lstrip()) == ind, ln
+        assert '{' not in ln and '}' not in ln and not ln.lstrip().startswith('#'), ln
+        assert not re.match(r'\s*(if|for|while|else|do)\b', ln) or ln.rstrip().endswith(';'), ln
+    whole = _code_lines(m[m.index('if (SPI1_IsFrameReady())'):a])
+    depth = sum(ln.count('{') - ln.count('}') for ln in whole)
+    assert depth == 1                        # straight inside the frame-ready block, not in a nested one

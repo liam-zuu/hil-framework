@@ -720,42 +720,107 @@ def test_bench_plant_record_name_refused_before_opening(tmp_path, fake_check, mo
 
 
 
-# ── batch 2 iBUS loss on the bench: motor_on / pos_reset_n columns, run_active 0 allowed only with the motors off ──
+# ── batch 2 iBUS loss on the bench (Codex FH1-1, -2, -4): the ESP32 log as the firmware (AGV 5bde4c5 main.c) writes
+# it when the motors go off and come back: no row on the off tick, 3 log_seq for '#run_end', one row in 10 ticks with
+# motor_on 0 / run_active 0 / tick frozen, a new #gain group (own first_seq) when they come back, tick + 1 then ──
 I_ROW = dict(id='I1', fault='ibus_loss', target='ibus', start_ms=5000, end_ms=6000, params={})
-OFF0, OFF1 = 5.06, 6.10                                  # ESP32 clock: motors off (last frame + 50 ms) .. back
+OFF0, OFF1 = 5.02, 6.04                       # ESP32 clock: first tick with the motors off .. first back on
+SHORT = (5.02, 5.04)                          # a stop of 2 ticks: no row while off (only the footer's log_seq)
+
+
+def gap_rows(base, spans):
+    """ESP32 rows of a run with motor stops spans [(t_off, t_on)] (ESP32 clock, multiples of 10 ms), built from the
+    100 Hz rows of esp_rows (same timestamp_us, gyro_n, ...): (rows, gain first_seqs, {last_data_seq: footers})."""
+    out, firsts, ends = [], [FIRST_SEQ], {}
+    seq, tick, idle, was_on = SEQ0, 100, 0, False
+    for i, r in enumerate(base):
+        j = i - ESP_PRE
+        t = round(j * 0.01, 6)
+        run = 0 <= j < ESP_RUN
+        on = run and not any(a - 1e-9 <= t < b - 1e-9 for a, b in spans)
+        r = dict(r)
+        if on:
+            if not was_on and j > 0:
+                firsts.append(seq)                                  # run_udp_mark: first_seq = next log_seq
+            tick += 1
+            idle = 0
+        elif was_on:                                                # the off tick: push_run_end, no row
+            ends[seq - 1] = {seq, seq + 1, seq + 2}
+            seq += 3
+            idle = 1
+            was_on = False
+            continue
+        elif run:
+            idle += 1
+            if idle < 10:
+                continue
+            idle = 0
+        r.update(tick=tick, log_seq=seq, run_active=int(on), motor_on=int(on),
+                 pos_reset_n=(len(firsts) if j >= 0 else 0))
+        if not on and run:
+            r.update(pwm_fl=0, pwm_fr=0, pwm_rl=0, pwm_rr=0)
+        out.append(r)
+        seq += 1
+        was_on = on
+    return out, firsts, ends
 
 
 def bench_ibus(d, variant='ok'):
-    """write_bench, then: the fault run's schedule gets I_ROW (variant 'no_row': not), the two ESP32 logs get
-    motor_on (= run_active outside the loss) and pos_reset_n (1 in the run, 2 after the fault run's motors come
-    back); in the fault run motor_on and run_active are 0 in [OFF0, OFF1) ('motor1': motor_on stays 1 there;
-    'nocol': no motor_on column; 'short': a 30 ms loss, motor_on held, run_active 1)."""
-    import csv as _csv
+    """write_bench, then the fault run gets I_ROW in its schedule (variant 'no_row': not) and an ESP32 log with a
+    motor stop as the firmware writes it ([OFF0, OFF1); 'short': SHORT, no row while off); both logs get motor_on
+    and pos_reset_n. Breaks: 'motor1' motor_on 1 on the rows with the motors off; 'nocol' no motor_on column;
+    'no_footer' no '#run_end' lines; 'no_gain2' no #gain group when the motors come back; 'gain2_diff' that group
+    with another kp_xy; 'lost_row' a row with the motors on lost after the stop; 'lost_idle' a 10 Hz row lost;
+    'end_early' the log ends at 8 s on the ESP32 clock; 'short_no_footer', 'short_no_gain2' as 'short' with those
+    breaks."""
     write_bench(d)
     if variant != 'no_row':
         npz = os.path.join(d, 'frames', 'PID_enc_FL_frames.npz')
         z = np.load(npz)
         arrs = {k: z[k].copy() for k in z.files}
         man = json.loads(str(arrs['manifest']))
-        man['faults']['rows'] = [ROW, I_ROW] if variant != 'short' else [ROW, dict(I_ROW, end_ms=5030)]
+        man['faults']['rows'] = [ROW, I_ROW]
         arrs['manifest'] = np.array(json.dumps(man))
         np.savez(npz, **arrs)
     for name, fault in (('PID_base', False), ('PID_enc_FL', True)):
-        path = os.path.join(d, 'pi', f'{name}.csv')
-        with open(path, newline='') as fh:
-            rows = list(_csv.DictReader(fh))
-        head = list(rows[0])
-        for i, r in enumerate(rows):
-            j = i - ESP_PRE
-            t = round(j * 0.01, 6)
-            ra = int(r['run_active'])
-            off = fault and variant != 'short' and OFF0 <= t < OFF1
-            r['run_active'] = 0 if off else ra
-            r['motor_on'] = 1 if (variant == 'motor1' and off) else (0 if off else ra)
-            r['pos_reset_n'] = (2 if fault and variant != 'short' and t >= OFF1 else 1) if j >= 0 else 0
-        cols = head + (['pos_reset_n'] if variant == 'nocol' else ['motor_on', 'pos_reset_n'])
-        with open(path, 'w', newline='') as fh:
+        cols = list(ct.ESP_COLS) + (['pos_reset_n'] if fault and variant == 'nocol' else ['motor_on', 'pos_reset_n'])
+        rows, firsts, ends = gap_rows(esp_rows(fault), [SHORT if variant.startswith('short') else (OFF0, OFF1)] if fault
+                                      else [])
+        if fault and variant == 'motor1':
+            for r in rows:
+                if r['run_active'] == 0 and r['tick'] > 100:
+                    r['motor_on'] = 1
+        if fault and variant == 'lost_row':
+            k = next(i for i, r in enumerate(rows) if r['log_seq'] == firsts[1] + 5)
+            del rows[k]
+        if fault and variant == 'lost_idle':
+            k = next(i for i, r in enumerate(rows) if r['motor_on'] == 0 and r['tick'] > 100)
+            del rows[k + 1]
+        if fault and variant == 'end_early':
+            rows = [r for r in rows if r['timestamp_us'] < 1_000_000 + 10_000 * (ESP_PRE + 800)]
+        with open(os.path.join(d, 'pi', f'{name}.csv'), 'w', newline='') as fh:
             fh.write(','.join(cols) + '\n' + ''.join(','.join(str(r[c]) for c in cols) + '\n' for r in rows))
+        if fault and variant.endswith('no_gain2'):
+            firsts = firsts[:1]
+        lines = [GAIN.format(f) for f in firsts for _ in range(3)]
+        if fault and variant == 'gain2_diff':
+            lines[3:] = [x.replace('kp_xy=1.5', 'kp_xy=2') for x in lines[3:]]
+        if not (fault and variant.endswith('no_footer')):
+            lines += [f'#run_end,seq={s},last_data_seq={a},log_qdrop=0,log_send_err=0,udp_drop=0,udp_take=1'
+                      for a, ss in ends.items() for s in sorted(ss)]
+        with open(os.path.join(d, 'pi', f'{name}.csv.events.txt'), 'w') as fh:
+            fh.write(''.join(f'2026-11-14T22:53:{i % 60:02d} {x}\n' for i, x in enumerate(lines)))
+
+
+def test_gap_rows_as_the_firmware():
+    rows, firsts, ends = gap_rows(esp_rows(True), [(OFF0, OFF1)])
+    on = [r for r in rows if r['motor_on']]
+    off = [r for r in rows if not r['motor_on'] and r['tick'] > 100 and r['run_active'] == 0
+           and r['log_seq'] < firsts[1]]
+    last_on = max(r['log_seq'] for r in on if r['log_seq'] < firsts[1])
+    assert ends[last_on] == {last_on + 1, last_on + 2, last_on + 3}
+    assert off[0]['log_seq'] == last_on + 4 and len({r['tick'] for r in off}) == 1      # tick frozen while off
+    assert len(off) == 10 and firsts == [FIRST_SEQ, off[-1]['log_seq'] + 1]           # 10 Hz over 1.02 s
 
 
 def test_bench_ibus_loss_columns(tmp_path, fake_check):
@@ -763,16 +828,21 @@ def test_bench_ibus_loss_columns(tmp_path, fake_check):
     bench_ibus(d)
     r = ct.table(d)[0]
     assert (r['win_start_s'], r['win_end_s']) == (3.0, 6.0)
-    assert r['t_motor_off'] == pytest.approx(OFF0) and r['t_motor_on'] == pytest.approx(OFF1)
+    assert r['t_motor_off'] == pytest.approx(OFF0, abs=0.005) and r['t_motor_on'] == pytest.approx(OFF1, abs=0.005)
     assert r['base_t_motor_off'] is None
     assert (r['pos_resets'], r['base_pos_resets']) == (1, 0)
+    assert r['ticks'] + r['tick_gaps'] == r['ticks_expected'] and r['tick_gaps'] == pytest.approx(102, abs=1)
     assert list(r)[-1] == 'blank'
 
 
-def test_bench_ibus_short_loss_motors_held(tmp_path, fake_check):
+def test_bench_ibus_short_stop_without_rows(tmp_path, fake_check):
+    """FH1-4: a 30 ms loss can stop the motors for less than 10 ticks, which leaves no motor_on 0 row; the stop
+    still shows (footer log_seq jump, a new #gain group) and is read."""
     bench_ibus(str(tmp_path), 'short')
     r = ct.table(str(tmp_path))[0]
-    assert (r['t_motor_off'], r['t_motor_on'], r['pos_resets']) == (None, None, 0)
+    assert r['t_motor_off'] == pytest.approx(SHORT[0], abs=0.005)
+    assert r['t_motor_on'] == pytest.approx(SHORT[1], abs=0.005)
+    assert r['pos_resets'] == 1 and r['tick_gaps'] == 2
 
 
 def test_bench_without_motor_columns_leaves_them_blank(tmp_path, fake_check):
@@ -783,14 +853,43 @@ def test_bench_without_motor_columns_leaves_them_blank(tmp_path, fake_check):
 
 
 @pytest.mark.parametrize('variant,msg', [
-    ('motor1', 'run_active 0 inside'),          # run_active 0 while the firmware still has the motors on
-    ('no_row', 'run_active 0 inside'),          # a gap without an ibus_loss row in the schedule
+    ('motor1', 'run_active != motor_on'),       # run_active 0 while the firmware still has the motors on
+    ('no_row', '2 different #gain lines'),      # a stop without an ibus_loss row in the schedule
     ('nocol', 'without the ESP32 motor_on column'),
+    ('no_footer', 'does not fit the firmware'),
+    ('short_no_footer', 'does not fit the firmware'),     # a stop that left no row
+    ('short_no_gain2', 'does not fit the firmware'),
+    ('no_gain2', 'does not fit the firmware'),
+    ('gain2_diff', 'different gains'),
+    ('lost_row', 'does not fit the firmware'),
+    ('lost_idle', 'does not fit the firmware'),
+    ('end_early', 'ends before t0 + duration'),
 ])
-def test_bench_ibus_gap_refused_unless_motors_off_by_the_fault(tmp_path, fake_check, capsys, variant, msg):
+def test_bench_ibus_log_refused_unless_as_the_firmware(tmp_path, fake_check, capsys, variant, msg):
     bench_ibus(str(tmp_path), variant)
     assert ct.main([str(tmp_path)]) == 2
     assert msg in capsys.readouterr().err
+
+
+def test_bench_ibus_stray_gain_group(tmp_path, fake_check, capsys):
+    """A #gain group inside the run where the motors do not come back on is refused."""
+    d = str(tmp_path)
+    bench_ibus(d)
+    with open(os.path.join(d, 'pi', 'PID_enc_FL.csv.events.txt'), 'a') as fh:
+        fh.write(GAIN.format(FIRST_SEQ + 100) + '\n')
+    assert ct.main([d]) == 2
+    assert 'at no row where the motors come back' in capsys.readouterr().err
+
+
+def test_gain_groups_only_for_ibus_loss(tmp_path):
+    p = tmp_path / 'e.txt'
+    p.write_text(''.join(GAIN.format(f) + '\n' for f in (10, 20)))
+    with pytest.raises(ct.TableError, match='2 different #gain lines'):
+        ct.read_gain(str(p))
+    assert ct.read_gain(str(p), restarts=True)[1:] == (10, [10, 20])
+    p.write_text(GAIN.format(10) + '\n' + GAIN.format(20).replace('boot=ab', 'boot=cd') + '\n')
+    with pytest.raises(ct.TableError, match='different gains or boots'):
+        ct.read_gain(str(p), restarts=True)
 
 
 def test_bench_motor_on_must_be_0_or_1(tmp_path, fake_check, capsys):
