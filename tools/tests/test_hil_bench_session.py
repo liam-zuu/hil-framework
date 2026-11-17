@@ -608,3 +608,17 @@ def test_judge_without_ibus_loss_unchanged():
         assert hb.judge([], h7, hb.esp_window(ONE_STOP[2:]), SW, i8=True, man={}) == (True, [])
     ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[2:]), man={})
     assert not ok and why == ['H7 offon tăng 1 khi lịch không có mất iBUS']
+
+
+def test_h7_window_offon_samples_must_cover_the_window():
+    """FH3-2: a gap of more than OFFON_GAP_S between samples, or a window whose first / last H7 line is more than
+    OFFON_GAP_S from the first / last sample, gives None (lost lines), not a rise counted on part of the run."""
+    loop = 'Loop: max=400.0 us prn_max=400.0 us over500us=0 over1ms=0 passes=10'
+    ok = [(0.0, loop)] + [(0.5 * k, FRAME_LINE.format(7 if k < 12 else 8)) for k in range(1, 20)] + [(10.0, loop)]
+    assert hb.h7_window(ok)['offon_rise'] == 1
+    head_lost = [(0.0, loop)] + [x for x in ok[1:] if x[0] >= 6.5]           # Codex's case: samples after the edge
+    assert hb.h7_window(head_lost)['offon_rise'] is None
+    tail_lost = [x for x in ok[:-1] if x[0] <= 5.0] + [(10.0, loop)]
+    assert hb.h7_window(tail_lost)['offon_rise'] is None
+    hole = [x for x in ok if not 3.0 < x[0] < 6.0]
+    assert hb.h7_window(hole)['offon_rise'] is None

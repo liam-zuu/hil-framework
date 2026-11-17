@@ -442,10 +442,15 @@ COUNTER_IFS = ('if (c_off < _off_min_cyc) _off_min_cyc = c_off;', 'if (c_off > _
 
 
 def _pp_depth(src, pos):
-    """#if / #ifdef / #ifndef nesting at character pos of a C source (#endif closes one; #else / #elif keep it)."""
+    """#if / #ifdef / #ifndef nesting at character pos of a C source (#endif closes one; #else / #elif keep it).
+    Codex FH3-1: as the preprocessor sees it, after line splices are joined and comments become a space, so a
+    '/* ... */ #if 0' line counts too."""
     import re
+    text = re.sub(r'\\\n', '', src[:pos])
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    text = re.sub(r'//[^\n]*', '', text)
     d = 0
-    for ln in src[:pos].split('\n'):
+    for ln in text.split('\n'):
         s = ln.strip()
         if re.match(r'#\s*if(n?def)?\b', s):
             d += 1

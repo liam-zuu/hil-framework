@@ -207,19 +207,28 @@ def h7_window(lines):
     turned the iBUS port off, cumulative since boot; H7 of feat/fault-inj-2-h7, printed in every block, about
     0.5 s apart), offon_rise = last - first of the run's samples, None with fewer than two (one sample shows no
     rise; not 0). Only port-off edges between the first and the last sample count: the run's H7 window starts
-    before RUN and ends after it, and the schedule's windows lie inside RUN. Without such a line the key is not
-    there."""
+    before RUN and ends after it, and the schedule's windows lie inside RUN. Codex FH3-2: the samples must cover
+    the window, on the PC time of each line: offon_rise is None too when two samples in a row are more than
+    OFFON_GAP_S apart, or the first sample comes more than OFFON_GAP_S after the window's first H7 line, or the
+    last one more than OFFON_GAP_S before its last line (lost H7 lines; a log that lost the whole head of the
+    window, every kind of line, is not seen here). Without such a line the key is not there."""
     sk = [int(m[1]) for _, s in lines for m in [_RE['skipped'].search(s)] if m]
     st = [int(m[1]) for _, s in lines for m in [_RE['stuck'].search(s)] if m]
     lp = [(float(m[1]), int(m[2])) for _, s in lines for m in [_RE['loop'].search(s)] if m]
-    oo = [int(m[1]) for _, s in lines for m in [_RE['offon'].search(s)] if m]
+    oo = [(t, int(m[1])) for t, s in lines for m in [_RE['offon'].search(s)] if m]
     out = dict(lines=len(sk), skipped_rise=(sk[-1] - sk[0]) if sk else None,
                stuck_rise=(st[-1] - st[0]) if st else None,
                loop_max_us=max(x[0] for x in lp) if lp else None,
                loop_over1ms=sum(x[1] for x in lp) if lp else None)
     if oo:
-        out['offon_rise'] = (oo[-1] - oo[0]) if len(oo) >= 2 else None
+        ts = [t for t, _ in oo]
+        covered = (len(oo) >= 2 and ts[0] - lines[0][0] <= OFFON_GAP_S and lines[-1][0] - ts[-1] <= OFFON_GAP_S
+                   and all(b - a <= OFFON_GAP_S for a, b in zip(ts, ts[1:])))
+        out['offon_rise'] = (oo[-1][1] - oo[0][1]) if covered else None
     return out
+
+
+OFFON_GAP_S = 2.0           # FH3-2: largest gap between two Frame: samples (printed about 0.5 s apart)
 
 
 FW_RE = re.compile(r'#fw[ ,]sha=([0-9a-f]+|unknown)[ ,]dirty=([01])[ ,]env=([A-Za-z0-9_\-]+)')
