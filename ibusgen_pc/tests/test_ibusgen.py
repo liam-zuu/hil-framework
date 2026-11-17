@@ -424,7 +424,40 @@ def test_main_loop_gate_code_runs_every_applied_frame():
     for ln in lines:
         assert len(ln) - len(ln.lstrip()) == ind, ln
         assert '{' not in ln and '}' not in ln and not ln.lstrip().startswith('#'), ln
-        assert not re.match(r'\s*(if|for|while|else|do)\b', ln) or ln.rstrip().endswith(';'), ln
+        assert not re.match(r'\s*(if|for|while|else|do|switch)\b', ln) or ln.strip() in COUNTER_IFS, ln
+    body = [ln.strip() for ln in lines]
+    # Codex FH2-2: the gate and the setter are whole statements of their own (no 'if (0) X;' on one line)
+    assert GATE_LINE in body and 'IbusPort_SetEnabled(ibus_gate);' in body
     whole = _code_lines(m[m.index('if (SPI1_IsFrameReady())'):a])
     depth = sum(ln.count('{') - ln.count('}') for ln in whole)
     assert depth == 1                        # straight inside the frame-ready block, not in a nested one
+    # Codex FH2-2: no preprocessor condition around the segment that is not around main() too
+    assert _pp_depth(m, a) == _pp_depth(m, m.index('int main(void)'))
+    assert _pp_depth(m, b) == _pp_depth(m, a)
+
+
+GATE_LINE = 'int ibus_gate = ibus_off_gate(&_off_f, (g_state.fault_flags & HIL_CMD_IBUS_OFF) != 0u);'
+COUNTER_IFS = ('if (c_off < _off_min_cyc) _off_min_cyc = c_off;', 'if (c_off > _off_max_cyc) _off_max_cyc = c_off;',
+               'if (!ibus_gate) _n_ibus_off++;', 'if (!ibus_gate && _ibus_gate_last) _n_ibus_gate_chg++;')
+
+
+def _pp_depth(src, pos):
+    """#if / #ifdef / #ifndef nesting at character pos of a C source (#endif closes one; #else / #elif keep it)."""
+    import re
+    d = 0
+    for ln in src[:pos].split('\n'):
+        s = ln.strip()
+        if re.match(r'#\s*if(n?def)?\b', s):
+            d += 1
+        elif re.match(r'#\s*endif\b', s):
+            d -= 1
+    return d
+
+
+def test_frame_line_prints_the_off_count():
+    """Codex FH2-3: the Frame: line (every block) carries ibusoff = the IBUS line's offon (d->ibus_off_on)."""
+    m = _h7('Src', 'main.c')
+    i = m.index('printf("Frame: unread=')
+    seg = m[i:m.index(');', i) + 2]
+    assert 'age_max=%luus ibusoff=%lu' in seg and seg.rstrip().endswith('(unsigned long)d->ibus_off_on);')
+    assert m.count('d->ibus_off_on = _n_ibus_gate_chg;') == 1

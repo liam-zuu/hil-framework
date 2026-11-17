@@ -771,7 +771,7 @@ def bench_ibus(d, variant='ok'):
     and pos_reset_n. Breaks: 'motor1' motor_on 1 on the rows with the motors off; 'nocol' no motor_on column;
     'no_footer' no '#run_end' lines; 'no_gain2' no #gain group when the motors come back; 'gain2_diff' that group
     with another kp_xy; 'lost_row' a row with the motors on lost after the stop; 'lost_idle' a 10 Hz row lost;
-    'end_early' the log ends at 8 s on the ESP32 clock; 'short_no_footer', 'short_no_gain2' as 'short' with those
+    'end_early' the log ends at 8 s on the ESP32 clock; 'late' / 'late_short' a stop just before duration (FH2-1); 'short_no_footer', 'short_no_gain2' as 'short' with those
     breaks. bench_summary.json: H7 offon_rise 1 in the fault run, 0 in the baseline (FH1-5); 'h7_none' no H7
     record, 'h7_old' a H7 without offon, 'h7_zero' 0 in the fault run, 'h7_base1' 1 in the baseline."""
     write_bench(d)
@@ -789,8 +789,9 @@ def bench_ibus(d, variant='ok'):
         np.savez(npz, **arrs)
     for name, fault in (('PID_base', False), ('PID_enc_FL', True)):
         cols = list(ct.ESP_COLS) + (['pos_reset_n'] if fault and variant == 'nocol' else ['motor_on', 'pos_reset_n'])
-        rows, firsts, ends = gap_rows(esp_rows(fault), [SHORT if variant.startswith('short') else (OFF0, OFF1)] if fault
-                                      else [])
+        span = dict(late=(8.99, 9.15), late_short=(8.98, 9.01)).get(variant, SHORT if variant.startswith('short')
+                                                                     else (OFF0, OFF1))
+        rows, firsts, ends = gap_rows(esp_rows(fault), [span] if fault else [])
         if fault and variant == 'motor1':
             for r in rows:
                 if r['run_active'] == 0 and r['tick'] > 100:
@@ -850,6 +851,23 @@ def test_bench_ibus_short_stop_without_rows(tmp_path, fake_check):
     assert r['pos_resets'] == 1 and r['tick_gaps'] == 2
 
 
+@pytest.mark.parametrize('variant,want', [('late', (8.99, None)), ('late_short', (8.98, None))])
+def test_bench_ibus_stop_just_before_duration(tmp_path, fake_check, variant, want):
+    """FH2-1: the next row after the stop lies after duration (a 10 Hz row at 9.08 s, or the row of the motors
+    back at 9.01 s); the stop still shows, the motors back on is outside [0, duration)."""
+    bench_ibus(str(tmp_path), variant)
+    r = ct.table(str(tmp_path))[0]
+    assert r['t_motor_off'] == pytest.approx(want[0], abs=0.005) and r['t_motor_on'] is None
+
+
+def test_motor_off_after_duration_not_reported():
+    te = np.array([0.0, 0.01, 0.02])
+    e = dict(motor_on=np.array([1.0, 1.0, 1.0]), log_seq=np.array([10.0, 11.0, 12.0]))
+    close = dict(te=0.03, motor_on=0.0, log_seq=16.0)              # off at 0.03 = duration
+    assert ct.motor_off(te, e, 0.0, close, 0.03) == (None, None)
+    assert ct.motor_off(te, e, 0.0, close, 0.04) == (0.03, None)
+
+
 def test_bench_without_motor_columns_leaves_them_blank(tmp_path, fake_check):
     write_bench(str(tmp_path))
     r = ct.table(str(tmp_path))[0]
@@ -899,6 +917,12 @@ def test_gain_groups_only_for_ibus_loss(tmp_path):
     p.write_text(GAIN.format(10) + '\n' + GAIN.format(20).replace('boot=ab', 'boot=cd') + '\n')
     with pytest.raises(ct.TableError, match='different gains or boots'):
         ct.read_gain(str(p), restarts=True)
+    for one, two in (('', 'boot=ab'), ('', ''), ('boot=', 'boot=')):     # FH2-4: missing / empty boot
+        p.write_text(GAIN.format(10).replace('boot=ab', one) + '\n' + GAIN.format(20).replace('boot=ab', two) + '\n')
+        with pytest.raises(ct.TableError, match='without boot|different gains or boots'):
+            ct.read_gain(str(p), restarts=True)
+    p.write_text(GAIN.format(10).replace(',boot=ab', '') + '\n')
+    assert ct.read_gain(str(p))[1] == 10                                # one group, the old rule: no boot needed
 
 
 def test_bench_motor_on_must_be_0_or_1(tmp_path, fake_check, capsys):

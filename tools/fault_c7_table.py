@@ -486,7 +486,8 @@ def read_gain(path, restarts=False):
     """The #gain line of an agv_logger events file: (dict without GAIN_SKIP, first_seq, every first_seq); every
     copy agrees. restarts (a run with an ibus_loss row, Codex FH1-2): the firmware writes a new #gain group each
     time the motors come back on (AGV 5bde4c5 src/main.c run_udp_mark), with its own first_seq, so there it
-    allows several groups of one boot whose gains (without GAIN_SKIP) are the same; first_seq is the smallest
+    allows several groups of one boot (every group with a non-empty boot, FH2-4) whose gains (without
+    GAIN_SKIP) are the same; first_seq is the smallest
     (the run start; esp_gap_rows checks the others against the rows where the motors come back)."""
     seen = []
     for kv in _event_kv(path, '#gain'):
@@ -501,6 +502,8 @@ def read_gain(path, restarts=False):
             raise TableError(f'{path}: #gain line without first_seq')
         firsts.append(int(first))
     gains = [{k: v for k, v in kv.items() if k not in GAIN_SKIP} for kv in seen]
+    if len(seen) > 1 and any(not kv.get('boot') for kv in seen):         # Codex FH2-4: no boot, no proof of one
+        raise TableError(f'{path}: {len(seen)} #gain groups, one without boot')
     if any(g != gains[0] for g in gains[1:]) or len({kv.get('boot') for kv in seen}) != 1:
         raise TableError(f'{path}: {len(seen)} #gain groups with different gains or boots')
     return gains[0], min(firsts), sorted(firsts)
@@ -594,6 +597,8 @@ def esp_run_rows(name, esp_all, n_ticks, first_seq, gap=None):
     if gap is not None:
         esp_gap_rows(name, {c: v[i0:i1 + 1] for c, v in esp_all.items()}, gap)
         te = np.round(te_all[i0:i1], 6)
+        close = dict(te=round(float(te_all[i1]), 6), motor_on=float(esp_all['motor_on'][i1]),
+                     log_seq=float(esp_all['log_seq'][i1]))        # FH2-1: the row closing the span
     elif (len(rows['tick']) != n_ticks or np.any(np.diff(rows['tick']) != 1) or np.any(np.diff(rows['log_seq']) != 1)
             or np.any(np.diff(rows['timestamp_us']) <= 0) or np.any(rows['run_active'] != 1)):
         raise TableError(f'{name}: ESP32 rows of [0, duration): {len(rows["tick"])} of {n_ticks}, or a tick / '
@@ -602,7 +607,7 @@ def esp_run_rows(name, esp_all, n_ticks, first_seq, gap=None):
         te = np.round((rows['tick'] - rows['tick'][0]) * TICK_S, 6)
     if np.any(np.diff(np.r_[pre['gyro_n'], rows['gyro_n']]) < 0):        # C7T2-2: no wrap is handled
         raise TableError(f'{name}: ESP32 gyro_n decreases near the run')
-    return rows, pre, te
+    return rows, pre, te, (close if gap is not None else None)
 
 
 def esp_gap_rows(name, r, gap):
@@ -694,7 +699,7 @@ def load_bench_run(run_dir, srun, clean):
     # duration; the ESP32 log goes on through the motor-off switch)
     n_ticks = int(round(dur / TICK_S))
     gap = dict(dur=dur, firsts=firsts, run_ends=read_run_ends(events)) if motor_gap else None
-    esp, pre, te = esp_run_rows(name, read_esp(os.path.join(run_dir, 'pi', f'{name}.csv')), n_ticks, first_seq,
+    esp, pre, te, close = esp_run_rows(name, read_esp(os.path.join(run_dir, 'pi', f'{name}.csv')), n_ticks, first_seq,
                                 gap)
     plant = None
     pr = (faults or {}).get('plant_record')
@@ -705,7 +710,7 @@ def load_bench_run(run_dir, srun, clean):
         plant = (rec[:, cols.index('step')] - t0,
                  rec[:, [cols.index(c) for c in ('mask', 'x', 'y', 'theta')]])
     return dict(name=name, args=srun['args'], task=task, dur=dur, man=man, faults=faults, S=S, R=R, k=k,
-                esp=esp, esp_pre=pre, te=te, gain=gain, npz=npz, esp32_fw=srun.get('esp32_fw'),
+                esp=esp, esp_pre=pre, te=te, esp_close=close, gain=gain, npz=npz, esp32_fw=srun.get('esp32_fw'),
                 h7_fw=srun.get('h7_fw'), run_s=(steps['STOPPING'] - t0) / 1000.0, plant=plant, motor_gap=motor_gap)
 
 
@@ -792,20 +797,30 @@ def _first_change(t, cols, after=0.0):
     return float(t[sel[d[0]]]) if len(d) else None
 
 
-def motor_off(te, e, start):
+def motor_off(te, e, start, close=None, dur=None):
     """Codex FH1-4: (t_motor_off, t_motor_on) of ESP32 rows (docstring): the motors go off after a row with
     motor_on 1 followed by a row with motor_on 0 or by a log_seq jump of 4 (the '#run_end' footer of a short
     stop that left no row, esp_gap_rows), at that row's te + 10 ms (the next control tick); they come back at the
     next row with motor_on 1. The first stop not over by start counts; one already on at start counts from start.
-    (None, None) without a stop, (t, None) when the motors do not come back inside the rows."""
+    (None, None) without a stop, (t, None) when the motors do not come back inside the rows. Codex FH2-1: close
+    (an ibus_loss run: the first row at or after duration, esp_gap_rows) is read as one more row, so a stop just
+    before duration whose next row lies after it still shows; a stop is reported only if t_motor_off < dur and
+    t_motor_on only if < dur (None otherwise)."""
     on, seq = e['motor_on'] >= 0.5, e['log_seq']
+    if close is not None:
+        te = np.r_[te, close['te']]
+        on, seq = np.r_[on, close['motor_on'] >= 0.5], np.r_[seq, close['log_seq']]
+    end = np.inf if dur is None else dur - 1e-9
     for k in range(len(on) - 1):
         if on[k] and (not on[k + 1] or seq[k + 1] - seq[k] == 4):
             j = np.nonzero(on[k + 1:])[0]
             t_on = float(te[k + 1 + j[0]]) if len(j) else None
             if t_on is not None and t_on <= start + 1e-9:
                 continue
-            return round(max(float(te[k]) + TICK_S, start), 6), t_on
+            t_off = round(max(float(te[k]) + TICK_S, start), 6)
+            if t_off >= end:
+                return None, None
+            return t_off, (t_on if t_on is not None and t_on < end else None)
     return None, None
 
 
@@ -814,8 +829,8 @@ def ibus_cols(f, base, start):
     out = dict.fromkeys(('t_motor_off', 't_motor_on', 'base_t_motor_off', 'pos_resets', 'base_pos_resets'))
     e, eb = f['esp'], base['esp']
     if 'motor_on' in e and 'motor_on' in eb:
-        out['t_motor_off'], out['t_motor_on'] = motor_off(f['te'], e, start)
-        out['base_t_motor_off'] = motor_off(base['te'], eb, start)[0]
+        out['t_motor_off'], out['t_motor_on'] = motor_off(f['te'], e, start, f['esp_close'], f['dur'])
+        out['base_t_motor_off'] = motor_off(base['te'], eb, start, base['esp_close'], base['dur'])[0]
     if 'pos_reset_n' in e and 'pos_reset_n' in eb:
         out['pos_resets'] = int(e['pos_reset_n'][-1] - e['pos_reset_n'][0])
         out['base_pos_resets'] = int(eb['pos_reset_n'][-1] - eb['pos_reset_n'][0])

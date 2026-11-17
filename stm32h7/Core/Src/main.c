@@ -321,14 +321,17 @@ static void _dbg_print_next(void)
                (unsigned long)d->lp_n500, (unsigned long)d->lp_n1ms, (unsigned long)d->lp_n);
     } else if (s == DS_FRAME) {
         /* Frames the main loop did not read, and the NEW setpoint path:
-         * seen = taken + replaced + dropped (+1 if one is pending) */
+         * seen = taken + replaced + dropped (+1 if one is pending);
+         * batch 2 (CODE_FAULT2, Codex FH2-3): ibusoff = the IBUS line's offon
+         * (times MOSI bit 4 turned the iBUS port off, since boot), here in
+         * every block (about 0.5 s) as the IBUS line comes once per 10 s */
         printf("Frame: unread=%lu  new seen=%lu taken=%lu repl=%lu drop=%lu"
-               "  applied=%lu skipped=%lu age_max=%luus\r\n",
+               "  applied=%lu skipped=%lu age_max=%luus ibusoff=%lu\r\n",
                (unsigned long)d->ss.unread, (unsigned long)d->ss.new_seen,
                (unsigned long)d->ss.new_taken, (unsigned long)d->ss.new_replaced,
                (unsigned long)d->ss.new_dropped,
                (unsigned long)d->n_applied, (unsigned long)d->n_skipped,
-               (unsigned long)d->age_max_us);
+               (unsigned long)d->age_max_us, (unsigned long)d->ibus_off_on);
     } else if (s == DS_APPLY) {
         /* L100 (rule "H7 code with time limits", Codex RS4-R4-1, R4-2): the
          * window c_pre..c_post around the four EncoderGen_SetOmega calls of a

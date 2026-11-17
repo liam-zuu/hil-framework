@@ -198,14 +198,17 @@ def rpm_spikes(rows, skip_rows=100, win=5):
 
 _RE = dict(skipped=re.compile(r'Frame:.* skipped=(\d+)'), stuck=re.compile(r'SPIfix: stuck=(\d+)'),
            loop=re.compile(r'Loop: max=([\d.]+) us .*over1ms=(\d+)'),
-           offon=re.compile(r'IBUS: .* offon=(\d+)'))
+           offon=re.compile(r'Frame: .* ibusoff=(\d+)'))
 
 
 def h7_window(lines):
     """H7 lines of one run: rise of the cumulative 'skipped' and 'stuck' counters, Loop: max and over1ms.
-    Fault injection batch 2 (CODE_FAULT2, Codex FH1-5): when an 'IBUS:' line has offon (times MOSI bit 4 turned
-    the iBUS port off, cumulative since boot; H7 of feat/fault-inj-2-h7), offon_rise = last - first of the run's
-    lines (only rises between two printed lines count); without such a line the key is not there."""
+    Fault injection batch 2 (CODE_FAULT2, Codex FH1-5, FH2-3): when a 'Frame:' line has ibusoff (times MOSI bit 4
+    turned the iBUS port off, cumulative since boot; H7 of feat/fault-inj-2-h7, printed in every block, about
+    0.5 s apart), offon_rise = last - first of the run's samples, None with fewer than two (one sample shows no
+    rise; not 0). Only port-off edges between the first and the last sample count: the run's H7 window starts
+    before RUN and ends after it, and the schedule's windows lie inside RUN. Without such a line the key is not
+    there."""
     sk = [int(m[1]) for _, s in lines for m in [_RE['skipped'].search(s)] if m]
     st = [int(m[1]) for _, s in lines for m in [_RE['stuck'].search(s)] if m]
     lp = [(float(m[1]), int(m[2])) for _, s in lines for m in [_RE['loop'].search(s)] if m]
@@ -215,7 +218,7 @@ def h7_window(lines):
                loop_max_us=max(x[0] for x in lp) if lp else None,
                loop_over1ms=sum(x[1] for x in lp) if lp else None)
     if oo:
-        out['offon_rise'] = oo[-1] - oo[0]
+        out['offon_rise'] = (oo[-1] - oo[0]) if len(oo) >= 2 else None
     return out
 
 
@@ -447,7 +450,9 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     n ibus_loss rows may hold up to n 'Motor disabled' lines inside the run, and (I8) one more 'Motor enabled'
     for each; it is clean only if the H7 lines show offon_rise = n (the H7 turned its iBUS port off). A run
     without such rows whose H7 shows offon_rise > 0 is not clean. Runs without ibus_loss rows and without an
-    offon field keep the rules above unchanged."""
+    offon field keep the rules above unchanged. Limit (Codex FH2-5, deferred): --analyze-only passes no H7 lines,
+    so it marks every ibus_loss run not clean ('H7 offon tăng None'); fault_c7_table reads the session's own
+    bench_summary.json."""
     why = list(dec_problems)
     man = man or {}
     n_ibus = sum(1 for r in ((man.get('faults') or {}).get('rows') or []) if r.get('fault') == 'ibus_loss')

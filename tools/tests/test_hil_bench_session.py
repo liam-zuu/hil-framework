@@ -568,10 +568,20 @@ ONE_STOP = [(0, 'I (1) MOTOR: Motor enabled'), (1, 'I (2) MOTOR: Motor disabled'
 SW = dict(cmd_on_frames=100, held_mismatch=0, unfollowed=0, unobserved=0, settle_frames=20)
 
 
-def test_h7_window_offon_rise_only_with_the_field():
-    L = [(0, IBUS_LINE.format(0, 2)), (1, IBUS_LINE.format(1000, 3)), (2, IBUS_LINE.format(1000, 3))]
+FRAME_LINE = 'Frame: unread=0  new seen=5 taken=5 repl=0 drop=0  applied=9000 skipped=0 age_max=952us ibusoff={}'
+
+
+def test_h7_window_offon_rise_from_the_frame_lines():
+    """FH2-3: the samples are the Frame: lines' ibusoff (every block, about 0.5 s); the 10 s IBUS: line is not
+    used; fewer than two samples give None, not 0; an H7 without the field gives no key."""
+    L = [(0, FRAME_LINE.format(2)), (1, FRAME_LINE.format(2)), (2, FRAME_LINE.format(3)), (3, FRAME_LINE.format(3))]
     assert hb.h7_window(L)['offon_rise'] == 1
-    assert 'offon_rise' not in hb.h7_window([(0, IBUS_LINE.split(' off=')[0])])    # H7 without the part
+    assert hb.h7_window(L[:1])['offon_rise'] is None
+    assert hb.h7_window(L + [(4, IBUS_LINE.format(1000, 9))])['offon_rise'] == 1
+    assert 'offon_rise' not in hb.h7_window([(0, IBUS_LINE.format(1000, 3)), (1, IBUS_LINE.format(1000, 4))])
+    assert 'offon_rise' not in hb.h7_window([(0, FRAME_LINE.split(' ibusoff=')[0])])   # H7 without the part
+    h = hb.h7_window([(0, FRAME_LINE.format(0))] * 2)
+    assert h['skipped_rise'] == 0 and h['lines'] == 2                    # the old fields still read
 
 
 def test_judge_ibus_loss_stop_allowed_with_h7_evidence():
