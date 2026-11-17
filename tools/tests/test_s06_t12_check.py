@@ -307,6 +307,18 @@ def test_b_wire_gap_fails(tmp_path):
     assert code == 1 and s['wire']['p_max_ms'] > 8, s
 
 
+def test_t12c4_post_window_busy_is_code3(tmp_path, wire):
+    """The window printed after t1 still has frames (no empty window after the run): code 3, even though the
+    windows are continuous and every P is in range."""
+    lines = h7_lines(6)
+    t_post, _ = lines[-1]
+    lines[-1] = (t_post, ibus_line(17, 1418, 7.09, 0, 5000 + 7 * 1418))
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=lines, profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(wire), '--ch-ibus', 'Channel 0',
+                                  '--session', str(sd)])
+    assert code == 3 and s['h7']['post_empty'] is False, s
+
+
 def test_t12c15_wire_capture_length_at_the_limit(tmp_path):
     """The capture is exactly 5 s (limit patched to 5 s): passes; 4.9 s: code 3."""
     sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
@@ -371,6 +383,21 @@ def test_c(tmp_path, case, want):
 def test_c_no_main_envs_option(tmp_path):                  # T12C-20: the env list is not an option
     with pytest.raises(SystemExit):
         t12.main(['c', '--session', str(tmp_path), '--run', 'X', '--main-envs', 's06_load', '--out', str(tmp_path)])
+
+
+def test_t12c7_run_end_half_second_early_with_full_motor_log(tmp_path):
+    """The UDP motor log covers the whole run at 100 Hz (motor on for all but about 0.5 s of the SWA-on time), and
+    the Pi got the only #run_end group 0.5 s before the last SWA-on frame: motor off outside the command, code 1.
+    No end tolerance (T12C-7)."""
+    last_on = 1.0 + C_DUR
+    n_on = int(round((C_DUR - 0.5) * 100))
+    motor = [(0, 0)] + [(k, 1) for k in range(1, n_on + 1)] + [(n_on + 1, 0)]
+    sd = make_session(tmp_path, 'T12C', C_DUR, esp_lines=list(ESP_OK), motor=motor,
+                      run_ends=[(n_on, last_on - 0.5)])
+    with open(sd / 'pi' / 'T12C.csv.events.txt', 'w') as f:      # what the earlier tool read
+        f.write(f'#run_end,seq={n_on + 1},last_data_seq={n_on},log_qdrop=0,log_send_err=0\n')
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'T12C'])
+    assert code == 1 and s['run_end']['before_last_on'] == [n_on], s
 
 
 def test_t12c18_bad_frame_log_shape_is_input_error(tmp_path):

@@ -324,7 +324,7 @@ def one_file(sdir, pattern):
 
 def need(path):
     if not os.path.exists(path):
-        raise Missing(f'không có {os.path.relpath(path)}')
+        raise Missing(f'không có {path}')      # không dùng relpath: lỗi khi buổi và thư mục chạy khác ổ đĩa
     return path
 
 
