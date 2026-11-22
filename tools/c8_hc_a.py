@@ -1511,7 +1511,8 @@ def cmd_cua_so(a):
             f.write(json.dumps(r, ensure_ascii=False) + '\n')
     tj = json.load(open(a.track, encoding='utf-8'))
     xo = json.load(open(a.xoay, encoding='utf-8')) if a.xoay else {}
-    xb = (xo.get('cho', {}).get(A['cho']) or xo) if xo else {}
+    xq, xdu = xoay_q(xo, A['cho']) if xo else (None, None)
+    xb = dict(q_tag_m=xq, du_m=xdu)
     role_of = {k: lo for k, lo in roles if lo in ('ref_12b', 'dung_12b')}     # HCC2-7: not the E_dau alias
     nguon = [dict(vai_tro=k, duong_dan=os.path.abspath(v), sha256=sha256(v))
              for k, v in (('clip', a.clip), ('session', a.session), ('frames', a.frames), ('track', a.track),
@@ -1565,6 +1566,18 @@ def cmd_cua_so(a):
 def _block(j, cho):
     """The block of one place in a file of another session: j['cho'][cho] when present, else j."""
     return (j.get('cho') or {}).get(cho) or j
+
+
+def xoay_q(x, cho):
+    """(q_tag_m, du_m) of F4 xoay_v1 (C8B) for a place. C8B c8b_xoay_v1 (session 2, 22/11, run of 6c14b4f) writes ONE
+    q for the plate at the top level (q_tag_m, du_m: tag centre to rotation centre, plate frame, fitted on the E turns
+    of goc and K1 together) and per-place diagnostics only under cho[...] (doan, no q_tag_m). The place block is used
+    when it carries both q_tag_m and du_m (a per-place file), else the top level (the plate value holds for every
+    place, K2 included, where HC has no E turn); a partial pair is never mixed across the two levels."""
+    b = (x.get('cho') or {}).get(cho) if isinstance(x.get('cho'), dict) else None
+    if isinstance(b, dict) and b.get('q_tag_m') is not None and b.get('du_m') is not None:
+        return b['q_tag_m'], b['du_m']
+    return x.get('q_tag_m'), x.get('du_m')
 
 
 _KHAC = object()
@@ -1985,8 +1998,7 @@ def cmd_tinh(a):
                   dict(vai_tro='doan_12b_v1', duong_dan=os.path.abspath(dp), sha256=sha256(dp))]
     q = du = None
     if a.xoay:
-        x = _block(json.load(open(a.xoay, encoding='utf-8')), a.cho)
-        q, du = x.get('q_tag_m'), x.get('du_m')
+        q, du = xoay_q(json.load(open(a.xoay, encoding='utf-8')), a.cho)
         nguon.append(dict(vai_tro='xoay_v1', duong_dan=os.path.abspath(a.xoay), sha256=sha256(a.xoay)))
     if a.a6:
         nguon.append(dict(vai_tro='c8b_a6_v2', duong_dan=os.path.abspath(a.a6), sha256=sha256(a.a6)))

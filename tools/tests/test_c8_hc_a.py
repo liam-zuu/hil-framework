@@ -1788,3 +1788,38 @@ def test_tinh_refuses_f5_of_other_session(tmp_path, capsys):
     assert 'F5 session_sha256 khac session' in capsys.readouterr().out
 
 
+# ------------------------------------------------------------------ session 2 chain (22/11): F4 of C8B as written
+def _xoay_c8b(**cho):
+    """xoay_v1 in the shape c8b_xoay_v1 wrote on session 2 (6c14b4f): one plate q at the top level, per-place
+    diagnostics (doan, no q_tag_m) under cho."""
+    return dict(version='c8b_xoay_v1', q_tag_m=[-0.00045, 0.00024], du_m=0.0015, n_doan=4,
+                cho={c: dict(file='frames.csv', doan=[dict(q_m=[0.0, 0.0])], **v) for c, v in cho.items()})
+
+
+def test_xoay_q_reads_the_plate_q_of_c8b():
+    x = _xoay_c8b(goc={}, K1={})
+    for c in ('goc', 'K1', 'K2'):                        # K2: no block (no E turn there), the plate value
+        assert ca.xoay_q(x, c) == ([-0.00045, 0.00024], 0.0015), c
+    full = _xoay_c8b(goc=dict(q_tag_m=[0.001, 0.002], du_m=0.003))
+    assert ca.xoay_q(full, 'goc') == ([0.001, 0.002], 0.003) and ca.xoay_q(full, 'K1')[1] == 0.0015
+    half = _xoay_c8b(goc=dict(q_tag_m=[0.001, 0.002]))   # a partial pair is never mixed with the top level
+    assert ca.xoay_q(half, 'goc') == ([-0.00045, 0.00024], 0.0015)
+    assert ca.xoay_q(dict(cho='x'), 'goc') == (None, None)
+
+
+@pytest.mark.parametrize('cho', ['goc', 'K2'])
+def test_tinh_and_cua_so_take_q_from_c8b_xoay(tmp_path, cho):
+    """Session 2: with the C8B file the place block has no q; the old reader gave q None (u_q missing)."""
+    d, _ = make(tmp_path, f'HC_{cho}_1', cho=cho)
+    xo = write_json(str(tmp_path / 'xoay.json'), _xoay_c8b(goc={}, K1={}))
+    out = str(tmp_path / 'f7.json')
+    assert ca.main(tinh_args(d, cho, '--xoay', xo, '--out', out)) in (0, 1)
+    r = json.load(open(out, encoding='utf-8'))
+    assert 'thieu q, du_m (xoay_v1)' not in r['ly_do']
+    run_cua_so(d)
+    assert ca.main(['cua_so', d, '--frames', os.path.join(d, 'frames.csv'), '--track', os.path.join(d, 'track.json'),
+                    '--xoay', xo, '--ra', str(tmp_path / 'r2')]) == 0
+    f5 = json.load(open(tmp_path / 'r2' / 'doan_12b_v1.json', encoding='utf-8'))
+    assert f5['car_pose_cfg']['q_m'] == [-0.00045, 0.00024] and f5['car_pose_cfg']['du_m'] == 0.0015
+
+
