@@ -25,8 +25,9 @@ _DLL = os.path.join(fwsim.HERE, 'build', 'fwsim.dll')
 needs_dll = pytest.mark.skipif(not os.path.isfile(_DLL), reason='fwsim.dll not built')
 MU = (0.4, 0.5, 0.6)
 SPEEDS = (0.2, 0.5, 0.8)
-LEVELS = {c: {n: ((0.5, 8.0) if k % 2 == 0 else (1.0, 3.0)) for k, n in enumerate(s3.FACTORS[c])}
-          for c in s3.CONTROLLERS}
+# S04 v6.8: the synthetic levels lie inside the range table (kp_wz ceiling 4.6)
+LEVELS = {c: {n: (((0.5, 4.0) if n == 'kp_wz' else (0.5, 8.0)) if k % 2 == 0 else (1.0, 3.0))
+              for k, n in enumerate(s3.FACTORS[c])} for c in s3.CONTROLLERS}
 
 
 # ── synthetic truth ──────────────────────────────────────────────────────────────────
@@ -75,6 +76,41 @@ def encode(dom, g):
     return out
 
 
+# S04 v6.8 12.3: an ADRC domain the LADRC triangle cuts (corner 180 + 2 x 40 = 260), and responses pulled to it
+LEVELS_TRI = dict(LEVELS, ADRC=dict(zip(s3.FACTORS['ADRC'], [(20.0, 180.0), (10.0, 40.0), (0.5, 8.0), (1.0, 3.0),
+                                                             (0.5, 8.0), (1.0, 3.0), (0.5, 8.0)])))
+T_TRI = np.array([1.0, 1.0, 0.3, 0.3, 0.3, 0.3, 0.3])
+
+
+def q1_tri(c, mu=0.5, v=0.2):
+    c = np.asarray(c, dtype=float)
+    return 0.03 + 0.0005 * float(np.sum(c ** 2)) - 0.001 * float(c[0] + c[1])
+
+
+def q2_tri(c, mu=0.5, v=0.2):
+    c = np.asarray(c, dtype=float)
+    return 5.0 + 0.5 * float(np.sum((c - T_TRI) ** 2))
+
+
+def _dom(levels, ctrl):
+    return [dict(name=n, L=L, H=H, scale='log' if L > 0 and H / L >= 4 else 'lin')
+            for n, (L, H) in ((n, levels[n]) for n in s3.FACTORS[ctrl])]
+
+
+def _gains(dom, code):
+    return {d['name']: s3.decode(float(c), d['L'], d['H'], d['scale']) for d, c in zip(dom, code)}
+
+
+def _code_at_sum(dom, total):
+    """A code whose decoded xy sum omega_c + 2 omega_o is `total` up to rounding: omega_o_xy at H (code 1),
+    omega_c_xy solved from its log coding; the other factors at 0."""
+    code = [0.0] * 7
+    code[1] = 1.0
+    code[0] = 2.0 * math.log((total - 2.0 * dom[1]['H']) / math.sqrt(dom[0]['L'] * dom[0]['H'])) / \
+        math.log(dom[0]['H'] / dom[0]['L'])
+    return code
+
+
 # ── synthetic folders ────────────────────────────────────────────────────────────────
 
 def _head():
@@ -99,19 +135,26 @@ def _test_points(n=100, seed=7):
 
 def make_s03(tmp_path, q1=q1_convex, q2=q2_convex, mods=None, fake=True, dll=None, levels=None, gate=SPEEDS,
              test_mods=None, trial=False):
-    """S03 v8 folder: levels, design (centre, outer, inner, axial, test), sealed/runs.csv for every box but
-    test, sealed_test/runs_test.csv; mods(row) changes a sealed row; rsm_fake: true unless fake=False."""
+    """S03 v8.5 folder (S04 v6.7 9.6): public levels.csv and meta.yaml; sealed/design.csv (centre, outer, inner,
+    axial, test), sealed/levels_sangloc.csv (levels + nguon_mien/ly_do), sealed/runs.csv for every box but
+    test, sealed_test/runs_test.csv; mods(row) changes a sealed row; rsm_fake: true unless fake=False.
+    No public design.csv: the script reads only the sealed one."""
     d = tmp_path / 's03'
     (d / 'sealed').mkdir(parents=True)
+    (d / 'sealed' / 'sangloc').mkdir()
+    (d / 'sealed' / 'sangloc_thu').mkdir()
     (d / 'sealed_test').mkdir()
     lv = levels or LEVELS
-    with open(d / 'levels.csv', 'w', newline='') as f:
-        w = csv.writer(f)
-        w.writerow(['controller', 'factor', 'L', 'H', 'centre', 'scale', 'default', 'rule_note'])
-        for c in s3.CONTROLLERS:
-            for n in s3.FACTORS[c]:
-                L, H = lv[c][n]
-                w.writerow([c, n, repr(L), repr(H), '', 'log' if L > 0 and H / L >= 4 else 'lin', '', ''])
+    for name, extra in (('levels.csv', []), (os.path.join('sealed', 'levels_sangloc.csv'),
+                                             ['a', 'b', 'b_n', 'L_nguon', 'H_nguon', 'nguon_mien', 'ly_do'])):
+        with open(d / name, 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['controller', 'factor', 'L', 'H', 'centre', 'scale', 'default', 'rule_note'] + extra)
+            for c in s3.CONTROLLERS:
+                for n in s3.FACTORS[c]:
+                    L, H = lv[c][n]
+                    w.writerow([c, n, repr(L), repr(H), '', 'log' if L > 0 and H / L >= 4 else 'lin', '', '']
+                               + ([L if L > 0 else '', H, H, '', '', 'sang_loc', ''] if extra else []))
     pts = ([(0, 'centre', (0.0,) * 7)] + [(p, 'outer', c) for p, c in s3.design_points(1.0, 1)] +
            [(p, 'inner', c) for p, c in s3.design_points(0.5, 129)] + [(p, 'axial', c) for p, c in s3.axial_points()] +
            [(p, 'test', c) for p, c in _test_points()])
@@ -135,11 +178,25 @@ def make_s03(tmp_path, q1=q1_convex, q2=q2_convex, mods=None, fake=True, dll=Non
                         if mods:
                             mods(r)
                         runs.append(r)
-    s3.write_csv(str(d / 'design.csv'), design)
+    s3.write_csv(str(d / 'sealed' / 'design.csv'), design)
     s3.write_csv(str(d / 'sealed' / 'runs.csv'), runs)
     s3.write_csv(str(d / 'sealed_test' / 'runs_test.csv'), trows)
     (d / 'sealed' / 'notes.json').write_text(json.dumps(dict(elapsed_s_main_design=123, run_error_reruns=[])))
+    (d / 'sealed' / 'sangloc' / 'ket_qua.json').write_text(json.dumps(
+        {'N': None, 'N_da_dung': 0, 'm_min': 86,
+         **{c: dict(nhanh='nhan', trang_thai='hoan_tat', ly_do=[], nguon_mien='sang_loc')
+            for c in s3.CONTROLLERS}}))                     # C3-41: a finished screening for both
+    (d / 'sealed' / 'sangloc_thu' / 'so_dem.json').write_text('{}')
     (d / 'sealed_test' / 'notes.json').write_text(json.dumps(dict(elapsed_s_test=45, run_error_reruns=[])))
+    import hashlib
+    files = {}                                          # C3-41: sealed/manifest.json as S03 writes it
+    for root, _, names in os.walk(d / 'sealed'):
+        for n in names:
+            p = os.path.join(root, n)
+            rel = os.path.relpath(p, d / 'sealed').replace(os.sep, '/')
+            if rel != 'manifest.json':
+                files[rel] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+    (d / 'sealed' / 'manifest.json').write_text(json.dumps(dict(files=files)))
     dll_sha = s3.sha256_file(dll) if dll and os.path.isfile(dll) else 'no dll'
     y3 = {f'{c} v={v:g}': 5.0 for c in s3.CONTROLLERS for v in SPEEDS}
     (d / 'meta.yaml').write_text(
@@ -261,7 +318,7 @@ def fake_eval(monkeypatch):
 
 
 def setup(tmp_path, dll, **kw):
-    s03_kw = {k: kw.pop(k) for k in list(kw) if k in ('q1', 'q2', 'mods', 'fake', 'test_mods')}
+    s03_kw = {k: kw.pop(k) for k in list(kw) if k in ('q1', 'q2', 'mods', 'fake', 'test_mods', 'levels')}
     repo = make_repo(tmp_path)
     s03 = make_s03(tmp_path, dll=dll, **s03_kw)
     q = {k: s03_kw[k] for k in ('q1', 'q2') if k in s03_kw}
@@ -374,7 +431,7 @@ def test_fit_phase_recovers_truth_and_commits_only_its_paths(tmp_path, dummy_dll
         names = git_out(repo, 'show', '--name-only', '--format=', rev).split()
         assert names and all(n.startswith('05_DATA/results/S04/run01/rsm/') for n in names)
     assert 'other.txt' in git_out(repo, 'diff', '--cached', '--name-only')            # left staged, not taken
-    lock = json.load(open(s04 / 'rsm' / 'fit' / 'lock.yaml'))
+    lock = json.load(open(s04 / 'rsm' / 'fit' / 'lock.yaml', encoding='utf-8'))
     assert set(lock['files']) == {'fit/fit_points.csv', 'fit/coefs.csv', 'fit/fit_diag.yaml'}
     assert lock['solver'] == rc.SOLVER and lock['eps'] == rc.EPS and lock['K'] == 5
 
@@ -400,11 +457,12 @@ def test_fit_input_checks_stop_and_close_the_attempt(tmp_path, dummy_dll, mod, m
 
 def test_fit_design_codes_and_missing_point(tmp_path, dummy_dll):
     repo, s03, s04 = setup(tmp_path, dummy_dll)
-    rows = list(csv.DictReader(open(s03 / 'design.csv')))
+    p = s03 / 'sealed' / 'design.csv'
+    rows = list(csv.DictReader(open(p, encoding='utf-8')))
     for r in rows:
         if r['point_id'] == '262':
             r['X3'] = '0.5'
-    s3.write_csv(str(s03 / 'design.csv'), rows)
+    s3.write_csv(str(p), rows)
     with pytest.raises(rc.Stop):                     # the S03 file differs from the S04 fingerprint first
         rc.run_phase('fit', str(s04), dummy_dll)
     d = rc.read_design(str(s03), 'PID')
@@ -520,7 +578,7 @@ def test_opt_confirm_classify_default(tmp_path, dummy_dll, fake_eval):
     assert fake_eval['seen'][0] == tuple(sorted(g.items()))
     tried = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'candidates_tried.csv')))
     assert [(t['cand_id'], t['label']) for t in tried] == [('1', 'pass')]
-    lock = json.load(open(s04 / 'rsm' / 'opt_lock.yaml'))
+    lock = json.load(open(s04 / 'rsm' / 'opt_lock.yaml', encoding='utf-8'))
     assert all(p.split('/')[0] in ('opt', 'confirm', 'check') for p in lock['files'])
     cost = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'cost.csv')))
     assert {r['part'] for r in cost} == {'a', 'b', 'c', 'mixed'} and not any('test' in r['item'] for r in cost)
@@ -657,6 +715,228 @@ def test_ga_points_labels(tmp_path, dummy_dll, fake_eval):
     assert summ['n_labelled'] == '2' and summ['n_unlabelled'] == '4'
     assert json.loads(summ['unlabelled_by_reason']) == {'run_error not replaced': 2, 'penalised quantity': 2}
     assert float(summ['maxabs_f1']) < 1e-9 and float(pts[0]['X1']) == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize('where', ['both', 'step2', 'mixed', 'corner'])
+def test_adrc_solver_result_over_the_margin_is_not_used(tmp_path, dummy_dll, fake_eval, monkeypatch, where):
+    """C3-11: a solver result above the 199.99 margin on the binary64 gains is not converged whatever
+    SLSQP reports: it sets neither f1* nor a candidate."""
+    import scipy.optimize as so
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    over, inside = _code_at_sum(dom, 199.9900000005), _code_at_sum(dom, 199.9899999995)
+    s = rc.triangle_sums('ADRC', _gains(dom, over))['xy']                     # the premises of the case
+    assert rc.TRI_MAX < s < rc.TRI_MAX + 1e-9
+    assert s == pytest.approx(199.9900000005, abs=1e-11)
+    assert s4.gain_check('ADRC', _gains(dom, over)) == ([], [])               # passes the float32 check
+    assert rc.triangle_sums('ADRC', _gains(dom, inside))['xy'] < rc.TRI_MAX
+
+    def pick(step2, x0):
+        if where == 'both':
+            return over
+        if where == 'corner':
+            return list(T_TRI) if step2 else [0.0] * 7
+        if not step2:
+            return [0.0] * 7
+        if where == 'step2':
+            return over
+        return over if x0[0] > 0 else inside                                # 'mixed'
+
+    def fake_min(fun, x0, **kw):
+        step2 = len(kw.get('constraints') or []) == 4
+        return so.OptimizeResult(x=np.array(pick(step2, x0), dtype=float), success=True, status=0,
+                                 message='fake', nit=1)
+    monkeypatch.setattr(so, 'minimize', fake_min)
+    repo, s03, s04 = setup(tmp_path, dummy_dll, ctrls=('ADRC',), levels=LEVELS_TRI, q1=q1_tri, q2=q2_tri)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    res = list(csv.DictReader(open(s04 / 'rsm' / 'confirm' / 'result.csv')))[0]
+    st = list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'starts.csv')))
+    cands = list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'candidates.csv')))
+    if where == 'both':                                                     # old code: M = 1
+        assert res['state'].startswith('R0 (i)') and res['M'] == '0' and res['f1_hat_star'] == ''
+        assert res['n_tried'] == '0' and res['n_ngoai_tam_giac'] == '0' and fake_eval['calls'] == 0
+        assert not cands
+        assert all(r['success'] == 'true' and r['converged'] == 'false' and r['tri_ok'] == 'false'
+                   and json.loads(r['tri_sums'])['xy'] > rc.TRI_MAX for r in st)
+    elif where == 'step2':
+        assert res['state'].startswith('R0 (i)') and res['M'] == '0' and res['f1_hat_star'] != ''
+        assert all((r['converged'] == 'true' and r['tri_ok'] == 'true') if r['step'] == '1'
+                   else r['converged'] == 'false' for r in st)
+    elif where == 'mixed':                                                  # old code keeps `over`
+        assert res['M'] == '1' and res['n_ngoai_tam_giac'] == '0' and len(cands) == 1
+        assert float(cands[0]['omega_c_xy']) + 2 * float(cands[0]['omega_o_xy']) <= rc.TRI_MAX
+    else:                                                                   # 'corner'
+        assert res['state'].startswith('R0 (i)') and res['M'] == '0' and res['n_ngoai_tam_giac'] == '0'
+
+
+def test_adrc_candidate_outside_the_triangle_is_dropped_before_m(tmp_path, dummy_dll, fake_eval, monkeypatch):
+    """S04 v6.8 12.3 (ii), reworked for C3-11: the corner used before is now refused by the binary64
+    check; the float32 drop is exercised with a stubbed s4.gain_check, since with the 0.01 margin no
+    real point passes binary64 and fails float32. The candidate with the smaller f2_hat is dropped
+    before M is counted; the kept boundary solution is still ranked cand_id 1."""
+    import scipy.optimize as so
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    kept = _code_at_sum(dom, 199.5)
+    drop = _code_at_sum(dom, 199.98)                            # both inside the margin; drop smaller f2_hat
+
+    def fake_min(fun, x0, **kw):
+        step2 = len(kw.get('constraints') or []) == 4
+        x = drop if step2 and x0[0] > 0 else kept               # step 2, part of the starts
+        return so.OptimizeResult(x=np.array(x, dtype=float), success=True, status=0, message='fake', nit=1)
+    monkeypatch.setattr(so, 'minimize', fake_min)
+    real_check = s4.gain_check
+
+    def stub(ctrl, g):
+        t, tri = real_check(ctrl, g)
+        return t, tri + (['float32 triangle (stub)'] if g['omega_c_xy'] > 119.9 else [])
+    monkeypatch.setattr(s4, 'gain_check', stub)
+    repo, s03, s04 = setup(tmp_path, dummy_dll, ctrls=('ADRC',), levels=LEVELS_TRI, q1=q1_tri, q2=q2_tri)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    cands = list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'candidates.csv')))
+    assert len(cands) == 1 and cands[0]['cand_id'] == '1'
+    row = cands[0]
+    assert float(row['omega_c_xy']) + 2 * float(row['omega_o_xy']) == pytest.approx(199.5, abs=1e-9)
+    assert float(row['omega_c_xy']) + 2 * float(row['omega_o_xy']) <= rc.TRI_MAX
+    res = list(csv.DictReader(open(s04 / 'rsm' / 'confirm' / 'result.csv')))[0]
+    assert res['state'] == 'x_RSM' and res['M'] == '1' and res['n_ngoai_tam_giac'] == '1'
+    assert res['n_tried'] == '1' and res['ga_in_tri_band'] == 'false'
+    assert set(json.loads(res['ga_tri_sums'])) == {'xy', 'wz'}
+
+
+def test_adrc_every_candidate_outside_the_triangle_is_state_ii(tmp_path, dummy_dll, fake_eval, monkeypatch):
+    """S04 v6.8 12.3 (ii), reworked for C3-11 (the float32 drop stubbed, as above): M = 0 after the
+    drop is failure state (ii): no evaluator call, no candidate row, the axial sensitivity has no
+    point; the GA point inside the band still reports ga_in_tri_band true."""
+    import scipy.optimize as so
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    kept = _code_at_sum(dom, 199.5)
+    drop = _code_at_sum(dom, 199.98)
+
+    def fake_min(fun, x0, **kw):
+        step2 = len(kw.get('constraints') or []) == 4           # step 2 of ADRC, every start
+        return so.OptimizeResult(x=np.array(drop if step2 else kept, dtype=float), success=True, status=0,
+                                 message='fake', nit=1)
+    monkeypatch.setattr(so, 'minimize', fake_min)
+    real_check = s4.gain_check
+
+    def stub(ctrl, g):
+        t, tri = real_check(ctrl, g)
+        return t, tri + (['float32 triangle (stub)'] if g['omega_c_xy'] > 119.9 else [])
+    monkeypatch.setattr(s4, 'gain_check', stub)
+    repo, s03, s04 = setup(tmp_path, dummy_dll, ctrls=('ADRC',), levels=LEVELS_TRI, q1=q1_tri, q2=q2_tri)
+    p = s04 / 'selected.csv'
+    sel = list(csv.DictReader(open(p, encoding='utf-8')))
+    row = next(r for r in sel if r['kind'] == 'send_to_HIL')
+    row['omega_c_xy'] = repr(199.995 - 2 * float(row['omega_o_xy']))   # x_GA inside the band (v6.8 12.3)
+    s3.write_csv(str(p), sel)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    res = list(csv.DictReader(open(s04 / 'rsm' / 'confirm' / 'result.csv')))[0]
+    assert res['state'].startswith('R0 (ii)') and res['rsm_class'] == 'R0'
+    assert res['M'] == '0' and res['n_ngoai_tam_giac'] == '1' and res['n_tried'] == '0'
+    assert fake_eval['calls'] == 0
+    assert not list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'candidates.csv')))
+    ax = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'axial_sens.csv')))
+    assert ax[0]['at'] == 'none'
+    assert res['ga_in_tri_band'] == 'true'
+
+
+def test_pid_result_has_no_triangle_columns_filled(tmp_path, dummy_dll, fake_eval):
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    res = list(csv.DictReader(open(s04 / 'rsm' / 'confirm' / 'result.csv')))[0]
+    assert res['n_ngoai_tam_giac'] == '0' and res['ga_tri_sums'] == '' and res['ga_in_tri_band'] == ''
+    assert res['state'] == 'x_RSM'
+
+
+def test_triangle_constraints_use_the_solver_margin():
+    """C3-32 (Liam 23/11 "Dung le 1e-6"): the SLSQP constraint is TRI_MAX - TRI_SOLVER_MARGIN - sum; the
+    independent binary64 check keeps the exact TRI_MAX; SOLVER records the margin and its basis."""
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    cons = rc.triangle_constraints('ADRC', dom)
+    assert len(cons) == 2 and rc.TRI_AXES == ('xy', 'wz')
+    f = cons[0]['fun']                                                # xy
+    code = _code_at_sum(dom, 199.5)
+    assert f(code) == pytest.approx(rc.TRI_MAX - rc.TRI_SOLVER_MARGIN - 199.5, abs=1e-9)
+    over = _code_at_sum(dom, rc.TRI_MAX - rc.TRI_SOLVER_MARGIN / 2)   # refused for the solver, exact-ok
+    assert f(over) < 0
+    assert rc.triangle_check('ADRC', dom)(over)['xy'] <= rc.TRI_MAX
+    assert rc.triangle_constraints('PID', _dom(LEVELS['PID'], 'PID')) == ()
+    assert rc.triangle_check('PID', _dom(LEVELS['PID'], 'PID')) is None
+    assert rc.SOLVER['tri_max'] == rc.TRI_MAX and rc.SOLVER['tri_margin'] == rc.TRI_SOLVER_MARGIN == 1e-6
+    assert '1e-6' in rc.SOLVER['tri_margin_basis']
+
+
+def test_solver_margin_recorded_in_meta_and_lock(tmp_path, dummy_dll, fake_eval):
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    meta = (s04 / 'rsm' / 'meta.yaml').read_text(encoding='utf-8')
+    assert 'tri_margin' in meta and 'tri_margin_basis' in meta
+    lock = json.load(open(s04 / 'rsm' / 'fit' / 'lock.yaml', encoding='utf-8'))
+    assert lock['solver'] == rc.SOLVER and lock['solver']['tri_margin'] == 1e-6
+
+
+def test_read_design_sealed_missing_stops(tmp_path, dummy_dll):
+    """S04 v6.7 9.6: read_design reads sealed/design.csv only: missing -> Stop; a public design.csv is not
+    a substitute (the fixture has none)."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    assert not (s03 / 'design.csv').exists()                       # no public design.csv: still works
+    d = rc.read_design(str(s03), 'PID')
+    assert d and d[0][0] == 'centre'
+    rc.run_phase('fit', str(s04), dummy_dll)
+    os.remove(s03 / 'sealed' / 'design.csv')
+    with pytest.raises(rc.Stop):
+        rc.read_design(str(s03), 'PID')
+    with pytest.raises(rc.Stop):                                 # fingerprint sees the change first
+        rc.run_phase('opt', str(s04), dummy_dll)
+
+
+def test_real_slsqp_respects_the_triangle(tmp_path, dummy_dll, fake_eval):
+    """C3-11: REAL SLSQP (no mock) on LEVELS_TRI: every solver result that counts as converged passes the
+    exact binary64 check (sum <= TRI_MAX, no delta), and every candidate is inside the triangle."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll, ctrls=('ADRC',), levels=LEVELS_TRI, q1=q1_tri, q2=q2_tri)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    st = list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'starts.csv')))
+    conv = [r for r in st if r['converged'] == 'true']
+    assert conv
+    for r in conv:
+        sums = json.loads(r['tri_sums'])
+        assert r['tri_ok'] == 'true' and all(v <= rc.TRI_MAX for v in sums.values()), r['tri_sums']
+    cands = list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'candidates.csv')))
+    assert cands
+    for r in cands:
+        assert float(r['omega_c_xy']) + 2 * float(r['omega_o_xy']) <= rc.TRI_MAX
+        assert float(r['omega_c_wz']) + 2 * float(r['omega_o_wz']) <= rc.TRI_MAX
+    res = list(csv.DictReader(open(s04 / 'rsm' / 'confirm' / 'result.csv')))[0]
+    assert res['state'] == 'x_RSM'                                 # state None: candidates found
+
+
+def test_run_opt_stops_without_classify(tmp_path, dummy_dll, fake_eval, monkeypatch):
+    """C3-25: run_opt needs gain_table.classify (S03Stop -> Stop) before any simulation."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    monkeypatch.delattr(s4.gain_table, 'classify')
+    with pytest.raises(rc.Stop, match='classify'):
+        rc.run_phase('opt', str(s04), dummy_dll)
+    assert fake_eval['calls'] == 0
+
+
+def test_ga_points_count_ngoai_bang_as_unlabelled(tmp_path, dummy_dll, fake_eval):
+    """S04 v6.8 2: a GA candidate with status ngoai_bang was not run (no evals row): unlabelled, its own reason."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll, ctrls=('ADRC',))
+    p = s04 / 'history_ADRC.csv'
+    rows = list(csv.DictReader(open(p, encoding='utf-8')))
+    rows.append(dict(rows[0], cand_id='99', status='ngoai_bang'))
+    s3.write_csv(str(p), rows)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    summ = next(r for r in csv.DictReader(open(s04 / 'rsm' / 'check' / 'ga_errors.csv')) if r['kind'] == 'summary')
+    assert json.loads(summ['unlabelled_by_reason']) == {'ngoai_bang (not run)': 1}
+    assert summ['n_unlabelled'] == '1' and summ['n_labelled'] == '2'
 
 
 # ── locks, attempts, no overwrite (12.7) ─────────────────────────────────────────────
@@ -885,7 +1165,7 @@ def test_lock_edited_and_recommitted_stops(tmp_path, dummy_dll, fake_eval):
     rc.run_phase('opt', str(s04), dummy_dll)
     fit = s04 / 'rsm' / 'fit'
     (fit / 'coefs.csv').write_text((fit / 'coefs.csv').read_text().replace('0.03', '0.031', 1))
-    lk = json.load(open(fit / 'lock.yaml'))
+    lk = json.load(open(fit / 'lock.yaml', encoding='utf-8'))
     lk['files']['fit/coefs.csv'] = dict(zip(('sha256', 'sha256_lf'), rc.file_sha(str(fit / 'coefs.csv'))))
     (fit / 'lock.yaml').write_text(json.dumps(lk))
     _commit_all(repo, fit, 'edit')
@@ -1021,6 +1301,130 @@ def test_candidate_filter_bounds_and_dedup():
     assert [c['code'] for c in got] == [a, at]                                 # RSM2-7: input order reversed
 
 
+def test_triangle_constraints_pid_none_adrc_two_axes():
+    """S04 v6.8 12.3 (G-Q4): the SLSQP constraints omega_c + 2 omega_o <= 199.99 of each axis on the decoded real
+    values, the analytic Jacobian included (decode_slope: log/log on xy, log/lin on wz); () for PID."""
+    assert rc.TRI_MAX == 199.99
+    assert rc.triangle_constraints('PID', _dom(LEVELS['PID'], 'PID')) == ()
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    cons = rc.triangle_constraints('ADRC', dom)
+    assert len(cons) == 2 and all(c['type'] == 'ineq' for c in cons)
+    c = np.array([0.4, -0.2, 0.1, 0.7, 0.0, 0.0, 0.0])
+    g = _gains(dom, c)
+    assert cons[0]['fun'](c) == pytest.approx(
+        rc.TRI_MAX - rc.TRI_SOLVER_MARGIN - (g['omega_c_xy'] + 2 * g['omega_o_xy']), abs=1e-12)
+    assert cons[1]['fun'](c) == pytest.approx(
+        rc.TRI_MAX - rc.TRI_SOLVER_MARGIN - (g['omega_c_wz'] + 2 * g['omega_o_wz']), abs=1e-12)
+    num = np.array([[(con['fun'](c + h) - con['fun'](c - h)) / 2e-6 for h in np.eye(7) * 1e-6] for con in cons])
+    assert np.allclose([con['jac'](c) for con in cons], num, atol=1e-5)
+    assert rc.triangle_sums('PID', {}) == {}
+    assert rc.triangle_sums('ADRC', dict(omega_c_xy=100.0, omega_o_xy=40.0, omega_c_wz=8.0,
+                                       omega_o_wz=3.0)) == {'xy': 180.0, 'wz': 14.0}
+    h = 1e-6
+    assert rc.decode_slope(0.3, 1.0, 3.0, 'lin') == pytest.approx(1.0)
+    assert rc.decode_slope(0.3, 0.5, 8.0, 'log') == pytest.approx(
+        (s3.decode(0.3 + h, 0.5, 8.0, 'log') - s3.decode(0.3 - h, 0.5, 8.0, 'log')) / (2 * h), rel=1e-6)
+    c2 = np.zeros(7)                                             # omega_c_xy = 119.99, omega_o_xy = 40: on the bound
+    c2[0] = 2 * math.log((rc.TRI_MAX - 80.0) / 60.0) / math.log(9.0)
+    c2[1] = 1.0
+    assert cons[0]['fun'](c2) == pytest.approx(-rc.TRI_SOLVER_MARGIN, abs=1e-9)   # solver margin, exact bound
+
+
+def test_optimise_keeps_both_steps_inside_the_triangle():
+    """S04 v6.8 12.3: with the triangle constraints both SLSQP steps stay inside the band and the candidate sits
+    on the bound; without them the same problem ends at the corner 180 + 2 x 40 = 260."""
+    exp = rc.expected_codes()
+    C = np.array([exp[p][1] for p in rc.FIT_IDS])
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    b1 = rc.fit_ls(C, [q1_tri(c) for c in C])[0]
+    b2 = rc.fit_ls(C, [q2_tri(c) for c in C])[0]
+    starts = [C[i] for i in range(0, len(C), 12)]
+    state, f1s, rows, cands = rc.optimise(b1, b2, starts, rc.triangle_constraints('ADRC', dom))
+    assert state is None and cands
+    assert {r['step'] for r in rows} == {1, 2}
+    for row in rows:
+        if row['converged']:
+            g = _gains(dom, json.loads(row['code']))
+            assert max(rc.triangle_sums('ADRC', g).values()) <= rc.TRI_MAX + 1e-6
+    g = _gains(dom, cands[0]['code'])
+    assert rc.triangle_sums('ADRC', g)['xy'] == pytest.approx(rc.TRI_MAX, abs=1e-4)
+    assert s4.gain_check('ADRC', g) == ([], [])
+    state2, _, _, cands2 = rc.optimise(b1, b2, starts)
+    assert cands2 and rc.triangle_sums('ADRC', _gains(dom, cands2[0]['code']))['xy'] > 200
+
+
+def test_optimise_margin_check_is_inclusive_and_exact():
+    """C3-11: the binary64 margin check of triangle_check is inclusive and exact: a sum of exactly
+    TRI_MAX is inside, the next float above it is out, on either axis; a NaN sum fails."""
+    exp = rc.expected_codes()
+    C = np.array([exp[p][1] for p in rc.FIT_IDS])
+    b1 = rc.fit_ls(C, [q1_convex(c) for c in C])[0]
+    b2 = rc.fit_ls(C, [q2_convex(c) for c in C])[0]
+    starts = [C[0], C[1]]
+    nxt = math.nextafter(rc.TRI_MAX, math.inf)
+    for sums, ok in (({'xy': rc.TRI_MAX, 'wz': 10.0}, True),
+                     ({'xy': nxt, 'wz': 10.0}, False),
+                     ({'xy': 10.0, 'wz': nxt}, False),
+                     ({'xy': float('nan'), 'wz': 10.0}, False),
+                     ({'xy': 199.9900000005, 'wz': 10.0}, False)):
+        state, f1s, rows, cands = rc.optimise(b1, b2, starts, tri=lambda code, s=sums: dict(s))
+        if ok:
+            assert state is None and cands
+            assert all(r['converged'] and r['tri_ok'] is True for r in rows)
+        else:
+            assert state == 'i' and f1s is None and cands == []
+            assert all(r['success'] and not r['converged'] and r['tri_ok'] is False for r in rows)
+    state, f1s, rows, cands = rc.optimise(b1, b2, starts)
+    assert all(r['tri_sums'] == '' and r['tri_ok'] == '' for r in rows)
+    assert rc.triangle_check('PID', _dom(LEVELS['PID'], 'PID')) is None
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    c = np.array([0.4, -0.2, 0.1, 0.7, 0.0, 0.0, 0.0])
+    assert rc.triangle_check('ADRC', dom)(c) == rc.triangle_sums('ADRC', _gains(dom, c))
+
+
+def test_optimise_with_the_margin_check_never_uses_a_result_over_it():
+    """C3-11: with triangle_check the margin is kept by the result check, whatever SLSQP reports: a
+    converged result is inside, every candidate is inside, f1* comes from converged step-1 results
+    only. The state is not asserted (solver rounding)."""
+    exp = rc.expected_codes()
+    C = np.array([exp[p][1] for p in rc.FIT_IDS])
+    dom = _dom(LEVELS_TRI['ADRC'], 'ADRC')
+    b1 = rc.fit_ls(C, [q1_tri(c) for c in C])[0]
+    b2 = rc.fit_ls(C, [q2_tri(c) for c in C])[0]
+    starts = [C[i] for i in range(0, len(C), 12)]
+    state, f1s, rows, cands = rc.optimise(b1, b2, starts, rc.triangle_constraints('ADRC', dom),
+                                          rc.triangle_check('ADRC', dom))
+    for row in rows:
+        s = json.loads(row['tri_sums'])
+        assert row['tri_ok'] == (max(s.values()) <= rc.TRI_MAX)
+        assert not row['converged'] or row['tri_ok']
+    for c in cands:
+        assert max(rc.triangle_sums('ADRC', _gains(dom, c['code'])).values()) <= rc.TRI_MAX
+    if f1s is not None:
+        assert f1s == min(r['f1_hat'] for r in rows if r['step'] == 1 and r['converged'])
+
+
+@pytest.mark.parametrize('lv,code,ok', [
+    (dict(kp_xy=(0.5, 41.0)), [1.0, 0, 0, 0, 0, 0, 0], True),           # exactly the ceiling
+    (dict(kp_xy=(0.5, 41.0000001)), [1.0, 0, 0, 0, 0, 0, 0], True),     # binary64 above 41, float32 exactly 41.0
+    (dict(kp_xy=(0.5, 41.00001)), [1.0, 0, 0, 0, 0, 0, 0], False),      # float32 above the ceiling
+    (dict(kp_wz=(0.5, 8.0)), [0, 0, 1.0, 0, 0, 0, 0], False),           # float32 8.0 above the ceiling 4.6
+    (dict(kp_wz=(0.5, 8.0)), [0.0] * 7, True),                         # inside the table
+])
+def test_to_gains_checks_the_range_table_on_float32(tmp_path, dummy_dll, lv, code, ok):
+    """S04 v6.8 12.3 (ii): to_gains compares the float32 gains with the range table (a binary64 just above the
+    ceiling can round down to an accepted float32)."""
+    levels = dict(LEVELS, PID=dict(LEVELS['PID'], **lv))
+    repo, s03, s04 = setup(tmp_path, dummy_dll, levels=levels)
+    inp = rc.Inputs(str(s04), dummy_dll)
+    if ok:
+        g, edge, dom = rc.to_gains(inp, 'PID', [float(x) for x in code])
+        assert s4.gain_check('PID', g) == ([], [])
+    else:
+        with pytest.raises(rc.Stop, match='range table'):
+            rc.to_gains(inp, 'PID', [float(x) for x in code])
+
+
 def test_edge_side_and_source_columns(tmp_path, dummy_dll, fake_eval):
     repo, s03, s04 = setup(tmp_path, dummy_dll, q1=q1_flat, q2=q2_concave)
     rc.run_phase('fit', str(s04), dummy_dll)
@@ -1056,7 +1460,7 @@ def _main_mode(tmp_path, dummy_dll, monkeypatch):
     repo = make_repo(tmp_path)
     s03 = make_s03(tmp_path, dll=dummy_dll, fake=False)
     s04 = make_s04(repo, s03, dummy_dll)
-    lk = json.load(open(s04 / 'lock.yaml'))
+    lk = json.load(open(s04 / 'lock.yaml', encoding='utf-8'))
     lk['common'].update(tool_check=False, unsealed=True, fingerprint=s4.fingerprint(dummy_dll, str(s03), unsealed=True))
     for c in lk['controllers'].values():
         c['tool_check'] = False
@@ -1220,7 +1624,7 @@ def test_two_commits_bringing_the_same_done_row_stop(tmp_path, dummy_dll, fake_e
     git_out(repo, 'checkout', f_commit, '--', rel_rsm + '/attempts.csv', rel_rsm + '/fit', rel_rsm + '/meta.yaml')
     fit = s04 / 'rsm' / 'fit'
     (fit / 'coefs.csv').write_text((fit / 'coefs.csv').read_text().replace('0.03', '0.031', 1))
-    lk = json.load(open(fit / 'lock.yaml'))
+    lk = json.load(open(fit / 'lock.yaml', encoding='utf-8'))
     lk['files']['fit/coefs.csv'] = dict(zip(('sha256', 'sha256_lf'), rc.file_sha(str(fit / 'coefs.csv'))))
     (fit / 'lock.yaml').write_text(json.dumps(lk))
     git_out(repo, 'add', '--', rel_rsm)
@@ -1263,10 +1667,11 @@ def test_edge_source_and_limit(tmp_path, dummy_dll, fake_eval):
     the candidate has factors on both sides, so the H branch is checked with a non-empty edge_limit."""
     repo = make_repo(tmp_path)
     s03 = make_s03(tmp_path, q1=q1_flat, q2=q2_mixed, dll=dummy_dll)
-    rows = list(csv.DictReader(open(s03 / 'levels.csv')))
+    p = s03 / 'sealed' / 'levels_sangloc.csv'                        # v6.7 9.6: the sources live in the sealed file
+    rows = list(csv.DictReader(open(p, encoding='utf-8')))
     for r in rows:
         r['L_nguon'], r['H_nguon'] = '0', 'hết lưới'
-    s3.write_csv(str(s03 / 'levels.csv'), rows)
+    s3.write_csv(str(p), rows)
     s04 = make_s04(repo, s03, dummy_dll, q1=q1_flat, q2=q2_mixed)
     rc.run_phase('fit', str(s04), dummy_dll)
     rc.run_phase('opt', str(s04), dummy_dll)
@@ -1276,6 +1681,29 @@ def test_edge_source_and_limit(tmp_path, dummy_dll, fake_eval):
     assert 0 < n_high < 7                                      # RSM3-6: both sides present
     assert c['edge_src'].count(':H:hết lưới') == n_high and c['edge_src'].count(':L:0') == 7 - n_high
     assert (c['edge_limit'] != '') == (n_high > 0) and c['edge_limit'].count(':H') == n_high
+
+
+def test_edge_limit_names_the_table_ceiling(tmp_path, dummy_dll, fake_eval):
+    """S04 v6.8 section 2 (C3-7): the same construction as test_edge_source_and_limit, but the flagged
+    bound of ki_xy has source 'trần bảng chặn' (H = T): edge_limit names it with EDGE_LIMIT_TABLE,
+    after the grid-end limits, and ki_xy:H appears in edge_limit only there."""
+    repo = make_repo(tmp_path)
+    s03 = make_s03(tmp_path, q1=q1_flat, q2=q2_mixed, dll=dummy_dll)
+    p = s03 / 'sealed' / 'levels_sangloc.csv'                        # v6.7 9.6: the sources live in the sealed file
+    rows = list(csv.DictReader(open(p, encoding='utf-8')))
+    for r in rows:
+        r['L_nguon'] = '0'
+        r['H_nguon'] = 'trần bảng chặn' if r['factor'] == 'ki_xy' else 'hết lưới'
+    s3.write_csv(str(p), rows)
+    s04 = make_s04(repo, s03, dummy_dll, q1=q1_flat, q2=q2_mixed)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    c = list(csv.DictReader(open(s04 / 'rsm' / 'opt' / 'candidates.csv', encoding='utf-8')))[0]
+    table_limit = 'vùng ngoài bảng chặn không thuộc thí nghiệm (DUT từ chối gain đó)'   # S04 v6.8 section 2
+    assert c['edge_limit'].endswith(' | ' + table_limit + ': ki_xy:H')
+    assert c['edge_limit'].startswith('vùng ngoài biên chưa khảo sát bằng GA: ')
+    assert c['edge_limit'].count('ki_xy:H') == 1                  # only in the table message
+    assert ':H:trần bảng chặn' in c['edge_src']
 
 
 def _hard_link(src, dst):
@@ -1421,7 +1849,7 @@ def test_end_to_end_with_a_real_s04_tool_check(tmp_path, monkeypatch, capsys):
     -> rsm fit, opt (real confirmation), test. Never main numbers (L82)."""
     repo = make_repo(tmp_path)
     lv = _levels_near_defaults()
-    s03 = make_s03(tmp_path, dll=_DLL, levels=lv, gate=(0.2,))
+    s03 = make_s03(tmp_path, dll=_DLL, levels=lv, gate=(0.2,), trial=True)   # v6.7 8: --tool-check needs an S03 --trial
     out = repo / '05_DATA' / 'results' / 'S04' / 'run01'
     common = ['--tool-check', '--controller', 'PID', '--s03', str(s03), '--pop', '4', '--gen-base', '1',
               '--gen-max', '1', '--dll', _DLL, '--out', str(out)]
@@ -1447,3 +1875,101 @@ def test_end_to_end_with_a_real_s04_tool_check(tmp_path, monkeypatch, capsys):
     cost = list(csv.DictReader(open(out / 'rsm' / 'check' / 'cost.csv')))
     main = next(r for r in cost if r['item'] == 'S04 main')
     assert main['n_runs_planned'] == main['n_runs_actual']          # the seeds run (1), not the locked ones (5)
+
+
+# ── C3-44: every guarded S03 input is refused from its directory entry before it is opened ──
+
+def _c3_spy(monkeypatch):
+    """builtins.open + os.open spy: records the real path of every opened name and the (dev, ino) of
+    every opened descriptor, so a hard-link alias is caught by the opened target, not by its name."""
+    rec = []
+    real_open, real_os_open = builtins.open, os.open
+
+    def note(name, f):
+        try:
+            st = os.fstat(f.fileno() if hasattr(f, 'fileno') else f)
+        except (AttributeError, OSError, TypeError):
+            st = None
+        try:
+            real = os.path.normcase(os.path.realpath(name))
+        except (TypeError, ValueError):
+            real = None
+        rec.append((real, (st.st_dev, st.st_ino) if st else None))
+
+    def spy_open(name, *a, **kw):
+        f = real_open(name, *a, **kw)
+        note(name, f)
+        return f
+
+    def spy_os_open(name, *a, **kw):
+        fd = real_os_open(name, *a, **kw)
+        note(name, fd)
+        return fd
+
+    monkeypatch.setattr(builtins, 'open', spy_open)
+    monkeypatch.setattr(os, 'open', spy_os_open)
+
+    class Spy:
+        def opened(self, path):
+            try:
+                st = os.stat(path)
+                ident = (st.st_dev, st.st_ino)
+            except OSError:
+                ident = None
+            real = os.path.normcase(os.path.realpath(path))
+            return any(r == real or (i is not None and i == ident) for r, i in rec)
+
+        def under(self, dirpath):
+            base = os.path.normcase(os.path.realpath(dirpath)) + os.sep
+            return any(r is not None and r.startswith(base) for r, _ in rec)
+
+    return Spy()
+
+
+@pytest.mark.parametrize('rel', ['sealed/sangloc/ket_qua.json', 'sealed/sangloc_thu/so_dem.json'])
+def test_c3_44_rsm_refuses_a_hard_link_before_the_start_row(tmp_path, dummy_dll, monkeypatch, rel):
+    """C3-44 (L56): every S03 file check_inputs fingerprints is checked from its path entry before the
+    start row; a hard-link alias of a sealed input to sealed_test/runs_test.csv is refused and the
+    target bytes are never opened."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    target = s03 / 'sealed_test' / 'runs_test.csv'
+    victim = s03.joinpath(*rel.split('/'))
+    os.remove(victim)
+    os.link(target, victim)
+    spy = _c3_spy(monkeypatch)
+    with pytest.raises(rc.Stop, match='hard link'):
+        rc.run_phase('fit', str(s04), dummy_dll)
+    assert not spy.opened(target)                                    # the aliased bytes were never read
+    p = s04 / 'rsm' / 'attempts.csv'
+    assert not p.exists() or all(r['kind'] != 'start' for r in att(s04))   # refused before the start row
+
+
+def test_c3_44_rsm_refuses_a_junction_directory(tmp_path, dummy_dll, monkeypatch):
+    """C3-44: a junction where sealed/sangloc_thu/ should be is refused from the path entry; the file
+    behind it is never opened."""
+    if sys.platform != 'win32':
+        pytest.skip('junction needs Windows')
+    import _winapi
+    import shutil
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    other = s03 / 'elsewhere_thu'
+    other.mkdir()
+    (other / 'so_dem.json').write_text('{}', encoding='utf-8')
+    shutil.rmtree(s03 / 'sealed' / 'sangloc_thu')
+    _winapi.CreateJunction(str(other), str(s03 / 'sealed' / 'sangloc_thu'))
+    spy = _c3_spy(monkeypatch)
+    with pytest.raises(rc.Stop, match='link'):
+        rc.run_phase('fit', str(s04), dummy_dll)
+    assert not spy.opened(other / 'so_dem.json')
+
+
+def test_c3_44_rsm_main_mode_refuses_a_non_bool_trial(tmp_path, dummy_dll, monkeypatch, fake_eval):
+    """C3-44: check_mode reads only the public meta.yaml; trial: \"yes\" is not the bool -> refused,
+    no start row."""
+    repo, s03, s04 = _main_mode(tmp_path, dummy_dll, monkeypatch)
+    (s03 / 'meta.yaml').write_text(
+        'trial: "yes"     # x\nstatus: "ran to the end"\nmu_levels: [0.4, 0.5, 0.6]\n', encoding='utf-8')
+    with pytest.raises(rc.Stop, match='bool'):
+        rc.run_phase('fit', str(s04), dummy_dll)
+    p = s04 / 'rsm' / 'attempts.csv'
+    assert not p.exists() or all(r['kind'] != 'start' for r in att(s04))

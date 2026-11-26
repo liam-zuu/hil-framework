@@ -11,7 +11,10 @@ runs and post checks) and the S03 run it used; writes <S04>/rsm/ (S04 section 8)
               lock.yaml); a middle-mu pair; variants no_flag, cens05 (f1 cut at 0.5 m),
               drop_axial_<point_id>; rsm/fit/ and rsm/fit/lock.yaml.
   opt   12.3  two SLSQP steps on the model from the 143 CCD points (min f1_hat; min f2_hat with
-              f1_hat <= f1_hat* + 0.01 m and f1_hat <= D), candidate list (eps 1e-6, duplicates
+              f1_hat <= f1_hat* + 0.01 m and f1_hat <= D, for ADRC both with omega_c + 2 omega_o
+              <= 199.99 - 1e-6 for the solver, the exact check 199.99 kept, per axis (v6.8;
+              C3-11 / C3-32); candidates outside the range table stop, outside the LADRC
+              triangle on float32 are dropped before M), candidate list (eps 1e-6, duplicates
               closer than 1e-4, order f2_hat, f1_hat, codes); 12.4 confirmation on fwsim of at most
               min(5, M) candidates with the GA evaluator (s04_ga.Evaluator: same runs, scoring,
               run_error rule), labels of every tried candidate; mu3 (x_RSM at the low and high mu
@@ -61,9 +64,15 @@ import fwsim                 # noqa: E402
 import s03_doe as s3         # noqa: E402
 import s04_ga as s4          # noqa: E402
 
-SPEC = 'S04 v6.4 section 12 (06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md)'
+SPEC = ('S04 v6.4 section 12 with v6.7 section 9 item 6 and the v6.8 triangle rule of 12.3 '
+        '(06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md)')
 # settings of phases 1-2, constants of the script, locked by its commit before any data is read (12.7)
-SOLVER = dict(method='SLSQP', ftol=1e-9, maxiter=500)      # 12.3
+TRI_MAX = 199.99              # S04 v6.8 12.3 (G-Q4): omega_c + 2 omega_o <= 199.99 per axis, real values (margin 0.01)
+TRI_SOLVER_MARGIN = 1e-6      # C3-11 / C3-32 (Liam 23/11 "Dung le 1e-6"): the solver sees TRI_MAX - this;
+                              # the independent binary64 check keeps the exact TRI_MAX
+TRI_AXES = ('xy', 'wz')
+SOLVER = dict(method='SLSQP', ftol=1e-9, maxiter=500, tri_max=TRI_MAX, tri_margin=TRI_SOLVER_MARGIN,
+              tri_margin_basis='cùng bậc ε = 1e-6 của ràng buộc f1, S04 §12.3')   # 12.3 (optimise reads method/ftol/maxiter)
 EPS = 1e-6                    # m, one tolerance everywhere in 12.3-12.4
 DEDUP = 1e-4                  # Euclidean distance in code space: closer candidates are one (12.3)
 K = 5                         # at most min(K, M) candidates confirmed (12.4)
@@ -81,9 +90,13 @@ FIT_BOXES = ('centre', 'outer', 'axial')
 TEST_IDS = tuple(range(s3.TEST_FIRST, s3.TEST_FIRST + s3.N_TEST))
 USABLE_STATUS = ('ok', 'track_err')
 USABLE_COMPLETED = ('true', 'false', 'inconclusive')
-S03_PUBLIC = ['meta.yaml', 'design.csv', 'levels.csv']
-S03_SEALED = ['sealed/runs.csv', 'sealed/notes.json']
+S03_PUBLIC = ['meta.yaml', 'levels.csv']   # S04 v6.7 9.6: design.csv is sealed now (never the public one)
+S03_SEALED = ['sealed/runs.csv', 'sealed/notes.json', 'sealed/design.csv', 'sealed/levels_sangloc.csv']
 S03_SEALED_TEST = ['sealed_test/runs_test.csv', 'sealed_test/notes.json']
+# C3-44: every S03 run file any phase touches (s4.fingerprint inside check_inputs hashes the whole lock
+# list: ket_qua.json, so_dem.json, sweep.csv, kiem_ngoai_mien.csv included) is link / hard-link checked
+# from its path entry BEFORE the start row and before anything is opened
+S03_GUARDED = list(dict.fromkeys(S03_PUBLIC + S03_SEALED + list(s4.s03_lock_names(unsealed=True))))
 CLIP_TOL = 1e-9               # RSM-15: largest move of an SLSQP solution back into the box (rounding only)
 PHASES = ('fit', 'opt', 'test')
 RUN_LOCK_PREFIX = 'rsm_compare_'   # RSM4-2: name of the run lock (Windows mutex) of an rsm/ folder
@@ -110,10 +123,17 @@ INTERPRETATIONS = [
     'mu the two base fits are the same model and are checked equal',
     'rank: numpy.linalg.matrix_rank with its default tolerance; a fit of rank < 36 has no coefficients',
     'SLSQP with the analytic gradient; converged = scipy OptimizeResult.success with a finite solution whose move '
-    'back into [-1, 1]^7 is at most 1e-9 (rounding; RSM-15); f1_hat, f2_hat on the clipped point',
+    'back into [-1, 1]^7 is at most 1e-9 (rounding; RSM-15); ADRC: and inside the triangle margin (next items); '
+    'f1_hat, f2_hat on the clipped point',
     'duplicates: greedy in the sorted order, a candidate within 1e-4 (Euclidean, codes) of a kept one is dropped '
     '(Codex RSM-15 on chains A-B-C: kept, deterministic)',
-    'code to gain: s03_doe.decode on levels.csv; bounds: s03_doe.check_bounds; edge flag and level source: '
+    'S04 v6.7 9.6: the S03 inputs of every phase are the sealed files of the v8.5 screening: the design comes '
+    'from sealed/design.csv (never the public one, S03_PUBLIC no longer holds it), the GA domain check uses '
+    's04_ga.read_domain on sealed/levels_sangloc.csv; both are hashed in S03_SEALED after the start commit '
+    '(RSM-1 unchanged: nothing under sealed/ is opened before it); the S04 fingerprint of check_inputs '
+    '(s04_ga.fingerprint) now locks the same sealed files and so_goc, the recheck keeps working unchanged',
+    'code to gain: s03_doe.decode on the locked domain (sealed/levels_sangloc.csv); bounds: '
+    's03_doe.check_bounds; edge flag and level source: '
     's04_ga.edge_report on the GA coordinate lo + (c + 1) / 2 (hi - lo)',
     'confirmation: s04_ga.Evaluator.candidate (run_gate, run_error once more in a new process, cause empty, '
     'score); a candidate is feasible when score gives status ok, g1 = 0 and g2..g5 <= 0',
@@ -156,6 +176,27 @@ INTERPRETATIONS = [
     'file SHA-256 in the locks and attempts.csv: of the bytes as written and of the bytes with CRLF -> LF '
     '(compared: the LF value, so a checkout with core.autocrlf keeps the lock valid)',
     'no x_GA (send_to_HIL infeasible in S04) stops the run: 12.5 does not define the classes without it',
+    'S04 v6.8 12.3 (G-Q4): for ADRC both SLSQP steps carry omega_c + 2 omega_o <= 199.99 - 1e-6 per axis '
+    '(xy, wz) on the real values after s03_doe.decode, analytic Jacobian; C3-11 / C3-32 (Liam 23/11 '
+    '"Dung le 1e-6"): the solver sees the margin tri_margin = 1e-6, same order as the epsilon of the f1 '
+    'constraint (SOLVER tri_margin_basis, written to rsm/meta.yaml solver and fit/lock.yaml); C3-11: each '
+    'solver result of both steps is checked again '
+    'on the binary64 gains decoded from its code (omega_c + 2 omega_o <= 199.99 on each axis, no tolerance, whatever '
+    'SLSQP reports): a result above is not converged (starts.csv tri_sums, tri_ok), so it sets neither f1* nor a '
+    'candidate; when no result of a step is left the state is (i); the float32 check of the next item is kept '
+    'before M is counted',
+    'code to gain (S04 v6.8 12.3 (ii)): after s03_doe.check_bounds the float32 gains go through s04_ga.gain_check '
+    '(tools/gain_table.py: the classify() Verdict is required, C3-25; a table without it stops the run): a gain outside '
+    'the range table stops the run; a candidate outside the LADRC triangle on float32 is dropped before M is '
+    'counted (result.csv n_ngoai_tam_giac), the kept candidates are ranked 1..M, and M = 0 after the drop is state '
+    '(ii); a GA candidate with status ngoai_bang (not run) is counted as unlabelled in ga_errors.csv',
+    'S04 v6.8 12.3: result.csv ga_tri_sums = omega_c + 2 omega_o per axis of x_GA on its real values, '
+    'ga_in_tri_band = true when one is above 199.99 (the band below 200 that the RSM search does not cover); both '
+    'empty for PID',
+    'C3-44: check_links refuses links, junctions and files with a second hard link on the WHOLE list of S03 '
+    'run files any phase touches (S03_GUARDED = S03_PUBLIC + S03_SEALED + s04_ga.s03_lock_names(unsealed=True): '
+    'ket_qua.json, so_dem.json, sweep.csv, kiem_ngoai_mien.csv too) before the start row and before anything is '
+    'opened; meta.yaml trial must be exactly the JSON bool (s04_ga.s03_is_trial: trial: "yes", 1, ... stops)',
 ]
 
 EVALUATOR = None              # tests replace it; None = s04_ga.Evaluator on fwsim.FirmwareSim(dll)
@@ -525,7 +566,7 @@ class Inputs:
         """RSM-13, RSM2-1: no source or output path of this script is a link or resolves elsewhere; none resolves
         into sealed_test/ (checked from the path entries, no file content is read)."""
         paths = [self.s04, os.path.join(self.s04, 'rsm')] + [os.path.join(self.s04, p) for p in self.s04_paths()]
-        paths += [os.path.join(self.s03, n) for n in S03_PUBLIC + S03_SEALED]
+        paths += [os.path.join(self.s03, n) for n in S03_GUARDED]      # C3-44: the whole lock list
         paths += [os.path.join(self.out, d) for d in out_dirs]
         paths += [os.path.join(self.out, p) for p in files_under(self.out, [d for d in out_dirs
                                                                              if os.path.isdir(os.path.join(self.out, d))])]
@@ -543,6 +584,10 @@ def check_mode(inp):
     meta = s03_meta(inp)
     if s4.meta_value(meta, 'status') != 'ran to the end':
         raise Stop(f'S03 run {inp.s03} did not run to the end (12.2)')
+    try:                                                    # C3-44: exactly the JSON bool
+        trial = s4.s03_is_trial(meta, inp.s03)
+    except SystemExit as e:
+        raise Stop(str(e)) from None
     fake = False
     try:
         fake = s4.meta_value(meta, 'rsm_fake') in (True, 'true')
@@ -554,7 +599,7 @@ def check_mode(inp):
     else:
         if fake:
             raise Stop('main run on an rsm_fake S03 folder')
-        if s4.meta_value(meta, 'trial') in (True, 'true') or len(set(inp.mu_levels)) != 3:
+        if trial or len(set(inp.mu_levels)) != 3:
             raise Stop('main RSM needs the main S03 run (three mu levels, not --trial)')
         if not inp.common.get('unsealed'):
             raise Stop('main RSM needs an S04 run made with --s03-unsealed (campaign A ended, L56)')
@@ -587,7 +632,7 @@ def check_inputs(inp):
                 raise Stop(f'{inp.s04}/{n} missing')
         L = inp.ctrl_lock(c)
         if s4.read_domain(inp.s03, c) != L['domain']:
-            raise Stop(f'{c}: the S03 levels.csv domain is not the S04 lock.yaml domain')
+            raise Stop(f'{c}: the S03 sealed/levels_sangloc.csv domain is not the S04 lock.yaml domain')
     for n in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv', 'notes.json'):
         if not os.path.isfile(os.path.join(inp.s04, 'post_checks', n)):
             raise Stop(f'{inp.s04}/post_checks/{n} missing')
@@ -601,18 +646,22 @@ def expected_codes():
 
 
 def read_design(s03_dir, ctrl):
-    """{point_id: (box, codes)} of design.csv for one controller (duplicates stop)."""
+    """{point_id: (box, codes)} of sealed/design.csv for one controller (duplicates stop). S04 v6.7 9.6:
+    the sealed design of the S03 v8.5 screening, never the public design.csv; a missing file stops."""
+    p = os.path.join(s03_dir, 'sealed', 'design.csv')
+    if not os.path.isfile(p):
+        raise Stop(f'{p} missing: the design of the S03 v8.5 screening (S04 v6.7 section 9 item 6)')
     out = {}
-    for r in read_csv(os.path.join(s03_dir, 'design.csv')):
+    for r in read_csv(p):
         if r['controller'] != ctrl:
             continue
         pid = int(r['point_id'])
         if pid in out:
-            raise Stop(f'design.csv: point {pid} of {ctrl} twice')
+            raise Stop(f'sealed/design.csv: point {pid} of {ctrl} twice')
         try:
             codes = tuple(float(r[f'X{k}']) for k in range(1, 8))
         except (KeyError, ValueError):
-            raise Stop(f'design.csv: point {pid} of {ctrl} has no X1..X7 codes') from None
+            raise Stop(f'sealed/design.csv: point {pid} of {ctrl} has no X1..X7 codes') from None
         out[pid] = (r['box'], codes)
     return out
 
@@ -621,7 +670,8 @@ def check_fit_design(design, ctrl):
     exp = expected_codes()
     fit = {p: v for p, v in design.items() if v[0] in FIT_BOXES}
     if set(fit) != set(FIT_IDS):
-        raise Stop(f'{ctrl}: the centre / outer / axial points of design.csv are not point_id 0, 1-128, 257-270 '
+        raise Stop(f'{ctrl}: the centre / outer / axial points of sealed/design.csv are not point_id 0, '
+                   f'1-128, 257-270 '
                    f'(12.2): extra {sorted(set(fit) - set(FIT_IDS))[:5]}, missing {sorted(set(FIT_IDS) - set(fit))[:5]}')
     for p in FIT_IDS:
         if fit[p] != exp[p]:
@@ -650,7 +700,7 @@ def need_run(by, pid, v, mu, ctrl, src, box):
         raise Stop(f'{src}: {len(rs)} runs of {ctrl} point {pid} at v = {v}, mu = {mu} (exactly one needed)')
     r = rs[0]
     if r['box'] != box:
-        raise Stop(f'{src}: {ctrl} point {pid} v = {v} mu = {mu} has box {r["box"]!r}, design.csv {box!r}')
+        raise Stop(f'{src}: {ctrl} point {pid} v = {v} mu = {mu} has box {r["box"]!r}, sealed/design.csv {box!r}')
     if r['status'] == 'run_error':
         raise Stop(f'{src}: run_error at {ctrl} point {pid} v = {v} mu = {mu} (S03 has no replacement row)')
     if r['status'] not in USABLE_STATUS or r['completed'] not in USABLE_COMPLETED:
@@ -945,8 +995,60 @@ def load_coefs(inp):
     return {k: np.array([v[t] for t in TERMS]) for k, v in out.items()}
 
 
-def optimise(b1, b2, starts):
-    """12.3: (state, f1_star, start rows, candidates [dict code, f1h, f2h]). state None or 'i' / 'ii'."""
+def decode_slope(code, L, H, scale):
+    """d/d code of s03_doe.decode(code, L, H, scale)."""
+    if scale == 'log':
+        return s3.decode(code, L, H, scale) * math.log(H / L) / 2.0
+    return (H - L) / 2.0
+
+
+def triangle_sums(ctrl, g):
+    """S04 v6.8 12.3: {axis: omega_c + 2 omega_o} on the real (binary64) gains g; {} for PID."""
+    if ctrl != 'ADRC':
+        return {}
+    return {ax: g[f'omega_c_{ax}'] + 2.0 * g[f'omega_o_{ax}'] for ax in TRI_AXES}
+
+
+def triangle_constraints(ctrl, dom):
+    """S04 v6.8 12.3 (G-Q4): for LADRC the SLSQP constraints omega_c + 2 omega_o <= TRI_MAX - TRI_SOLVER_MARGIN
+    of each axis, on the real values after decoding (s03_doe.decode on the locked domain dom), with the analytic
+    Jacobian; () for PID. They go into BOTH steps of optimise. C3-11 / C3-32: the solver works against the
+    margin 1e-6 (same order as the f1 constraint epsilon); the independent exact check of triangle_check keeps
+    TRI_MAX."""
+    if ctrl != 'ADRC':
+        return ()
+    at = {d['name']: (k, d['L'], d['H'], d['scale']) for k, d in enumerate(dom)}
+    out = []
+    for ax in TRI_AXES:
+        (ic, *lc), (io, *lo) = at[f'omega_c_{ax}'], at[f'omega_o_{ax}']
+
+        def fun(c, ic=ic, io=io, lc=lc, lo=lo):
+            return TRI_MAX - TRI_SOLVER_MARGIN - (s3.decode(c[ic], *lc) + 2.0 * s3.decode(c[io], *lo))
+
+        def jac(c, ic=ic, io=io, lc=lc, lo=lo):
+            g = np.zeros(len(c))
+            g[ic] = -decode_slope(c[ic], *lc)
+            g[io] = -2.0 * decode_slope(c[io], *lo)
+            return g
+        out.append(dict(type='ineq', fun=fun, jac=jac))
+    return tuple(out)
+
+
+def triangle_check(ctrl, dom):
+    """S04 v6.8 12.3 (C3-11): None for PID; for LADRC a function code -> {axis: omega_c + 2 omega_o} on the binary64
+    gains decoded from the code as to_gains decodes them (s03_doe.decode on the locked domain dom). optimise checks
+    every solver result of both steps with it against TRI_MAX, whatever SLSQP reports."""
+    if ctrl != 'ADRC':
+        return None
+    lv = [(d['name'], d['L'], d['H'], d['scale']) for d in dom]
+    return lambda code: triangle_sums(ctrl, {n: s3.decode(float(c), L, H, sc) for (n, L, H, sc), c in zip(lv, code)})
+
+
+def optimise(b1, b2, starts, extra=(), tri=None):
+    """12.3: (state, f1_star, start rows, candidates [dict code, f1h, f2h]). state None or 'i' / 'ii'.
+    extra: SLSQP constraints added to both steps (S04 v6.8 12.3: the LADRC triangle).
+    tri: triangle_check(...): a result of either step with a sum above TRI_MAX on binary64, no tolerance, is not
+    converged (C3-11)."""
     from scipy.optimize import minimize
     bounds = [(-1.0, 1.0)] * 7
     opts = dict(ftol=SOLVER['ftol'], maxiter=SOLVER['maxiter'])
@@ -959,24 +1061,27 @@ def optimise(b1, b2, starts):
         finite = bool(np.all(np.isfinite(raw)))
         x = np.clip(raw, -1.0, 1.0) if finite else raw
         move = float(np.max(np.abs(raw - x))) if finite else float('inf')
+        sums = tri(x) if tri is not None and finite else {}
+        tri_ok = all(v <= TRI_MAX for v in sums.values())      # C3-11: binary64, no tolerance (NaN fails)
         # RSM-15: only a rounding move back into the box keeps the solver's success
-        ok = bool(res.success) and finite and move <= CLIP_TOL
+        ok = bool(res.success) and finite and move <= CLIP_TOL and tri_ok
         rows.append(dict(step=step, start=k, start_code=json.dumps([float(v) for v in x0]), success=bool(res.success),
                          converged=ok, status=int(res.status), nit=int(getattr(res, 'nit', -1)),
                          message=str(res.message), raw_code=json.dumps([repr(float(v)) for v in raw]), clip_move=move,
                          code=json.dumps([repr(float(v)) for v in x]),
-                         f1_hat=predict(b1, x) if finite else '', f2_hat=predict(b2, x) if finite else ''))
+                         f1_hat=predict(b1, x) if finite else '', f2_hat=predict(b2, x) if finite else '',
+                         tri_sums=json.dumps(sums) if sums else '', tri_ok=tri_ok if sums else ''))
         return ok, x
 
     f1 = (lambda c: predict(b1, c)), (lambda c: gradient(b1, c))
     f2 = (lambda c: predict(b2, c)), (lambda c: gradient(b2, c))
-    s1 = [one(1, k, x0, *f1) for k, x0 in enumerate(starts)]
+    s1 = [one(1, k, x0, *f1, cons=extra) for k, x0 in enumerate(starts)]
     conv1 = [x for ok, x in s1 if ok]
     if not conv1:
         return 'i', None, rows, []
     f1s = min(predict(b1, x) for x in conv1)
     cons = (dict(type='ineq', fun=lambda c: f1s + F1_TOL - f1[0](c), jac=lambda c: -f1[1](c)),
-            dict(type='ineq', fun=lambda c: D - f1[0](c), jac=lambda c: -f1[1](c)))
+            dict(type='ineq', fun=lambda c: D - f1[0](c), jac=lambda c: -f1[1](c))) + tuple(extra)
     s2 = [one(2, k, x0, *f2, cons=cons) for k, x0 in enumerate(starts)]
     conv2 = [x for ok, x in s2 if ok]
     if not conv2:
@@ -999,7 +1104,9 @@ def candidates(points, f1s):
 
 
 def to_gains(inp, ctrl, code):
-    """Code -> gains by s03_doe.decode on levels.csv, bounds by s03_doe.check_bounds (12.3 [v6])."""
+    """Code -> gains by s03_doe.decode on the locked domain (sealed/levels_sangloc.csv, S04 v6.7 9.6), bounds
+    by s03_doe.check_bounds (12.3 [v6]); S04 v6.8
+    12.3 (ii): the float32 gains then go through s04_ga.gain_check (the range table of the campaign binary)."""
     dom = inp.ctrl_lock(ctrl)['domain']
     lv = {d['name']: (d['L'], d['H'], d['scale']) for d in dom}
     names = [d['name'] for d in dom]
@@ -1010,9 +1117,17 @@ def to_gains(inp, ctrl, code):
         s3.check_bounds(ctrl, lv, [('rsm', 'rsm', tuple(code))], gains_at)
     except s3.S03Stop as e:
         raise Stop(f'{e}: tell THESIS (12.3)') from None
+    g = gains_at(code)
+    try:
+        table, _ = s4.gain_check(ctrl, g)               # S04 v6.8 12.3 (ii): float32 against the range table
+    except s3.S03Stop as e:
+        raise Stop(f'{e}: tell THESIS (12.3)') from None
+    if table:
+        raise Stop(f'{ctrl}: float32 gain outside the range table of the campaign binary ({"; ".join(table)}): '
+                   f'tell THESIS (S04 v6.8 12.3 (ii))')
     lo, hi = s4.ga_bounds(dom)
     xga = [a + (c + 1.0) / 2.0 * (b - a) for c, a, b in zip(code, lo, hi)]
-    return gains_at(code), s4.edge_report(dom, xga), dom
+    return g, s4.edge_report(dom, xga), dom
 
 
 def make_evaluator(inp, ctrl, mus, work, cache):
@@ -1206,6 +1321,9 @@ def ga_points(inp, ctrl, betas):
         p['err_f1'], p['err_f2'] = p['f1_hat'] - p['f1'], p['f2_hat'] - p['f2']
         seen[gains] = p
         pts.append(p)
+    for key, h in hist.items():                     # S04 v6.8 2: not run (outside the LADRC triangle): no label
+        if key not in groups and h.get('status') == 'ngoai_bang':
+            why_none['ngoai_bang (not run)'] = why_none.get('ngoai_bang (not run)', 0) + 1
     summ = dict(controller=ctrl, n_labelled=len(pts), n_unlabelled=sum(why_none.values()),
                 unlabelled_by_reason=json.dumps(why_none), n_dup_differing=len(dups), dup_differing=json.dumps(dups))
     for k in ('f1', 'f2'):
@@ -1287,6 +1405,10 @@ def shared_cost_rows(inp):
 
 
 def run_opt(inp, ctx, log=print):
+    try:
+        s4.require_classify()                   # C3-25: nothing is simulated without classify()
+    except s3.S03Stop as e:
+        raise Stop(str(e)) from None
     coefs = load_coefs(inp)
     fitp = {}
     for r in read_csv(os.path.join(inp.out, 'fit', 'fit_points.csv')):
@@ -1299,15 +1421,27 @@ def run_opt(inp, ctx, log=print):
     for ctrl in inp.ctrls:
         b1, b2 = coefs[(ctrl, 'main', 'base', 'f1')], coefs[(ctrl, 'main', 'base', 'f2')]
         starts = [np.array([float(p[f'X{k}']) for k in range(1, 8)]) for p in sorted(fitp[ctrl], key=lambda p: int(p['point_id']))]
-        state, f1s, srows, cands = optimise(b1, b2, starts)
+        dom = inp.ctrl_lock(ctrl)['domain']
+        state, f1s, srows, cands = optimise(b1, b2, starts, triangle_constraints(ctrl, dom),
+                                            triangle_check(ctrl, dom))
         starts_rows += [dict(controller=ctrl, **r) for r in srows]
-        for rank, c in enumerate(cands, 1):
+        kept, n_tri = [], 0
+        for c in cands:
             g, edge, dom = to_gains(inp, ctrl, c['code'])
+            if s4.gain_check(ctrl, g)[1]:           # S04 v6.8 12.3: outside the LADRC triangle on float32:
+                n_tri += 1                          # dropped before M is counted
+                continue
+            kept.append((c, g, edge))
+        for rank, (c, g, edge) in enumerate(kept, 1):
             cand_rows.append(dict(controller=ctrl, cand_id=rank, code=json.dumps([repr(v) for v in c['code']]),
                                   **{f'X{k + 1}': v for k, v in enumerate(c['code'])}, f1_hat=c['f1_hat'],
                                   f2_hat=c['f2_hat'], neg_f1_hat=c['f1_hat'] < 0, neg_f2_hat=c['f2_hat'] < 0,
                                   **edge, **s4.gain_cols(dom, dict(x=[g[d['name']] for d in dom]))))
-        per_ctrl[ctrl] = dict(state=state, f1_star=f1s, M=len(cands), b1=b1, b2=b2)
+        if state is None and not kept:
+            state = 'ii'                            # M = 0 after the drop is state (ii) of 12.4
+        if n_tri:
+            log(f'[{ctrl}] {n_tri} candidate(s) outside the LADRC triangle on float32 dropped before M (12.3)')
+        per_ctrl[ctrl] = dict(state=state, f1_star=f1s, M=len(kept), n_tri=n_tri, b1=b1, b2=b2)
     write_csv(os.path.join(inp.out, 'opt', 'starts.csv'), starts_rows)
     fixed = ['controller', 'cand_id', 'code'] + [f'X{k}' for k in range(1, 8)] + \
         ['f1_hat', 'f2_hat', 'neg_f1_hat', 'neg_f2_hat', 'edge', 'edge_side', 'edge_src', 'edge_limit']
@@ -1328,6 +1462,8 @@ def run_opt(inp, ctx, log=print):
         send = next(r for r in sel if r['kind'] == 'send_to_HIL' and r['controller'] == ctrl)
         x_ga = dict(f1=float(send['f1']), f2=float(send['f2']), x=[float(send[n]) for n in s3.FACTORS[ctrl]],
                     ga_seed=int(send['ga_seed']), who='GA')
+        ga_sums = triangle_sums(ctrl, dict(zip(s3.FACTORS[ctrl], x_ga['x'])))   # S04 v6.8 12.3: x_GA in the band
+                                                                              # the RSM search does not cover
         cls, mu_rsm, mu_ga, mu_src, per_rsm, per_ga = 'R0', '', '', '', '', ''
         lo_hi = [m for m in inp.mu_levels if not math.isclose(m, inp.mu_mid)]
         if x is not None:
@@ -1359,14 +1495,17 @@ def run_opt(inp, ctx, log=print):
             raise Stop(f'{ctrl}: the three label counts do not add up (12.4 (iii), internal check)')
         results.append(dict(controller=ctrl, state={'i': 'R0 (i) no convergence', 'ii': 'R0 (ii) no candidate',
                                                     'iii': 'R0 (iii) no candidate passed'}.get(pc['state'], 'x_RSM'),
-                            rsm_class=cls, M=pc['M'], f1_hat_star=pc['f1_star'] if pc['f1_star'] is not None else '',
+                            rsm_class=cls, M=pc['M'], n_ngoai_tam_giac=pc['n_tri'],
+                            f1_hat_star=pc['f1_star'] if pc['f1_star'] is not None else '',
                             n_tried=n_tried, n_violation_observed=counts['violation_observed'],
                             n_run_error_excluded=counts['run_error_excluded'], n_inconclusive=counts['inconclusive'],
                             x_rsm_cand_id=x['cand_id'] if x else '', f1_rsm=x['f1'] if x else '',
                             f2_rsm=x['f2'] if x else '', f1_ga=x_ga['f1'], f2_ga=x_ga['f2'],
                             mu_label_rsm=mu_rsm, mu_label_ga=mu_ga, mu_label_rsm_per_mu=per_rsm,
                             mu_label_ga_per_mu=per_ga, mu_label_ga_source=mu_src,
-                            n_run_error_runs=sum(r['status'] == 'run_error' and int(r['attempt']) == 1 for r in ev)))
+                            n_run_error_runs=sum(r['status'] == 'run_error' and int(r['attempt']) == 1 for r in ev),
+                            ga_tri_sums=json.dumps(ga_sums) if ga_sums else '',
+                            ga_in_tri_band=any(v > TRI_MAX for v in ga_sums.values()) if ga_sums else ''))
         # 12.6 GA points, axial sensitivity, cost
         pts, summ = ga_points(inp, ctrl, dict(f1=pc['b1'], f2=pc['b2']))
         ga_rows += [{k: v for k, v in p.items() if k != 'key'} for p in pts]
@@ -1392,7 +1531,8 @@ def run_opt(inp, ctx, log=print):
         cost += cost_rows(inp, ctrl, evals_rsm, times, dict(
             confirm=min(K, pc['M']) * runs_per, mu3=(len(lo_hi) * len(L['speeds']) if x is not None
                                                      and len(L['eval_mu']) == 1 and len(lo_hi) == 2 else 0)))
-        summary[ctrl] = dict(state=results[-1]['state'], rsm_class=cls, M=pc['M'], n_tried=n_tried)
+        summary[ctrl] = dict(state=results[-1]['state'], rsm_class=cls, M=pc['M'],
+                             n_ngoai_tam_giac=pc['n_tri'], n_tried=n_tried)
     cost += shared_cost_rows(inp)
     keys = [(r['controller'], r['phase'], r['cand_id'], r['v'], r['mu'], r['attempt']) for r in evals_rsm]
     if len(keys) != len(set(keys)):
@@ -1430,7 +1570,8 @@ def run_test(inp, ctx):
         design = read_design(inp.s03, ctrl)
         tp = {p: c for p, (box, c) in design.items() if box == 'test'}
         if set(tp) != set(TEST_IDS):
-            raise Stop(f'design.csv: the test points of {ctrl} are not point_id {TEST_IDS[0]}..{TEST_IDS[-1]}')
+            raise Stop(f'sealed/design.csv: the test points of {ctrl} are not point_id '
+                       f'{TEST_IDS[0]}..{TEST_IDS[-1]}')
         by = index_runs(runs, ctrl, set(TEST_IDS), speeds, [inp.mu_mid])
         b1, b2 = coefs[(ctrl, 'mid', 'base', 'f1')], coefs[(ctrl, 'mid', 'base', 'f2')]
         e1, e2, mis, n_pen = [], [], 0, 0
