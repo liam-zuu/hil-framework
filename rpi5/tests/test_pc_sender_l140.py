@@ -208,8 +208,48 @@ def test_motor_off_in_new_complete_row_prevents_sending(tmp_path, gate_clock):
     saved = json.loads((tmp_path / 'log.csv.l140.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'hold' and saved['timed_out']
     assert saved['confirmation']['window_end_us'] > saved['first_pass']['window_end_us']
-    assert saved['confirmation']['motor_on'] == '0'
+    assert saved['confirmation']['motor_on'] == 0           # an integer since L140R2-5
     assert 'motor_on=0' in unquote(o1_cmd_path._kv(lines[-1])['reason'])
+
+
+def test_late_copy_of_an_older_row_cannot_hide_motor_off(tmp_path, gate_clock):
+    """L140R2-2 (review round 2): a new motor-off sample, then a late copy of the older motor-on sample as the last
+    physical row; motor_on is the one of the newest sample (largest timestamp_us, copies ignored), so no send."""
+    path = tmp_path / 'log.csv'
+    write_log(path, still_rows())
+
+    def tail():
+        extend_log(path, offset=751 + len(gate_clock.sleeps), motor_on=0)
+        extend_log(path, offset=750, motor_on=1)            # the very text of row 750 (motor on), arriving late
+    gate_clock.after_sleep = tail
+    sends, lines = [], []
+
+    code = ps.o1_main(IP, TASK, None, None, False, l140_csv=path, l140_poll=0.25, l140_het_gio=0.6,
+                      run_test=lambda *args, **kwargs: sends.append('packet'), out=lines.append)
+
+    assert path.read_text(encoding='utf-8').splitlines()[-1].endswith(',1')   # the last physical row: motor on
+    assert (code, sends) == (2, [])
+    saved = json.loads((tmp_path / 'log.csv.l140.json').read_text(encoding='utf-8'))
+    assert saved['status'] == 'hold' and saved['confirmation']['motor_on'] == 0
+    assert 'motor_on=0' in unquote(o1_cmd_path._kv(lines[-1])['reason'])
+
+
+def test_motor_on_is_read_as_an_integer(tmp_path, gate_clock):
+    """L140R2-5 (review round 2): agv_logger keeps the text of an integer field ('01' is 1); the gate confirms."""
+    path = tmp_path / 'log.csv'
+    write_log(path, still_rows())
+    gate_clock.after_sleep = lambda: write_log(
+        path, still_rows(1, start_us=10_000_000 + 10_000 * (751 + len(gate_clock.sleeps)),
+                         seq=751 + len(gate_clock.sleeps), motor_on='01'), append=True)
+    sends, lines = [], []
+
+    code = ps.o1_main(IP, TASK, None, None, False, l140_csv=path, l140_poll=0.25, l140_het_gio=2,
+                      run_test=lambda *args, **kwargs: sends.append('packet'), out=lines.append)
+
+    assert path.read_text(encoding='utf-8').splitlines()[-1].endswith(',01')
+    assert (code, sends) == (0, ['packet'])
+    saved = json.loads((tmp_path / 'log.csv.l140.json').read_text(encoding='utf-8'))
+    assert saved['status'] == 'pass' and saved['confirmation']['motor_on'] == 1
 
 
 def test_missing_motor_column_is_an_error(tmp_path, gate_clock):
@@ -313,7 +353,7 @@ def test_live_csv_confirms_pass_and_writes_l140_before_first_packet(tmp_path, ga
         assert first['status'] == confirmed['status'] == saved['status'] == 'pass'
         assert first['window_end_us'] == 17_500_000
         assert confirmed['window_end_us'] == saved['window_end_us'] == 17_510_000
-        assert confirmed['motor_on'] == '1'
+        assert confirmed['motor_on'] == 1                   # an integer since L140R2-5
         assert saved['waiting_s'] == 0.5 and not saved['timed_out']
         sock = SimpleNamespace(sendto=lambda data, addr: events.append('packet'))
         return ps.test_loop(ip, task, sock=sock, clock=lambda: now, sleep=sleep, out=events.append,

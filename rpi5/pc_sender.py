@@ -438,24 +438,41 @@ def _out_l140(out, **fields):
 
 
 def _read_l140_motor_on(path):
+    """motor_on (int 0/1) of the newest sample: the complete row with the largest timestamp_us, duplicate rows (same
+    text, as l140_yaw_gate.read_log) ignored, so a late copy of an older sample cannot hide a newer motor-off one
+    (L140R2-2, after review round 2; Claude). The value is read as an integer like agv_logger (L140R2-5: '01' is 1)."""
     with open(path, 'rb') as source:
         header = source.readline()
         if not header.endswith(b'\n'):
             raise ValueError('no complete CSV header')
         columns = next(csv.reader([header.decode('utf-8-sig')], strict=True))
-        if 'motor_on' not in columns:
-            raise ValueError('missing CSV column: motor_on')
-        latest = None
+        for name in ('timestamp_us', 'motor_on'):
+            if name not in columns:
+                raise ValueError(f'missing CSV column: {name}')
+        it, im = columns.index('timestamp_us'), columns.index('motor_on')
+        seen, newest = set(), None
         for line in source:
             if not line.endswith(b'\n'):
-                break
-            latest = line
-        if latest is None:
+                break                               # an unterminated tail is left for the next read (read_log)
+            text = line.rstrip(b'\r\n')
+            if text in seen:
+                continue
+            seen.add(text)
+            fields = next(csv.reader([text.decode('utf-8')], strict=True))
+            if len(fields) != len(columns):
+                raise ValueError(f'expected {len(columns)} fields on a complete CSV row, found {len(fields)}')
+            t = int(fields[it])
+            if newest is None or t > newest[0]:
+                newest = (t, fields[im])
+        if newest is None:
             raise ValueError('no complete CSV data row')
-        fields = next(csv.reader([latest.rstrip(b'\r\n').decode('utf-8')], strict=True))
-        if len(fields) != len(columns):
-            raise ValueError(f'expected {len(columns)} fields on last complete CSV row, found {len(fields)}')
-        return fields[columns.index('motor_on')]
+        try:
+            value = int(newest[1])
+        except ValueError:
+            raise ValueError(f'motor_on {newest[1]!r} of the newest sample is not an integer') from None
+        if value not in (0, 1):
+            raise ValueError(f'motor_on {value} of the newest sample is not 0 or 1')
+        return value
 
 
 def _confirm_l140(gate, csv_path, first_pass, threshold, poll_s, deadline, started):
@@ -491,7 +508,7 @@ def _confirm_l140(gate, csv_path, first_pass, threshold, poll_s, deadline, start
                     reasons = []
                     if end <= previous_end:
                         reasons.append('log khong lon them')
-                    if motor_on != '1':
+                    if motor_on != 1:
                         reasons.append(f'motor_on={motor_on}')
                     last = confirmation if not reasons else {**confirmation, 'status': 'hold',
                                                             'reason': ', '.join(reasons)}
