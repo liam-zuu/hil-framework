@@ -2085,7 +2085,7 @@ def test_pre_hil_check():
                                                               'tools/mo_hinh_con.py')
     assert m['sha256'] == s4.s3.sha256_file(os.path.join(s4._TOOLS, 'mo_hinh_con.py'))
     assert 'report only' in ph['spectral_radius_note']
-    ph = s4.pre_hil_check('PID', dict(G_PID, pos_kp=0.0, pos_ki=3.0))
+    ph = s4.pre_hil_check('PID', dict(G_PID, pos_kp=0.0004, pos_ki=3.0))   # pos_kp at its lower bound (AGV 1882010)
     assert ph['ok'] is True and ph['spectral_radius_state'] == 'khong_on_dinh'  # report only: ok unchanged
     ph = s4.pre_hil_check('PID', dict(G_PID, kp_wz=5.0))
     assert ph['ok'] is False and ph['in_table'] is False and ph['table_violations']
@@ -2517,7 +2517,7 @@ def test_post_spectral_radius_waits_for_liam(tmp_path, monkeypatch):
     """S04 v6.8 6: rho >= 1 (or not computable although inside the table) is a cho_liam item —
     post returns 2, selected.csv unchanged, meta.yaml pre_hil holds the radius and the states;
     rho == 1.0 is the unstable boundary."""
-    g = dict(G_PID, pos_kp=0.0, pos_ki=3.0)                          # inside the table, rho >= 1
+    g = dict(G_PID, pos_kp=0.0004, pos_ki=3.0)                       # inside the table (LO 0.0004, X5), rho >= 1
     rc, notes, out, sel = _fake_post(tmp_path, monkeypatch, gains=g)
     assert rc == 2 and len(notes['cho_liam']) == 1
     assert notes['cho_liam'][0]['check'] == 'spectral_radius' and notes['cho_liam'][0]['reasons']

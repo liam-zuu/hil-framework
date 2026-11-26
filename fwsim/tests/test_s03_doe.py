@@ -2654,32 +2654,45 @@ def test_v86_bounds_check_gain_table():
     """S03 v8.6 section 3.1b item 4: check_table compares the float32 of every gain with the
     gain table (bounds themselves pass, 0 accepted where the lower bound is 0); the triangle is
     NOT checked there. check_bounds keeps its v8 behaviour: a gain outside the table but inside
-    [L, H] does not raise."""
-    lv = {n: (0.0, 1.0, 'lin') for n in s3.FACTORS['PID']}
-    lv['kp_wz'] = (0.0, 4.6, 'lin')
+    [L, H] does not raise. Lower bounds of the table: firmware AGV 1882010 (0 only for the integral
+    gains ki_xy, ki_wz, pos_ki; X5)."""
+    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.0004, pos_ki=0.0, k_psi=0.0027)
+    lv = {n: (lo_pid[n], 1.0, 'lin') for n in s3.FACTORS['PID']}
+    lv['kp_wz'] = (0.001, 4.6, 'lin')
 
     def gains_at(codes):
         return {n: s3.decode(c, *lv[n]) for n, c in zip(s3.FACTORS['PID'], codes)}
     pts = [(1, 'outer', (1.0,) * 7), (2, 'outer', (-1.0,) * 7)]
-    s3.check_table('PID', pts, gains_at)                    # 4.6 and 0 are in the table
-    lv['kp_wz'] = (0.0, 4.60000001, 'lin')                  # float32 of the corner is f32(4.6): passes
+    s3.check_table('PID', pts, gains_at)                    # 4.6, the lower bounds and 0 (integral) are in
+    for n in ('kp_xy', 'kp_wz', 'pos_kp', 'k_psi'):         # 0 where the lower bound is not 0: refused
+        lv0 = dict(lv)
+        lv[n] = (0.0, 1.0, 'lin')
+        with pytest.raises(s3.S03Stop, match=f'{n}=0 < lower bound'):
+            s3.check_table('PID', pts, gains_at)
+        lv.clear()
+        lv.update(lv0)
+    lv['kp_wz'] = (0.001, 4.60000001, 'lin')                # float32 of the corner is f32(4.6): passes
     s3.check_table('PID', pts, gains_at)
-    lv['kp_wz'] = (0.0, 4.6000002, 'lin')                   # float32 above the table bound
+    lv['kp_wz'] = (0.001, 4.6000002, 'lin')                 # float32 above the table bound
     s3.check_bounds('PID', lv, pts, gains_at)               # inside [L, H]: the v8 check does not raise
     with pytest.raises(s3.S03Stop, match='gain table'):
         s3.check_table('PID', pts, gains_at)
 
     lv = {n: (1.0, 8.0, 'log') for n in s3.FACTORS['ADRC']}
-    lv['omega_c_xy'] = (0.4, 8.0, 'log')
+    lv['omega_c_xy'] = (0.0058, 8.0, 'log')
 
     def gains_at_a(codes):
         return {n: s3.decode(c, *lv[n]) for n, c in zip(s3.FACTORS['ADRC'], codes)}
     s3.check_bounds('ADRC', lv, [(2, 'outer', (-1.0,) * 7)], gains_at_a)      # inside [L, H]: no raise
     with pytest.raises(s3.S03Stop, match='gain table'):
-        s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)       # 0.4 < lower bound 0.5
+        s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)       # 0.0058 < lower bound 0.00585
     lv['omega_c_xy'] = (1.0, 8.0, 'log')
-    lv['pos_kp'] = (0.0, 6.0, 'lin')                        # 0 where the lower bound is 0: passes
+    lv['pos_ki'] = (0.0, 6.0, 'lin')                        # 0 where the lower bound is 0: passes
     s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)
+    lv['pos_kp'] = (0.0, 6.0, 'lin')                        # 0 below the lower bound 0.0004: refused
+    with pytest.raises(s3.S03Stop, match='pos_kp=0 < lower bound'):
+        s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)
+    lv['pos_kp'] = (1.0, 8.0, 'log')
     lv['omega_c_xy'] = (1.0, 150.0, 'log')
     lv['omega_o_xy'] = (12.0, 48.0, 'log')
     # (150, 48): outside the triangle but inside the table: no raise
@@ -2726,9 +2739,11 @@ def test_v86_candidate_check_and_outside_triangle():
     assert s3.check_candidate('ADRC', dict(base, omega_o_xy=48.0000001), W) == 'ok'
     with pytest.raises(s3.S03Stop, match='step 2'):
         s3.check_candidate('ADRC', dict(base, omega_o_xy=48.00001), W)
-    # step 3: the float32 must be inside the gain table (0 accepted where the lower bound is 0)
+    # step 3: the float32 must be inside the gain table (0 accepted where the lower bound is 0);
+    # lower bounds of firmware AGV 1882010 (X5): omega_c_xy 0.00585
     with pytest.raises(s3.S03Stop, match='step 3'):
-        s3.check_candidate('ADRC', dict(base, omega_c_xy=0.4), w_adrc(omega_c_xy=(0.3, 200.0)))
+        s3.check_candidate('ADRC', dict(base, omega_c_xy=0.0058), w_adrc(omega_c_xy=(0.003, 200.0)))
+    assert s3.check_candidate('ADRC', dict(base, omega_c_xy=0.4), w_adrc(omega_c_xy=(0.3, 200.0))) == 'ok'
     # step 4: a broken triangle is the only classifiable failure, on either axis
     g = dict(base, omega_c_xy=104.0, omega_o_xy=48.0)            # sum exactly 200
     assert s3.check_candidate('ADRC', g, W) == 'ngoai_bang' and s3.outside_triangle('ADRC', g) is True

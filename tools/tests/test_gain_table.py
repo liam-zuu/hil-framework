@@ -21,14 +21,18 @@ FW_PATH = 'src/controller/gain_set.c'
 
 @pytest.fixture
 def fw(tmp_path):
-    """gain_set.c of FW_COMMIT written to a temp file; skip when the repo or commit is missing."""
+    """gain_set.c of FW_COMMIT written to a temp file. Skip only when git, the repo or the pinned commit is
+    missing on this machine; the commit there but its gain_set.c not readable is a failure (Codex X5R-3)."""
     try:
-        r = subprocess.run(['git', '-C', FW_REPO, 'show', f'{FW_COMMIT}:{FW_PATH}'],
-                           capture_output=True, check=False)
+        has = subprocess.run(['git', '-C', FW_REPO, 'cat-file', '-e', f'{FW_COMMIT}^{{commit}}'],
+                             capture_output=True, check=False)
     except OSError:
         pytest.skip('git not available')
-    if r.returncode != 0:
+    if has.returncode != 0:
         pytest.skip(f'firmware repo {FW_REPO} or commit {FW_COMMIT[:7]} not available')
+    r = subprocess.run(['git', '-C', FW_REPO, 'show', f'{FW_COMMIT}:{FW_PATH}'], capture_output=True, check=False)
+    if r.returncode != 0 or not r.stdout:
+        pytest.fail(f'git show {FW_COMMIT[:7]}:{FW_PATH} failed: {r.stderr.decode(errors="replace").strip()}')
     f = tmp_path / 'gain_set.c'
     f.write_bytes(r.stdout)
     return str(f)
