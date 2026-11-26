@@ -120,6 +120,13 @@ class LevelCheckError(FeasStop, ValueError):
 
 # ── domain ────────────────────────────────────────────────────────────────────────────
 
+def c12_bounds(name, default, lo, hi):
+    """O1 v11.43 §3.9 keeps the S03 v8.7 C12 witness search box."""
+    a = default / 10 if lo == 0 else min(default / 10, lo)
+    b = max(10 * default, hi)
+    return a, min(b, 48.0) if name.startswith('omega_o') else b
+
+
 def box_of(ctrl, default):
     """[{name, default, a, b, scale, xl, xu}] for the 7 gains (design 4.1). default: {name: value}."""
     lo_b, hi_b = tune_ga.BOUNDS[ctrl]
@@ -128,9 +135,7 @@ def box_of(ctrl, default):
         d = float(default[name])
         if not (d > 0.0 and math.isfinite(d)):
             raise FeasStop(f'{ctrl} {name}: default {d!r} is not > 0, the box needs a > 0 (dossier 4 (2))')
-        grid = s3.sweep_grid(ctrl, name, d, lo, hi)
-        pos = [x for x in grid if x > 0.0]
-        a, b = float(min(pos)), float(max(pos))
+        a, b = c12_bounds(name, d, lo, hi)
         if not (0.0 < a <= d <= b):
             raise FeasStop(f'{ctrl} {name}: default {d} outside its box [{a}, {b}]')
         scale = s3.scale_of(a, b)[0]

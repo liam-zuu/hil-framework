@@ -224,10 +224,11 @@ def test_box_keeps_the_11_point_ends_not_the_v83_extension():
     for ctrl in F.CONTROLLERS:
         lo_b, hi_b = F.tune_ga.BOUNDS[ctrl]
         for d, lo, hi in zip(F.box_of(ctrl, DEFAULTS[ctrl]), lo_b, hi_b):
-            _, info = F.s3.sweep_grid_n(ctrl, d['name'], d['default'], lo, hi)
-            assert (d['a'], d['b']) == (info['a'], info['b']), (ctrl, d['name'])
-            if info['K']:
-                assert d['b'] < info['b_n']
+            default = d['default']
+            a = min(default / 10, lo) if lo else default / 10
+            b = max(10 * default, hi)
+            assert (d['a'], d['b']) == (a, min(b, 48.) if d['name'].startswith('omega_o') else b)
+            assert F.c12_bounds(d['name'], default, lo, hi) == (d['a'], d['b'])
 
 
 def test_box_positive_log_and_default_inside():
@@ -238,7 +239,7 @@ def test_box_positive_log_and_default_inside():
             assert 0.0 < d['a'] <= d['default'] <= d['b']
             assert d['scale'] == ('log' if d['b'] / d['a'] >= 4.0 * (1 - 1e-14) else 'lin')
             if d['name'].startswith('omega_o'):
-                assert d['b'] <= F.s3.OMEGA_O_MAX
+                assert d['b'] <= 48.0
         X = F.first_population(box)
         assert X.shape == (F.POP, 7)
         assert F.decode(box, X[0]) == F.default_gains(box)                 # row 0 is the default, exactly

@@ -10,7 +10,7 @@ it writes is under the sealed folder it is given (section 3.1b item 13).
   1-3 the domain and the root numbers: the committed file s03_screen_u.csv (sets S0, S1, S2,
       S2b, S3; set t drawn once with default_rng(2026112100 + 10 r + t), PCG64) is the reference;
       the script reads and checks it (section 8 condition 9), never generates it.
-  4   gains of a row: x_i = a_i (w_i / a_i)^u_i, binary64; s03_doe.check_candidate before any
+  4   gains of a row: x_i = a_i (T_i / a_i)^u_i, binary64; s03_doe.check_candidate before any
       run (a bounds failure stops S03; a broken LADRC triangle is the flag 'ngoai_bang': a
       classifiable, never-feasible set that is not run).
   5   scoring: every set first at the middle mu (g gate speeds); when feasible there
@@ -80,7 +80,7 @@ SCREEN_U_THU = os.path.join(HERE, 's03_screen_u_thu.csv')   # committed tool-che
 SOURCE_MODES = ('chinh', 'thu')
 SCREEN_COLS = ['set', 'row'] + [f'u{k}' for k in range(1, 8)]
 SETS = ('S0', 'S1', 'S2', 'S2b', 'S3')                  # set index t = 0..4
-SET_ROWS = dict(S0=1000, S1=10000, S2=10000, S2b=10000, S3=1000)
+SET_ROWS = dict(S0=1000, S1=10000, S2=10000, S2b=10000, S3=10000)
 SEED_BASE = 2026112100                                  # seed of set t in rerun r: SEED_BASE + 10*r + t
 TRIAL_SEED_BASE = SEED_BASE + 5                         # tool-check file (8.11): seeds +5..+9, never 10*r + t
 SCREEN_SETS = ('S1', 'S2', 'S2b')
@@ -95,7 +95,7 @@ CHUNK = 20                      # gain sets per worker job
 DET_ROWS = 5                    # item 12: rows of S1 run again
 BRANCH_PRIORITY = ('khong_chay_sang_loc', 'du_phong_khong_nguong', 'du_phong_loi_chay', 'du_phong_kiem')
 LEVEL_SL_COLS = s3.LEVEL_COLS + ['nguon_mien', 'ly_do']        # sealed/levels_sangloc.csv (section 7)
-EVAL_SL_COLS = ['controller', 'set', 'row'] + s4.EVAL_COLS[1:]  # evals_<set>.csv; ga_seed, gen, cand_id stay empty
+EVAL_SL_COLS = ['controller', 'set', 'row'] + s4.EVAL_COLS[1:] + [c + '_state' for c in s4.MU_RULE_GATE]  # evals_<set>.csv; ga_seed, gen, cand_id stay empty
 POINTS_COLS = (['controller', 'set', 'row'] + [f'u{k}' for k in range(1, 8)]
                + [f'x{k}' for k in range(1, 8)] + [f'x{k}_f32' for k in range(1, 8)] + ['ngoai_bang'])
 SCORE_KEYS = ['f1', 'f2', 'g1', 'g2', 'g3', 'g4', 'g5', 'status', 'n_runs', 'n_false', 'n_inconclusive',
@@ -279,12 +279,12 @@ def load_screen_u(path=SCREEN_U, trial=False, r=0, che_do='chinh'):
 
 def w_box(nodes):
     """{factor: (a_i, w_i)} of the reference box W from {factor: [nodes ascending]} (item 2:
-    a_i the first node, w_i the last = b_n)."""
+    a_i the first node, T_i the last node)."""
     return {name: (ns[0], ns[-1]) for name, ns in nodes.items()}
 
 
 def gains_of_row(ctrl, u, W):
-    """{factor: binary64 x_i = a_i (w_i / a_i) ** u_i} of one row (item 4), plain Python floats;
+    """{factor: binary64 x_i = a_i (T_i / a_i) ** u_i} of one row (item 4), plain Python floats;
     factors in s3.FACTORS[ctrl] order; W = {factor: [nodes]}."""
     a = w_box(W)
     out = {}
@@ -666,7 +666,7 @@ def _read_part(path, resume=None):
 
 def _eval_rec(ctrl, row_no, v, mu, attempt, row, log_sha256=''):
     """Build an S04-shaped eval record with the shared penalty flags."""
-    r = {k: row.get(k, '') for k in s4.EVAL_COLS if k in row}
+    r = {k: row.get(k, '') for k in EVAL_SL_COLS if k in row}
     r.update(controller=ctrl, ga_seed='', gen='', cand_id=row_no, v=v, mu=mu, attempt=attempt,
              log_sha256=log_sha256, cause='')
     r.update(s4.run_values(row)[1])
@@ -1583,21 +1583,15 @@ def levels_rows(ctrl, mien, W, grid_info, defaults, public_rows, nhanh, ly_do, g
         sc, centre = s3.scale_of(L, H)
         info = grid_info[(ctrl, name)]
         nodes = W[ctrl][name]
-        l_src = 'biên W' if L == nodes[0] else 'sàng lọc'
-        if H == nodes[-1]:
-            if H == info['b_n'] == info.get('T'):
-                h_src = 'trần bảng chặn'
-            elif name.startswith('omega_o') and H == s3.OMEGA_O_MAX:
-                h_src = 'trần ω_o'
-            else:
-                h_src = 'biên W'
-        else:
-            h_src = 'sàng lọc'
+        l_src = 'sàng lọc'
+        if L == nodes[0]:
+            l_src = 'biên W' if s3.gain_table.lower(ctrl, name) == 0 else 'đáy bảng chặn'
+        h_src = 'trần bảng chặn' if H == nodes[-1] else 'sàng lọc'
         rows.append(dict(controller=ctrl, factor=name, L=L, H=H, centre=centre, scale=sc,
                          default=defaults[name],
                          rule_note='screening box on the nodes of W (S03 3.1b), gate speeds '
                                    + ' '.join(map(str, gate)),
-                         a=info['a'], b=info['b'], b_n=info['b_n'], L_nguon=l_src, H_nguon=h_src,
+                         a=info['a'], T=info['T'], L_nguon=l_src, H_nguon=h_src,
                          nguon_mien='sang_loc', ly_do=''))
     return rows
 

@@ -48,6 +48,7 @@ def _bits(x):
 def test_screen_u_committed_file_bit_exact():
     """The committed s03_screen_u.csv is generate(0) bit for bit and passes parse_screen_u."""
     sets, info = sl.load_screen_u(sl.SCREEN_U, trial=True)
+    assert len(sets['S3']) == 10000
     want = mk.generate(0)
     for s in sl.SETS:
         assert sets[s].shape == want[s].shape == (sl.SET_ROWS[s], 7)
@@ -846,14 +847,10 @@ def test_skip_step(tmp_path):
 def _grid_and_W(ctrl):
     """Real sweep grids and W nodes of the fake defaults."""
     defaults = FAKE_DEFAULTS[ctrl]
-    hi = {'PID': dict(kp_xy=50.0, ki_xy=200.0, kp_wz=5.0, ki_wz=100.0, pos_kp=50.0, pos_ki=100.0,
-                      k_psi=10.0),
-          'ADRC': dict(omega_c_xy=150.0, omega_o_xy=48.0, omega_c_wz=150.0, omega_o_wz=48.0,
-                       pos_kp=50.0, pos_ki=100.0, k_psi=10.0)}[ctrl]
     gi, W = {}, {}
-    for n, lo in zip(s3.FACTORS[ctrl], s3.tune_ga.BOUNDS[ctrl][0]):
-        _, gi[(ctrl, n)] = s3.sweep_grid_cut(ctrl, n, defaults[n], lo, hi[n])
-        W[n] = s3.w_nodes(ctrl, n, defaults[n], lo, hi[n])
+    for n in s3.FACTORS[ctrl]:
+        _, gi[(ctrl, n)] = s3.sweep_grid(ctrl, n, defaults[n])
+        W[n] = s3.w_nodes(ctrl, n, defaults[n])
     return gi, W, defaults
 
 
@@ -866,9 +863,9 @@ def test_levels_rows_labels_and_scale():
     rows = {r['factor']: r for r in sl.levels_rows('PID', mien, {'PID': W}, gi, defaults, [], 'nhan', [],
                                                   [0.5])}
     r = rows['kp_xy']                                             # b_n = T = 41 after the cut
-    assert r['L_nguon'] == 'biên W' and r['H_nguon'] == 'trần bảng chặn' and r['scale'] == 'log'
+    assert r['L_nguon'] == 'đáy bảng chặn' and r['H_nguon'] == 'trần bảng chặn' and r['scale'] == 'log'
     r = rows['pos_ki']                                            # b_n < T at the last node
-    assert r['H_nguon'] == 'biên W' and r['nguon_mien'] == 'sang_loc' and r['ly_do'] == ''
+    assert r['L_nguon'] == 'biên W' and r['H_nguon'] == 'trần bảng chặn' and r['nguon_mien'] == 'sang_loc' and r['ly_do'] == ''
     mien2 = {n: (W[n][1], W[n][-2]) for n in W}                   # strictly inside W
     rows2 = {r['factor']: r for r in sl.levels_rows('PID', mien2, {'PID': W}, gi, defaults, [], 'nhan', [],
                                                    [0.5])}
@@ -881,22 +878,20 @@ def test_levels_rows_labels_and_scale():
     mien_a = {n: (W_a[n][0], W_a[n][-1]) for n in W_a}
     rows_a = {r['factor']: r for r in sl.levels_rows('ADRC', mien_a, {'ADRC': W_a}, gi_a, defaults_a, [],
                                                     'nhan', [], [0.5])}
-    assert rows_a['omega_o_xy']['H_nguon'] == 'trần ω_o'          # H = 48, T = 100: no bang cut
+    assert rows_a['omega_o_xy']['H_nguon'] == 'trần bảng chặn'          # H = 48, T = 100: no bang cut
 
 
 def test_levels_rows_labels_ceiling_with_no_grid_points_removed(monkeypatch):
     ctrl, name = 'PID', 'kp_xy'
     default = FAKE_DEFAULTS[ctrl][name]
-    grid, _ = s3.sweep_grid_n(ctrl, name, default, 0.0, 50.0)
-    ceiling = s3.ceiling
-    monkeypatch.setattr(s3, 'ceiling', lambda c, n: grid[-1] if (c, n) == (ctrl, name) else ceiling(c, n))
+    monkeypatch.setitem(s3.gain_table.HI, ctrl, (10.0, *s3.gain_table.HI[ctrl][1:]))
     gi, W, defaults = _grid_and_W(ctrl)
     info = gi[(ctrl, name)]
-    assert info['n_bo'] == 0 and info['b_n'] == info['T'] == W[name][-1]
+    assert info['T'] == 10.0 == W[name][-1]
     mien = {n: (nodes[0], nodes[-1]) for n, nodes in W.items()}
     rows = sl.levels_rows(ctrl, mien, {ctrl: W}, gi, defaults, [], 'nhan', [], [0.5])
     row = next(r for r in rows if r['factor'] == name)
-    assert row['H'] == row['b_n'] == info['T']
+    assert row['H'] == row['T'] == info['T']
     assert row['H_nguon'] == 'trần bảng chặn'
 
 
@@ -905,8 +900,8 @@ def test_levels_rows_fallback_and_readback(tmp_path):
     nguon_mien 'du_phong' and the reasons; read_levels gives the floats back bit-exact."""
     gi, W, defaults = _grid_and_W('PID')
     info = gi[('PID', 'ki_xy')]
-    pub = [dict(controller='PID', factor='ki_xy', L=0.0, H=info['b'], centre=info['b'] / 2, scale='lin',
-                default=defaults['ki_xy'], rule_note='public', a=info['a'], b=info['b'], b_n=info['b_n'],
+    pub = [dict(controller='PID', factor='ki_xy', L=0.0, H=info['T'], centre=info['T'] / 2, scale='lin',
+                default=defaults['ki_xy'], rule_note='public', a=info['a'], T=info['T'],
                 L_nguon='0', H_nguon='hết lưới')]
     rows = sl.levels_rows('PID', None, {'PID': W}, gi, defaults, pub, 'du_phong_kiem',
                           ['du_phong_kiem: che do giua ...'], [0.5])

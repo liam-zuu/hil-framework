@@ -129,7 +129,7 @@ INTERPRETATIONS = [
     '(Codex RSM-15 on chains A-B-C: kept, deterministic)',
     'S04 v6.7 9.6: the S03 inputs of every phase are the sealed files of the v8.5 screening: the design comes '
     'from sealed/design.csv (never the public one, S03_PUBLIC no longer holds it), the GA domain check uses '
-    's04_ga.read_domain on sealed/levels_sangloc.csv; both are hashed in S03_SEALED after the start commit '
+    's04_ga.read_rsm_domain on sealed/levels_sangloc.csv; both are hashed in S03_SEALED after the start commit '
     '(RSM-1 unchanged: nothing under sealed/ is opened before it); the S04 fingerprint of check_inputs '
     '(s04_ga.fingerprint) now locks the same sealed files and so_goc, the recheck keeps working unchanged',
     'code to gain: s03_doe.decode on the locked domain (sealed/levels_sangloc.csv); bounds: '
@@ -631,7 +631,8 @@ def check_inputs(inp):
             if not os.path.isfile(os.path.join(inp.s04, n)):
                 raise Stop(f'{inp.s04}/{n} missing')
         L = inp.ctrl_lock(c)
-        if s4.read_domain(inp.s03, c) != L['domain']:
+        expected = s4.read_domain if L.get('nguon_mien') == 'W' else s4.read_rsm_domain
+        if expected(inp.s03, c) != L['domain']:
             raise Stop(f'{c}: the S03 sealed/levels_sangloc.csv domain is not the S04 lock.yaml domain')
     for n in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv', 'notes.json'):
         if not os.path.isfile(os.path.join(inp.s04, 'post_checks', n)):
@@ -1107,7 +1108,7 @@ def to_gains(inp, ctrl, code):
     """Code -> gains by s03_doe.decode on the locked domain (sealed/levels_sangloc.csv, S04 v6.7 9.6), bounds
     by s03_doe.check_bounds (12.3 [v6]); S04 v6.8
     12.3 (ii): the float32 gains then go through s04_ga.gain_check (the range table of the campaign binary)."""
-    dom = inp.ctrl_lock(ctrl)['domain']
+    dom = s4.read_rsm_domain(inp.s03, ctrl)
     lv = {d['name']: (d['L'], d['H'], d['scale']) for d in dom}
     names = [d['name'] for d in dom]
 
@@ -1271,12 +1272,12 @@ def ga_points(inp, ctrl, betas):
     """12.6: labelled GA visited points (main runs), with the main-model errors."""
     L = inp.ctrl_lock(ctrl)
     speeds, mus = [float(v) for v in L['speeds']], [float(m) for m in L['eval_mu']]
-    dom = L['domain']
+    dom = s4.read_rsm_domain(inp.s03, ctrl)
     lo, hi = s4.ga_bounds(dom)
-    hist = {(r['ga_seed'], r['gen'], r['cand_id']): r for r in read_csv(os.path.join(inp.s04, f'history_{ctrl}.csv'))}
+    hist = {(r.get('budget_level') or '0', r['ga_seed'], r['gen'], r['cand_id']): r for r in read_csv(os.path.join(inp.s04, f'history_{ctrl}.csv'))}
     groups = {}
     for e in read_csv(os.path.join(inp.s04, f'evals_{ctrl}.csv')):
-        groups.setdefault((e['ga_seed'], e['gen'], e['cand_id']), []).append(e)
+        groups.setdefault((e.get('budget_level') or '0', e['ga_seed'], e['gen'], e['cand_id']), []).append(e)
     pts, why_none, seen, dups = [], {}, {}, []
     for key in sorted(groups, key=lambda k: tuple(int(x) for x in k)):
         es = groups[key]
@@ -1314,8 +1315,8 @@ def ga_points(inp, ctrl, betas):
             if (first['f1'], first['f2']) != (s['f1'], s['f2']):
                 dups.append(dict(first=first['key'], again=list(key), f1=(first['f1'], s['f1']), f2=(first['f2'], s['f2'])))
             continue
-        code = [2.0 * (float(h['x_' + d['name']]) - a) / (b - a) - 1.0 for d, a, b in zip(dom, lo, hi)]
-        p = dict(controller=ctrl, ga_seed=key[0], gen=key[1], cand_id=key[2],
+        code = [2.0 * ((math.log(float(h[d['name']])) if d['scale'] == 'log' else float(h[d['name']])) - a) / (b - a) - 1.0 for d, a, b in zip(dom, lo, hi)]
+        p = dict(controller=ctrl, budget_level=key[0], ga_seed=key[1], gen=key[2], cand_id=key[3],
                  **{f'X{k + 1}': c for k, c in enumerate(code)}, f1=s['f1'], f2=s['f2'], feasible=feasible(s),
                  f1_hat=predict(betas['f1'], code), f2_hat=predict(betas['f2'], code), key=list(key))
         p['err_f1'], p['err_f2'] = p['f1_hat'] - p['f1'], p['f2_hat'] - p['f2']
@@ -1381,6 +1382,9 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
     # seeds actually run (phases.json main entry; a tool check may run fewer than the locked ones)
     seeds = next((p.get('seeds') for p in phases if p.get('phase') == 'main' and p.get('controller') == ctrl), None)
     planned = len(seeds or L['seeds']) * int(L['pop']) * int(L['n_gen']) * len(L['eval_mu']) * len(L['speeds'])
+    main = next(p for p in phases if p.get('phase') == 'main' and p.get('controller') == ctrl)
+    planned = planned * sum(4 ** k for k in range(main.get('budget_level', 0) + 1))
+    planned += main.get('hill_candidates', 0) * len(L['eval_mu']) * len(L['speeds'])
     rows.append(dict(controller=ctrl, part='c', item='S04 main', n_runs_planned=planned, n_runs_actual=n,
                      n_attempt2=n2, machine_s=sum(int(p.get('elapsed_s', 0)) for p in phases
                                                    if p.get('phase') == 'main' and p.get('controller') == ctrl),
@@ -1421,7 +1425,7 @@ def run_opt(inp, ctx, log=print):
     for ctrl in inp.ctrls:
         b1, b2 = coefs[(ctrl, 'main', 'base', 'f1')], coefs[(ctrl, 'main', 'base', 'f2')]
         starts = [np.array([float(p[f'X{k}']) for k in range(1, 8)]) for p in sorted(fitp[ctrl], key=lambda p: int(p['point_id']))]
-        dom = inp.ctrl_lock(ctrl)['domain']
+        dom = s4.read_rsm_domain(inp.s03, ctrl)
         state, f1s, srows, cands = optimise(b1, b2, starts, triangle_constraints(ctrl, dom),
                                             triangle_check(ctrl, dom))
         starts_rows += [dict(controller=ctrl, **r) for r in srows]

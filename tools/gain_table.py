@@ -32,6 +32,11 @@ LO = {'PID': (0.001, 0.0, 0.001, 0.0, 0.0004, 0.0, 0.0027),
       'ADRC': (0.00585, 0.03, 0.0103, 0.03, 0.0004, 0.0, 0.0027)}
 HI = {'PID': (41.0, 1500.0, 4.6, 230.0, 200.0, 5500.0, 50.0),
       'ADRC': (200.0, 100.0, 200.0, 100.0, 200.0, 40000.0, 50.0)}
+# S03 v8.8 proposal §1, Fable vong3/ket_luan_da_kiem.md 1b and 1e.
+# One PWM step: q_xy/0.5, q_wz/1.0, q_xy/(0.10 * 33.07 * 42), rounded.
+ONE_STEP = {'ki_xy': 3.35e-3, 'ki_wz': 6.98e-3, 'pos_ki': 1.2e-5}
+# TODO(S1): “Lúc build, CODE ghi trong gain_set.c đúng các số này.”
+# Replace LO/HI together with the campaign binary and its bit-for-bit table check.
 SUM_MAX = 200.0                        # omega_c + 2*omega_o must stay below on each axis (hard, S03 v8.6 2.1)
 XY_SUM_MAX = SUM_MAX
 WZ_SUM_MAX = SUM_MAX
@@ -93,6 +98,11 @@ def lower(ctrl, name) -> float:
     """The table's lower bound of one gain (LO[ctrl][name]); name may be an alias."""
     i = _index(ctrl, name)
     return LO[ctrl][i]
+
+
+def positive_lower(ctrl, name) -> float:
+    """Positive end of W. A table zero denotes an integral gain that can be disabled."""
+    return lower(ctrl, name) or ONE_STEP[name]
 
 
 def upper(ctrl, name) -> float:

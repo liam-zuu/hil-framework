@@ -77,10 +77,12 @@ Interpretations of this script, not written in S04 v5, are in meta.yaml 'interpr
 from __future__ import annotations
 
 import argparse
+import bisect
 from collections import Counter
 import csv
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -120,16 +122,16 @@ SEEDS = (1, 2, 3, 4, 5)
 PENALTY = 1e6                 # section 3: f1 = f2 = 1e6 for a run_error candidate
 SEED_ERR_LIMIT = 0.10         # section 3
 EDGE_FRAC = 0.05              # section 2
-SPEC = 'S04 v6.6 with v6.7 section 9 items 6, 7 and v6.8 section 9 item 9 (06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md)'   # S83-2: one version line for every meta.yaml
+SPEC = 'S04 v6.10 (06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md)'   # S83-2: one version line for every meta.yaml
 B0_FACTORS = (0.7, 0.85, 1.0, 1.15, 1.3)
 R_FACTORS = (0.8, 0.9, 1.0, 1.1, 1.2)
 REL_LIMIT = 0.5               # B0_SENS criterion: e_perp_max change > 50 %
 PRECONDITIONS = ('s03_run_and_locked', 'final_test_set_locked', 'ctrl_imu_checked_on_board', 'x3_compared')
-MU_RULE_BOXES = ('centre', 'outer', 'inner')        # S04 v6 section 9 item 4 (S03 v8 axial / test excluded)
-MU_RULE_POINTS = ({('0', 'centre')} | {(str(i), 'outer') for i in range(1, 129)} |
-                  {(str(i), 'inner') for i in range(129, 257)})   # the 257 point_id locked for the mu rule
-# pymoo 0.6.2 constraint handling, read in the installed library (S04 section 3; Liam asked CODE to
-# record file:line before the trial). Re-read when the version differs.
+SCREEN_SETS = ('S1', 'S2', 'S2b')
+MU_FILES = tuple(f'sealed/sangloc/{kind}_{sample}.csv' for sample in SCREEN_SETS
+                 for kind in ('score', 'evals'))
+
+
 PYMOO_CHECKED = '0.6.2'
 PYMOO_CV = ("core/individual.py:29 cv_ieq default func=np.sum, eps 0, no scale, no pow; "
             "core/individual.py:600-633 constr_to_cv: c = max(0, g_i - eps), CV = func(c) = sum (line 633) over "
@@ -144,7 +146,7 @@ PEN_KEYS = ('e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')
 PEN_COLS = ['pen_' + k for k in PEN_KEYS]
 N_CONSTR = 5                  # g1 .. g5 (S04 v6.2)
 KEP_FRAC_COLS = ['kep_frac_vx', 'kep_frac_vy', 'kep_frac_wz']   # S03 v8.6 section 11 item 6: PID clamp, report only
-EVAL_COLS = ['controller', 'ga_seed', 'gen', 'cand_id', 'v', 'mu', 'attempt', 'status', 'completed', 'e_perp_max',
+EVAL_COLS = ['controller', 'budget_level', 'ga_seed', 'gen', 'cand_id', 'v', 'mu', 'attempt', 'status', 'completed', 'e_perp_max',
              'tv_duty', 'sat_frac', 't_end', 'e_theta_lane_max_deg', 'e_theta_cmd_max_deg', 'ds_absmax', 'e_trk_max',
              'e_bao_max'] + PEN_COLS + KEP_FRAC_COLS + ['kep_note'] + ['log_sha256', 'cause', 'error']
 GATE_STATE_COLS = [f'{c}_state' for c in og.CONDS]   # g1_state .. g5_state of the gate scorer (o1_gate.gate)
@@ -390,14 +392,14 @@ def _du_phong_tran_exception(s03_dir, ctrl, name, row, H):
     if (row.get('H_nguon') or '') != TABLE_CEILING_SOURCE:
         return False
     try:
-        T = s3.ceiling(ctrl, name)
-    except s3.S03Stop:
+        T = gain_table.upper(ctrl, name)
+    except ValueError:
         return False
     try:
         b, b_n = float(row.get('b')), float(row.get('b_n'))
     except (TypeError, ValueError):
         return False
-    if not (H == b_n == T and b <= T and math.isclose(b, T, rel_tol=s3.TRAN_RTOL)):
+    if not (H == b_n == T and b <= T and math.isclose(b, T, rel_tol=1e-9)):
         return False
     sweep = s03_csv(s03_dir, 'sweep.csv')                           # C3-44: the guarded reader
     if sweep is None:
@@ -437,6 +439,14 @@ def _sweep_levels(s03_dir, ctrl):
 
 
 def read_domain(s03_dir, ctrl):
+    """S04 v6.10 §2. W is fixed before S03 and every coordinate is logarithmic."""
+    return [dict(name=n, L=gain_table.positive_lower(ctrl, n), H=gain_table.upper(ctrl, n),
+                 scale='log', L_src='biên W' if gain_table.lower(ctrl, n) == 0 else 'đáy bảng chặn',
+                 H_src=TABLE_CEILING_SOURCE, L_kiem='', H_kiem='')
+            for n in s3.FACTORS[ctrl]]
+
+
+def read_rsm_domain(s03_dir, ctrl):
     """[(name, L, H, scale, L_src, H_src, L_kiem, H_kiem)] of the controller from the S03
     sealed/levels_sangloc.csv (S04 v6.7 section 9 item 6; S03 order of FACTORS)."""
     rows = _domain_rows(s03_dir, ctrl)
@@ -454,18 +464,26 @@ def read_domain(s03_dir, ctrl):
         if row['scale'] != want:                                                # C3-42
             sys.exit(f'{ctrl} {n}: scale {row["scale"]!r} is not {want!r}, the scale of S03 3.1 for '
                      f'[{L}, {H}] (C3-42)')
-        if nguon == 'sang_loc':
+        if 'T' in row:
+            a, T = _level(row, 'a', ctrl, n), _level(row, 'T', ctrl, n)
+            if (a, T) != (gain_table.positive_lower(ctrl, n), gain_table.upper(ctrl, n)):
+                sys.exit(f'{ctrl} {n}: recorded a, T differ from the gain table')
+            floor = a if nguon == 'sang_loc' else gain_table.lower(ctrl, n)
+            if not floor <= L < H <= T:
+                sys.exit(f'{ctrl} {n}: RSM levels outside [{floor}, {T}]')
+        elif nguon == 'sang_loc':
+            # Historical S03 files through v8.7.
             # C3-42 (S03 v8.6 3.1b item 2): [L, H] inside the reference box W = [a, b_n], a > 0, binary64
             a, b_n = _level(row, 'a', ctrl, n), _level(row, 'b_n', ctrl, n)
             if not (0.0 < a <= L and H <= b_n):
                 sys.exit(f'{ctrl} {n}: [L, H] = [{L}, {H}] is not inside the reference box W = [a, b_n] = '
                          f'[{a}, {b_n}] with a > 0 (S03 v8.6 3.1b item 2; C3-42)')
-            if n.startswith('omega_o') and H > s3.OMEGA_O_MAX:                    # C3-42 (S03 2.1)
-                sys.exit(f'{ctrl} {n}: H = {H} is above the omega_o cap {s3.OMEGA_O_MAX} (S03 2.1; C3-42)')
+            if n.startswith('omega_o') and H > 48.0:                    # C3-42 (S03 2.1)
+                sys.exit(f'{ctrl} {n}: H = {H} is above the omega_o cap {48.0} (S03 2.1; C3-42)')
         # S04 v6.6: the GA domain is [L, H] of the ORIGINAL grid (S03 v8.4 3.1); levels of S03 v8.3 (set on
         # the extension) are refused. S04 v6.7 section 9 item 6: the refusal applies only to the 'du_phong'
         # source (for 'sang_loc' H may exceed b, up to b_n); the C3-7 / C3-26 exception accepts H = T.
-        if nguon == 'du_phong' and (
+        if 'T' not in row and nguon == 'du_phong' and (
                 (row.get('H_nguon') or '') == 'hết lưới nối'
                 or ((row.get('b') or '') != '' and H > float(row['b'])
                     and not _du_phong_tran_exception(s03_dir, ctrl, n, row, H))):
@@ -577,9 +595,12 @@ def edge_report(dom, x):
     sides = edge_sides(dom, x)
     src = [(n, s, by[n].get('L_src' if s == 'L' else 'H_src') or '') for n, s in sides]
     lim = [f'{n}:{s} [kiểm ngoài miền: {by[n].get(s + "_kiem") or "?"}]' for n, s, c in src if c in GRID_END_SOURCES]
-    tab = [f'{n}:{s}' for n, s, c in src if c == TABLE_CEILING_SOURCE]
+    tab = [f'{n}:{s}' for n, s, c in src if c in (TABLE_CEILING_SOURCE, 'đáy bảng chặn')]
     limits = ((['vùng ngoài biên chưa khảo sát bằng GA: ' + ' '.join(lim)] if lim else [])
               + ([EDGE_LIMIT_TABLE + ': ' + ' '.join(tab)] if tab else []))
+    integral = [f'{n}:{side}' for n, side, c in src if side == 'L' and c == 'biên W']
+    if integral:
+        limits.append('0 và (0, a_i) không thuộc miền GA: ' + ' '.join(integral))
     return dict(edge=' '.join(edge_flags(dom, x)), edge_side=' '.join(f'{n}:{s}' for n, s in sides),
                 edge_src=' | '.join(f'{n}:{s}:{c or "?"}' for n, s, c in src),
                 edge_limit=' | '.join(limits))
@@ -608,53 +629,47 @@ def mu_within(x, ref, thr):
 
 
 def mu_rule(s03_dir, ctrl, gate, mu_levels):
-    """Section 3: ('mid', report) when every S03 design point (the 257 points of the centre,
-    outer and inner boxes; S03 v8 axial and test points are not used) at every gate
-    speed has the same Y1 at the three mu, the same G3, G4 and G5 state at the three mu
-    (gate state columns of sealed/runs.csv), |dY2| <= 0.01 m and |dY3| <= 0.4 1/s (S04 v6.8:
-    the absolute threshold of S03 5.2) versus the middle mu, no track error, no inconclusive;
-    else ('all', report). The dY2 / dY3 bounds are compared as S03 compares (mu_within,
-    s03_doe.not_above_by); a Y2 or Y3 that is not finite does not satisfy the rule (C3-6)."""
-    # S04 v6 section 9 item 4 (S03 v8 adds axial and test points): the mu rule uses only the
-    # 257 points of the centre, outer and inner boxes, filtered by box in BOTH files before the
-    # completeness and membership checks; the point_id list used is locked to 0..256
-    all_runs = s03_csv(s03_dir, S03_RUNS)                           # C3-44: the guarded reader
-    if all_runs is None:
-        sys.exit(f'{s03_dir}/sealed/runs.csv missing: the mu rule needs the sealed S03 runs')
-    runs = [r for r in all_runs if r['controller'] == ctrl and r['box'] in MU_RULE_BOXES]
-    # S04 v6.7 section 9 item 6: the design of the screening, sealed/design.csv (never the public one)
-    all_design = s03_csv(s03_dir, 'sealed/design.csv')
-    if all_design is None:
-        sys.exit(f'{s03_dir}/sealed/design.csv missing: the mu rule needs the sealed S03 design')
-    design = [(r['point_id'], r['box']) for r in all_design
-              if r['controller'] == ctrl and r['box'] in MU_RULE_BOXES]
-    if not design or len(set(design)) != len(design):
-        sys.exit(f'{s03_dir}/sealed/design.csv: no or duplicate design points for {ctrl} (S04 3, S4C-5)')
-    if set(design) != MU_RULE_POINTS:
-        sys.exit(f'{s03_dir}/sealed/design.csv: the {len(design)} centre / outer / inner points of {ctrl} are not '
-                 f'point_id 0..256 with their boxes (S04 v6 section 9 item 4)')
+    """B3: compare first attempts of the middle-feasible S1, S2 and S2b sets."""
+    result = json.loads(s03_text(s03_dir, S03_KET_QUA))[ctrl]
+    by = {}
+    design = set()
+    if result['nhanh'] != 'khong_chay_sang_loc':
+        for sample in SCREEN_SETS:
+            stats = result['che_do']['giua']['tap'][sample]
+            if not stats['n_bo_gain']:
+                continue
+            prefix = 'sealed/sangloc/'
+            scores = s03_csv(s03_dir, prefix + f'score_{sample}.csv')
+            evals = s03_csv(s03_dir, prefix + f'evals_{sample}.csv')
+            if scores is None or evals is None:
+                sys.exit(f'{ctrl} {sample}: missing screening scores or evaluations')
+            mid_scores = [r for r in scores if r['controller'] == ctrl and r['che_do'] == 'giua']
+            ids = {r['row'] for r in mid_scores}
+            if len(mid_scores) != stats['n_bo_gain'] or len(ids) != len(mid_scores):
+                sys.exit(f'{ctrl} {sample}: missing or duplicate screening scores')
+            feasible = {r['row'] for r in mid_scores if r['kha_thi'] == 'true'}
+            if len(feasible) != stats['n_kha_thi']:
+                sys.exit(f'{ctrl} {sample}: feasible set count differs from ket_qua.json')
+            design.update((sample, i) for i in feasible)
+            for r in evals:
+                if r['controller'] != ctrl or r['attempt'] != '1' or float(r['v']) not in gate:
+                    continue
+                pid = r['row']
+                if pid not in ids or r['set'] != sample:
+                    sys.exit(f'{ctrl} {sample}: evaluation has unknown screening row {pid}')
+                if pid not in feasible:
+                    continue
+                rs = by.setdefault((sample, pid, float(r['v'])), {})
+                m = float(r['mu'])
+                if m in rs:
+                    sys.exit(f'{ctrl} {sample} {pid}: duplicate first attempt')
+                rs[m] = r
     lo, mid, hi = mu_levels
-    by, dup = {}, []
-    for r in runs:
-        rs = by.setdefault((r['point_id'], r['box'], float(r['v'])), {})
-        if float(r['mu']) in rs:
-            dup.append((r['point_id'], r['box'], r['v'], r['mu']))
-        rs[float(r['mu'])] = r
-    if dup:
-        sys.exit(f'{s03_dir}/sealed/runs.csv: duplicate runs for {ctrl} (S4C-5), first {dup[0]}')
     bad = []
-    n = 0
-    for (pid, box) in design:                   # every design point x every gate speed (S4C-5)
-        for v in gate:
-            key = next((k for k in by if k[:2] == (pid, box) and math.isclose(k[2], v)), None)
-            if key is None:
-                sys.exit(f'{s03_dir}/sealed/runs.csv: no run of {ctrl} point {pid} ({box}) at v = {v} (S4C-5)')
-    for (pid, box, v), rs in sorted(by.items()):
-        if not any(math.isclose(v, g) for g in gate):
-            continue
-        if (pid, box) not in design:
-            sys.exit(f'{s03_dir}/sealed/runs.csv: {ctrl} point {pid} ({box}) not in sealed/design.csv (S4C-5)')
-        n += 1
+    for (box, pid), v in itertools.product(sorted(design), gate):
+        rs = by.get((box, pid, v))
+        if rs is None:
+            sys.exit(f'{ctrl} {box}: no run of {ctrl} point {pid} at speed {v}')
         why = []
         if set(rs) != {lo, mid, hi}:
             why.append('missing mu')
@@ -667,8 +682,8 @@ def mu_rule(s03_dir, ctrl, gate, mu_levels):
                 why.append('y1 differs over mu')
             for key, tol, text in (('e_perp_max', MU_Y2_TOL, 'dY2 > 0.01 m'),
                                    ('tv_duty', MU_Y3_TOL, 'dY3 > 0.4 1/s')):
-                y = {m: float(r[key]) for m, r in rs.items()}
-                if not all(math.isfinite(x) for x in y.values()):
+                y = {m: _finite(r.get(key)) for m, r in rs.items()}
+                if None in y.values():
                     why.append(f'{key} not finite')
                 elif not (mu_within(y[lo], y[mid], tol) and mu_within(y[hi], y[mid], tol)):
                     why.append(text)                # C3-6: the S03 convention, no tolerance of its own
@@ -679,10 +694,9 @@ def mu_rule(s03_dir, ctrl, gate, mu_levels):
                     why.append(f'{c} state differs over mu')
         if why:
             bad.append(dict(point_id=pid, box=box, v=v, why=why))
-    # S04 v6 section 9 item 4: the point_id list actually used goes to lock.yaml (via mu_rule_report)
-    used = sorted(int(p) for p, _ in design)
-    return ('mid' if not bad and n else 'all'), dict(points_checked=n, points_failing=len(bad), first=bad[:5],
-                                                     n_point_ids=len(used), point_ids=used)
+    return ('mid' if design and not bad else 'all'), dict(
+        gain_sets_checked=len(design), points_checked=len(design) * len(gate),
+        points_failing=len(bad), first=bad[:5])
 
 
 # ── one candidate ────────────────────────────────────────────────────────────────────
@@ -808,12 +822,13 @@ def run_gate(fw, path, ctrl, g, v, mu):
     for k in ('pose', 'v_true', 'duty', 'pwm'):
         if not np.all(np.isfinite(log[k])):
             raise FloatingPointError(f'non-finite {k} in the log')
-    res, _, _ = oge.evaluate_fig8(log, path, sch, lsum=p.lx + p.ly)
+    res, _, frames = oge.evaluate_fig8(log, path, sch, lsum=p.lx + p.ly)
     val = fwsim.run_validity(log)
     if val['run_bad'] == 1:
         raise RuntimeError(f"pose reset mid-run in fwsim ({val['run_bad_reason']})")
     row = {k: res[k] for k in s3.RUN_COLS[5:] if k in res}
     row.update(pos_reset_mid=val['pos_reset_mid'], e_bao_max=res['e_bao_max'],
+               **gate_states(res, frames, sch),
                **kep_fields(ctrl, log, res['t_end']))
     return row, log
 
@@ -908,9 +923,8 @@ def score(rows, error):
 
 # ── one GA seed ──────────────────────────────────────────────────────────────────────
 
-def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, ext=None, log=print):
-    """NSGA-II for one GA seed. ext = (gen_base, gen_max) for the trial phase (section 4.3), else
-    n_gen generations. Returns (final points [dict], generations run, extended)."""
+def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, log=print):
+    """One independent NSGA-II run with the budget of this level."""
     from pymoo.algorithms.moo.nsga2 import NSGA2
     from pymoo.core.problem import Problem
 
@@ -941,9 +955,7 @@ def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, ext=None, log=
 
     problem = Gains()
     alg = NSGA2(pop_size=pop)
-    total = ext[1] if ext else n_gen
-    alg.setup(problem, termination=('n_gen', total), seed=ga_seed, verbose=False)
-    hv_by_gen, extended = {}, False
+    alg.setup(problem, termination=('n_gen', n_gen), seed=ga_seed, verbose=False)
     while alg.has_next():
         state['gen'] += 1
         infills = alg.ask()
@@ -958,16 +970,10 @@ def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, ext=None, log=
         pts = points_of(alg.pop, dom, ga_seed, seen)
         feas = [p for p in pts if p['feasible']]
         hv, n_out = hypervolume(feas, ref)
-        hv_by_gen[state['gen']] = hv
         hv_rows.append(dict(controller=ev.ctrl, ga_seed=ga_seed, gen=state['gen'], hv=hv, n_feasible=len(feas),
                             n_nd_feasible=len(nondominated(feas)), n_nd_on_or_beyond_ref=n_out))
         log(f'[{ev.ctrl} seed {ga_seed}] gen {state["gen"]}: feasible {len(feas)}/{len(pts)}, HV {hv:.6g}')
-        if ext and state['gen'] == ext[0]:
-            h_b, h_a = hv_by_gen[ext[0]], hv_by_gen[gen_compare(ext[0])]
-            extended = h_b == 0.0 or (h_b - h_a) / h_b > HV_EXT_REL
-            if not extended:
-                break
-    return points_of(alg.pop, dom, ga_seed, seen), state['gen'], extended
+    return points_of(alg.pop, dom, ga_seed, seen), state['gen'], False
 
 
 def points_of(pop, dom, ga_seed, seen):
@@ -1445,6 +1451,7 @@ def post(a):
         key = (s['ga_seed'], s['gen'], s['cand_id'])
         ga_rows = [e for e in evals
                    if e['controller'] == ctrl and (e['ga_seed'], e['gen'], e['cand_id']) == key
+                   and e.get('budget_level', '') == s.get('budget_level', '')
                    and e['attempt'] == '1']
         rows_, why = determinism_rows(ctrl, tc, jobs, res, ga_rows)     # C3-46: key by key
         why = launch_reasons + why
@@ -1679,7 +1686,7 @@ def stop_clamp(a, reason, elapsed_s=0, lock=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--phase', required=True, choices=('trial', 'main', 'post', 'sens_after'))
+    ap.add_argument('--phase', required=True, choices=('trial', 'main', 'post', 'sens_after', 'doi_chung_s3'))
     ap.add_argument('--out', required=True)
     ap.add_argument('--controller', choices=s3.CONTROLLERS)
     ap.add_argument('--s03', help='S03 run folder (meta.yaml, levels.csv, sealed/levels_sangloc.csv, '
@@ -1691,6 +1698,7 @@ def main():
                     help='speeds still in the O1 gate (default: gate_speeds of the S03 meta.yaml)')
     ap.add_argument('--dll', default=os.path.join(HERE, 'build', 'fwsim.dll'))
     ap.add_argument('--tool-check', action='store_true', help='tool test only, never main numbers')
+    ap.add_argument('--t-ga-hours', type=float, help='scheduled campaign machine hours, locked at trial')
     ap.add_argument('--pop', type=int, default=POP)
     ap.add_argument('--gen-base', type=int, default=GEN_BASE)
     ap.add_argument('--gen-max', type=int, default=GEN_MAX)
@@ -1702,6 +1710,8 @@ def main():
     if a.io_delay_ms is not None and a.phase != 'sens_after':
         sys.exit('--io-delay-ms only with --phase sens_after: the GA, its trial and the post checks run with '
                  'io_delay_ms = 0 and slip_omega_s = 0.1 (S04 v6.8 section 6; S03 v8.6 section 8 condition 12)')
+    if a.phase == 'doi_chung_s3':
+        return random_control(a)
     if a.phase == 'post':
         return post(a)
     if a.phase == 'sens_after':
@@ -1797,11 +1807,16 @@ def main():
         else:
             decision, report = mu_rule(a.s03, ctrl, gate, s03_mu)
         eval_mu = [mu_mid] if decision == 'mid' else list(s03_mu)
+        hours = a.t_ga_hours if a.t_ga_hours is not None else common.get('T_GA')
+        if hours is None or not math.isfinite(hours) or hours <= 0:
+            sys.exit('B4: --t-ga-hours must give the finite positive scheduled machine hours before level 0')
+        if common.setdefault('T_GA', hours) != hours:
+            sys.exit('T_GA differs from the shared campaign lock')
         os.makedirs(tdir, exist_ok=True)
         L_new = dict(tool_check=a.tool_check, domain=dom, s03_run=os.path.abspath(a.s03), speeds=gate, eval_mu=eval_mu,
-                     mu_decision=decision, mu_rule_report=report, pop=a.pop, gen_rule=dict(base=a.gen_base, max=a.gen_max),
+                     mu_decision=decision, mu_rule_report=report, pop=a.pop, gen_rule=dict(base=a.gen_base, multiplier=2), T_GA=hours,
                      seeds=list(a.seeds or SEEDS), preconditions=pre, n_gen='set by this trial (S04 4.3)',
-                     **domain_source(a.s03, ctrl))                # nguon_mien, ly_do (S04 v6.7 9.6)
+                     nguon_mien='W', ly_do=gain_table.TABLE_VERSION)                # nguon_mien, ly_do (S04 v6.7 9.6)
         # S4C-12: the root meta.yaml holds the locked items and the pymoo reading before the GA runs
         write_root_meta(a.out, a.dll, dict(lock, controllers=dict(lock['controllers'], **{ctrl: L_new})),
                         running=f'trial {ctrl}')
@@ -1810,13 +1825,12 @@ def main():
         ev = Evaluator(fw, a.dll, ctrl, gate, eval_mu, work)
         history, hv_rows = [], []
         try:
-            final, n_gen, extended = run_seed(ev, dom, SEEDS[0], a.pop, None, ref, history, hv_rows,
-                                              ext=(a.gen_base, a.gen_max))
+            final, n_gen, extended = run_seed(ev, dom, SEEDS[0], a.pop, a.gen_base, ref, history, hv_rows)
         except ClampStop as e:
             return stop_clamp(a, e, round(time.time() - t0), lock)
         feasible_final = any(p['feasible'] for p in final)
-        locked_gen = a.gen_max if extended else a.gen_base
-        stop = (extended and not feasible_final)
+        locked_gen = a.gen_base
+        stop = False
         check_eval_keys(ev.evals)                                             # S4C-13
         write_rows(os.path.join(tdir, 'history.csv'), history)
         write_rows(os.path.join(tdir, 'evals.csv'), ev.evals, EVAL_COLS)
@@ -1824,13 +1838,8 @@ def main():
         write_rows(os.path.join(tdir, 'pareto.csv'), pareto_rows(ctrl, {SEEDS[0]: final}), POP_COLS)
         write_rows(os.path.join(tdir, 'final_population.csv'), population_rows(ctrl, {SEEDS[0]: final}), POP_COLS)
         elapsed = time.time() - t0
-        L_new.update(n_gen=locked_gen, gen_rule=dict(
-            base=a.gen_base, max=a.gen_max, compared_with=gen_compare(a.gen_base),
-            hv_base=hv_rows[a.gen_base - 1]['hv'] if len(hv_rows) >= a.gen_base else None,
-            hv_compared=hv_rows[gen_compare(a.gen_base) - 1]['hv'] if len(hv_rows) >= a.gen_base else None,
-            extended=extended), hv_ref=list(ref),
-            trial_elapsed_s=round(elapsed), trial_generations=n_gen, trial_feasible_final=feasible_final,
-            stop=('no feasible point after the extended trial: tell Liam (S04 4.3)' if stop else None))
+        L_new.update(n_gen=locked_gen, hv_ref=list(ref), trial_elapsed_s=elapsed,
+                     trial_generations=n_gen, trial_feasible_final=feasible_final, stop=None)
         lock['controllers'][ctrl] = L_new
         lock.update(s03_mu_levels=s03_mu, rule=SELECTION_RULE, pymoo=pymoo.__version__)
         with open(lock_path, 'w', encoding='utf-8') as f:
@@ -1867,12 +1876,12 @@ def main():
     if not a.tool_check:                        # S4C-1: the controller's own trial had the full lock
         miss = [k for k in PRECONDITIONS if not (isinstance(L['preconditions'].get(k), str)
                                                  and L['preconditions'][k].strip())]
-        if miss or (L['pop'], L['gen_rule']['base'], L['gen_rule']['max']) != (POP, GEN_BASE, GEN_MAX) \
+        if miss or (L['pop'], L['gen_rule']['base']) != (POP, GEN_BASE) \
                 or L['seeds'] != list(SEEDS):
             sys.exit(f'{ctrl}: lock.yaml does not hold the S04 4.2-4.3 budget, seeds and preconditions '
                      f'(missing {miss}): not a main-run lock')
     if dom != L['domain'] or gate != L['speeds'] or os.path.abspath(a.s03) != L['s03_run'] \
-            or domain_source(a.s03, ctrl) != {k: L.get(k) for k in ('nguon_mien', 'ly_do')}:
+            or (L.get('nguon_mien'), L.get('ly_do')) != ('W', gain_table.TABLE_VERSION):
         sys.exit('the domain, its source, gate speeds or S03 run differ from lock.yaml (S04 7: locked before '
                  'the main runs)')
     seeds = list(a.seeds or L['seeds'])
@@ -1884,11 +1893,21 @@ def main():
     history, hv_rows, finals = [], [], {}
     ref = tuple(L['hv_ref'])
     try:
-        for seed in seeds:
-            finals[seed], _, _ = run_seed(ev, dom, seed, L['pop'], L['n_gen'], ref, history, hv_rows)
+        finals, sel, stats = budget_levels(ev, dom, L, seeds, ref, history, hv_rows, a.out)
+        if sel[-1]['feasible']:
+            defaults = s3.defaults(fw, ctrl)
+            nodes = {n: s3.w_nodes(ctrl, n, defaults[n]) for n in defaults}
+            pareto = nondominated([p for pts in finals.values() for p in pts if p['feasible']])
+            steps = []
+            try:
+                ch = hill_climb(ev, dom, nodes, pareto, history, steps, stats['budget_level'])
+            finally:
+                write_rows(os.path.join(a.out, f'leo_doi_{ctrl}.csv'), steps)
+                merge_controllers(a.out)
+            sel[-1].update(ga_seed=ch['ga_seed'], gen=ch['gen'], cand_id=ch['cand_id'],
+                           f1=ch['f1'], f2=ch['f2'], **edge_report(dom, ch['xga']), **gain_cols(dom, ch))
     except ClampStop as e:
         return stop_clamp(a, e, round(time.time() - t0), lock)
-    sel, stats = summarise(ctrl, dom, finals)
     errs = seed_error_rates(ev.evals, ctrl, seeds)
     n_ngoai = ngoai_bang_counts(history, ctrl)
     check_eval_keys(ev.evals)                                                   # S4C-13
@@ -1903,7 +1922,8 @@ def main():
         phase='main', elapsed_s=round(elapsed), seeds=seeds, n_gen=L['n_gen'], pop=L['pop'], eval_mu=L['eval_mu'],
         speeds=L['speeds'], selection=stats, seed_error_rates=errs, n_ngoai_bang_per_seed=n_ngoai,
         seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']]), pymoo, L['eval_mu'])
-    log_phase(a.out, dict(phase='main', controller=ctrl, elapsed_s=round(elapsed), seeds=seeds))
+    log_phase(a.out, dict(phase='main', controller=ctrl, elapsed_s=elapsed, seeds=seeds,
+                          budget_level=stats['budget_level'], hill_candidates=len(steps) if sel[-1]['feasible'] else 0))
     write_root_meta(a.out, a.dll, lock)
     w = os.path.join(a.out, '_work')
     if os.path.isdir(w) and not os.listdir(w):
@@ -1921,11 +1941,233 @@ SELECTION_RULE = ('section 5: f1* = min f1; keep f1 <= f1* + 0.01 m; min f2, the
                   'then seed; send_to_HIL on the union of the feasible non-dominated sets of the feasible seeds')
 
 
-def gen_compare(gen_base):
-    """Section 4.3: the generation compared with gen_base (HV_20 against HV_15). With --tool-check and
-    gen_base < 6 there is no gen_base - 5: generation 1 is used (with gen_base = 1 the rule can only
-    extend on HV = 0). S4C-16: written down here and in lock.yaml (gen_rule.compared_with)."""
-    return max(1, gen_base - 5)
+def budget_sufficient(selections, hv_rows, G, previous):
+    """B4. Compare selections within a level and the union winner across levels."""
+    chosen = selections[-1]
+    seeds = [r for r in selections[:-1] if r['feasible']]
+    if not previous or not previous['feasible'] or not chosen['feasible'] or not seeds:
+        return False
+    hv = {(r['ga_seed'], r['gen']): r['hv'] for r in hv_rows}
+    for r in seeds:
+        last = hv[r['ga_seed'], G]
+        # A zero denominator cannot establish condition 1.
+        if last <= 0 or (last - hv[r['ga_seed'], max(1, 3 * G // 4)]) / last > HV_EXT_REL:
+            return False
+    f1 = [s3.exact(r['f1']) for r in seeds]
+    tol = s3.exact(F1_TOL)
+    if max(f1) - min(f1) > tol:
+        return False
+    improvement = s3.exact(previous['f1']) - s3.exact(chosen['f1'])
+    if improvement > tol:
+        return False
+    return (abs(improvement) > tol or
+            s3.exact(chosen['f2']) >= s3.exact(0.8) * s3.exact(previous['f2']))
+
+
+def budget_levels(ev, dom, lock, seeds, ref, history, hv_rows, out):
+    previous = None
+    level = 0
+    start = time.monotonic()
+    spent_before = sum(p['elapsed_s'] for p in _completed_phases(out) if p['phase'] == 'main')
+    while True:
+        pop, G = lock['pop'] * 2 ** level, lock['n_gen'] * 2 ** level
+        finals, generations, visited = {}, [], []
+        first_eval = len(ev.evals)
+        for seed in seeds:
+            finals[seed], _, _ = run_seed(ev, dom, seed, pop, G, ref, visited, generations)
+        for rows in (ev.evals[first_eval:], generations, visited):
+            for row in rows:
+                row['budget_level'] = level
+        history.extend(visited)
+        hv_rows.extend(generations)
+        selections, stats = summarise(ev.ctrl, dom, finals)
+        for row in selections:
+            row['budget_level'] = level
+        enough = level >= 1 and budget_sufficient(selections, generations, G, previous)
+        next_seconds = lock['trial_elapsed_s'] * len(seeds) * 4 ** (level + 1)
+        remaining = 3600 * lock['T_GA'] - spent_before - (time.monotonic() - start)
+        if enough or (level >= 1 and next_seconds > remaining):
+            stats.update(budget_level=level, pop=pop, generations=G, budget_sufficient=enough,
+                         next_level_estimated_s=next_seconds, remaining_s=remaining,
+                         budget_note='đủ' if enough else 'ngân sách chưa đủ theo luật')
+            return finals, selections, stats
+        previous = selections[-1]
+        level += 1
+
+
+def control_size(remaining_s, seconds_per_set):
+    """B8. The estimates and the time left use the same units."""
+    if not math.isfinite(seconds_per_set) or seconds_per_set <= 0:
+        raise ValueError('S3 needs a positive measured estimate per gain set')
+    for n in (10000, 3000):
+        if n * seconds_per_set <= remaining_s:
+            return n
+    # TODO(B8): “không vượt ... còn lại ... nhỏ nhất 3 000” when neither size fits.
+    raise s3.S03Stop('CẦN QUYẾT B8: remaining hours cannot cover 3000 S3 sets')
+
+
+def control_comparison(ev, nodes, U, pareto, selected):
+    """§13. Compare each independently drawn row against the original P on firmware values."""
+    import s03_sangloc as sl
+    def firmware_vector(x):
+        return tuple(float(np.float32(v)) for v in x)
+
+    front = [dict(p, x=firmware_vector(p['x'])) for p in pareto]
+    winner = select(front)
+    if winner is None or winner['x'] != firmware_vector(selected):
+        # TODO(B5/B8): §13.1 requires select(P) == send_to_HIL even after a hill move.
+        raise s3.S03Stop('CẦN QUYẾT B5/B8: selected HIL gain differs from select(P)')
+    seed = 1 + max(p['ga_seed'] for p in front)
+    known = {p['x'] for p in front}
+    additions = {}
+    rows = []
+    # In the f1 tolerance band, the minimum by (f2, f1, gains, seed) is nondominated.
+    def choose(pool):
+        limit = min(p['f1'] for p in pool) + F1_TOL
+        return min((p for p in pool if p['f1'] <= limit),
+                   key=lambda p: (p['f2'], p['f1'], p['x'], p['ga_seed']))
+
+    bounds = sl.w_box(nodes)
+    for j, u in enumerate(U, 1):
+        g = sl.gains_of_row(ev.ctrl, u, nodes)
+        s3.check_candidate(ev.ctrl, g, bounds)
+        score_ = ev.candidate(g, seed, 0, j)
+        x = firmware_vector(g.values())
+        valid = score_['status'] != 'run_error' and _finite(score_['f2']) is not None
+        event = ''
+        if valid and all(score_[f'g{k}'] <= 0 for k in range(1, N_CONSTR + 1)) and x not in known:
+            z = dict(x=x, ga_seed=seed, f1=score_['f1'], f2=score_['f2'])
+            chosen = choose(front + [z])
+            event = 'a' if chosen is z else 'b' if chosen['x'] != winner['x'] else ''
+            additions.setdefault(x, z)
+        rows.append(dict(row=j, **g, **score_, classifiable=valid, event=event))
+    n3 = sum(r['classifiable'] for r in rows)
+    counts = Counter(r['event'] for r in rows)
+    return rows, dict(n=len(rows), n3=n3, k_a=counts['a'], k_b=counts['b'],
+                      n_unclassified=len(rows) - n3,
+                      n_outside_triangle=sum(r['status'] == 'ngoai_bang' for r in rows),
+                      upper95=(-math.expm1(math.log(.05) / n3) if n3 and not counts['a'] + counts['b'] else None),
+                      union_selected=choose(front + list(additions.values())))
+
+
+def random_control(a):
+    """S04 §13, after committed GA selection and post checks, before RSM."""
+    import s03_sangloc as sl
+    root = os.path.join(a.out, 'doi_chung_s3')
+    if os.path.exists(root) or os.path.exists(os.path.join(a.out, 'rsm')):
+        sys.exit('§13: S3 already exists or RSM has started')
+    with open(os.path.join(a.out, 'lock.yaml'), encoding='utf-8') as f:
+        lock = json.load(f)
+    common = lock['common']
+    check_s03_trial(common, 'S3')
+    with open(os.path.join(a.out, 'post_checks', 'notes.json'), encoding='utf-8') as f:
+        post_info = json.load(f)
+    if post_info.get('post_trang_thai') != POST_DONE:
+        sys.exit('§13: post checks incomplete')
+    fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
+    check_fingerprint(common, fp, 'main')
+    ref = subprocess.check_output(['git', '-C', a.out, 'rev-parse', 'HEAD'], text=True).strip()
+    hashes, inputs = {}, {}
+    for name in ('pareto.csv', 'selected.csv'):
+        raw = s03_read(a.out, name)
+        blob = subprocess.check_output(['git', '-C', a.out, 'show', f'{ref}:./{name}'])
+        if raw is None or raw.replace(b'\r\n', b'\n') != blob.replace(b'\r\n', b'\n'):
+            sys.exit(f'§13: {name} differs from commit {ref}')
+        hashes[name] = hashlib.sha256(raw).hexdigest()
+        inputs[name] = list(csv.DictReader(io.StringIO(raw.decode('utf-8'))))
+    if post_info.get('selected_sha256') not in (hashes['selected.csv'], None):
+        sys.exit('§13: selected.csv differs from post checks')
+    record = fp['so_goc']
+    path = os.path.abspath(os.path.join(HERE, '..', record['file']))
+    raw = s03_read(*os.path.split(path), closed_dirs=('sealed_test',))
+    if hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest() != record['sha256_lf']:
+        sys.exit('§13: changed root number file')
+    U = sl.parse_screen_u(raw.decode('utf-8'))['S3']
+    fw = fwsim.FirmwareSim(a.dll)
+    remaining = common['T_GA'] * 3600 - sum(p['elapsed_s'] for p in _completed_phases(a.out)
+                                           if p['phase'] == 'main')
+    report = {}
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=a.out) as work:
+        output = os.path.join(work, 'result')
+        os.mkdir(output)
+        for ctrl, L in lock['controllers'].items():
+            sel = [r for r in inputs['selected.csv'] if r['controller'] == ctrl and r['kind'] == 'send_to_HIL']
+            if not sel or sel[0]['feasible'] != 'true':
+                report[ctrl] = dict(note='không có x_GA')
+                continue
+            n = control_size(remaining - (time.monotonic() - start), L['trial_elapsed_s'] / (L['pop'] * L['n_gen']))
+            pareto = [dict(x=list(map(float, json.loads(r['gains']))), ga_seed=int(r['ga_seed']),
+                           f1=float(r['f1']), f2=float(r['f2'])) for r in inputs['pareto.csv']
+                      if r['controller'] == ctrl and r['feasible'] == 'true']
+            defaults = s3.defaults(fw, ctrl)
+            nodes = {n: s3.w_nodes(ctrl, n, defaults[n]) for n in s3.FACTORS[ctrl]}
+            ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], work)
+            rows, report[ctrl] = control_comparison(ev, nodes, U[:n], pareto, [float(sel[0][n]) for n in nodes])
+            report[ctrl]['n_runs_actual'] = len(ev.evals)
+            write_rows(os.path.join(output, f'points_{ctrl}.csv'), rows)
+            write_rows(os.path.join(output, f'evals_{ctrl}.csv'), ev.evals, EVAL_COLS)
+        report['elapsed_s'] = time.monotonic() - start
+        with open(os.path.join(output, 'notes.json'), 'w', encoding='utf-8') as f:
+            json.dump(report, f, indent=2)
+        manifest = dict(commit=ref, inputs=hashes, source=record, files={
+            n: s3.sha256_file(os.path.join(output, n)) for n in os.listdir(output)})
+        with open(os.path.join(output, 'manifest.json'), 'w', encoding='utf-8') as f:
+            json.dump(manifest, f, indent=2)
+        os.rename(output, root)
+    return 0
+
+
+def _completed_phases(out):
+    path = os.path.join(out, 'phases.json')
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def hill_climb(ev, dom, nodes, pareto, history, log_rows, level):
+    """B5. Hold P fixed. On a continuous coordinate take its two bracketing nodes."""
+    current = select(pareto)
+    seen = {tuple(current['x'])}
+    step = 0
+    while True:
+        step += 1
+        feasible, rows = [], []
+        for i, d in enumerate(dom):
+            ns, value = nodes[d['name']], current['x'][i]
+            for j in (bisect.bisect_left(ns, value) - 1, bisect.bisect_right(ns, value)):
+                if not 0 <= j < len(ns):
+                    continue
+                x = list(current['x'])
+                x[i] = ns[j]
+                g = dict(zip((axis['name'] for axis in dom), x))
+                cand = len(rows)
+                seed = current['ga_seed']
+                first = len(ev.evals)
+                score_ = ev.candidate(g, seed, -step, cand)
+                for row in ev.evals[first:]:
+                    row['budget_level'] = level
+                xga = [math.log(v) for v in x]
+                p = dict(x=x, xga=xga, ga_seed=seed, gen=-step, cand_id=cand, **score_)
+                p['feasible'] = all(score_[f'g{k}'] <= 0 for k in range(1, N_CONSTR + 1))
+                if p['feasible']:
+                    feasible.append(p)
+                rec = dict(controller=ev.ctrl, budget_level=level, ga_seed=seed, gen=-step,
+                           cand_id=cand, **g, **{'x_' + a['name']: u for a, u in zip(dom, xga)}, **score_)
+                history.append(rec)
+                rows.append(dict(rec, step=step, start=json.dumps(current['x']), factor=d['name'],
+                                 feasible=p['feasible'], chosen=False))
+        chosen = select(pareto + feasible)
+        log_rows.extend(rows)
+        if all(chosen is not p for p in feasible):
+            return current
+        rows[chosen['cand_id']]['chosen'] = True
+        if tuple(chosen['x']) in seen:
+            # TODO(B5): P is fixed and the incumbent is absent after a move. The rule can cycle.
+            raise s3.S03Stop('CẦN QUYẾT B5: repeated hill-climb point under the fixed-P rule')
+        current = chosen
+        seen.add(tuple(current['x']))
 
 
 SOURCES = ('fwsim/s04_ga.py', 'fwsim/s03_doe.py', 'fwsim/o1_feasibility.py', 'fwsim/fwsim.py', 'fwsim/tune_ga.py',
@@ -1947,7 +2189,7 @@ def s03_lock_names(unsealed=False):
     """The S03 run files the fingerprint locks (the keys of fp['s03_files']): the public S03_PUBLIC_LOCK,
     the sealed S03_SEALED_LOCK, sealed/runs.csv only when unsealed (L56), and the out-of-range check
     file KIEM_FILE (S84-2: read_domain reads it)."""
-    return S03_PUBLIC_LOCK + S03_SEALED_LOCK + ((S03_RUNS,) if unsealed else ()) + (KIEM_FILE,)
+    return S03_PUBLIC_LOCK + S03_SEALED_LOCK + (MU_FILES if unsealed else ()) + (KIEM_FILE,)
 
 
 def fingerprint(dll, s03_dir, unsealed=False):
@@ -2062,8 +2304,6 @@ def check_s03_sealed(fp, tool_check):
     S03_SEALED_LOCK and the root number file so_goc. When unsealed, also require sealed/runs.csv.
     sys.exit on a missing input (fingerprint holds None)."""
     need = ('sealed/levels_sangloc.csv', 'sealed/design.csv') if tool_check else S03_SEALED_LOCK
-    if S03_RUNS in fp['s03_files']:              # only an unsealed fingerprint includes this key
-        need += (S03_RUNS,)
     miss = [n for n in need if fp['s03_files'].get(n) is None]
     if not tool_check and fp.get('so_goc') is None:
         miss.append(f'so_goc (meta.yaml {SO_GOC_META_KEY})')
@@ -2206,7 +2446,7 @@ def check_fingerprint(common, fp, phase):
 
 
 def check_eval_keys(evals):
-    keys = [(e['controller'], e['ga_seed'], e['gen'], e['cand_id'], e['v'], e['mu'], e['attempt']) for e in evals]
+    keys = [(e['controller'], e.get('budget_level'), e['ga_seed'], e['gen'], e['cand_id'], e['v'], e['mu'], e['attempt']) for e in evals]
     if len(keys) != len(set(keys)):
         sys.exit('evals: the key (controller, ga_seed, gen, cand_id, v, mu, attempt) is not unique (S04 8; S4C-13)')
 
@@ -2238,7 +2478,7 @@ def write_root_meta(out, dll, lock, running=None):
     ctrls = {}
     for c, L in lock.get('controllers', {}).items():
         ctrls[c] = {k: L.get(k) for k in ('tool_check', 'domain', 'nguon_mien', 'ly_do', 'speeds', 'eval_mu',
-                                          'mu_decision', 'mu_rule_report', 'pop', 'n_gen', 'gen_rule', 'seeds',
+                                          'mu_decision', 'mu_rule_report', 'T_GA', 'pop', 'n_gen', 'gen_rule', 'seeds',
                                           'hv_ref', 'preconditions', 'stop')}
         ctrls[c]['plant_by_mu'] = {repr(m): json.loads(fwsim.plant_meta(fwsim.plant_params(
             argparse.Namespace(ground='traction', mu=m)))) for m in (L.get('eval_mu') or [])}
@@ -2265,7 +2505,7 @@ def write_root_meta(out, dll, lock, running=None):
 
 def merge_controllers(out):
     """history.csv, evals.csv, hv.csv, pareto.csv, final_population.csv, selected.csv over the controllers run so far."""
-    for name in ('history', 'evals', 'hv', 'pareto', 'final_population', 'selected'):
+    for name in ('history', 'evals', 'hv', 'pareto', 'final_population', 'selected', 'leo_doi'):
         rows, found = [], False
         for ctrl in s3.CONTROLLERS:
             p = os.path.join(out, f'{name}_{ctrl}.csv')

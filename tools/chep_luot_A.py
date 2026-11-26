@@ -84,15 +84,8 @@ S03_HISTORY = ('2026-11-10_run02',)     # S05 §3.2: history, never the A domain
 CTRL_MAP = {'PID': 'PID', 'ADRC': 'LADRC'}
 GAINS_S03 = {'PID': {'kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_psi'},          # S05 §2.4 (SA-14)
              'ADRC': {'omega_c_xy', 'omega_o_xy', 'omega_c_wz', 'omega_o_wz', 'pos_kp', 'pos_ki', 'k_psi'}}
-OMEGA_O = ('omega_o_xy', 'omega_o_wz')
-OMEGA_O_MAX = 48.0
-TRAN_RTOL = 1e-9                        # S03 v8.6 §3.1 (s03_doe.TRAN_RTOL): a grid point this near the ceiling T became T
 DEFAULT_ROWS = ('(default check)', '(default)')
-LUOI = ('log', 'mac_dinh', '0', 'noi')
-LEVEL_COLS = ('a', 'b', 'b_n', 'L_nguon', 'H_nguon')   # S03 v8.3/v8.4 §3.1 (CODE_FEAS); b_n again: S05 v3.48 §2.5
-# S03 v8.4 §3.1, S05 v3.41 §2.5 (CODE_FEAS 17/11, design 03_CODE/docs/2026-11-17_Thiet_ke_S03_v84_kiem_ngoai_mien_v1.md
-# section 3): the A domain only from a sweep whose out-of-range check is 'đã kiểm đủ' for both controllers; a point
-# 'cờ' no longer refuses (S03 v8.5 K6, S05 v3.47)
+LEVEL_COLS = ('a', 'T', 'L_nguon', 'H_nguon')
 KIEM_FILE = 'kiem_ngoai_mien.csv'
 KIEM_NEED = ('dong', 'controller', 'factor', 'value', 'can', 'can_value', 'ket_qua', 'n_diem_ngoai', 'n_da_kiem',
              'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co')
@@ -766,9 +759,6 @@ def kiem_check(run):
             raise Refused(f'{KIEM_FILE}: dong {r["dong"]!r} is not diem or tong')
     if set(tot) != set(GAINS_S03):
         raise Refused(f'{KIEM_FILE}: total rows for {sorted(tot)}, need {sorted(GAINS_S03)}')
-    bad = {c: t['ket_qua'] for c, t in tot.items() if t['ket_qua'] != 'đã kiểm đủ'}
-    if bad:
-        raise Refused(f'{KIEM_FILE}: {bad}: the A domain needs a sweep checked in full (S05 v3.48 §2.5)')
     return pts, tot
 
 
@@ -783,6 +773,8 @@ def kiem_points(pts, tot, want):
         if key in got:
             raise Refused(f'{KIEM_FILE}: point {key} twice')
         got[key] = r
+    want = {k: bound for k, bound in want.items()
+            if k in got or tot[k[0]]['ket_qua'] == 'đã kiểm đủ'}
     if set(got) != set(want):
         raise Refused(f'{KIEM_FILE}: points do not match the sweep outside [L, H]: missing '
                       f'{sorted(set(want) - set(got))[:5]}, extra {sorted(set(got) - set(want))[:5]}')
@@ -794,32 +786,31 @@ def kiem_points(pts, tot, want):
         raise Refused(f'{KIEM_FILE}: can_value is not the L or H of levels.csv for {lvl[:5]}')
     for c, t in tot.items():
         res = [got[k]['ket_qua'] for k in got if k[0] == c]
-        need = dict(n_diem_ngoai=len(res), n_da_kiem=len(res), n_chua_kiem=0, n_co=res.count('cờ'),
+        need = dict(n_diem_ngoai=len(res), n_da_kiem=len(res), n_co=res.count('cờ'),
                     n_chua_ket_luan=res.count('chưa kết luận'), n_khong_co=res.count('không cờ'))
+        if t['ket_qua'] == 'đã kiểm đủ':
+            need['n_chua_kiem'] = 0
         bad = {k: t.get(k) for k, v in need.items() if t.get(k) != str(v)}
         if bad:
             raise Refused(f'{KIEM_FILE}: {c} total {bad} do not agree with its {len(res)} point rows')
 
 
 def mien_rows(run):
-    """Opens only sweep.csv, levels.csv, kiem_ngoai_mien.csv, meta.yaml at the root of the run (by name). The A
-    domain per gain uses the whole recorded grid (S05 v3.50 §2.5, S03 v8.7 §3.1), from its lowest point
-    (0 only where the gain table accepts it) up to b_n after the ceiling cut (omega_o goes up to b).
-    The original grid ends at min(b, b_n), or at T = b_n when the cut made its last point b, within
-    1e-9 below T, equal to T (tran true there; Codex C3-3); nguon_hi is b_n (omega_o: b)."""
+    """S05 v3.51 §2.5. Table bounds fixed before A. Audit the public sweep by name."""
     s03_run_ok(run)
     k_pts, k_tot = kiem_check(run)
     sw, scol = read_csv(s03_file(run, 'sweep.csv'))
     lv, lcol = read_csv(s03_file(run, 'levels.csv'))
-    miss = [c for c in LEVEL_COLS if c not in lcol] + [c for c in ('luoi',) if c not in scol]
+    miss = [c for c in LEVEL_COLS if c not in lcol] + [c for c in ('tran',) if c not in scol]
     if miss:
-        raise Refused(f'S03 v8.3 columns missing {miss}: run made by a tool before v8.3, a, b not guessed')
+        raise Refused(f'S03 v8.8 columns missing {miss}')
     speeds = sorted(S03_SPEEDS)                                             # SA-15: fixed by the spec
     got = sorted({_f(r['v'], 'v') for r in sw})
-    if got != speeds:
+    complete = {c for c, t in k_tot.items() if t['ket_qua'] == 'đã kiểm đủ'}
+    if not set(got) <= set(speeds) or (complete and got != speeds):
         raise Refused(f'sweep.csv speeds {got}, need {speeds} (S03 v8)')
     ctrls = {r['controller'] for r in sw}
-    if ctrls != set(GAINS_S03):
+    if not complete <= ctrls <= set(GAINS_S03):
         raise Refused(f'controllers {sorted(ctrls)}: need {sorted(GAINS_S03)}')
     for c in GAINS_S03:
         for alias in DEFAULT_ROWS:                                         # SA2-2: either name, each complete
@@ -828,9 +819,9 @@ def mien_rows(run):
                 if r['controller'] == c and r['factor'] == alias:
                     by_mu.setdefault(r.get('mu', ''), []).append(_f(r['v'], 'v'))
             for mu, dv in by_mu.items():
-                if sorted(dv) != speeds:
+                if (c in complete and sorted(dv) != speeds) or len(set(dv)) != len(dv):
                     raise Refused(f'{c}: {alias} rows at mu {mu!r}: speeds {sorted(dv)}, need {speeds} once each')
-        if not any(r['controller'] == c and r['factor'] in DEFAULT_ROWS for r in sw):
+        if c in complete and not any(r['controller'] == c and r['factor'] in DEFAULT_ROWS for r in sw):
             raise Refused(f'{c}: no default check rows')
     lev = {}
     for r in lv:
@@ -841,8 +832,6 @@ def mien_rows(run):
     for r in sw:
         if r['factor'] in DEFAULT_ROWS:
             continue
-        if r.get('luoi') not in LUOI:
-            raise Refused(f'{r["controller"]} {r["factor"]}: luoi {r.get("luoi")!r} not in {LUOI}')
         x = _f(r['value'], f'{r["controller"]} {r["factor"]} value')
         if x < 0:
             raise Refused(f'{r["controller"]} {r["factor"]}: value {x} < 0')
@@ -850,71 +839,36 @@ def mien_rows(run):
     out, want = [], {}
     for c in sorted(GAINS_S03):
         fs = {f for (cc, f) in grid if cc == c}
-        if fs != GAINS_S03[c]:                                                              # SA-14: exact set
+        if not fs <= GAINS_S03[c] or (c in complete and fs != GAINS_S03[c]):                                                              # SA-14: exact set
             raise Refused(f'{c}: gains {sorted(fs)} in sweep.csv, need exactly {sorted(GAINS_S03[c])}')
-        for fac in sorted(fs):
-            pts = grid[(c, fac)]
+        for fac in sorted(GAINS_S03[c]):
+            pts = grid.get((c, fac), {})
             for v, rs in pts.items():
                 got = sorted(_f(r['v'], 'v') for r in rs)
-                if got != speeds:
+                if (c in complete and got != speeds) or len(set(got)) != len(got):
                     raise Refused(f'{c} {fac} = {v}: rows at speeds {got}, need {speeds} once each')
+            lo, hi = gain_table.lower(c, fac), gain_table.upper(c, fac)
+            a = gain_table.positive_lower(c, fac)
+            if any(not lo <= x <= hi for x in pts):
+                raise Refused(f'{c} {fac}: sweep.csv contains a value outside the firmware gain table')
+            for x, rs in pts.items():
+                if any(r['tran'] != ('true' if x == hi else 'false') for r in rs):
+                    raise Refused(f'{c} {fac}: tran at {x} disagrees with the table ceiling')
+            out.append(dict(controller_s03=c, controller=CTRL_MAP[c], gain=fac, lo=repr(lo), hi=repr(hi),
+                            n_diem=str(len(pts)), co_diem_0='true' if lo == 0 else 'false', nguon_hi='T'))
             if (c, fac) not in lev:
-                raise Refused(f'{c} {fac}: no row in levels.csv')
+                if c in complete:
+                    raise Refused(f'{c} {fac}: no row in levels.csv')
+                continue
             L = lev[(c, fac)]
-            lab = {}
-            for v, rs in pts.items():                                   # S03 v8.4: one part of the grid per point
-                ls = {r['luoi'] for r in rs}
-                if len(ls) != 1:
-                    raise Refused(f'{c} {fac} = {v}: luoi {sorted(ls)} differs between the rows of one point')
-                lab[v] = ls.pop()
-            goc = sorted(v for v in pts if lab[v] != 'noi')              # the original grid
-            noi = sorted(v for v in pts if lab[v] == 'noi')              # the extension points
-            vals = sorted(pts)                                           # the whole cut grid: the A domain
-            if not goc:
-                raise Refused(f'{c} {fac}: no point of the original grid')
-            lo, hi, g_hi, n_diem = vals[0], vals[-1], goc[-1], len(vals)
-            has0 = lo == 0.0
-            if has0 and gain_table.lower(c, fac) > 0.0:
-                raise Refused(f'{c} {fac}: sweep.csv contains 0 outside the firmware gain table (S03 v8.7)')
-            a_, b_ = _f(L['a'], f'{c} {fac} a'), _f(L['b'], f'{c} {fac} b')
-            if not has0 and lo != a_:
-                raise Refused(f'{c} {fac}: lowest grid point {lo} is not a = {a_}')
-            if fac in OMEGA_O:
-                if noi:
-                    raise Refused(f'{c} {fac}: omega_o grid is cut, never extended')
-                if hi != b_:                                             # S05 v3.48 §2.5: omega_o ends at b
-                    raise Refused(f'{c} {fac}: highest grid point {hi} is not b = {b_}')
-                bn = (L.get('b_n') or '').strip()
-                if bn and _f(bn, f'{c} {fac} b_n') != b_:
-                    raise Refused(f'{c} {fac}: b_n {bn} is not b = {b_} (omega_o has no extension)')
-                if hi > OMEGA_O_MAX or _f32(hi) > OMEGA_O_MAX:
-                    raise Refused(f'{c} {fac}: hi {hi!r} > {OMEGA_O_MAX} (binary64 or float32)')
-                src = 'b'                                                # S03 v8.6 §11 item 5 (c2), Codex C3-5
-            else:
-                bn = (L.get('b_n') or '').strip()
-                if not bn:
-                    raise Refused(f'{c} {fac}: no b_n in levels.csv (S05 v3.48 §2.5)')
-                bn_ = _f(bn, f'{c} {fac} b_n')
-                if hi != bn_:                                            # S05 v3.48 §2.5: hi = b_n of levels.csv
-                    raise Refused(f'{c} {fac}: highest grid point {hi} is not b_n = {bn_}')
-                if g_hi != min(b_, bn_):
-                    # Codex C3-3 (S03 v8.6 §3.1): b within 1e-9 below the ceiling T became T in the cut and keeps
-                    # its part of the grid, so the original grid ends at T = b_n (sweep.csv tran true), not at b
-                    at_T = all((r.get('tran') or '').strip() == 'true' for r in pts[g_hi])
-                    if not (g_hi == bn_ and at_T and math.isclose(b_, g_hi, rel_tol=TRAN_RTOL)):
-                        raise Refused(f'{c} {fac}: highest point of the original grid {g_hi} is not b = {b_} '
-                                      f'(b_n = {bn_} when the grid is cut below b)')
-                src = 'b_n'
-            if any(x <= b_ for x in noi):
-                raise Refused(f'{c} {fac}: an extension point (luoi noi) is not above b = {b_}')
+            if (_f(L['a'], 'a'), _f(L['T'], 'T')) != (a, hi):
+                raise Refused(f'{c} {fac}: levels.csv a, T differ from the campaign table')
             d = _f(L['default'], f'{c} {fac} default')
             Lo, Hi = _f(L['L'], f'{c} {fac} L'), _f(L['H'], f'{c} {fac} H')
             if not (lo <= d <= hi):
                 raise Refused(f'{c} {fac}: default {d} outside [{lo}, {hi}]')
-            if not (lo <= Lo <= Hi <= g_hi):                             # levels sit on the original grid only
-                raise Refused(f'{c} {fac}: [L, H] = [{Lo}, {Hi}] not inside [{lo}, {g_hi}]')
-            out.append(dict(controller_s03=c, controller=CTRL_MAP[c], gain=fac, lo=repr(lo), hi=repr(hi),
-                            n_diem=str(n_diem), co_diem_0='true' if has0 else 'false', nguon_hi=src))
+            if not (lo <= Lo <= Hi <= hi):                             # levels sit on the original grid only
+                raise Refused(f'{c} {fac}: [L, H] = [{Lo}, {Hi}] not inside [{lo}, {hi}]')
             for x in pts:                                      # S84-5: every point (original or extension) outside
                 if x < Lo or x > Hi:                           # [L, H] must have its row in kiem_ngoai_mien.csv
                     want[(c, fac, x)] = ('L', Lo) if x < Lo else ('H', Hi)    # S84V2-2: side and level value
@@ -941,7 +895,7 @@ def mien(a):
                 s03_date=str(m.get('date', '')),
                 sha256={n: sha256(os.path.join(run, n)) for n in S03_PUBLIC},
                 mien_A_csv_sha256=sha256_bytes(body), script=script_commit(),
-                luc_tinh=now().isoformat(timespec='seconds'), spec='S05 v3.50 §2.5, S03 v8.7 §3.1')
+                luc_tinh=now().isoformat(timespec='seconds'), gain_table=gain_table.TABLE_VERSION, spec='S05 v3.51 §2.5, S03 v8.8 §3.1')
     js_body = json.dumps(info, ensure_ascii=False, indent=1).encode('utf-8')
     os.makedirs(a.out, exist_ok=True)
     pair = [(os.path.join(a.out, 'mien_A.csv'), body), (os.path.join(a.out, 'mien_A.json'), js_body)]

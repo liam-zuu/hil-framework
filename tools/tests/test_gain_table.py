@@ -421,3 +421,11 @@ def test_diff_empty_when_equal(tmp_path):
     assert gt.diff_with_firmware(str(f)) == ['HI_PID[0] kp_xy: PC 41, firmware 40']
     f.write_text(GOOD_FW)
     assert gt.diff_with_firmware(str(f)) == OLD_FW_DIFF
+
+
+def test_v88_one_pwm_step_above_zero():
+    for ctrl, names in gt.NAMES.items():
+        for name in names:
+            lo = gt.lower(ctrl, name)
+            expected = lo or {'ki_xy': .00335, 'ki_wz': .00698, 'pos_ki': .000012}[name]
+            assert gt.positive_lower(ctrl, name) == expected > 0

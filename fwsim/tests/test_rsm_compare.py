@@ -224,7 +224,7 @@ def make_s04(repo, s03, dll, eval_mu=(0.5,), speeds=SPEEDS, ctrls=('PID',), x_ga
     (out / 'post_checks').mkdir(parents=True)
     ctl = {}
     for c in ctrls:
-        dom = s4.read_domain(str(s03), c)
+        dom = s4.read_rsm_domain(str(s03), c)
         ctl[c] = dict(tool_check=True, domain=dom, speeds=list(speeds), eval_mu=list(eval_mu), pop=2, n_gen=1,
                       seeds=[1], mu_decision='mid')
     lock = dict(common=dict(tool_check=True, s03_run=str(s03), fingerprint=s4.fingerprint(dll, str(s03)),

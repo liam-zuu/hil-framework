@@ -209,6 +209,19 @@ def _s03_dir(tmp_path, runs=None, trial=False, mu=(0.4, 0.5, 0.6), levels=None, 
         f'gate_speeds: {json.dumps(list(gate or s3.SPEEDS))}\ny3_reference: {json.dumps(y3)}\n', encoding='utf-8')
     if runs is not None:
         s3.write_csv(str(d / 'sealed' / 'runs.csv'), runs)
+    if ket_qua == 'default' and sangloc_files:
+        for ctrl in s3.CONTROLLERS:
+            kq[ctrl]['che_do'] = {'giua': {'tap': {}}}
+            for sample, box in zip(s4.SCREEN_SETS, ('centre', 'outer', 'inner')):
+                group = [r for r in runs or [] if r['box'] == box and r['controller'] == ctrl]
+                ids = sorted({r['point_id'] for r in group if r['point_id'] in (0, 1, 129)})
+                kq[ctrl]['che_do']['giua']['tap'][sample] = dict(n_bo_gain=len(ids), n_kha_thi=len(ids))
+                if ids:
+                    s3.write_csv(str(d / 'sealed' / 'sangloc' / f'score_{sample}.csv'),
+                                 [dict(controller=ctrl, row=i, set=sample, che_do='giua', kha_thi=True) for i in ids])
+                    s3.write_csv(str(d / 'sealed' / 'sangloc' / f'evals_{sample}.csv'),
+                                 [dict(r, row=r['point_id'], set=sample, attempt=1) for r in group])
+        (d / 'sealed' / 'sangloc' / 'ket_qua.json').write_text(json.dumps(kq), encoding='utf-8')
     if manifest:
         _reseal(d)
     return d
@@ -230,7 +243,7 @@ def _reseal(d):
 
 def _runs(mod=None):
     out = []
-    for pid, box in _POINTS:
+    for pid, box in ((0, 'centre'), (1, 'outer'), (129, 'inner')):
         for mu in (0.4, 0.5, 0.6):
             for v in s3.SPEEDS:
                 r = dict(controller='PID', point_id=pid, box=box, mu=mu, v=v, status='ok', completed='true',
@@ -244,7 +257,7 @@ def _runs(mod=None):
 
 def test_domain_and_log_coding(tmp_path):
     d = _s03_dir(tmp_path)
-    dom = s4.read_domain(str(d), 'PID')
+    dom = s4.read_rsm_domain(str(d), 'PID')
     lo, hi = s4.ga_bounds(dom)
     assert dom[0]['scale'] == 'log' and lo[0] == pytest.approx(math.log(0.5)) and hi[1] == 3.0
     g = s4.decode(dom, hi)
@@ -279,7 +292,7 @@ def test_v64_read_domain_reads_the_level_sources(tmp_path):
     d = _s03_dir(tmp_path, levels=levels, nguon_mien='du_phong')
     _edit_levels(d, mod=lambda r: r.update(L_nguon='0' if float(r['L']) == 0.0 else 'hết lưới dưới'),
                  H_nguon='hết lưới')
-    dom = s4.read_domain(str(d), 'PID')
+    dom = s4.read_rsm_domain(str(d), 'PID')
     for x in dom:
         assert x['L_src'] == ('0' if x['name'] in ('ki_xy', 'ki_wz', 'pos_ki') else 'hết lưới dưới')
         assert x['H_src'] == 'hết lưới'
@@ -293,7 +306,7 @@ def test_v66_read_domain_refuses_levels_on_the_extension(tmp_path, upd):
     d = _s03_dir(tmp_path, nguon_mien='du_phong')
     _edit_levels(d, **upd)
     with pytest.raises(SystemExit, match='extension'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
 
 
 @pytest.mark.parametrize('upd', [dict(H_nguon='hết lưới nối'), dict(b='2.0')])
@@ -301,7 +314,7 @@ def test_v67_sang_loc_levels_on_the_extension_are_accepted(tmp_path, upd):
     """S04 v6.7 section 9 item 6: nguon_mien 'sang_loc' drops the v6.6 refusal (H may exceed b, up to b_n)."""
     d = _s03_dir(tmp_path)
     _edit_levels(d, L_nguon='biên W', **upd)
-    dom = s4.read_domain(str(d), 'PID')
+    dom = s4.read_rsm_domain(str(d), 'PID')
     assert dom and all(x['L_src'] == 'biên W' for x in dom)
 
 
@@ -309,7 +322,7 @@ def test_v67_du_phong_h_equal_b_is_accepted(tmp_path):
     """du_phong levels whose H is still on the original grid (H == b) are accepted."""
     d = _s03_dir(tmp_path, nguon_mien='du_phong')
     _edit_levels(d, H_nguon='hết lưới', mod=lambda r: r.update(b=r['H']))
-    assert s4.read_domain(str(d), 'PID')
+    assert s4.read_rsm_domain(str(d), 'PID')
 
 
 def test_v66_read_domain_reads_the_out_of_range_check(tmp_path):
@@ -325,7 +338,7 @@ def test_v66_read_domain_reads_the_out_of_range_check(tmp_path):
         w = _csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows(rows)
-    by = {x['name']: x for x in s4.read_domain(str(d), 'PID')}
+    by = {x['name']: x for x in s4.read_rsm_domain(str(d), 'PID')}
     assert by['kp_xy']['H_kiem'] == '3 điểm: không cờ 2, chưa kết luận 1, cờ 0'
     assert by['kp_xy']['L_kiem'] == '0 điểm' and by['ki_xy']['H_kiem'] == '0 điểm'
     assert s4.read_out_of_range(str(d), 'ADRC')[('pos_kp', 'H')] == '0 điểm (lượt kiểm: kiểm dở)'
@@ -364,7 +377,7 @@ def test_v66_check_file_alias_refused_before_it_is_opened(tmp_path, monkeypatch)
         return real_open(f, *a, **kw)
     monkeypatch.setattr(builtins, 'open', spy)
     with pytest.raises(SystemExit, match='one name'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
     with pytest.raises(SystemExit, match='one name'):
         s4.fingerprint(str(d / 'levels.csv'), str(d))
     monkeypatch.setattr(builtins, 'open', real_open)
@@ -375,7 +388,7 @@ def test_v66_check_file_alias_refused_before_it_is_opened(tmp_path, monkeypatch)
     except (OSError, NotImplementedError):
         return                                                    # no symlink right on this system
     with pytest.raises(SystemExit, match='link'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
 
 
 DOM64 = [dict(name='a', L=1.0, H=2.0, scale='lin', L_src='hết lưới dưới', H_src='hết lưới', L_kiem='0 điểm',
@@ -480,7 +493,7 @@ def test_v68_selected_rows_carry_the_table_ceiling_limit(tmp_path):
     selected.csv (edge_limit) for a selected point at the flagged bound."""
     d = _s03_dir(tmp_path)
     _edit_levels(d, L_nguon='biên W', H_nguon='trần bảng chặn', b='8.0')
-    dom = s4.read_domain(str(d), 'PID')
+    dom = s4.read_rsm_domain(str(d), 'PID')
     lo, hi = s4.ga_bounds(dom)
     xga = (lo + hi) / 2
     xga[0] = hi[0]                                              # the FIRST factor at its H bound
@@ -503,8 +516,8 @@ def test_v68_table_ceiling_texts_are_those_of_the_spec():
 def test_mu_rule_mid_when_every_point_satisfies(tmp_path):
     d = _s03_dir(tmp_path, _runs())
     dec, rep = s4.mu_rule(str(d), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
-    assert dec == 'mid' and rep['points_checked'] == 257 * 3 and rep['points_failing'] == 0
-    assert rep['n_point_ids'] == 257 and rep['point_ids'] == list(range(257))     # S04 v6 9.4: to lock.yaml
+    assert dec == 'mid' and rep['points_checked'] == 3 * 3 and rep['points_failing'] == 0
+    assert rep['gain_sets_checked'] == 3     # S04 v6 9.4: to lock.yaml
 
 
 @pytest.mark.parametrize('mod, why', [
@@ -591,7 +604,7 @@ def test_mu_rule_refuses_missing_or_duplicate_runs(tmp_path):
     with pytest.raises(SystemExit, match='duplicate'):
         s4.mu_rule(str(_s03_dir(tmp_path / 'b', runs)), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
     runs = _runs() + [dict(r, point_id=999) for r in _runs() if r['point_id'] == 1]
-    with pytest.raises(SystemExit, match='not in sealed/design.csv'):
+    with pytest.raises(SystemExit, match='unknown screening row'):
         s4.mu_rule(str(_s03_dir(tmp_path / 'c', runs)), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
 
 
@@ -602,13 +615,39 @@ def test_mu_rule_ignores_v8_axial_and_test_points(tmp_path):
     axial = [dict(controller='PID', point_id=p, box='axial', mu=mu, v=v, status='track_err', completed='false',
                   e_perp_max=0.5, tv_duty=50.0) for p in range(257, 271) for mu in (0.4, 0.5, 0.6) for v in s3.SPEEDS]
     dec, rep = s4.mu_rule(str(_s03_dir(tmp_path / 'a', _runs() + axial)), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
-    assert dec == 'mid' and rep['points_checked'] == 257 * 3
+    assert dec == 'mid' and rep['points_checked'] == 3 * 3
     d = _s03_dir(tmp_path / 'b', _runs())
     dz = d / 'sealed' / 'design.csv'
     rows = dz.read_text().splitlines()
     dz.write_text('\n'.join(r for r in rows if r != 'PID,200,inner') + '\n')
-    with pytest.raises(SystemExit, match='point_id 0..256'):
-        s4.mu_rule(str(d), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
+    assert s4.mu_rule(str(d), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])[0] == 'mid'
+
+
+@pytest.mark.parametrize('branch', ['khong_chay_sang_loc', 'nhan'])
+def test_v610_mu_no_mid_feasible_sets(tmp_path, branch):
+    d = _s03_dir(tmp_path, _runs())
+    path = d / 'sealed' / 'sangloc' / 'ket_qua.json'
+    result = json.loads(path.read_text())
+    result['PID']['nhanh'] = branch
+    for name in s4.SCREEN_SETS:
+        result['PID']['che_do']['giua']['tap'][name]['n_kha_thi'] = 0
+        score = d / 'sealed' / 'sangloc' / f'score_{name}.csv'
+        score.write_text(score.read_text().replace('true', 'false'))
+    path.write_text(json.dumps(result))
+    decision, report = s4.mu_rule(str(d), 'PID', s3.SPEEDS, [.4, .5, .6])
+    assert decision == 'all' and report['gain_sets_checked'] == 0
+
+
+def test_v610_ga_domain_from_table_without_s03(tmp_path):
+    for ctrl in s3.CONTROLLERS:
+        dom = s4.read_domain(str(tmp_path), ctrl)
+        for r in dom:
+            n = r['name']
+            assert (r['L'], r['H'], r['scale']) == (s4.gain_table.positive_lower(ctrl, n),
+                                                    s4.gain_table.upper(ctrl, n), 'log')
+        low, high = s4.ga_bounds(dom)
+        assert s4.EDGE_LIMIT_TABLE in s4.edge_report(dom, high)['edge_limit']
+        assert '0 và (0, a_i)' in s4.edge_report(dom, low)['edge_limit']
 
 
 def test_mu_rule_only_gate_speeds(tmp_path):
@@ -802,7 +841,7 @@ def test_lock_from_a_real_trial_catches_changed_sources(tmp_path, monkeypatch):
     out = tmp_path / 'run'
     common = ['--tool-check', '--controller', 'PID', '--s03', str(d), '--pop', '4', '--gen-base', '1',
               '--gen-max', '1', '--dll', _DLL, '--out', str(out)]
-    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial'] + common)
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '0.001'] + common)
     assert s4.main() in (0, 2)
     lv = d / 'levels.csv'
     orig = lv.read_bytes()
@@ -937,23 +976,15 @@ class FakeEv:
 DOM2 = [dict(name='a', L=1.0, H=2.0, scale='lin'), dict(name='b', L=1.0, H=3.0, scale='lin')]
 
 
-@pytest.mark.parametrize('hv_seq, extended, n_gen', [
-    ([1.0, 1.0, 1.0], False, 3),           # HV_3 vs HV_1 (gen_compare(3) = 1): no gain -> stop at gen_base
-    ([1.0, 1.0, 1.5], True, 5),            # (1.5 - 1.0) / 1.5 > 1 % -> go on to gen_max
-    ([1.0, 1.0, 1.005], False, 3),         # 0.5 % -> stop
-    ([0.0, 0.0, 0.0], True, 5),            # HV_base = 0 -> go on
-])
-def test_generation_rule_branches(monkeypatch, hv_seq, extended, n_gen):
-    """S4C-16: each branch of the S04 4.3 rule forced through a fake HV sequence."""
-    seq = iter(hv_seq + [9.0] * 10)
-    monkeypatch.setattr(s4, 'hypervolume', lambda feas, ref: (next(seq), 0))
-    hist, hv_rows = [], []
-    _, g, ext = s4.run_seed(FakeEv(), DOM2, 1, 6, None, (s4.D, 50.0), hist, hv_rows, ext=(3, 5), log=lambda *_: None)
-    assert (ext, g, len(hv_rows)) == (extended, n_gen, n_gen)
-
-
-def test_gen_compare_is_gen_base_minus_5():
-    assert s4.gen_compare(20) == 15 and s4.gen_compare(3) == 1 and s4.gen_compare(1) == 1
+@pytest.mark.parametrize('hv, spread, f1, f2, enough', [
+    (99, .01, .03, 8., True), (98.99, .01, .03, 8., False),
+    (100, .01001, .03, 8., False), (100, 0, .019, 10., False),
+    (100, 0, .03, 7.99, False), (100, 0, .05, 5., True)])
+def test_v610_budget_conditions(hv, spread, f1, f2, enough):
+    pick = dict(ga_seed=1, f1=f1, f2=f2, feasible=True)
+    selections = [dict(pick, f1=0.), dict(pick, ga_seed=2, f1=spread), pick]
+    trace = [dict(ga_seed=i, gen=g, hv=h) for i in (1, 2) for g, h in [(30, hv), (40, 100)]]
+    assert s4.budget_sufficient(selections, trace, 40, dict(pick, f1=.03, f2=10)) == enough
 
 
 def test_extended_trial_equals_a_straight_run(monkeypatch):
@@ -962,9 +993,9 @@ def test_extended_trial_equals_a_straight_run(monkeypatch):
     monkeypatch.setattr(s4, 'hypervolume', lambda feas, ref: (float(next(n)), 0))     # rising HV: extends
     ev1, ev2 = FakeEv(), FakeEv()
     h1, h2 = [], []
-    f1, g1, e1 = s4.run_seed(ev1, DOM2, 3, 6, None, (s4.D, 1e9), h1, [], ext=(2, 5), log=lambda *_: None)
+    f1, g1, e1 = s4.run_seed(ev1, DOM2, 3, 6, 5, (s4.D, 1e9), h1, [], log=lambda *_: None)
     f2, g2, _ = s4.run_seed(ev2, DOM2, 3, 6, 5, (s4.D, 1e9), h2, [], log=lambda *_: None)
-    assert e1 and g1 == g2 == 5
+    assert not e1 and g1 == g2 == 5
     assert [r['x_a'] for r in h1] == [r['x_a'] for r in h2] and ev1.calls == ev2.calls
     assert [p['xga'] for p in f1] == [p['xga'] for p in f2]
     # every final point carries its own evaluation id, and that evaluation holds the point's F, G
@@ -1085,12 +1116,16 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     """trial -> lock.yaml, main (2 seeds) -> selected.csv with a send_to_HIL row whose gains read back
     from the file reproduce every GA run bit for bit in a new process (post)."""
     yaml = pytest.importorskip('yaml')
-    d = _s03_dir(tmp_path, trial=True, mu=(0.5,), levels=_levels_near_defaults(), gate=(0.2,))
+    bounds = _levels_near_defaults()
+    for c in s3.CONTROLLERS:
+        for key, i in [(s4.gain_table.LO, 0), (s4.gain_table.HI, 1)]:
+            monkeypatch.setitem(key, c, tuple(bounds[c][n][i] for n in s3.FACTORS[c]))
+    d = _s03_dir(tmp_path, trial=True, mu=(0.5,), levels=bounds, gate=(0.2,))
     out = tmp_path / 'run'
     for ctrl in s3.CONTROLLERS:
         common = ['--tool-check', '--controller', ctrl, '--s03', str(d), '--pop', '4', '--gen-base', '1',
                   '--gen-max', '2', '--dll', _DLL, '--out', str(out)]
-        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial'] + common)
+        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '0.001'] + common)
         assert s4.main() in (0, 2)
         assert yaml.safe_load(open(out / 'meta.yaml', encoding='utf-8'))['tool_check'] is True    # S4C-12
     lock = json.load(open(out / 'lock.yaml'))
@@ -1100,8 +1135,8 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     for ctrl in s3.CONTROLLERS:
         L = lock['controllers'][ctrl]
         assert L['eval_mu'] == [0.5] and L['n_gen'] in (1, 2) and L['hv_ref'][0] == s4.D and L['tool_check']
-        assert L['nguon_mien'] == 'sang_loc' and 'ly_do' in L            # S04 v6.7 9.6: locked source
-        assert L['gen_rule']['compared_with'] == 1
+        assert L['nguon_mien'] == 'W' and 'ly_do' in L            # S04 v6.7 9.6: locked source
+        assert L['gen_rule']['multiplier'] == 2
         # S04 v6.8 4.2: the fixed reference (D; 800 1/s), the default gains no longer run
         assert L['hv_ref'] == [s4.D, 800.0] and 'default_f2' not in L
     assert lock['common']['tool_check'] is True
@@ -1118,7 +1153,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     assert m_adrc['run']['n_ngoai_bang_per_seed'] == {'1': 0, '2': 0}
     assert set(m_adrc['run']['seed_error_rates']) == {'1', '2'}                 # C3-10: one entry per seed run
     evals = list(csv.DictReader(open(out / 'evals.csv')))
-    keys = [(e['controller'], e['ga_seed'], e['gen'], e['cand_id'], e['v'], e['mu'], e['attempt']) for e in evals]
+    keys = [(e['controller'], e.get('budget_level'), e['ga_seed'], e['gen'], e['cand_id'], e['v'], e['mu'], e['attempt']) for e in evals]
     assert len(keys) == len(set(keys)) and {e['controller'] for e in evals} == set(s3.CONTROLLERS)   # S04 8
     for e in evals:                                                    # S03 v8.6 11.6: KEP columns, ADRC empty
         for k in s4.KEP_FRAC_COLS + ['kep_note']:
@@ -1134,8 +1169,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     sel = list(csv.DictReader(open(out / 'selected.csv')))
     hist = list(csv.DictReader(open(out / 'history.csv')))
     for send in (r for r in sel if r['kind'] == 'send_to_HIL'):
-        h = next(r for r in hist if (r['controller'], r['ga_seed'], r['gen'], r['cand_id']) ==
-                 (send['controller'], send['ga_seed'], send['gen'], send['cand_id']))
+        h = next(r for r in hist if all(r[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
         assert float(h['f1']) == float(send['f1'])                       # selected row is a GA candidate
     par = list(csv.DictReader(open(out / 'pareto.csv')))
     pop = list(csv.DictReader(open(out / 'final_population.csv')))
@@ -1181,7 +1215,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     root_meta = yaml.safe_load(open(out / 'meta.yaml', encoding='utf-8'))
     assert set(root_meta['pre_hil']) == {'PID pre_hil', 'ADRC pre_hil'}
     for c in s3.CONTROLLERS:                                             # S04 v6.7 9.6: in meta.yaml too
-        assert root_meta['controllers'][c]['nguon_mien'] == 'sang_loc'
+        assert root_meta['controllers'][c]['nguon_mien'] == 'W'
         assert 'ly_do' in root_meta['controllers'][c]
     for p in [out / 'meta.yaml', out / 'meta_PID.yaml', out / 'meta_ADRC.yaml', out / 'trial' / 'PID' / 'meta.yaml',
               out / 'trial' / 'ADRC' / 'meta.yaml', out / 'lock.yaml']:
@@ -1402,10 +1436,10 @@ def test_one_constraint_alone_leaves_no_feasible_point_and_no_send(bad):
     """R134C-13: candidates that break only G3, G4 or G5, evaluated through run_seed: no feasible point,
     HV 0 every generation, the trial goes on to gen_max (HV_base = 0), and summarise sends nothing."""
     hist, hv_rows = [], []
-    pts, n_gen, ext = s4.run_seed(InfeasibleEv(bad), DOM2, 1, 6, None, (s4.D, 50.0), hist, hv_rows, ext=(3, 5),
+    pts, n_gen, ext = s4.run_seed(InfeasibleEv(bad), DOM2, 1, 6, 5, (s4.D, 50.0), hist, hv_rows,
                                   log=lambda *_: None)
     assert pts and not any(p['feasible'] for p in pts) and all(p[bad] > 0 for p in pts)
-    assert all(h['hv'] == 0.0 and h['n_feasible'] == 0 for h in hv_rows) and (ext, n_gen) == (True, 5)
+    assert all(h['hv'] == 0.0 and h['n_feasible'] == 0 for h in hv_rows) and (ext, n_gen) == (False, 5)
     rows, st = s4.summarise('PID', DOM2, {1: pts, 2: pts})
     send = [r for r in rows if r['kind'] == 'send_to_HIL']
     assert len(send) == 1 and send[0]['feasible'] is False and st['n_feasible_seeds'] == 0
@@ -1945,7 +1979,7 @@ def _run_main(monkeypatch, tmp_path, d, phase='trial', ctrl='PID', tool_check=Tr
     monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: fw)
     monkeypatch.setattr(s4, 'run_seed',
                         lambda *a, **k: (_ for _ in ()).throw(_Reached()))
-    argv = ['s04_ga.py', '--phase', phase, '--controller', ctrl, '--s03', str(d), '--dll', str(fake),
+    argv = ['s04_ga.py', '--t-ga-hours', '0.001', '--phase', phase, '--controller', ctrl, '--s03', str(d), '--dll', str(fake),
             '--out', str(out)]
     if tool_check:
         argv += ['--tool-check', '--pop', '4', '--gen-base', '1', '--gen-max', '1']
@@ -1965,7 +1999,7 @@ def _c3_lock(out, s03, tool_check, ctrl='PID', dll=None):
     dll = dll or _DLL
     fp = s4.fingerprint(str(dll), str(s03), unsealed=not tool_check)
     dom = s4.read_domain(str(s03), ctrl)
-    src = s4.domain_source(str(s03), ctrl)
+    src = dict(nguon_mien='W', ly_do=s4.gain_table.TABLE_VERSION)
     lock = dict(common=dict(tool_check=tool_check, s03_run=os.path.abspath(str(s03)), fingerprint=fp,
                             s03_mu_levels=[0.4, 0.5, 0.6], unsealed=not tool_check, s03_source_diff=[]),
                 s03_mu_levels=[0.4, 0.5, 0.6], rule=s4.SELECTION_RULE, pymoo='0',
@@ -2196,19 +2230,19 @@ def test_v67_read_domain_reads_the_sealed_levels_only(tmp_path):
     """S04 v6.7 9.6: the domain comes from sealed/levels_sangloc.csv only; the public levels.csv is
     ignored (other numbers) and may be absent; no sealed file -> sys.exit (an S03 run before v8.5)."""
     d = _s03_dir(tmp_path)
-    dom = s4.read_domain(str(d), 'PID')
+    dom = s4.read_rsm_domain(str(d), 'PID')
     with open(d / 'levels.csv', 'w', newline='') as f:                 # a public file with other numbers
         w = csv.writer(f)
         w.writerow(['controller', 'factor', 'L', 'H', 'centre', 'scale', 'default', 'rule_note'])
         for c in s3.CONTROLLERS:
             for n in s3.FACTORS[c]:
                 w.writerow([c, n, 9.0, 99.0, '', 'lin', '', ''])
-    assert s4.read_domain(str(d), 'PID') == dom                        # the sealed values, not 9..99
+    assert s4.read_rsm_domain(str(d), 'PID') == dom                        # the sealed values, not 9..99
     os.remove(str(d / 'levels.csv'))
-    assert s4.read_domain(str(d), 'PID') == dom                        # no public file at all
+    assert s4.read_rsm_domain(str(d), 'PID') == dom                        # no public file at all
     d2 = _s03_dir(tmp_path / 'm', sealed_levels=False)
     with pytest.raises(SystemExit, match='sealed/levels_sangloc.csv'):
-        s4.read_domain(str(d2), 'PID')
+        s4.read_rsm_domain(str(d2), 'PID')
     with pytest.raises(SystemExit, match='sealed/levels_sangloc.csv'):
         s4.domain_source(str(d2), 'PID')
 
@@ -2218,14 +2252,14 @@ def test_v67_nguon_mien_must_be_one_known_value(tmp_path, upd):
     """S04 v6.7 9.6: nguon_mien empty or unknown stops; a mixed domain stops too."""
     d = _s03_dir(tmp_path)
     _edit_levels(d, **upd)
-    for f in (s4.read_domain, s4.domain_source):
+    for f in (s4.read_rsm_domain, s4.domain_source):
         with pytest.raises(SystemExit, match='nguon_mien'):
             f(str(d), 'PID')
     d2 = _s03_dir(tmp_path / 'x')
     _edit_levels(d2, mod=lambda r: r.update(nguon_mien='du_phong')
                  if (r['controller'], r['factor']) == ('PID', 'kp_xy') else None)
     with pytest.raises(SystemExit, match='nguon_mien'):
-        s4.read_domain(str(d2), 'PID')
+        s4.read_rsm_domain(str(d2), 'PID')
 
 
 def test_v67_domain_source(tmp_path):
@@ -2242,7 +2276,7 @@ def test_v67_domain_source(tmp_path):
 def _tran_levels(tmp_path, ctrl='PID', name='pos_kp', b=None, bn=None, h=None,
                  h_nguon='trần bảng chặn'):
     """du_phong levels with <name> at H = T (the table ceiling), b_n = H, b within TRAN_RTOL of T."""
-    T = s3.ceiling(ctrl, name)
+    T = s4.gain_table.upper(ctrl, name)
     if b is None:
         b = repr(math.nextafter(T, 0.0))
     d = _s03_dir(tmp_path, nguon_mien='du_phong')
@@ -2272,7 +2306,7 @@ def test_v67_du_phong_table_ceiling_extension_accepted(tmp_path, ctrl, name, b):
     d, T = _tran_levels(tmp_path, ctrl=ctrl, name=name, b=b)
     assert T == 200.0                                            # b is the exact S03 number
     _sweep(d, ctrl, name, [(repr(T), v, 'true') for v in s3.SPEEDS] + [('', 0.2, 'false')])
-    dom = s4.read_domain(str(d), ctrl)
+    dom = s4.read_rsm_domain(str(d), ctrl)
     assert {x['name']: x for x in dom}[name]['H'] == T
     lo, hi = s4.ga_bounds(dom)
     rep = s4.edge_report(dom, hi)
@@ -2288,20 +2322,20 @@ def test_v67_du_phong_table_ceiling_extension_refused(tmp_path):
     """C3-7 / C3-26: every failing condition of the exception falls back to the v6.6 refusal."""
     d, T = _tran_levels(tmp_path)
     with pytest.raises(SystemExit, match='extension'):                        # no sweep.csv
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
     _sweep(d, 'PID', 'pos_kp', [(repr(T), v, 'true') for v in s3.SPEEDS[:1]] +
            [(repr(T), s3.SPEEDS[1], 'false')])
     with pytest.raises(SystemExit, match='extension'):                        # one tran false row
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
     _sweep(d, 'PID', 'pos_kp', [(repr(T / 2), v, 'true') for v in s3.SPEEDS])
     with pytest.raises(SystemExit, match='extension'):                        # no sweep row at H
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
     for i, kw in enumerate((dict(b='199.999999'), dict(bn='250.0'),
                             dict(h=math.nextafter(200.0, math.inf)), dict(h_nguon='hết lưới'))):
         d2, T2 = _tran_levels(tmp_path / f'r{i}', **kw)
         _sweep(d2, 'PID', 'pos_kp', [(repr(T2), v, 'true') for v in s3.SPEEDS])
         with pytest.raises(SystemExit, match='extension'):
-            s4.read_domain(str(d2), 'PID')
+            s4.read_rsm_domain(str(d2), 'PID')
     # kp_wz at H written through float32, not the binary64 4.6 of the ceiling: H != T -> refused (b
     # within TRAN_RTOL of 4.6, so only the H != T condition fails). The lower float32 neighbour of
     # 4.6 (4.599999904632568) lies below every b within TRAN_RTOL of T (b >= 4.6 - 4.6e-9), so the
@@ -2311,7 +2345,7 @@ def test_v67_du_phong_table_ceiling_extension_refused(tmp_path):
     d3, _ = _tran_levels(tmp_path / 'w', name='kp_wz', b=repr(4.6 * (1 - 5e-10)), bn=h, h=h)
     _sweep(d3, 'PID', 'kp_wz', [(repr(h), v, 'true') for v in s3.SPEEDS])
     with pytest.raises(SystemExit, match='extension'):
-        s4.read_domain(str(d3), 'PID')
+        s4.read_rsm_domain(str(d3), 'PID')
 
 
 def test_v67_fingerprint_locks_the_sealed_files_and_the_root_number(tmp_path):
@@ -2335,7 +2369,7 @@ def test_v67_fingerprint_locks_the_sealed_files_and_the_root_number(tmp_path):
         assert s4.fingerprint(dll, str(d))['s03_files'][n] != fp['s03_files'][n]
         p.write_bytes(orig)
     fpu = s4.fingerprint(dll, str(d), unsealed=True)
-    assert 'sealed/runs.csv' in fpu['s03_files'] and 'sealed/runs.csv' not in fp['s03_files']
+    assert set(s4.MU_FILES) <= fpu['s03_files'].keys() and not set(s4.MU_FILES) & fp['s03_files'].keys()
     num = tmp_path / 'so_goc.txt'
     num.write_bytes(b'so goc\r\n')                                    # CRLF form of the recorded bytes
     assert s4.so_goc(str(d))['file'] == sg['file']
@@ -2903,8 +2937,8 @@ def test_c3_42_codex_domain_outside_the_reference_box(tmp_path, monkeypatch):
     d = _s03_with_pos_kp(tmp_path, trial=True, L=2, H=50, a=0.2, b=20, b_n=40,
                          scale=s3.scale_of(2, 50)[0])
     with pytest.raises(SystemExit, match='W = '):
-        s4.read_domain(str(d), 'PID')
-    with pytest.raises(SystemExit, match='W = '):
+        s4.read_rsm_domain(str(d), 'PID')
+    with pytest.raises(_Reached):
         _run_main(monkeypatch, tmp_path, d, 'trial', 'PID', True)
     assert not (tmp_path / 'out' / 'lock.yaml').exists()
 
@@ -2934,9 +2968,9 @@ def test_c3_42_reference_box_edges(tmp_path, case, bad):
     d = _s03_with_pos_kp(tmp_path, **upd)
     if bad:
         with pytest.raises(SystemExit):
-            s4.read_domain(str(d), 'PID')
+            s4.read_rsm_domain(str(d), 'PID')
     else:
-        assert s4.read_domain(str(d), 'PID')
+        assert s4.read_rsm_domain(str(d), 'PID')
 
 
 @pytest.mark.parametrize('val', ('nan', 'inf', ''))
@@ -2947,7 +2981,7 @@ def test_c3_42_non_finite_level_refused(tmp_path, val, field, nguon):
     d = _s03_dir(tmp_path, dll=str(fake), nguon_mien=nguon)
     _edit_row(d, 'pos_kp', **{field: val})
     with pytest.raises(SystemExit, match='finite'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
 
 
 @pytest.mark.parametrize('sc', ('xyz', 'lin'))          # pos_kp [0.5, 8] wants 'log'
@@ -2957,7 +2991,7 @@ def test_c3_42_wrong_scale_refused(tmp_path, sc, nguon):
     d = _s03_dir(tmp_path, dll=str(fake), nguon_mien=nguon)
     _edit_row(d, 'pos_kp', scale=sc)
     with pytest.raises(SystemExit, match='scale'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
 
 
 @pytest.mark.parametrize('nguon', ('sang_loc', 'du_phong'))
@@ -2981,17 +3015,17 @@ def test_c3_42_exactly_one_row_per_gain(tmp_path, nguon):
 
     wr(keep + [dict(pos, H='9.9')] + [pos])                             # the last row used to win
     with pytest.raises(SystemExit, match='exactly one row'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
     with pytest.raises(SystemExit, match='exactly one row'):
         s4.domain_source(str(d), 'PID')
     wr(keep + [dict(pos, factor='not_a_gain')] + [pos])
     with pytest.raises(SystemExit, match='not a gain'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
     with pytest.raises(SystemExit, match='not a gain'):
         s4.domain_source(str(d), 'PID')
     wr(keep)
     with pytest.raises(SystemExit, match='has no level for'):
-        s4.read_domain(str(d), 'PID')
+        s4.read_rsm_domain(str(d), 'PID')
 
 
 @pytest.mark.parametrize('case,bad', (('at_cap', False), ('above_cap', True), ('above_cap_f32', True)))
@@ -3010,9 +3044,9 @@ def test_c3_42_omega_o_cap(tmp_path, case, bad):
     _edit_row(d, 'omega_o_xy', ctrl='ADRC', **upd)
     if bad:
         with pytest.raises(SystemExit, match='omega_o'):
-            s4.read_domain(str(d), 'ADRC')
+            s4.read_rsm_domain(str(d), 'ADRC')
     else:
-        assert s4.read_domain(str(d), 'ADRC')
+        assert s4.read_rsm_domain(str(d), 'ADRC')
 
 
 def test_c3_42_out_of_range_result_only_at_the_same_point(tmp_path):
@@ -3032,20 +3066,20 @@ def test_c3_42_out_of_range_result_only_at_the_same_point(tmp_path):
         w.writeheader()
         w.writerows(rows)
     _reseal(d)
-    by = {x['name']: x for x in s4.read_domain(str(d), 'PID')}
+    by = {x['name']: x for x in s4.read_rsm_domain(str(d), 'PID')}
     assert by['kp_xy']['H_kiem'] != '' and by['kp_xy']['L_kiem'] != ''      # sweep H == sealed H == 8
     _edit_row(d, 'kp_xy', H=9.0, b_n=9.0, scale=s3.scale_of(0.5, 9.0)[0])   # sealed bound moved
-    by = {x['name']: x for x in s4.read_domain(str(d), 'PID')}
+    by = {x['name']: x for x in s4.read_rsm_domain(str(d), 'PID')}
     assert by['kp_xy']['H_kiem'] == '' and by['kp_xy']['L_kiem'] != ''
     (d / 'levels.csv').unlink()
     _reseal(d)
-    by = {x['name']: x for x in s4.read_domain(str(d), 'PID')}
+    by = {x['name']: x for x in s4.read_rsm_domain(str(d), 'PID')}
     assert by['kp_xy']['H_kiem'] == '' and by['kp_xy']['L_kiem'] == ''
     # du_phong: attached as before (no same-point rule)
     d2 = _s03_dir(tmp_path / 'b', nguon_mien='du_phong')
     import shutil
     shutil.copy(d / 'kiem_ngoai_mien.csv', d2 / 'kiem_ngoai_mien.csv')
-    by = {x['name']: x for x in s4.read_domain(str(d2), 'PID')}
+    by = {x['name']: x for x in s4.read_rsm_domain(str(d2), 'PID')}
     assert by['kp_xy']['H_kiem'] != '' and by['kp_xy']['L_kiem'] != ''
 
 
@@ -3599,3 +3633,67 @@ def test_c3_48_same_dll_twice_bit_exact_including_kep(tmp_path):
     assert d1 == d2 and 'kep' in d1
     again = s3.run_in_new_process(_DLL, [('PID', g, 0.2, 0.436)], str(tmp_path / 'w'))[0]
     assert again['digest'] == d1
+
+
+@pytest.mark.parametrize('hours, improve_again, expected', [(10000, False, 1), (10000, True, 2), (.001, True, 1)])
+def test_v610_budget_doubles_both_dimensions(tmp_path, monkeypatch, hours, improve_again, expected):
+    calls = []
+    ev = types.SimpleNamespace(ctrl='PID', evals=[])
+    def seed_run(ev, dom, seed, pop, G, ref, history, trace):
+        calls.append((pop, G, seed))
+        trace.extend(dict(ga_seed=seed, gen=j, hv=10.) for j in range(1, G + 1))
+        f1 = .05 if pop == 24 or not improve_again else .02
+        return [P(f1, 2., x=(1.5,), seed=seed)], G, False
+    monkeypatch.setattr(s4, 'run_seed', seed_run)
+    lock = dict(pop=24, n_gen=20, T_GA=hours, trial_elapsed_s=1)
+    seeds = list(s4.SEEDS)
+    _, rows, stats = s4.budget_levels(ev, [dict(name='a', L=1., H=2., scale='log')],
+                                      lock, seeds, (1, 800), [], [], str(tmp_path))
+    assert calls == [(24 * 2**k, 20 * 2**k, seed) for k in range(expected + 1) for seed in seeds]
+    assert rows[-1]['budget_level'] == stats['budget_level'] == expected
+    assert stats['budget_sufficient'] == (hours > 1)
+
+
+class GridEvaluator:
+    ctrl = 'PID'
+    def __init__(self, objective):
+        self.objective = objective
+        self.evals = []
+    def candidate(self, gains, seed, gen, cand):
+        return dict(f1=self.objective(gains), f2=1., status='ok', **dict.fromkeys(
+                    ('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
+
+
+def test_v610_hill_climb_off_node_boundaries_and_selected_gain():
+    dom = s4.read_domain(None, 'PID')
+    nodes = {r['name']: s3.w_nodes('PID', r['name'], 1.) for r in dom}
+    x = [nodes[r['name']][0] for r in dom]
+    ns = nodes[dom[0]['name']]
+    x[0] = (ns[1] + ns[2]) / 2
+    ev = GridEvaluator(lambda g: .01 if g[dom[0]['name']] == ns[2] and
+                       all(g[r['name']] == x[i] for i, r in enumerate(dom[1:], 1)) else .2)
+    start = P(.1, 1., x=x)
+    history, trace = [], []
+    chosen = s4.hill_climb(ev, dom, nodes, [start], history, trace, 1)
+    assert chosen['x'] == [ns[2], *x[1:]]
+    assert {r['step'] for r in trace} == {1, 2} and sum(r['chosen'] for r in trace) == 1
+    assert len(trace) == 2 * (2 + 6)   # first gain two directions, six gains at their lower bound
+    assert all(r['budget_level'] == 1 for r in history)
+
+
+def test_v610_control_uniform_on_W_and_cost():
+    dom = s4.read_domain(None, 'PID')
+    W = {d['name']: [d['L'], d['H']] for d in dom}
+    x = [d['H'] for d in dom]
+    p = P(.01, 1., x=x)
+    U = np.zeros((3, 7)) + np.array([0, .5, .9])[:, None]
+    data, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, U, [p], x)
+    assert notes['n3'] == 3 and notes['upper95'] == pytest.approx(1 - .05 ** (1/3))
+    for i, row in enumerate(data):
+        for j, d in enumerate(dom):
+            assert row[d['name']] == d['L'] * (d['H'] / d['L']) ** U[i, j]
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: 0.), W, U, [P(.05, 1., x=x)], x)
+    assert notes['k_a'] == 3 and notes['upper95'] is None
+    assert s4.control_size(6000, 2) == 3000 and s4.control_size(20000, 2) == 10000
+    with pytest.raises(s3.S03Stop, match='B8'):
+        s4.control_size(5999, 2)

@@ -448,15 +448,30 @@ def test_v7_deadline_is_strict(path):
 
 # ── S03 pieces ───────────────────────────────────────────────────────────────────────
 
-def test_sweep_grid_rules():
-    g = s3.sweep_grid('PID', 'kp_xy', 1.5, 0.0, 6.0)         # a = 0.15, b = 15
-    assert g[0] == 0.15 and 1.5 in g and g == sorted(g)
-    assert min(x for x in g if x > 0) == pytest.approx(0.15) and max(g) == pytest.approx(15.0)
-    assert len(g) == 11                                     # 11 log points including 1.5
-    g = s3.sweep_grid('ADRC', 'omega_o_xy', 30.0, 5.0, 48.0)        # a = min(3, 5), b = min(max(300, 48), 48)
-    assert 0.0 not in g and 30.0 in g and max(g) == 48.0 and g[0] == pytest.approx(3.0) and len(g) == 12
-    g = s3.sweep_grid('ADRC', 'omega_c_xy', 8.0, 1.0, 25.0)         # a = min(0.8, 1), b = max(80, 25)
-    assert g[0] == pytest.approx(0.8) and max(g) == pytest.approx(80.0) and 8.0 in g
+@pytest.mark.parametrize('ctrl', s3.CONTROLLERS)
+def test_v88_sweep_and_w_nodes(ctrl):
+    for n, default in FAKE_DEFAULTS[ctrl].items():
+        lo = s3.gain_table.lower(ctrl, n)
+        a = lo or {'ki_xy': 0.00335, 'ki_wz': 0.00698, 'pos_ki': 0.000012}[n]
+        T = s3.gain_table.upper(ctrl, n)
+        k = math.ceil(5 * math.log10(T * (1 - 1e-9) / a))
+        want = [a * 10 ** (j / 5) for j in range(k)] + [T]
+        want = [default if math.isclose(default, x, rel_tol=1e-9) else x for x in want]
+        grid, info = s3.sweep_grid(ctrl, n, default)
+        assert s3.w_nodes(ctrl, n, default) == want
+        assert grid == sorted(set(want + [default] + ([0.] if lo == 0 else [])))
+        assert (info['a'], info['T']) == (a, T)
+
+
+@pytest.mark.parametrize('eps', [-5e-10, 0, 5e-10, 2e-9])
+def test_v88_near_ceiling_single_node(monkeypatch, eps):
+    T = 1.0 * (1 + eps)
+    monkeypatch.setattr(s3.gain_table, 'upper', lambda *args: T)
+    nodes = s3.w_nodes('PID', 'kp_xy', .37)
+    assert nodes[-1] == T
+    assert (1.0 in nodes[:-1]) == (eps > 1e-9)
+    with pytest.raises(s3.S03Stop, match='default'):
+        s3.sweep_grid('PID', 'kp_xy', 2)
 
 
 def test_level_rule():
@@ -673,21 +688,11 @@ def test_gains_reach_the_firmware_and_change_the_run(path):
         assert s3.log_digest(l3) != s3.log_digest(l0)
 
 
+MU3 = ['--mu', '0.4', '0.5', '0.6']
+
 FAKE_DEFAULTS = dict(PID=dict(kp_xy=1.5, ki_xy=0.05, kp_wz=1.0, ki_wz=0.05, pos_kp=6.0, pos_ki=3.0, k_psi=1.0),
                      ADRC=dict(omega_c_xy=8.0, omega_o_xy=30.0, omega_c_wz=8.0, omega_o_wz=30.0, pos_kp=6.0,
                                pos_ki=3.0, k_psi=1.0))
-
-
-@pytest.mark.parametrize('ctrl', s3.CONTROLLERS)
-def test_x5_zero_requires_both_lower_bounds(ctrl):
-    """S03 v8.7 §3.1: each gain needs both zero lower bounds for exactly one zero point."""
-    for name, lo, hi in zip(s3.FACTORS[ctrl], *s3.tune_ga.BOUNDS[ctrl]):
-        d = FAKE_DEFAULTS[ctrl][name]
-        # Also exercise a positive temporary bound for gains whose table accepts zero.
-        for temporary_lo in (lo, d / 10.0):
-            grid, _ = s3.sweep_grid_cut(ctrl, name, d, temporary_lo, hi)
-            want_zero = temporary_lo == 0.0 and s3.gain_table.lower(ctrl, name) == 0.0
-            assert grid.count(0.0) == int(want_zero), (ctrl, name, temporary_lo)
 
 
 def test_x5_shared_gain_uses_its_controllers_lower_bound(monkeypatch):
@@ -696,9 +701,9 @@ def test_x5_shared_gain_uses_its_controllers_lower_bound(monkeypatch):
     adrc_lo = list(s3.gain_table.LO['ADRC'])
     adrc_lo[s3.gain_table.NAMES['ADRC'].index(name)] = 0.001
     monkeypatch.setitem(s3.gain_table.LO, 'ADRC', tuple(adrc_lo))
-    pid, _ = s3.sweep_grid_cut('PID', name, 3.0, 0.0, 10.0)
-    adrc, _ = s3.sweep_grid_cut('ADRC', name, 3.0, 0.0, 10.0)
-    assert pid == [0.0] + adrc and adrc[0] == 0.3
+    pid, _ = s3.sweep_grid('PID', name, 3.0)
+    adrc, _ = s3.sweep_grid('ADRC', name, 3.0)
+    assert pid[:2] == [0.0, 1.2e-5] and adrc[0] == 0.001
 
 
 @pytest.mark.parametrize('ctrl', s3.CONTROLLERS)
@@ -706,10 +711,9 @@ def test_x5_lowest_sweep_level_when_all_points_complete(ctrl):
     """S03 v8.7 §3.1: the lowest reachable L_q is the first point of the cut base grid."""
     for name, lo, hi in zip(s3.FACTORS[ctrl], *s3.tune_ga.BOUNDS[ctrl]):
         d = FAKE_DEFAULTS[ctrl][name]
-        grid, info = s3.sweep_grid_cut(ctrl, name, d, lo, hi)
-        base = s3.base_grid(grid, info)
+        base, info = s3.sweep_grid(ctrl, name, d)
         L, _ = s3.levels_from_sweep(base, d, [True] * len(base))
-        if lo == 0.0 and s3.gain_table.lower(ctrl, name) == 0.0:
+        if s3.gain_table.lower(ctrl, name) == 0.0:
             assert L == 0.0, (ctrl, name)
         else:
             assert L == info['a'] > 0, (ctrl, name)
@@ -1088,9 +1092,7 @@ def test_gate_speeds_must_be_task_speeds(tmp_path, monkeypatch):
 
 def test_scale_tolerance_on_the_real_grid():
     """S3C-6: L from np.geomspace (12.000000000000002) with H = 48 is a ratio of 4 -> log."""
-    g = s3.sweep_grid('ADRC', 'omega_o_wz', 30.0, 5.0, 48.0)
-    L = min(x for x in g if math.isclose(x, 12.0))
-    assert L != 12.0                                  # the rounding is really there
+    L = math.nextafter(12.0, math.inf)
     sc, centre = s3.scale_of(L, 48.0)
     assert sc == 'log' and centre == pytest.approx(24.0)
     assert s3.scale_of(12.1, 48.0)[0] == 'lin'
@@ -1412,8 +1414,7 @@ def test_v8_bounds_check():
     with pytest.raises(s3.S03Stop, match=r'11.4 \(i\)'):
         s3.check_bounds('ADRC', lv, [(3, 'test', (1.0 + 1e-6,) + (0.0,) * 6)], gains_at)
     lv['omega_o_xy'] = (12.0, 48.00001, 'log')                # float32 of H is above 48
-    with pytest.raises(s3.S03Stop, match=r'11.4 \(ii\)'):
-        s3.check_bounds('ADRC', lv, [(4, 'outer', (0.0, 1.0) + (0.0,) * 5)], gains_at)
+    s3.check_bounds('ADRC', lv, [(4, 'outer', (0.0, 1.0) + (0.0,) * 5)], gains_at)
 
 
 @needs_dll
@@ -1702,7 +1703,7 @@ def test_v82_main_writes_the_gate_columns_and_meta(tmp_path, monkeypatch, capsys
     assert 'ngoai_tam_giac' not in sweep_head and not set(s3.KEP_FRAC_COLS) & set(sweep_head)
     for f in ('sealed/runs.csv', 'sealed_test/runs_test.csv'):
         # S03 v8.6: the standard fake defaults never break the LADRC triangle
-        assert {r['ngoai_tam_giac'] for r in _csv.DictReader(open(out / f))} == {'false'}
+        assert {r['ngoai_tam_giac'] for r in _csv.DictReader(open(out / f)) if r['controller'] == 'PID'} == {'false'}
     # S3G-3: the VALUES reach the three files (fake gate fields differ per gains and speed)
     gains = {(d['controller'], d['point_id']): {n: float(d[f'{n}_value']) for n in s3.FACTORS[d['controller']]}
              for d in _csv.DictReader(open(out / 'sealed' / 'design.csv'))}        # v8.5 7: sealed
@@ -1726,7 +1727,7 @@ def test_v82_main_writes_the_gate_columns_and_meta(tmp_path, monkeypatch, capsys
     assert n > 2 * (271 * 3 + 300)
     meta = (out / 'meta.yaml').read_text(encoding='utf-8')
     assert 'source_check: "same at import, start and end of the run"' in meta   # S3G-1, S3G2-1
-    assert meta.startswith('spec: S03 v8.7 ')
+    assert meta.startswith('spec: S03 v8.8 ')
     lines = meta.splitlines()
     gate = _json.loads(next(x for x in lines if x.startswith('gate: ')).split('   #')[0][len('gate: '):])
     assert gate['version'] == G.GATE_VERSION and gate['eval_version'] == E.EVAL_VERSION and gate['u_t'] == 0.0
@@ -1888,136 +1889,6 @@ def test_v82_untracked_files_are_not_a_source_change(tmp_path):
 
 import tune_ga as _tg  # noqa: E402
 
-GRID_CASES = [('PID', 'kp_xy', 1.5, 0.0, 6.0), ('PID', 'ki_xy', 0.05, 0.0, 10.0),
-              ('PID', 'pos_kp', 6.0, 0.0, 12.0), ('PID', 'k_psi', 1.0, 0.0, 4.0),
-              ('ADRC', 'omega_c_xy', 8.0, 1.0, 25.0), ('ADRC', 'omega_o_xy', 30.0, 5.0, 48.0),
-              ('PID', 'kp_wz', 0.37, 0.0, 6.0),       # default off the log points
-              ('PID', 'kp_xy', 0.6, 0.0, 6.0),        # default is the middle log point
-              ('ADRC', 'omega_c_wz', 0.5, 1.0, 25.0)]  # a = default / 10 < lo
-
-
-# S83-3: sweep_grid of the v8 code (s03_doe.py at hil 30d8157, blob f98effa) on GRID_CASES, IEEE-754 bytes
-# (little endian) of each point; written once from that code, never from the code under test
-V8_GRID_BITS = {
-    ('kp_xy', 1.5, 0.0, 6.0): '0000000000000000 333333333333c33f 310d3228116ece3f 7228cc4b361dd83f 87db97dff01be33f b53e722f3449ee3f 000000000000f83f 40481fb9ca040340 9132bfde83240e40 69d27d17ede21740 3167a79dc0ed2240 0000000000002e40',
-    ('ki_xy', 0.05, 0.0, 10.0): '0000000000000000 7b14ae47e17a743f c8db1863dee5853f e6f57620fd69973f cd9cdbedfa08a93f 9a9999999999a93f eea82d10b4c4ba3f d9edbfc5259fcc3f 4779c18e709ade3f 9338124f6d5cf03f aa5ee43a697e0140 8da874d878b41240 0000000000002440',
-    ('pos_kp', 6.0, 0.0, 12.0): '0000000000000000 333333333333e33f 2f0d3228116eee3f 7228cc4b361df83f 87db97dff01b0340 b53e722f34490e40 0000000000001840 40481fb9ca042340 9132bfde83242e40 69d27d17ede23740 3167a79dc0ed4240 0000000000004e40',
-    ('k_psi', 1.0, 0.0, 4.0): '0000000000000000 9a9999999999b93f 75b376c56049c43f 4c70dd877913d03f b424757f967ad93f 79d4f674cd30e43f 000000000000f03f 5560d4f6b85bf93f 61ccd4e957180440 e16d521f3cd90f40 978934d2003d1940 0000000000002440',
-    ('omega_c_xy', 8.0, 1.0, 25.0): '9a9999999999e93f 76b376c56049f43f 4c70dd8779130040 b524757f967a0940 79d4f674cd301440 0000000000002040 5560d4f6b85b2940 60ccd4e957183440 e06d521f3cd93f40 968934d2003d4940 0000000000005440',
-    ('omega_o_xy', 30.0, 5.0, 48.0): '0000000000000840 23fd957d0eab0f40 d8e824a4a9e41440 b159184a9a911b40 c602c60248302240 0100000000002840 23fd957d0eab2f40 d8e824a4a9e43440 af59184a9a913b40 0000000000003e40 c502c60248304240 0000000000004840',
-    ('kp_wz', 0.37, 0.0, 6.0): '0000000000000000 8b6ce7fba9f1a23f d55dc910e682af3f 606e10733635ba3f d1d7d39f07ccc53f 44f68162e420d23f ae47e17a14aed73f f7895103a127de3f a266b3bd6314e93f cba12a0cd1dbf43f c49cfb8c1b590140 a4cca5094fdb0c40 0000000000001840',
-    ('kp_xy', 0.6, 0.0, 6.0): '0000000000000000 b81e85eb51b8ae3f 26a4c1b90d58b83f 28ed3cd6914ac33f 3f5f59ff1a93ce3f f7fef425903ad83f 333333333333e33f 330d3228116eee3f 7428cc4b361df83f 87db97dff01b0340 b53e722f34490e40 0000000000001840',
-    ('omega_c_wz', 0.5, 1.0, 25.0): '9a9999999999a93f 2db3457d3dd4b73f c3c117183e2ec63f 4f01970270a5d43f 000000000000e03f 33072641ce37e33f a7f4979b77e3f13f 436bd723aca60040 0864bbd095ff0e40 7146e49e9fda1c40 ea50bf30a3db2a40 0000000000003940',
-}
-
-
-@pytest.mark.parametrize('ctrl, name, d, lo, hi', GRID_CASES)
-def test_v83_old_points_match_the_v8_code(ctrl, name, d, lo, hi):
-    """S83-3: keep the v8 bytes (30d8157) of every point still in the campaign grid."""
-    want = V8_GRID_BITS[(name, d, lo, hi)].split()
-    if name in ('kp_xy', 'kp_wz', 'pos_kp', 'k_psi'):
-        assert want.pop(0) == '0000000000000000'   # only the leading zero was removed from these v8 grids
-    grid, info = s3.sweep_grid_n(ctrl, name, d, lo, hi)
-    assert [struct.pack('<d', x).hex() for x in s3.sweep_grid(ctrl, name, d, lo, hi)] == want
-    assert [struct.pack('<d', x).hex() for x in grid[:len(want)]] == want and len(grid) == len(want) + info['K']
-
-
-@pytest.mark.parametrize('d, K', [
-    (0.3162277664121227, 4),     # r^4 = 9.999999995: at or above 10 (1 - 1e-9) -> K = 4 (no tolerance would give 5)
-    (0.3162277699696851, 5),     # r^4 = 9.99999995: below 10 (1 - 1e-9) -> K = 5 (a tolerance 1e-8 would give 4)
-])
-def test_v83_K_on_both_sides_of_the_tolerance(d, K):
-    """S83-4 (Codex counterexample): PID ki_xy with hi 10, a = d/10, b = 10, r^4 = (100/d)^0.4 near 10."""
-    _, info = s3.sweep_grid_n('PID', 'ki_xy', d, 0.0, 10.0)
-    assert info['K'] == K and (info['r'] ** 4 >= 10 * (1 - 1e-9)) == (K == 4)
-
-
-@pytest.mark.parametrize('ctrl, name, d, lo, hi', GRID_CASES)
-def test_v83_old_points_kept_bit_for_bit(ctrl, name, d, lo, hi):
-    """T1: the first points of sweep_grid_n are sweep_grid, bit for bit, including any allowed zero."""
-    base = s3.sweep_grid(ctrl, name, d, lo, hi)
-    grid, info = s3.sweep_grid_n(ctrl, name, d, lo, hi)
-    assert [s3._bits(x) for x in grid[:len(base)]] == [s3._bits(x) for x in base]
-    assert grid[len(base):] == info['noi'] and info['n_points'] == len(grid) and grid == sorted(set(grid))
-    assert d in grid and (0.0 in grid) == (lo == 0.0 and s3.gain_table.lower(ctrl, name) == 0.0)
-    a = d / 10.0 if lo == 0.0 else min(d / 10.0, lo)
-    assert info['a'] == a and info['b'] == max(base) and info['a'] == min(x for x in base if x > 0)
-
-
-@pytest.mark.parametrize('ctrl, name, d, lo, hi', GRID_CASES)
-def test_v83_extension_definition(ctrl, name, d, lo, hi):
-    """T2: r = (b/a)^(1/10); points b r^k, k = 1..K, K the smallest with r^K >= 10 (1 - 1e-9); omega_o not
-    extended."""
-    _, info = s3.sweep_grid_n(ctrl, name, d, lo, hi)
-    r = (info['b'] / info['a']) ** 0.1
-    assert info['r'] == r
-    if name.startswith('omega_o'):
-        assert info['K'] == 0 and info['b_n'] is None and info['noi'] == []
-        return
-    K = info['K']
-    assert K >= 1 and r ** K >= 10 * (1 - 1e-9) and not r ** (K - 1) >= 10 * (1 - 1e-9)
-    assert info['noi'] == [info['b'] * r ** k for k in range(1, K + 1)] and info['b_n'] == info['noi'][-1]
-    assert info['b_n'] >= 10 * info['b'] * (1 - 1e-9) and info['b_n'] < 10 * info['b'] * r
-
-
-def test_v83_spec_example_pid_ki_xy():
-    """Spec S03 v8.3 3.1: PID ki_xy, a 0.005, b 10, K = 4, last point about 209."""
-    _, info = s3.sweep_grid_n('PID', 'ki_xy', 0.05, 0.0, 10.0)
-    assert (info['a'], info['b'], info['K']) == (0.005, 10.0, 4) and 205 < info['b_n'] < 213
-
-
-@pytest.mark.parametrize('ok_lo, ok_hi, want', [
-    (None, None, ('0', 'hết lưới')),                                       # everything completes (v8.4: H = b)
-    (2, None, ('điểm kế tiếp không hoàn thành', 'hết lưới')),
-    (None, -3, ('0', 'điểm kế tiếp không hoàn thành')),
-])
-def test_v84_level_sources_lo_zero(ok_lo, ok_hi, want):
-    """T3 (v8.4): sources on the original grid with the 0 point (lo = 0); ok_lo: first index that completes;
-    ok_hi: index past the last that completes."""
-    grid, info = s3.sweep_grid_n('PID', 'ki_xy', 1.5, 0.0, 6.0)
-    base = s3.base_grid(grid, info)
-    assert base == s3.sweep_grid('PID', 'ki_xy', 1.5, 0.0, 6.0) and len(grid) - len(base) == info['K'] > 0
-    ok = [True] * len(base)
-    if ok_lo:
-        ok[:ok_lo] = [False] * ok_lo
-    if ok_hi:
-        ok[ok_hi:] = [False] * -ok_hi
-    L, H = s3.levels_from_sweep(base, 1.5, ok)
-    assert s3.level_sources(base, L, H, info, 'ki_xy') == want
-    assert H <= info['b']
-
-
-def test_v84_level_sources_lower_end_and_omega_cap():
-    """T3: 'hết lưới dưới' (L = a > 0, no lower point), 'trần ω_o' (omega_o at b = 48, first over 'hết lưới');
-    an omega_o grid that does not reach 48 ends with 'hết lưới'."""
-    grid, info = s3.sweep_grid_n('ADRC', 'omega_o_xy', 30.0, 5.0, 48.0)
-    base = s3.base_grid(grid, info)
-    assert base == grid
-    L, H = s3.levels_from_sweep(base, 30.0, [True] * len(base))
-    assert L == base[0] > 0 and H == 48.0
-    assert s3.level_sources(base, L, H, info, 'omega_o_xy') == ('hết lưới dưới', 'trần ω_o')
-    ok = [True] * len(base)
-    ok[-1] = False
-    L, H = s3.levels_from_sweep(base, 30.0, ok)
-    assert s3.level_sources(base, L, H, info, 'omega_o_xy')[1] == 'điểm kế tiếp không hoàn thành'
-    grid, info = s3.sweep_grid_n('ADRC', 'omega_o_wz', 3.0, 1.0, 20.0)            # b = 30 < 48: no cut
-    assert info['b'] < s3.OMEGA_O_MAX
-    L, H = s3.levels_from_sweep(grid, 3.0, [True] * len(grid))
-    assert s3.level_sources(grid, L, H, info, 'omega_o_wz')[1] == 'hết lưới'
-
-
-def test_v84_levels_ignore_the_extension():
-    """S03 v8.4: extension points that complete never move H above b (the level rule runs on the original grid)."""
-    grid, info = s3.sweep_grid_n('PID', 'ki_xy', 0.05, 0.0, 10.0)
-    base = s3.base_grid(grid, info)
-    assert grid[len(base):] == info['noi'] and min(info['noi']) > info['b'] == base[-1]
-    L, H = s3.levels_from_sweep(base, 0.05, [True] * len(base))
-    assert H == info['b'] < info['b_n']
-    with pytest.raises(s3.S03Stop) as e:
-        s3.levels_from_sweep(base, 0.05, [False] * len(base))
-    assert e.value.case == '(i)'
-
-
 # ── S03 v8.4 out-of-range check ───────────────────────────────────────────────────
 
 def _kr(completed='true', status='ok', e=0.05, tv=1.0):
@@ -2136,12 +2007,12 @@ def _kiem_rows(ctrl, grids, fn, mu=0.5):
 
 def _kiem_setup(ctrl='PID'):
     lo_b, hi_b = _tg.BOUNDS[ctrl]
-    grids = {(ctrl, n): s3.sweep_grid_n(ctrl, n, FAKE_DEFAULTS[ctrl][n], lo, hi)
+    grids = {(ctrl, n): s3.sweep_grid(ctrl, n, FAKE_DEFAULTS[ctrl][n])
              for n, lo, hi in zip(s3.FACTORS[ctrl], lo_b, hi_b)}
     levels = {ctrl: {}}
     for (c, n), (grid, info) in grids.items():
-        base = s3.base_grid(grid, info)
-        levels[c][n] = (base[0], base[-1], 'lin')
+        base = grid
+        levels[c][n] = (base[0], base[-3], 'lin')
     y3 = {(ctrl, v): 1.0 for v in s3.SPEEDS}
     return grids, levels, y3
 
@@ -2152,9 +2023,9 @@ def test_v84_check_totals_and_rows(factor, low_labels):
     above the lowest point has its lower points compared with L; the totals count them."""
     grids, levels, y3 = _kiem_setup()
     grid, info = grids[('PID', factor)]
-    base = s3.base_grid(grid, info)
+    base = grid
     levels['PID'][factor] = (base[2], base[-1], 'lin')               # two original points below L
-    ki_noi = grids[('PID', 'ki_xy')][1]['noi']
+    ki_noi = grids[('PID', 'ki_xy')][0][-2:]
 
     def fn(name, x, v):
         if name == 'ki_xy' and x == ki_noi[0]:
@@ -2166,12 +2037,11 @@ def test_v84_check_totals_and_rows(factor, low_labels):
                                        list(s3.SPEEDS), 0.5, y3, None)
     pts = [r for r in rows if r['dong'] == 'diem']
     tot = [r for r in rows if r['dong'] == 'tong']
-    n_noi = sum(i['n_noi'] for _, i in grids.values())
+    n_noi = 2 * (len(grids) - 1)
     assert len(pts) == n_noi + 2 and len(tot) == 1
     low = [r for r in pts if r['factor'] == factor and r['can'] == 'L']
     assert [r['value'] for r in low] == base[:2] and all(r['can_value'] == base[2] for r in low)
-    assert {r['luoi'] for r in low} == low_labels
-    assert all(r['can'] == 'H' and r['luoi'] == 'noi' for r in pts if r not in low)
+    assert all(r['can'] == 'H' for r in pts if r not in low)
     by = {(r['factor'], r['value']): r for r in pts}
     assert by[('ki_xy', ki_noi[0])]['ket_qua'] == 'cờ' and by[('ki_xy', ki_noi[0])]['buoc'] == 3
     assert by[('ki_xy', ki_noi[1])]['ket_qua'] == 'chưa kết luận'
@@ -2189,7 +2059,7 @@ def test_v86_check_y3_threshold_absolute():
     s^-1 at every speed whatever y3_ref holds (binary64 0.7 - 0.3 is 0.39999999999999997, the
     exact decimals give 0.4); the CSV column holds it as a float."""
     grids, levels, y3 = _kiem_setup()
-    ki_noi = grids[('PID', 'ki_xy')][1]['noi']
+    ki_noi = grids[('PID', 'ki_xy')][0][-2:]
 
     def fn(name, x, v):
         if name == 'ki_xy' and x == ki_noi[0] and v == 0.8:
@@ -2209,7 +2079,7 @@ def test_v86_check_y3_threshold_absolute():
 
 def test_v84_check_gate_speeds_only_and_bao_rieng():
     grids, levels, y3 = _kiem_setup()
-    k_noi = grids[('PID', 'k_psi')][1]['noi']
+    k_noi = grids[('PID', 'k_psi')][0][-2:]
 
     def fn(name, x, v):
         if name == 'k_psi' and x == k_noi[0]:
@@ -2240,110 +2110,37 @@ def test_v84_check_part_way_and_not_checked():
         assert summ['PID']['n_da_kiem'] == 0
 
 
-@pytest.mark.parametrize('name, n_zero', [('kp_xy', 0), ('ki_xy', 1)])
-def test_v83_grid_labels(name, n_zero):
-    grid, info = s3.sweep_grid_n('PID', name, 0.6, 0.0, 6.0)        # the default replaced the middle log point
-    lab = [s3.grid_label(x, 0.6, info['noi']) for x in grid]
-    assert lab.count('mac_dinh') == 1 and lab.count('0') == n_zero and lab.count('noi') == info['K']
-    assert lab.count('log') == len(grid) - 1 - n_zero - info['K'] == 10   # 11 log points minus the default
-
-
 @needs_dll
-def test_v83_main_writes_levels_sources_luoi_and_grid_meta(tmp_path, monkeypatch, capsys):
-    """T4: levels.csv a, b, b_n, L_nguon, H_nguon after the old columns; sweep.csv luoi per row and one row
-    per grid point and speed; design decoded within the levels; S03 v8.7 zero rule and grid counts in meta."""
-    import csv as _csv
-    import json as _json
+def test_v88_full_grid_outputs(tmp_path, monkeypatch, capsys):
+    import csv
+    import yaml
     code, out, _, _, _ = _run_main(tmp_path, monkeypatch, capsys)
     assert code == 0
-    head = next(_csv.reader(open(out / 'levels.csv', encoding='utf-8')))
-    assert head == ['controller', 'factor', 'L', 'H', 'centre', 'scale', 'default', 'rule_note', 'a', 'b', 'b_n',
-                    'L_nguon', 'H_nguon']
-    lv = {(r['controller'], r['factor']): r for r in _csv.DictReader(open(out / 'levels.csv', encoding='utf-8'))}
-    sweep = list(_csv.DictReader(open(out / 'sweep.csv', encoding='utf-8')))
-    for ctrl in s3.CONTROLLERS:
-        lo_b, hi_b = _tg.BOUNDS[ctrl]
-        for name, lo, hi in zip(s3.FACTORS[ctrl], lo_b, hi_b):
-            d = FAKE_DEFAULTS[ctrl][name]
-            grid, info = s3.sweep_grid_cut(ctrl, name, d, lo, hi)      # S03 v8.6: cut at the ceiling
-            base = s3.base_grid(grid, info)
-            r = lv[(ctrl, name)]
-            assert float(r['a']) == info['a'] and float(r['b']) == info['b']
-            assert r['b_n'] == ('' if info['b_n'] is None else repr(info['b_n']))
-            # the fake completes every sweep run: L, H are the ends of the cut original grid
-            assert float(r['L']) == base[0] and float(r['H']) == base[-1] == min(info['b'], info['T'])
-            assert (r['L_nguon'], r['H_nguon']) == s3.level_sources(base, base[0], base[-1], info, name)
-            rows = [x for x in sweep if x['controller'] == ctrl and x['factor'] == name]
-            assert len(rows) == len(grid) * len(s3.SPEEDS)
-            has_zero = lo == 0.0 and s3.gain_table.lower(ctrl, name) == 0.0
-            assert r['L_nguon'] == ('0' if has_zero else 'hết lưới dưới')
-            assert sum(x['luoi'] == '0' for x in rows) == (len(s3.SPEEDS) if has_zero else 0)
-            for x in rows:
-                assert x['luoi'] == s3.grid_label(float(x['value']), d, info['noi'])
-                # S03 v8.6: tran is true at the point equal to the ceiling T
-                assert x['tran'] == ('true' if float(x['value']) == info['T'] else 'false')
-    assert {x['luoi'] for x in sweep if x['factor'].startswith('(')} == {'mac_dinh'}
-    assert {x['tran'] for x in sweep if x['factor'].startswith('(')} == {'false'}
-    # S83-5: every design value (centre, outer, inner, axial, test) is the decoding of its code with the
-    # levels; v8.5 section 7: the design is sealed/design.csv and decodes from levels_sangloc.csv,
-    # which in a --trial run holds the same (fallback) levels as the public levels.csv
-    design = list(_csv.DictReader(open(out / 'sealed' / 'design.csv', encoding='utf-8')))
-    assert {r['box'] for r in design} == {'centre', 'outer', 'inner', 'axial', 'test'}
-    for r in design:
-        c = r['controller']
-        for k, n in enumerate(s3.FACTORS[c]):
-            L_, H_, sc = float(lv[(c, n)]['L']), float(lv[(c, n)]['H']), lv[(c, n)]['scale']
-            assert r[f'{n}_value'] == repr(s3.decode(float(r[f'X{k + 1}']), L_, H_, sc)), (c, r['point_id'], n)
-    # S03 v8.6: the cut inside the original grid of PID kp_wz ends at the ceiling T = 4.6
-    assert (lv[('PID', 'kp_wz')]['H'], lv[('PID', 'kp_wz')]['H_nguon'], lv[('PID', 'kp_wz')]['b'],
-            lv[('PID', 'kp_wz')]['b_n']) == ('4.6', 'trần bảng chặn', '10.0', '4.6')
-    assert lv[('PID', 'kp_xy')]['b_n'] == '41.0'
-    assert {r['H_nguon'] for r in lv.values()} == {'hết lưới', 'trần ω_o', 'trần bảng chặn'}
-    assert {r['L_nguon'] for r in lv.values()} == {'0', 'hết lưới dưới'}
-    meta = (out / 'meta.yaml').read_text(encoding='utf-8')
-    assert meta.startswith('spec: S03 v8.7 ')
-    assert any('S03 v8.7' in line and
-               'both the temporary lower bound in tune_ga.BOUNDS and gain_table.lower(ctrl, name) are 0' in line
-               for line in meta.splitlines())
-    assert 'reference only' not in meta                                     # S03 v8.6: b_n is used
-    grid_meta = _json.loads(next(x for x in meta.splitlines() if x.startswith('grid: ')).split('   #')[0][6:])
-    assert set(grid_meta) == {f'{c} {n}' for c in s3.CONTROLLERS for n in s3.FACTORS[c]}
-    assert grid_meta['PID kp_wz']['b_n'] == grid_meta['PID kp_wz']['T'] == 4.6
-    assert grid_meta['PID kp_wz']['n_noi'] == 0
-    assert grid_meta['PID ki_xy']['K'] == 4 and grid_meta['PID ki_xy']['n_bo'] == 0
-    assert grid_meta['ADRC omega_o_xy']['b_n'] == 48.0 and lv[('ADRC', 'omega_o_xy')]['b_n'] == '48.0'   # Codex C3-5
-    # v8.4: the check file, fixed header; with the fake every point outside [L, H] is 'không cờ'
-    kiem = list(_csv.DictReader(open(out / 'kiem_ngoai_mien.csv', encoding='utf-8')))
-    assert next(_csv.reader(open(out / 'kiem_ngoai_mien.csv', encoding='utf-8'))) == s3.KIEM_COLS
-    pts = [r for r in kiem if r['dong'] == 'diem']
-    n_noi = sum(i['n_noi'] for i in (s3.sweep_grid_cut(c, n, FAKE_DEFAULTS[c][n], lo, hi)[1]
-                                     for c in s3.CONTROLLERS
-                                     for n, lo, hi in zip(s3.FACTORS[c], *_tg.BOUNDS[c])))
-    assert len(pts) == n_noi and {r['luoi'] for r in pts} == {'noi'} and {r['ket_qua'] for r in pts} == {'không cờ'}
-    assert [(r['controller'], r['ket_qua']) for r in kiem if r['dong'] == 'tong'] == \
-        [('PID', 'đã kiểm đủ'), ('ADRC', 'đã kiểm đủ')]
-    assert 'kiem_ngoai_mien.csv' in _json.loads(next(x for x in meta.splitlines()
-                                                     if x.startswith('file_sha256: '))[13:])
-    km = _json.loads(next(x for x in meta.splitlines() if x.startswith('kiem_ngoai_mien: ')).split('   #')[0][17:])
-    assert km['PID']['ket_qua'] == 'đã kiểm đủ' and km['ADRC']['co'] == []
-    # S03 v8.6 section 5.2: the thresholds as a JSON dict, tv_duty the absolute 0.4 s^-1
-    th = _json.loads(next(x for x in meta.splitlines() if x.startswith('thresholds: ')).split('   #')[0][12:])
-    assert th['tv_duty'] == 0.4
-    y3 = _json.loads(next(x for x in meta.splitlines() if x.startswith('y3_reference: '))
-                     [len('y3_reference: '):])
-    assert set(y3) == {f'{c} v={v}' for c in s3.CONTROLLERS for v in s3.SPEEDS}
-    import yaml as _yaml
-    _yaml.safe_load(meta)                                   # the whole meta.yaml is valid YAML
+    meta = yaml.safe_load((out / 'meta.yaml').read_text(encoding='utf-8'))
+    with (out / 'sweep.csv').open(encoding='utf-8') as f:
+        sweep = list(csv.DictReader(f))
+    with (out / 'levels.csv').open(encoding='utf-8') as f:
+        levels = list(csv.DictReader(f))
+    assert 'luoi' not in sweep[0] and 'b_n' not in levels[0]
+    for r in levels:
+        c, n = r['controller'], r['factor']
+        lo, T = s3.gain_table.lower(c, n), s3.gain_table.upper(c, n)
+        assert (float(r['L']), float(r['H'])) == (lo, T)
+        assert r['H_nguon'] == 'trần bảng chặn'
+        assert r['L_nguon'] == ('0' if lo == 0 else 'đáy bảng chặn')
+        rows = [p for p in sweep if (p['controller'], p['factor']) == (c, n)]
+        assert len(rows) == 3 * meta['grid'][f'{c} {n}']['n_points']
+        assert all((p['tran'] == 'true') == (float(p['value']) == T) for p in rows)
 
 
 def _over_k_psi(ctrl_want, fields):
     """row_over of _fake: the given fields for the k_psi extension points of one controller (above b)."""
-    lo_b, hi_b = _tg.BOUNDS[ctrl_want]
-    j = s3.FACTORS[ctrl_want].index('k_psi')
-    b = s3.sweep_grid_n(ctrl_want, 'k_psi', 1.0, lo_b[j], hi_b[j])[1]['b']
+    grid, _ = s3.sweep_grid(ctrl_want, 'k_psi', 1.0)
 
     def over(ctrl, g, v):
-        return fields if ctrl == ctrl_want and g['k_psi'] > b else None
+        if ctrl == ctrl_want and g['k_psi'] == grid[-2]:
+            return dict(completed='false', status='track_err')
+        return fields if ctrl == ctrl_want and g['k_psi'] == grid[-1] else None
     return over
 
 
@@ -2397,7 +2194,7 @@ def test_v84_main_check_totals_when_s03_stops_in_the_sweep(tmp_path, monkeypatch
     tot = {r['controller']: r for r in _csv.DictReader(open(out / 'kiem_ngoai_mien.csv', encoding='utf-8'))
            if r['dong'] == 'tong'}
     # S03 v8.6: the points not checked are those of the grid after the cut at the ceiling
-    n_all = {c: sum(len(s3.sweep_grid_cut(c, n, FAKE_DEFAULTS[c][n], lo, hi)[0])
+    n_all = {c: sum(len(s3.sweep_grid(c, n, FAKE_DEFAULTS[c][n])[0])
                     for n, lo, hi in zip(s3.FACTORS[c], *_tg.BOUNDS[c])) for c in s3.CONTROLLERS}
     for c in s3.CONTROLLERS:
         assert tot[c]['ket_qua'] == 'kiểm dở' and tot[c]['n_gain_chua_kiem'] == '7'
@@ -2475,208 +2272,6 @@ HI_T = {'PID': dict(kp_xy=41.0, ki_xy=1500.0, kp_wz=4.6, ki_wz=230.0, pos_kp=200
 
 def _f32v(x):
     return struct.unpack('<f', struct.pack('<f', x))[0]
-
-
-def test_v86_factor_names_are_the_gain_table_names():
-    """S03 v8.6 section 3.1: the factors are the names of tools/gain_table.py and ceiling() is its
-    upper bound; a name that is not a gain of the controller raises S03Stop."""
-    assert s3.FACTORS == {c: s3.gain_table.NAMES[c] for c in s3.CONTROLLERS}
-    for c in s3.CONTROLLERS:
-        for n in s3.FACTORS[c]:
-            assert s3.ceiling(c, n) == HI_T[c][n]
-    with pytest.raises(s3.S03Stop, match='ceiling'):
-        s3.ceiling('PID', 'omega_c_xy')
-    for build in (s3.sweep_grid_cut, s3.w_nodes):
-        with pytest.raises(s3.S03Stop, match='ceiling'):
-            build('PID', 'omega_c_xy', 8.0, 0.0, 25.0)
-
-
-def test_v86_cut_at_ceiling_rules():
-    """S03 v8.6 section 3.1 rules (1), (2): points above T dropped; a remaining point within 1e-9
-    becomes T, else T is appended."""
-    assert s3.cut_at_ceiling([1.0, 2.0, 4.0, 8.0], 5.0) == ([1.0, 2.0, 4.0, 5.0], 1, True)
-    assert s3.cut_at_ceiling([1.0, 2.0, 4.0], 5.0) == ([1.0, 2.0, 4.0], 0, False)
-    assert s3.cut_at_ceiling([1.0, 2.0, 4.0, 8.0], 4.0) == ([1.0, 2.0, 4.0], 1, False)
-    x = 4.0 * (1 - 5e-10)                             # within 1e-9: becomes T, same bits
-    pts, n_bo, them = s3.cut_at_ceiling([1.0, x, 8.0], 4.0)
-    assert pts == [1.0, 4.0] and s3._bits(pts[-1]) == s3._bits(4.0) and (n_bo, them) == (1, False)
-    x = 4.0 * (1 - 2e-9)                              # just outside: T appended
-    pts, n_bo, them = s3.cut_at_ceiling([1.0, x, 8.0], 4.0)
-    assert pts == [1.0, x, 4.0] and (n_bo, them) == (1, True)
-    # a point within 1e-9 ABOVE T is dropped like any point above
-    assert s3.cut_at_ceiling([1.0, 4.0 * (1 + 5e-10)], 4.0) == ([1.0, 4.0], 1, True)
-    # nothing dropped: the points stay as they are even within 1e-9 below T
-    pts, n_bo, them = s3.cut_at_ceiling([1.0, 4.0 * (1 - 5e-10)], 4.0)
-    assert pts == [1.0, 4.0 * (1 - 5e-10)] and (n_bo, them) == (0, False)
-    # two remaining points within 1e-9 with one dropped: error
-    with pytest.raises(s3.S03Stop, match='ceiling'):
-        s3.cut_at_ceiling([1.0, 4.0 * (1 - 7e-10), 4.0 * (1 - 5e-10), 8.0], 4.0)
-
-
-def test_v86_spec_example_pid_kp_wz_is_cut_in_the_original_grid():
-    """S03 v8.6 section 3.1 example: PID kp_wz (default 1.0, bounds 0..6, T = 4.6 < b = 10): the
-    cut is inside the original grid, T is appended and the extension is gone entirely."""
-    grid, info = s3.sweep_grid_cut('PID', 'kp_wz', 1.0, 0.0, 6.0)
-    old = s3.sweep_grid('PID', 'kp_wz', 1.0, 0.0, 6.0)
-    kept = [x for x in old if x <= 4.6]
-    assert [s3._bits(x) for x in grid] == [s3._bits(x) for x in kept + [4.6]]
-    assert kept[-1] == pytest.approx(3.98, abs=0.01)
-    assert min(x for x in old if x > 4.6) == pytest.approx(6.31, abs=0.01)
-    assert s3.base_grid(grid, info) == grid
-    assert info['noi'] == [] and info['n_noi'] == 0
-    assert info['b'] == 10.0 and info['a'] == 0.1 and info['T'] == 4.6 and info['b_n'] == 4.6 == grid[-1]
-    i0 = s3.sweep_grid_n('PID', 'kp_wz', 1.0, 0.0, 6.0)[1]
-    assert info['n_bo'] == len(s3.sweep_grid_n('PID', 'kp_wz', 1.0, 0.0, 6.0)[0]) - len(kept)
-    assert info['n_points'] == len(grid)
-    assert info['K'] == i0['K'] and info['r'] == i0['r']
-    assert s3.grid_label(4.6, 1.0, info['noi']) == 'log'
-    assert s3.levels_from_sweep(grid, 1.0, [True] * len(grid)) == (0.1, 4.6)
-    assert s3.level_sources(grid, 0.1, 4.6, info, 'kp_wz') == ('hết lưới dưới', 'trần bảng chặn')
-    ok = [True] * (len(grid) - 1) + [False]
-    L, H = s3.levels_from_sweep(grid, 1.0, ok)
-    assert H == kept[-1] and s3.level_sources(grid, L, H, info, 'kp_wz')[1] == \
-        'điểm kế tiếp không hoàn thành'
-
-
-@pytest.mark.parametrize('ctrl, name', [('PID', 'kp_xy'), ('PID', 'pos_kp'), ('PID', 'k_psi'),
-                                        ('ADRC', 'omega_c_xy'), ('ADRC', 'omega_c_wz'),
-                                        ('ADRC', 'pos_kp'), ('ADRC', 'k_psi')])
-def test_v86_cut_in_the_extension(ctrl, name):
-    """b < T < b_n: the original grid is kept bit for bit, the extension is cut at T."""
-    lo, hi = dict(zip(s3.FACTORS[ctrl], zip(*_tg.BOUNDS[ctrl])))[name]
-    d = FAKE_DEFAULTS[ctrl][name]
-    T = HI_T[ctrl][name]
-    g0, i0 = s3.sweep_grid_n(ctrl, name, d, lo, hi)
-    g, i = s3.sweep_grid_cut(ctrl, name, d, lo, hi)
-    assert i0['b'] < T < i0['b_n']
-    assert [s3._bits(x) for x in s3.base_grid(g, i)] == [s3._bits(x) for x in s3.sweep_grid(ctrl, name, d, lo, hi)]
-    assert i['noi'] == [x for x in i0['noi'] if x <= T] + [T]
-    assert g[-1] == T == i['b_n']
-    assert i['n_bo'] == len([x for x in i0['noi'] if x > T]) >= 1
-    for k in ('a', 'b', 'r', 'K', 'n_log'):
-        assert i[k] == i0[k]
-    assert s3.grid_label(T, d, i['noi']) == 'noi'
-    base = s3.base_grid(g, i)
-    assert s3.levels_from_sweep(base, d, [True] * len(base))[1] == i['b']
-    assert s3.level_sources(base, base[0], i['b'], i, name)[1] == 'hết lưới'
-
-
-@pytest.mark.parametrize('ctrl, name', [('PID', 'ki_xy'), ('PID', 'ki_wz'), ('PID', 'pos_ki'),
-                                        ('ADRC', 'omega_o_xy'), ('ADRC', 'omega_o_wz'),
-                                        ('ADRC', 'pos_ki')])
-def test_v86_uncut_gains_keep_the_old_grid_bit_for_bit(ctrl, name):
-    """T >= b_n: the grid and every old info key are exactly those of sweep_grid_n."""
-    lo, hi = dict(zip(s3.FACTORS[ctrl], zip(*_tg.BOUNDS[ctrl])))[name]
-    d = FAKE_DEFAULTS[ctrl][name]
-    g0, i0 = s3.sweep_grid_n(ctrl, name, d, lo, hi)
-    g, i = s3.sweep_grid_cut(ctrl, name, d, lo, hi)
-    assert [s3._bits(x) for x in g] == [s3._bits(x) for x in g0]
-    assert i['n_bo'] == 0 and i['T'] == HI_T[ctrl][name]
-    if name.startswith('omega_o'):                  # Codex C3-5: b_n of omega_o is the grid end b, not None
-        assert i0['b_n'] is None and i['b_n'] == i['b'] == 48.0 == g[-1]
-        assert {k: v for k, v in i.items() if k not in ('T', 'n_bo', 'b_n')} == \
-            {k: v for k, v in i0.items() if k != 'b_n'}
-    else:
-        assert {k: v for k, v in i.items() if k not in ('T', 'n_bo')} == i0
-    if (ctrl, name) == ('PID', 'ki_xy'):
-        want = V8_GRID_BITS[('ki_xy', 0.05, 0.0, 10.0)].split()
-        assert [struct.pack('<d', x).hex() for x in g[:len(want)]] == want
-    if (ctrl, name) == ('ADRC', 'omega_o_xy'):
-        want = V8_GRID_BITS[('omega_o_xy', 30.0, 5.0, 48.0)].split()
-        assert [struct.pack('<d', x).hex() for x in g[:len(want)]] == want
-
-
-def test_v86_point_within_1e9_of_the_ceiling_becomes_the_ceiling():
-    """(a) b itself within 1e-9 of T (here b == T == 50): the base end becomes T, no extension.
-    (b) cut_grid: T a hair above b keeps b and adds T to the extension; a hair below drops b and
-    appends T to the original grid."""
-    g, i = s3.sweep_grid_cut('PID', 'k_psi', 5.0, 0.0, 4.0)      # b = 50.0 = T
-    _, i_uncut = s3.sweep_grid_n('PID', 'k_psi', 5.0, 0.0, 4.0)
-    assert g == s3.sweep_grid('PID', 'k_psi', 5.0, 0.0, 4.0)
-    assert i['noi'] == [] and i['b_n'] == 50.0 == g[-1] and i['n_bo'] == i_uncut['K']
-    assert s3.level_sources(s3.base_grid(g, i), g[0], 50.0, i, 'k_psi')[1] == 'trần bảng chặn'
-
-    g0, i0 = s3.sweep_grid_n('PID', 'ki_xy', 0.05, 0.0, 10.0)           # b = 10.0
-    base0 = s3.base_grid(g0, i0)
-    pts, info = s3.cut_grid(g0, i0, 10.0 * (1 + 5e-10))          # b within 1e-9 below T: becomes T
-    assert len(s3.base_grid(pts, info)) == len(base0)
-    assert s3.base_grid(pts, info)[-1] == 10.0 * (1 + 5e-10) and info['noi'] == []
-    pts, info = s3.cut_grid(g0, i0, 10.0 * (1 + 2e-9))           # just above: b kept, T in noi
-    assert s3.base_grid(pts, info)[-1] == 10.0 and info['noi'] == [10.0 * (1 + 2e-9)]
-    pts, info = s3.cut_grid(g0, i0, 10.0 * (1 - 5e-10))          # just below: b dropped, T appended
-    assert s3.base_grid(pts, info)[-1] == 10.0 * (1 - 5e-10) and info['noi'] == []
-    for T in (10.0 * (1 + 5e-10), 10.0 * (1 + 2e-9), 10.0 * (1 - 5e-10)):
-        _, info = s3.cut_grid(g0, i0, T)
-        assert info['b_n'] == T and info['b'] == 10.0
-
-
-def test_v86_default_above_the_ceiling_stops():
-    """S03 v8.6 section 3.1: a firmware default above its ceiling is not a grid point: S03 stops."""
-    with pytest.raises(s3.S03Stop, match='ceiling'):
-        s3.sweep_grid_cut('PID', 'kp_wz', 5.0, 0.0, 6.0)
-
-
-W_NODE_CASES = ([(c, n, FAKE_DEFAULTS[c][n], lo, hi)
-                 for c in s3.CONTROLLERS
-                 for n, lo, hi in zip(s3.FACTORS[c], *_tg.BOUNDS[c])]
-                + [('PID', 'kp_wz', 0.37, 0.0, 6.0), ('PID', 'kp_xy', 0.6, 0.0, 6.0),
-                   ('ADRC', 'omega_c_wz', 0.5, 1.0, 25.0)])
-
-
-def _w_nodes_want(name, d, lo, hi, T):
-    """The spec expectation of w_nodes (S03 v8.6 section 3.1b item 2), written here from the spec:
-    the 11 values of geomspace(a, b, 11) (the one within 1e-9 of the default is the default) plus
-    b r^k, then rules (1), (2): drop > T; if dropped, a point within 1e-9 becomes T else T appended."""
-    a = d / 10.0 if lo == 0.0 else min(d / 10.0, lo)
-    b = max(10.0 * d, hi)
-    if name.startswith('omega_o'):
-        b = min(b, 48.0)
-    logs = [d if math.isclose(x, d, rel_tol=1e-9) else float(x) for x in np.geomspace(a, b, 11)]
-    r = (b / a) ** 0.1
-    K = 0
-    if not name.startswith('omega_o'):
-        K = 1
-        while r ** K < 10 * (1 - 1e-9):
-            K += 1
-    ext = [float(b * r ** k) for k in range(1, K + 1)]
-    pts = [x for x in logs + ext if not x > T]
-    if len(pts) < len(logs) + len(ext):
-        near = [i for i, x in enumerate(pts) if math.isclose(x, T, rel_tol=1e-9)]
-        if near:
-            pts[near[0]] = T
-        else:
-            pts.append(T)
-    return pts, a, b
-
-
-@pytest.mark.parametrize('ctrl, name, d, lo, hi', W_NODE_CASES)
-def test_v86_w_nodes_definition(ctrl, name, d, lo, hi):
-    """The W nodes are the cut log-plus-extension lists of the grid, never the luoi labels."""
-    want, a, b = _w_nodes_want(name, d, lo, hi, HI_T[ctrl][name])
-    nodes = s3.w_nodes(ctrl, name, d, lo, hi)
-    assert [s3._bits(x) for x in nodes] == [s3._bits(x) for x in want]
-    grid, info = s3.sweep_grid_cut(ctrl, name, d, lo, hi)
-    gbits = [s3._bits(x) for x in grid]
-    nbits = [s3._bits(x) for x in nodes]
-    assert all(x in gbits for x in nbits)
-    assert 0.0 not in nodes and nodes[0] == a
-    assert nodes[-1] == (info['b_n'] if info['b_n'] is not None else info['b'])
-    assert set(x for x in grid if s3._bits(x) not in nbits) <= {0.0, d}
-    assert (d in nodes) == any(math.isclose(x, d, rel_tol=1e-9) for x in np.geomspace(a, b, 11))
-
-
-def test_v86_w_nodes_do_not_follow_the_luoi_label():
-    """PID kp_wz: 4.6 is a node although grid_label calls it 'log' and the default 1.0 is a node
-    although its label is 'mac_dinh'; with a default off the log points the default is no node."""
-    nodes = s3.w_nodes('PID', 'kp_wz', 1.0, 0.0, 6.0)
-    grid, info = s3.sweep_grid_cut('PID', 'kp_wz', 1.0, 0.0, 6.0)
-    assert 4.6 in nodes and s3.grid_label(4.6, 1.0, info['noi']) == 'log'
-    assert 1.0 in nodes and s3.grid_label(1.0, 1.0, info['noi']) == 'mac_dinh'
-    assert nodes != [x for x in grid if s3.grid_label(x, 1.0, info['noi']) in ('log', 'noi')]
-    old = s3.sweep_grid('PID', 'kp_wz', 1.0, 0.0, 6.0)
-    assert len(nodes) == len([x for x in old if x != 0.0 and x <= 4.6]) + 1
-    nodes2 = s3.w_nodes('PID', 'kp_wz', 0.37, 0.0, 6.0)
-    assert 0.37 not in nodes2 and s3.grid_label(0.37, 0.37, []) == 'mac_dinh'
 
 
 def test_v86_analyse_threshold_does_not_depend_on_the_reference():
@@ -2771,8 +2366,7 @@ def test_v86_candidate_check_and_outside_triangle():
     assert s3.check_candidate('ADRC', base, W) == 'ok' and s3.outside_triangle('ADRC', base) is False
     # Codex C3-2: omega_o 49 inside a W ending at 50 passes the table (49 <= 100) and the
     # triangle (8 + 2*49 < 200) but is above the omega_o ceiling 48 -> step 2
-    with pytest.raises(s3.S03Stop, match='step 2'):
-        s3.check_candidate('ADRC', dict(base, omega_o_xy=49.0), W)
+    assert s3.check_candidate('ADRC', dict(base, omega_o_xy=49), W) == 'ok'
     # step 1: outside the W box
     with pytest.raises(s3.S03Stop, match='step 1'):
         s3.check_candidate('ADRC', dict(base, pos_kp=7.0), W)
@@ -2788,8 +2382,7 @@ def test_v86_candidate_check_and_outside_triangle():
             s3.check_candidate('ADRC', dict(base, pos_kp=bad), W)
     # step 2 is on the float32: float32(48.0000001) is 48.0 and passes; float32(48.00001) > 48
     assert s3.check_candidate('ADRC', dict(base, omega_o_xy=48.0000001), W) == 'ok'
-    with pytest.raises(s3.S03Stop, match='step 2'):
-        s3.check_candidate('ADRC', dict(base, omega_o_xy=48.00001), W)
+    assert s3.check_candidate('ADRC', dict(base, omega_o_xy=48.00001), W) == 'ok'
     # step 3: the float32 must be inside the gain table (0 accepted where the lower bound is 0);
     # lower bounds of firmware AGV 1882010 (X5): omega_c_xy 0.00585
     with pytest.raises(s3.S03Stop, match='step 3'):
@@ -2851,10 +2444,8 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
         assert r['ngoai_tam_giac'] == want_flag(r), (r['controller'], r['point_id'])
     outer_flag = [r for r in design if r['controller'] == 'ADRC' and r['ngoai_tam_giac'] == 'true'
                   and r['box'] == 'outer']
-    assert len(outer_flag) == 32
-    assert all(r['X1'] == '1.0' and r['X2'] == '1.0' for r in outer_flag)
-    assert not [r for r in design if r['ngoai_tam_giac'] == 'true' and r['box'] != 'test'
-                and not (r['box'] == 'outer' and r['X1'] == '1.0' and r['X2'] == '1.0')]
+    # At 1882010 either upper coordinate alone violates the axis triangle.
+    assert len(outer_flag) == 128 - 2 ** 3
     assert not any(r['ngoai_tam_giac'] == 'true' for r in design if r['controller'] == 'PID')
     flags = {(r['controller'], r['point_id']): r['ngoai_tam_giac'] for r in design}
     for f in ('sealed/runs.csv', 'sealed_test/runs_test.csv'):
@@ -2865,7 +2456,7 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
     runs = list(_csv.DictReader(open(out / 'sealed' / 'runs.csv', encoding='utf-8')))
     assert len(runs) == 2 * 271 * 3 and {r['status'] for r in runs} == {'ok'}
     notes = _json.load(open(out / 'sealed' / 'notes.json'))
-    assert notes['ngoai_tam_giac_points'] == {'PID': 0, 'ADRC': 32}
+    assert notes['ngoai_tam_giac_points'] == {'PID': 0, 'ADRC': sum(want_flag(r) == 'true' for r in design if r['box'] != 'test')}
     n_test = sum(1 for r in design if r['box'] == 'test' and r['ngoai_tam_giac'] == 'true')
     notes_t = _json.load(open(out / 'sealed_test' / 'notes.json'))
     assert notes_t['ngoai_tam_giac_points'] == {'PID': 0, 'ADRC': n_test}
@@ -2886,7 +2477,12 @@ def test_v86_main_gain_table_failure_stops_before_the_main_design(tmp_path, monk
     sealed/stop.json, no main-design run, no design.csv anywhere, stop.json in the manifest."""
     import csv as _csv
     import json as _json
-    monkeypatch.setitem(s3.gain_table.LO, 'ADRC', (1.0, *s3.gain_table.LO['ADRC'][1:]))  # raise omega_c_xy only
+    original = s3.check_table
+    def check(ctrl, points, gains_at):
+        if ctrl == 'ADRC':
+            monkeypatch.setitem(s3.gain_table.LO, ctrl, (1.0, *s3.gain_table.LO[ctrl][1:]))
+        return original(ctrl, points, gains_at)
+    monkeypatch.setattr(s3, 'check_table', check)
     code, out, console, calls, _ = _run_main(tmp_path, monkeypatch, capsys)
     assert code == 2 and 'sealed/stop.json' in console
     # the stop is sealed (3.1b item 13): the reason never reaches the console
@@ -2910,168 +2506,6 @@ def test_v86_main_gain_table_failure_stops_before_the_main_design(tmp_path, monk
 
 # ── Codex C3 round 1 (2026-11-22): C3-3 (the S03 side), C3-4, C3-5 ───────────────────────────────
 
-C34_D = 41.0 * (1 - 5e-10)        # Codex C3-4: PID kp_xy, T = 41, temporary bounds 0 .. 41
-
-
-def _bl(xs):
-    return [s3._bits(x) for x in xs]
-
-
-def test_c3_3_b_within_1e9_below_the_ceiling_is_the_end_of_the_original_grid():
-    """Codex C3-3, the S03 side (tools/tests/test_chep_luot_A.py c33_run holds the same numbers): PID
-    pos_kp with b = 199.9999999 within 1e-9 below T = 200 and the first extension point above T. The
-    extension is dropped, the point b becomes T and keeps its part of the grid: the original grid
-    ends at T (luoi log, tran true), info b keeps its definition, b_n = T, and H can be T > b."""
-    b, T = 199.9999999, 200.0
-    assert b < T and math.isclose(b, T, rel_tol=1e-9)
-    g0, i0 = s3.sweep_grid_n('PID', 'pos_kp', 6.0, 0.0, b)
-    base0 = s3.base_grid(g0, i0)
-    assert i0['b'] == b == base0[-1] and i0['noi'][0] > T
-    grid, info = s3.sweep_grid_cut('PID', 'pos_kp', 6.0, 0.0, b)
-    assert s3.base_grid(grid, info) == grid and info['noi'] == [] and info['n_bo'] == i0['K']
-    assert _bl(grid) == _bl(base0[:-1] + [T])
-    assert (info['b'], info['b_n'], info['T']) == (b, T, T)
-    assert s3.grid_label(T, 6.0, info['noi']) == 'log' and [x == info['T'] for x in grid].count(True) == 1
-    L, H = s3.levels_from_sweep(grid, 6.0, [True] * len(grid))
-    assert H == T > info['b'] and s3.level_sources(grid, L, H, info, 'pos_kp') == ('hết lưới dưới', 'trần bảng chặn')
-
-
-def test_c3_4_default_on_a_log_point_merged_into_the_ceiling():
-    """Codex C3-4 (kp_xy, T = 41, default 41 (1 - 5e-10), bounds 0 .. 41): the default is the 6th log
-    point and the only remaining point within 1e-9 of T, so the cut makes it T. Both are the float32
-    41.0: the point T stands for the default run (default_node) in the level rule and the labels,
-    and the W nodes are the log points below it plus T."""
-    d, T = C34_D, 41.0
-    assert d < T and math.isclose(d, T, rel_tol=1e-9) and _f32v(d) == _f32v(T) == 41.0
-    g0, i0 = s3.sweep_grid_n('PID', 'kp_xy', d, 0.0, 41.0)
-    assert d in g0 and len(s3.base_grid(g0, i0)) == 11             # 11 log points including the default
-    grid, info = s3.sweep_grid_cut('PID', 'kp_xy', d, 0.0, 41.0)   # S03Stop before the fix
-    assert _bl(grid) == _bl([x for x in g0 if x < d] + [T]) and d not in grid
-    assert info['b_n'] == T == grid[-1] and info['noi'] == [] and info['n_bo'] == len(g0) - len(grid)
-    assert s3.base_grid(grid, info) == grid
-    node = s3.default_node(grid, info, d)
-    assert s3._bits(node) == s3._bits(T)
-    L, H = s3.levels_from_sweep(grid, node, [True] * len(grid))
-    assert (L, H) == (d / 10.0, T)
-    assert s3.level_sources(grid, L, H, info, 'kp_xy') == ('hết lưới dưới', 'trần bảng chặn')
-    assert s3.levels_from_sweep(grid, node, [False] * (len(grid) - 1) + [True]) == (T, T)   # only the default run
-    with pytest.raises(s3.S03Stop) as e:                           # the default run (at T) does not complete
-        s3.levels_from_sweep(grid, node, [True] * (len(grid) - 1) + [False])
-    assert e.value.case == '(i)'
-    assert s3.grid_label(T, node, info['noi']) == 'mac_dinh'
-    nodes = s3.w_nodes('PID', 'kp_xy', d, 0.0, 41.0)
-    want, a, _ = _w_nodes_want('kp_xy', d, 0.0, 41.0, T)
-    assert _bl(nodes) == _bl(want) == _bl([x for x in grid if x != 0.0])
-    assert nodes[0] == a == d / 10.0 and nodes[-1] == T == info['b_n'] and len(nodes) == 6 and d not in nodes
-
-
-def test_c3_4_default_added_beside_the_log_points_merged_into_the_ceiling():
-    """Codex C3-4, the other case: PID kp_wz, T = 4.6, default 4.6 (1 - 5e-10), bounds 0 .. 100, so
-    b = 100 and the default is no log point but a point added on its own. The cut makes it T; the W
-    nodes (11 log points and the extension, cut, T appended) are the log points below T plus T."""
-    T = 4.6
-    d = 4.6 * (1 - 5e-10)
-    assert d < T and math.isclose(d, T, rel_tol=1e-9) and _f32v(d) == _f32v(T)
-    g0, i0 = s3.sweep_grid_n('PID', 'kp_wz', d, 0.0, 100.0)
-    assert len(s3.base_grid(g0, i0)) == 12 and i0['b'] == 100.0    # 11 log points plus the off-grid default
-    grid, info = s3.sweep_grid_cut('PID', 'kp_wz', d, 0.0, 100.0)  # S03Stop before the fix
-    assert _bl(grid) == _bl([x for x in g0 if x < d] + [T]) and d not in grid
-    assert info['b_n'] == T and info['noi'] == [] and s3.base_grid(grid, info) == grid
-    node = s3.default_node(grid, info, d)
-    assert s3._bits(node) == s3._bits(T)
-    assert s3.levels_from_sweep(grid, node, [True] * len(grid)) == (d / 10.0, T)
-    assert s3.grid_label(T, node, info['noi']) == 'mac_dinh'
-    nodes = s3.w_nodes('PID', 'kp_wz', d, 0.0, 100.0)
-    want, a, _ = _w_nodes_want('kp_wz', d, 0.0, 100.0, T)
-    assert _bl(nodes) == _bl(want) == _bl([x for x in grid if x != 0.0])
-    assert nodes[0] == a and nodes[-1] == T and len(nodes) == 6 and d not in nodes
-
-
-def test_c3_4_default_node_boundaries():
-    """default_node at the edges: the default exactly T (its own point), at the edge of the 1e-9
-    tolerance (merged, inclusive as math.isclose), just outside it (its own point below the added
-    T), far from T (itself), and within 1e-9 ABOVE T (dropped like any point above: S03 stops)."""
-    T = 41.0
-    grid, info = s3.sweep_grid_cut('PID', 'kp_xy', T, 0.0, 41.0)
-    assert grid[-1] == T and s3._bits(s3.default_node(grid, info, T)) == s3._bits(T)
-    d = T * (1 - 1e-9)
-    assert math.isclose(d, T, rel_tol=1e-9) and _f32v(d) == 41.0
-    grid, info = s3.sweep_grid_cut('PID', 'kp_xy', d, 0.0, 41.0)
-    assert d not in grid and grid[-1] == T and s3.default_node(grid, info, d) == T
-    d = T * (1 - 2e-9)
-    assert not math.isclose(d, T, rel_tol=1e-9) and _f32v(d) == 41.0
-    grid, info = s3.sweep_grid_cut('PID', 'kp_xy', d, 0.0, 41.0)
-    assert grid[-2:] == [d, T] and s3._bits(s3.default_node(grid, info, d)) == s3._bits(d)
-    grid, info = s3.sweep_grid_cut('PID', 'kp_xy', 1.5, 0.0, 6.0)
-    assert s3.default_node(grid, info, 1.5) == 1.5
-    with pytest.raises(s3.S03Stop, match='ceiling'):
-        s3.sweep_grid_cut('PID', 'kp_xy', T * (1 + 5e-10), 0.0, 41.0)
-
-
-def test_c3_4_default_another_float32_than_the_ceiling_stops(monkeypatch):
-    """The point T stands for the default only when the firmware receives one value for both: a
-    default within 1e-9 below T that rounds to another float32 than T still stops S03."""
-    T = (4.0 + 2.0 ** -22) * (1 + 2e-10)          # just above the middle of two float32 neighbours
-    d = T * (1 - 5e-10)                           # just below it
-    assert d < T and math.isclose(d, T, rel_tol=1e-9)
-    assert _f32v(T) == 4.0 + 2.0 ** -21 and _f32v(d) == 4.0
-    g0, i0 = s3.sweep_grid_n('PID', 'kp_wz', d, 0.0, 6.0)
-    pts, info = s3.cut_grid(g0, i0, T)
-    assert d not in pts and pts[-1] == T
-    with pytest.raises(s3.S03Stop, match='float32'):
-        s3.default_node(pts, info, d)
-    monkeypatch.setattr(s3, 'ceiling', lambda ctrl, name: T)
-    with pytest.raises(s3.S03Stop, match='PID kp_wz: .*float32'):
-        s3.sweep_grid_cut('PID', 'kp_wz', d, 0.0, 6.0)
-
-
-@pytest.mark.parametrize('name, d, lo, hi, want', [('omega_o_xy', 30.0, 5.0, 48.0, 48.0),
-                                                   ('omega_o_wz', 30.0, 5.0, 48.0, 48.0),
-                                                   ('omega_o_wz', 3.0, 1.0, 20.0, 30.0)])
-def test_c3_5_omega_o_b_n_is_the_largest_grid_point(name, d, lo, hi, want):
-    """Codex C3-5 (S03 v8.6 section 3.1: b_n is the largest point of the grid after the cut): omega_o
-    has no extension, so b_n of sweep_grid_cut is the end b of its grid (48 with the campaign
-    default); sweep_grid_n itself is unchanged (None)."""
-    g0, i0 = s3.sweep_grid_n('ADRC', name, d, lo, hi)
-    assert i0['b_n'] is None
-    g, i = s3.sweep_grid_cut('ADRC', name, d, lo, hi)
-    assert _bl(g) == _bl(g0) and i['n_bo'] == 0 and i['noi'] == [] and i['n_noi'] == 0
-    assert s3._bits(i['b_n']) == s3._bits(want) and i['b_n'] == g[-1] == i['b']
-    assert {k: v for k, v in i.items() if k not in ('T', 'n_bo', 'b_n')} == {k: v for k, v in i0.items() if k != 'b_n'}
-
-
-@needs_dll
-def test_c3_4_main_runs_the_default_at_the_ceiling(tmp_path, monkeypatch, capsys):
-    """Codex C3-4 through main(): with the PID kp_xy default 41 (1 - 5e-10) S03 no longer stops in the
-    sweep; the grid point 41.0 is the default run (is_default, luoi mac_dinh, tran true), the level
-    rule starts from it, levels.csv keeps the firmware default."""
-    import csv as _csv
-    d = C34_D
-    monkeypatch.setitem(FAKE_DEFAULTS['PID'], 'kp_xy', d)
-    code, out, console, calls, _ = _run_main(tmp_path, monkeypatch, capsys)
-    assert code == 0 and '[STOP]' not in console
-    sweep = [r for r in _csv.DictReader(open(out / 'sweep.csv', encoding='utf-8'))
-             if r['controller'] == 'PID' and r['factor'] == 'kp_xy']
-    top = [r for r in sweep if r['value'] == '41.0']
-    assert len(top) == len(s3.SPEEDS)
-    assert {(r['is_default'], r['luoi'], r['tran']) for r in top} == {('true', 'mac_dinh', 'true')}
-    rest = [r for r in sweep if r['value'] != '41.0']
-    assert rest and all(float(r['value']) < d for r in rest)
-    assert {(r['is_default'], r['tran']) for r in rest} == {('false', 'false')}
-    assert 'mac_dinh' not in {r['luoi'] for r in rest}
-    lv = {(r['controller'], r['factor']): r for r in _csv.DictReader(open(out / 'levels.csv', encoding='utf-8'))}
-    r = lv[('PID', 'kp_xy')]
-    assert (r['L'], r['H'], r['H_nguon'], r['b_n'], r['default']) == (
-        repr(d / 10.0), '41.0', 'trần bảng chặn', '41.0', repr(d))
-    assert float(r['b']) == 10.0 * d
-    assert max(calls) == 7                                          # the main design ran
-
-
-# ── S03 v8.5/v8.6: the screening step wired into main() (C3-1, section 7, kep_frac) ─────────────
-
-MU3 = ['--mu', '0.4', '0.5', '0.6']                       # three mu levels -> the step runs
-
-
 @needs_dll
 def test_x5_complete_sweep_fallback_passes_design_table(tmp_path, monkeypatch, capsys):
     """S03 v8.7 §3.1b item 9: all sweep points complete and both fallback designs pass check_table."""
@@ -3094,16 +2528,16 @@ def test_x5_complete_sweep_fallback_passes_design_table(tmp_path, monkeypatch, c
     for r in fallback:
         ctrl, name = r['controller'], r['factor']
         lo = s3.tune_ga.BOUNDS[ctrl][0][s3.FACTORS[ctrl].index(name)]
-        zero = lo == 0.0 and s3.gain_table.lower(ctrl, name) == 0.0
+        zero = s3.gain_table.lower(ctrl, name) == 0.0
         assert float(r['L']) == (0.0 if zero else float(r['a']))
-        assert r['L_nguon'] == ('0' if zero else 'hết lưới dưới')
+        assert r['L_nguon'] == ('0' if zero else 'đáy bảng chặn')
         if zero:
             assert r['scale'] == 'lin'
     with (out / 'sweep.csv').open(encoding='utf-8') as f:
         sweep = list(csv.DictReader(f))
     assert all(r['completed'] == 'true' for r in sweep)
     # Three speeds per cut-grid point, plus 3 default checks and 6 defaults at the other mu levels.
-    for ctrl, n_points in [('PID', 108 - 4), ('ADRC', 98 - 2)]:  # one zero removed per affected gain
+    for ctrl, n_points in [('PID', 206), ('ADRC', 193)]:  # one zero removed per affected gain
         assert sum(r['controller'] == ctrl for r in sweep) == 3 * n_points + 9
 
 
@@ -3190,7 +2624,7 @@ def test_v86_main_accepted_box_feeds_the_design(tmp_path, monkeypatch, capsys):
     value of the step (spec 11.5 (e))."""
     import csv as _csv
     lo_b, hi_b = _tg.BOUNDS['PID']
-    nodes = {n: s3.w_nodes('PID', n, FAKE_DEFAULTS['PID'][n], lo_b[j], hi_b[j])
+    nodes = {n: s3.w_nodes('PID', n, FAKE_DEFAULTS['PID'][n])
              for j, n in enumerate(s3.FACTORS['PID'])}
     box = {n: (ns[1], ns[2]) for n, ns in nodes.items()}          # strictly inside W
 
@@ -3479,7 +2913,7 @@ def test_v86_main_notes_pha(tmp_path, monkeypatch, capsys):
     pha = notes['pha']
     n_sweep = len(list(_csv.DictReader(open(out / 'sweep.csv', encoding='utf-8'))))
     q = next(p for p in pha if p['pha'] == 'quet')
-    planned = sum(3 + 3 * sum(len(s3.sweep_grid_cut(c, n, FAKE_DEFAULTS[c][n], lo, hi)[0])
+    planned = sum(3 + 3 * sum(len(s3.sweep_grid(c, n, FAKE_DEFAULTS[c][n])[0])
                               for n, lo, hi in zip(s3.FACTORS[c], *_tg.BOUNDS[c]))
                   + 3 * (3 - 1) for c in s3.CONTROLLERS)
     assert (q['controller'], q['n_luot_thuc'], q['n_luot_ke_hoach'], q['so_tien_trinh']) == \
@@ -4179,7 +3613,7 @@ def _s0_kill_setup(tmp_path, monkeypatch, kill_u_col=6, n0='5', n='5'):
     to (the fake worker kills / sleeps / stops on it)."""
     over = {'S0': {(2, kill_u_col): 0.25}}
     lo_b, hi_b = _tg.BOUNDS['PID']
-    W_pid = {n_: s3.w_nodes('PID', n_, FAKE_DEFAULTS['PID'][n_], lo_b[j], hi_b[j])
+    W_pid = {n_: s3.w_nodes('PID', n_, FAKE_DEFAULTS['PID'][n_])
              for j, n_ in enumerate(s3.FACTORS['PID'])}
     u = [0.5] * 7
     u[kill_u_col] = 0.25
@@ -4355,7 +3789,7 @@ def test_c3_40_main_spawn_error(tmp_path, monkeypatch, capsys):
     _popen_fake_worker(monkeypatch, script, fail_at=2, procs=procs)
     loader, g3, argv = _s0_kill_setup(tmp_path, monkeypatch)
     lo_b, hi_b = _tg.BOUNDS['PID']                    # the worker sleeps in the FIRST gain set
-    W_pid = {n_: s3.w_nodes('PID', n_, FAKE_DEFAULTS['PID'][n_], lo_b[j], hi_b[j])
+    W_pid = {n_: s3.w_nodes('PID', n_, FAKE_DEFAULTS['PID'][n_])
              for j, n_ in enumerate(s3.FACTORS['PID'])}
     k_psi1 = sl.gains_of_row('PID', [0.5] * 7, W_pid)['k_psi']
     monkeypatch.setenv('S03_TEST_SLEEP', f'{k_psi1!r}:60')
