@@ -19,6 +19,18 @@ In dong '#test_start' va '#test_end' co gio may (epoch, ISO) de ghep voi log xe.
 lich cua rpi5/o1_tasks.py (so 8 = fwsim/o1_feasibility.Schedule, cung bo sinh voi S03/S04 va
 run_hil --o1); cung vong gui nhu --test. O1-K1, O1-K2 la tap kiem cuoi: can --allow-final-set.
 
+L140 (Liam 20/11, O1 bản khóa) chỉ áp dụng cho xe trên sàn. --o1 yêu cầu đúng một trong
+--l140-csv <CSV của agv_logger> và --khong-l140 "<lý do>". Sau các bước gain/SWA, cổng đo
+độ dốc yaw IMU trên đoạn đứng yên ít nhất 7 s với bốn encoder không đổi và lệnh bằng 0.
+--l140-nguong mặc định [ĐỀ XUẤT] 0,015 °/s, khóa ở C8. Cổng đo lại theo --l140-poll
+(mặc định 0,5 s của wait) cho tới khi đạt hoặc hết --l140-het-gio (mặc định không giới hạn).
+--l140-json lưu đầy đủ kết quả wait (mặc định <CSV>.l140.json, tạo file mới).
+Dòng #l140 trước #test_start ghi kết quả và thời gian chờ hoặc lý do tắt cổng. Giá trị dùng
+UTF-8 percent-encoding (giải mã bằng urllib.parse.unquote sau khi tách cặp key=value).
+Nếu hết giờ khi cổng còn giữ lịch hoặc chưa sẵn sàng, hoặc nếu cổng báo lỗi hay bị Ctrl-C,
+sender ghi #l140 và JSON rồi trả 2 trước khi gửi lịch. Ctrl-C ghi thời gian chờ đã qua và
+để trống số lần giữ chưa biết. Lỗi ghi JSON cũng dừng lượt với mã 2.
+
 L85 Q1 (Liam 11/11, CODE local_821ee4dc "duyet Q1-8 theo khuyen nghi"; Fable O1/C6 F-1, F-5, F-10):
 gui moi goi k co k/50 < T_lenh, roi goi 0 tren CUNG luoi (khong de goi 0 dau de goi lich cuoi);
 --o1 gui 0 trong o1_tasks.O1_TAIL_S = t_tre + 0,5 = 2,5 s (bang fwsim: lenh 0 toi han T_lenh + t_tre),
@@ -27,6 +39,7 @@ gui moi goi k co k/50 < T_lenh, roi goi 0 tren CUNG luoi (khong de goi 0 dau de 
 '#test_start' co them truong cuoi t_mono_ns = goc luoi t0 (dong ho don dieu, ns, lam tron xuong; cung dong ho
 voi t_mono_ns cua agv_logger khi ca hai chay tren Pi), Liam 23/11 CODE "Chot + gioi han + t_mono (Recommended)".
 """
+import json
 import math
 import os
 import sys
@@ -35,6 +48,7 @@ import socket
 import struct
 import time
 import argparse
+from urllib.parse import quote
 
 TRAJ_START  = 0xBB
 TRAJ_PORT   = 5010
@@ -369,15 +383,90 @@ class ScheduleError(ValueError):
     """A ValueError of the task schedule (test_schedule / test_loop): __main__ turns it into parser.error."""
 
 
+class L140OptionsError(ValueError):
+    """Invalid L140 command-line options."""
+
+
+def _l140_gate():
+    tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools')
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import l140_yaw_gate
+    return l140_yaw_gate
+
+
+def _l140_output(csv_path, bypass, json_path):
+    """Validate the requested mode and return the JSON path for an enabled gate."""
+    if (csv_path is None) == (bypass is None):
+        raise L140OptionsError('--o1 requires exactly one of --l140-csv and --khong-l140')
+    if bypass is not None and not bypass.strip():
+        raise L140OptionsError('--khong-l140 requires a nonempty reason')
+    if csv_path == '':
+        raise L140OptionsError('--l140-csv requires a path')
+    if json_path == '':
+        raise L140OptionsError('--l140-json requires a path')
+    if csv_path is not None and json_path is None:
+        json_path = f'{csv_path}.l140.json'
+    if json_path is not None:
+        if os.path.lexists(json_path):
+            raise L140OptionsError(f'--l140-json {json_path}: file already exists')
+        if csv_path is not None and (
+            os.path.normcase(os.path.realpath(json_path)) == os.path.normcase(os.path.realpath(csv_path))
+        ):
+            raise L140OptionsError('--l140-json must differ from --l140-csv')
+    return json_path
+
+
+def _l140_line(**fields):
+    return '#l140,' + ','.join(f'{key}={quote("" if value is None else str(value), safe="")}'
+                              for key, value in fields.items())
+
+
+def _run_l140(csv_path, json_path, threshold, timeout_s, poll_s, wait_gate, out) -> bool:
+    gate = _l140_gate()
+    wait_gate = wait_gate or gate.wait
+    threshold = gate.DEFAULT_THRESHOLD if threshold is None else threshold
+    options = {'threshold': threshold, 'timeout_s': timeout_s}
+    if poll_s is not None:
+        options['poll_s'] = poll_s
+    started = time.monotonic()
+    try:
+        record = wait_gate(csv_path, **options)
+    except KeyboardInterrupt:
+        record = {
+            'status': 'interrupted', 'reason': 'Ctrl-C while waiting for L140',
+            'slope_deg_s': None, 'threshold_deg_s': threshold,
+            'waiting_s': time.monotonic() - started, 'holds': None, 'timed_out': False,
+        }
+    status, reason = record['status'], record.get('reason')
+    try:
+        payload = json.dumps(record, allow_nan=False) + '\n'
+        with open(json_path, 'x', encoding='utf-8') as stream:
+            stream.write(payload)
+    except (OSError, ValueError) as exc:
+        status, reason = 'error', f'could not write L140 JSON: {exc}'
+
+    holds = record.get('holds', [])
+    out(_l140_line(status=status, slope_deg_s=record.get('slope_deg_s'),
+                  threshold_deg_s=record.get('threshold_deg_s', threshold),
+                  waiting_s=record.get('waiting_s', 0.0), n_hold=None if holds is None else len(holds),
+                  timed_out=int(record.get('timed_out', False)), csv=csv_path, json=json_path, reason=reason))
+    return status == 'pass'
+
+
 def o1_main(ip: str, o1: str, gain_query_dir, gain_file, allow_final_set: bool, pause_swa: bool = False, *,
             out=print, inp=input, set_gain=None, query=None, ack_check=None, run_test=None, swa_check=None,
-            before_check=None) -> int:
+            before_check=None, l140_csv=None, khong_l140=None, l140_json=None, l140_nguong=None,
+            l140_het_gio=None, l140_poll=None, wait_gate=None) -> int:
     """The --o1 run of __main__ (moved here unchanged so it can be tested, CODE_GAIN0 17/11); returns the exit code
     (0, or 2: no schedule sent). Without pause_swa: set the gain (--gain-file), question before, ack check,
     schedule, question after, as in 9476500. pause_swa: the schedule is checked first; after the ack check the
     question before must be a complete answer, the operator turns SWA on and presses Enter, the running set is
-    asked again (with gain_query_dir) and must be the answer before, then the schedule. A ValueError of the
-    schedule is raised as ScheduleError."""
+    asked again (with gain_query_dir) and must be the answer before, then the schedule. L140 (module docstring):
+    the yaw drift gate runs after all of these steps, immediately before the schedule; any result other than
+    pass (or Ctrl-C) returns 2 with no packet sent and no question after. A ValueError of the schedule is raised
+    as ScheduleError."""
+    l140_json = _l140_output(l140_csv, khong_l140, l140_json)
     set_gain = set_gain or gain_set_file
     query = query or gain_query_file
     ack_check = ack_check or ack_before_problem
@@ -416,6 +505,10 @@ def o1_main(ip: str, o1: str, gain_query_dir, gain_file, allow_final_set: bool, 
             if bad:
                 out(f"{bad}: no task sent")
                 return 2
+    if khong_l140 is not None:
+        out(_l140_line(tat=1, ly_do=khong_l140))
+    elif not _run_l140(l140_csv, l140_json, l140_nguong, l140_het_gio, l140_poll, wait_gate, out):
+        return 2
     try:
         run_test(ip, o1, allow_final_set=allow_final_set)
     except ValueError as exc:
@@ -448,9 +541,32 @@ if __name__ == "__main__":
                              "question 'before', output to DIR/gain_ack.txt; not applied: stop, no task (B81-14)")
     parser.add_argument("--pause-swa", action="store_true",
                         help="--o1 on the car: after the gain set and the question before, wait for SWA on + Enter, "
-                             "ask the running set again (DIR/gain_query_swa.txt, must equal 'before'), then send "
-                             "the schedule; Ctrl-C at the wait: nothing sent (CODE_GAIN0 17/11)")
+                             "ask the running set again (DIR/gain_query_swa.txt, must equal 'before'), then run "
+                             "L140 before sending; Ctrl-C at the wait stops the schedule (CODE_GAIN0 17/11)")
+    parser.add_argument("--l140-csv", metavar="CSV", help="--o1: agv_logger CSV for the L140 yaw drift gate")
+    parser.add_argument("--khong-l140", metavar="REASON", help="--o1: bypass L140 with a nonempty reason")
+    parser.add_argument("--l140-json", metavar="FILE", help="--o1: new L140 result file (default <CSV>.l140.json)")
+    parser.add_argument("--l140-nguong", type=float, metavar="DEG/S",
+                        help="--o1: yaw drift threshold ([ĐỀ XUẤT] 0,015 °/s, khóa ở C8)")
+    parser.add_argument("--l140-het-gio", type=float, metavar="S", help="--o1: L140 timeout (default unlimited)")
+    parser.add_argument("--l140-poll", type=float, metavar="S",
+                        help="--o1: L140 poll interval (default 0.5 s, from wait)")
     args = parser.parse_args()
+    if args.test and args.o1:
+        parser.error("--test and --o1 exclude each other")
+    if args.o1:
+        try:
+            _l140_output(args.l140_csv, args.khong_l140, args.l140_json)
+        except L140OptionsError as exc:
+            parser.error(str(exc))
+        for flag, positive in (('l140_nguong', False), ('l140_het_gio', False), ('l140_poll', True)):
+            v = getattr(args, flag)                 # checked before any gain step (not only inside wait)
+            if v is not None and (not math.isfinite(v) or v < 0 or (positive and v == 0)):
+                parser.error(f"--{flag.replace('_', '-')} {v}: must be finite and {'> 0' if positive else '>= 0'}")
+    else:
+        for flag in ('l140_csv', 'khong_l140', 'l140_json', 'l140_nguong', 'l140_het_gio', 'l140_poll'):
+            if getattr(args, flag) is not None:
+                parser.error(f"--{flag.replace('_', '-')} goes with --o1")
     if args.pause_swa and not args.o1:
         parser.error("--pause-swa goes with --o1")
     if args.gain_query_dir and not args.o1:
@@ -462,8 +578,6 @@ if __name__ == "__main__":
     if args.gain_query_dir and not os.path.isfile(GAIN_SEND):
         parser.error(f"--gain-query-dir needs {GAIN_SEND} (feat/wifi-gain, L90; not merged here yet)")
 
-    if args.test and args.o1:
-        parser.error("--test and --o1 exclude each other")
     if args.o1:
         if args.gain_query_dir:
             os.makedirs(args.gain_query_dir, exist_ok=True)
@@ -472,8 +586,10 @@ if __name__ == "__main__":
                 parser.error(bad)
         try:
             code = o1_main(args.ip, args.o1, args.gain_query_dir, args.gain_file, args.allow_final_set,
-                           pause_swa=args.pause_swa)
-        except ScheduleError as exc:
+                           pause_swa=args.pause_swa, l140_csv=args.l140_csv, khong_l140=args.khong_l140,
+                           l140_json=args.l140_json, l140_nguong=args.l140_nguong,
+                           l140_het_gio=args.l140_het_gio, l140_poll=args.l140_poll)
+        except (ScheduleError, L140OptionsError) as exc:
             parser.error(str(exc))
         if code:
             sys.exit(code)

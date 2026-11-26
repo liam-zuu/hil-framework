@@ -5,7 +5,7 @@ round 1 WS-1..WS-7).
 On the car the ESP32 takes a gain set only with the motors off, while the schedule must start with SWA already on.
 --pause-swa stops after the gain set and the question before, asks the operator to turn SWA on and press Enter, asks
 the running set again (the firmware answers #gain_get with the motors on) and sends the schedule only when that
-answer is the answer before. Without --pause-swa the --o1 path is the one of 9476500 (order, lines, exit codes)."""
+answer is the answer before. These tests explicitly bypass L140 to exercise the existing gain and SWA steps."""
 import os
 import socket
 import subprocess
@@ -16,6 +16,8 @@ import pytest
 import pc_sender as ps
 
 RPI5 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+L140_BYPASS = ['--khong-l140', 'SWA-test']
+L140_LINE = '#l140,tat=1,ly_do=SWA-test'
 PID_LINE = ('#gain_running,sha=5bde4c55bf3a,env=esp32,mac=aa:bb:cc:dd:ee:ff,boot=4753dc47,id=1,applied_n=1,ctrl=PID,'
             'kp_xy=1.5,ki_xy=0.0500000007,kp_wz=1,ki_wz=0.0500000007,pos_kp=6,pos_ki=3,k_psi=1')
 ADRC_LINE = ('#gain_running,sha=5bde4c55bf3a,env=ladrc,mac=aa:bb:cc:dd:ee:ff,boot=4753dc47,id=1,applied_n=1,ctrl=ADRC,'
@@ -79,7 +81,8 @@ class Rec:
 
     def kw(self, real=()):
         d = dict(out=self.out, inp=self.inp, set_gain=self.set_gain, query=self.query, ack_check=self.ack_check,
-                 run_test=self.run_test, swa_check=self.swa_check, before_check=self.before_check)
+                 run_test=self.run_test, swa_check=self.swa_check, before_check=self.before_check,
+                 khong_l140=L140_BYPASS[1])
         for k in real:                         # use the real step of pc_sender
             d.pop(k)
         return d
@@ -99,7 +102,7 @@ def test_old_path_order_lines_and_exit(tmp_path):
     assert code == 0
     assert r.calls == [('set', 'gain_ack.txt'), ('query', 'gain_query_before.txt'), ('ack',),
                        ('test', 'O1-F05', False), ('query', 'gain_query_after.txt')]
-    assert r.lines == ['#gain_set,exit=0', '#gain_query,when=before,exit=0', '#gain_query,when=after,exit=0']
+    assert r.lines == ['#gain_set,exit=0', '#gain_query,when=before,exit=0', L140_LINE, '#gain_query,when=after,exit=0']
 
 
 def test_old_path_without_gain_file_and_without_query_dir(tmp_path):
@@ -113,7 +116,7 @@ def test_old_path_without_gain_file_and_without_query_dir(tmp_path):
     kw = r.kw()
     kw['inp'] = no_input
     assert ps.o1_main('1.2.3.4', 'O1-K1', None, None, True, **kw) == 0
-    assert r.calls == [('test', 'O1-K1', True)] and r.lines == []
+    assert r.calls == [('test', 'O1-K1', True)] and r.lines == [L140_LINE]
 
 
 def test_old_path_gain_not_applied_or_ack_wrong_sends_nothing(tmp_path):
@@ -311,7 +314,7 @@ def test_main_old_path_exit_code_when_the_gain_is_not_applied(tmp_path, monkeypa
     calls = []
     monkeypatch.setattr(socket, 'socket', FakeSockets(calls))
     monkeypatch.setattr(sys, 'argv', ['pc_sender.py', '--ip', '127.0.0.1', '--o1', 'O1-F02', '--gain-query-dir',
-                                      str(tmp_path / 'q'), '--gain-file', str(gfile)])
+                                      str(tmp_path / 'q'), '--gain-file', str(gfile), *L140_BYPASS])
     with pytest.raises(SystemExit) as e:
         runpy.run_path(os.path.join(RPI5, 'pc_sender.py'), run_name='__main__')
     assert e.value.code == 2 and calls == []
@@ -442,7 +445,7 @@ def test_main_lets_a_non_schedule_value_error_through(tmp_path, monkeypatch, cap
     for extra in ([], ['--pause-swa']):
         d = tmp_path / ('q' + str(len(extra)))
         monkeypatch.setattr(sys, 'argv', ['pc_sender.py', '--ip', '127.0.0.1', '--o1', 'O1-F02', '--gain-query-dir',
-                                          str(d), '--gain-file', str(gfile)] + extra)
+                                          str(d), '--gain-file', str(gfile), *L140_BYPASS, *extra])
         with pytest.raises(ValueError, match='not a schedule error'):
             runpy.run_path(os.path.join(RPI5, 'pc_sender.py'), run_name='__main__')
 
@@ -462,20 +465,20 @@ def test_cli_pause_needs_o1():
 
 @pytest.mark.parametrize('task', ['O1-K1', 'O1-K2'])
 def test_cli_pause_refuses_a_final_task_before_the_prompt(task):
-    p = _cli('--o1', task, '--pause-swa')
+    p = _cli('--o1', task, '--pause-swa', *L140_BYPASS)
     assert p.returncode == 2 and 'Bat SWA' not in p.stdout and '#pause_swa' not in p.stdout
     assert 'only with --allow-final-set' in p.stderr                  # refused for the schedule, not the flag
 
 
 def test_cli_old_abbreviation_still_parses():
     """WS-1: '--w' was '--wz' in 9476500; the new flag must not make it ambiguous."""
-    p = _cli('--o1', 'O1-K1', '--w', '0')
+    p = _cli('--o1', 'O1-K1', '--w', '0', *L140_BYPASS)
     assert p.returncode == 2 and 'ambiguous' not in p.stderr and 'only with --allow-final-set' in p.stderr
 
 
 def test_cli_pause_refuses_a_folder_with_an_old_swa_answer(tmp_path):
     (tmp_path / ps.SWA_QUERY_NAME).write_text(SWA, encoding='utf-8')
-    p = _cli('--o1', 'O1-F02', '--gain-query-dir', str(tmp_path), '--pause-swa')
+    p = _cli('--o1', 'O1-F02', '--gain-query-dir', str(tmp_path), '--pause-swa', *L140_BYPASS)
     assert p.returncode == 2 and ps.SWA_QUERY_NAME in p.stderr and 'already holds' in p.stderr
     assert '#gain_query' not in p.stdout and '#pause_swa' not in p.stdout
 
@@ -483,7 +486,7 @@ def test_cli_pause_refuses_a_folder_with_an_old_swa_answer(tmp_path):
 def test_cli_pause_prompt_survives_a_cp1252_pipe():
     env = dict(os.environ, PYTHONIOENCODING='cp1252')           # stdout a pipe in the Windows code page
     p = subprocess.run([sys.executable, os.path.join(RPI5, 'pc_sender.py'), '--ip', '127.0.0.1', '--o1', 'O1-F02',
-                        '--pause-swa'], capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=60)
+                        '--pause-swa', *L140_BYPASS], capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=60)
     assert b'UnicodeEncodeError' not in p.stderr and b'Bat SWA' in p.stdout and p.returncode == 2
 
 
@@ -497,7 +500,7 @@ def test_cli_pause_eof_sends_nothing():
         pytest.skip(f'port {ps.TRAJ_PORT} busy')
     rx.settimeout(0.5)
     try:
-        p = _cli('--o1', 'O1-F02', '--pause-swa')
+        p = _cli('--o1', 'O1-F02', '--pause-swa', *L140_BYPASS)
         assert p.returncode == 2
         assert '#pause_swa,huy,' in p.stdout and '#test_start' not in p.stdout
         with pytest.raises(socket.timeout):
