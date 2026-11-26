@@ -109,9 +109,29 @@ def test_score_run_error_penalty():
 
 # ── domain, mu rule (sections 2, 3) ──────────────────────────────────────────────────
 
-def _head():
-    import subprocess
-    return subprocess.run(['git', '-C', HERE, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+S03_TEST_TREE = None
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _record_s03_sources(tmp_path_factory):
+    """Freeze the sources used by the synthetic S03 run, including uncommitted edits.
+    Git writes only a temporary index and objects. S04 reads and compares the real blobs."""
+    root = Path(HERE).parents[1]
+    tmp = tmp_path_factory.mktemp('s03_sources')
+    objects = tmp / 'objects'
+    objects.mkdir()
+    git = ['git', '-C', str(root)]
+    repo_objects = subprocess.check_output(git + ['rev-parse', '--path-format=absolute', '--git-path', 'objects'],
+                                          text=True).strip()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES', repo_objects, prepend=os.pathsep)
+        env = dict(os.environ, GIT_INDEX_FILE=str(tmp / 'index'), GIT_OBJECT_DIRECTORY=str(objects))
+        subprocess.run(git + ['add', '--', *s4.LOCKED_SOURCES], env=env, check=True)
+        tree = subprocess.check_output(git + ['write-tree'], env=env, text=True).strip()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv('GIT_ALTERNATE_OBJECT_DIRECTORIES', str(objects), prepend=os.pathsep)
+        patch.setattr(sys.modules[__name__], 'S03_TEST_TREE', tree)
+        yield
 
 
 # S03 v8 design: the 257 points of the mu rule (S04 v6 section 9 item 4) and, in design.csv, the
@@ -131,7 +151,7 @@ def _s03_dir(tmp_path, runs=None, trial=False, mu=(0.4, 0.5, 0.6), levels=None, 
     sha256 of every sealed file, as S03 writes it, C3-41), and a root number file recorded in
     meta.yaml under 'sang_loc' file_so (S04 v6.7 section 8). levels: {controller:
     {factor: (L, H)}}; default a synthetic domain. plant_src, o1c, imu, script: the S03 source record
-    (S4C-2); default the source of this checkout (HEAD, clean). dll: path whose sha256 goes to
+    (S4C-2); default the Git tree captured for the fixture. dll: path whose sha256 goes to
     firmware: dll_sha256 (default the real _DLL). ket_qua: 'default' -> a complete screening result
     (both controllers 'hoan_tat'), a dict -> written as JSON, a str -> written raw, None -> not
     written. gate: the gate speeds (default
@@ -182,7 +202,7 @@ def _s03_dir(tmp_path, runs=None, trial=False, mu=(0.4, 0.5, 0.6), levels=None, 
     (d / 'meta.yaml').write_text(
         f'trial: {str(trial).lower()}     # x\nstatus: "ran to the end"\nmu_levels: {json.dumps(list(mu))}\n'
         f'{su}'
-        f'script: {json.dumps(script if script is not None else dict(commit=_head(), dirty=False))}\n'
+        f'script: {json.dumps(script if script is not None else dict(commit=S03_TEST_TREE, dirty=False))}\n'
         f'firmware:\n  dll_sha256: {dll_sha}\n'
         f'plant: {json.dumps(dict(motor_model="dc", src=plant_src or fwsim.PLANT_SRC))}\n'
         f'o1: {json.dumps(o1c or s4.o1_constants())}\nimu: {json.dumps(imu or s3.IMU)}\n'
@@ -206,19 +226,6 @@ def _reseal(d):
             if rel != 'manifest.json':
                 files[rel] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
     (d / 'sealed' / 'manifest.json').write_text(json.dumps(dict(files=files)), encoding='utf-8')
-
-
-@pytest.fixture(autouse=True)
-def _self_blobs(monkeypatch):
-    """fwsim/s04_ga.py is uncommitted (it is the file under test) and fwsim/s03_sangloc.py is written in
-    parallel: their working-tree and S03-commit git blobs are one fixed fake value here (other paths
-    real); tests of the new comparison override this."""
-    real_w, real_b = s4.work_blob, s4.blob_at
-    fake = 'f' * 40
-    monkeypatch.setattr(s4, 'work_blob',
-                        lambda p: fake if p in ('fwsim/s04_ga.py', s4.S03_SCREEN_SCRIPT) else real_w(p))
-    monkeypatch.setattr(s4, 'blob_at',
-                        lambda c, p: fake if p in ('fwsim/s04_ga.py', s4.S03_SCREEN_SCRIPT) else real_b(c, p))
 
 
 def _runs(mod=None):
@@ -267,10 +274,15 @@ def _edit_levels(d, mod=None, **upd):
 
 
 def test_v64_read_domain_reads_the_level_sources(tmp_path):
-    d = _s03_dir(tmp_path)
-    _edit_levels(d, L_nguon='0', H_nguon='hết lưới', b='8.0')
+    levels = {c: {n: (0.0 if s3.gain_table.lower(c, n) == 0.0 else 0.5, 3.0) for n in s3.FACTORS[c]}
+              for c in s3.CONTROLLERS}
+    d = _s03_dir(tmp_path, levels=levels, nguon_mien='du_phong')
+    _edit_levels(d, mod=lambda r: r.update(L_nguon='0' if float(r['L']) == 0.0 else 'hết lưới dưới'),
+                 H_nguon='hết lưới')
     dom = s4.read_domain(str(d), 'PID')
-    assert all(x['L_src'] == '0' and x['H_src'] == 'hết lưới' for x in dom)
+    for x in dom:
+        assert x['L_src'] == ('0' if x['name'] in ('ki_xy', 'ki_wz', 'pos_ki') else 'hết lưới dưới')
+        assert x['H_src'] == 'hết lưới'
     assert all(x['L_kiem'] == '' and x['H_kiem'] == '' for x in dom)           # no S03 v8.4 check file
 
 
@@ -279,7 +291,7 @@ def test_v66_read_domain_refuses_levels_on_the_extension(tmp_path, upd):
     """S04 v6.6 + v6.7 9.6: the v6.6 original-grid refusal applies to nguon_mien 'du_phong' levels only;
     S03 v8.3 levels (H on the extension) are refused."""
     d = _s03_dir(tmp_path, nguon_mien='du_phong')
-    _edit_levels(d, L_nguon='0', **upd)
+    _edit_levels(d, **upd)
     with pytest.raises(SystemExit, match='extension'):
         s4.read_domain(str(d), 'PID')
 
@@ -288,9 +300,9 @@ def test_v66_read_domain_refuses_levels_on_the_extension(tmp_path, upd):
 def test_v67_sang_loc_levels_on_the_extension_are_accepted(tmp_path, upd):
     """S04 v6.7 section 9 item 6: nguon_mien 'sang_loc' drops the v6.6 refusal (H may exceed b, up to b_n)."""
     d = _s03_dir(tmp_path)
-    _edit_levels(d, L_nguon='0', **upd)
+    _edit_levels(d, L_nguon='biên W', **upd)
     dom = s4.read_domain(str(d), 'PID')
-    assert dom and all(x['L_src'] == '0' for x in dom)
+    assert dom and all(x['L_src'] == 'biên W' for x in dom)
 
 
 def test_v67_du_phong_h_equal_b_is_accepted(tmp_path):
@@ -368,7 +380,7 @@ def test_v66_check_file_alias_refused_before_it_is_opened(tmp_path, monkeypatch)
 
 DOM64 = [dict(name='a', L=1.0, H=2.0, scale='lin', L_src='hết lưới dưới', H_src='hết lưới', L_kiem='0 điểm',
               H_kiem='2 điểm: không cờ 2, chưa kết luận 0, cờ 0'),
-         dict(name='b', L=1.0, H=3.0, scale='lin', L_src='0', H_src='điểm kế tiếp không hoàn thành'),
+         dict(name='b', L=0.0, H=3.0, scale='lin', L_src='0', H_src='điểm kế tiếp không hoàn thành'),
          dict(name='c', L=1.0, H=2.0, scale='lin', L_src='', H_src='')]
 
 
@@ -385,7 +397,7 @@ def _limit(dom, limit):
     ((1.02, 2.0, 1.5), 'a:L', 'a:L'),                 # near L, a grid end below: limit
     ((1.98, 2.0, 1.5), 'a:H', 'a:H'),                 # near H, the extension end: limit
     ((1.5, 2.95, 1.5), 'b:H', ''),                    # near H, the next point did not complete: no limit
-    ((1.5, 1.02, 1.5), 'b:L', ''),                    # near L = 0 source: no limit
+    ((1.5, 0.02, 1.5), 'b:L', ''),                    # within 5% of L = 0 on a linear axis
     ((1.5, 2.0, 1.99), 'c:H', ''),                    # no source (S03 before v8.3): '?', no limit
     ((1.5, 2.0, 1.5), '', ''),                        # no flag: no limit, whatever the sources
 ])
@@ -410,7 +422,7 @@ def test_v64_summarise_rows_carry_the_edge_columns():
 
 
 DOMLOG = [dict(name='a', L=0.5, H=8.0, scale='log', L_src='hết lưới dưới', H_src='điểm kế tiếp không hoàn thành'),
-          dict(name='b', L=0.5, H=8.0, scale='log', L_src='0', H_src='hết lưới')]
+          dict(name='b', L=0.5, H=8.0, scale='log', L_src='điểm kế tiếp không hoàn thành', H_src='hết lưới')]
 
 
 @pytest.mark.parametrize('gains, side, limit', [
@@ -418,7 +430,7 @@ DOMLOG = [dict(name='a', L=0.5, H=8.0, scale='log', L_src='hết lưới dưới
     ((0.51, 2.0), 'a:L', 'a:L'),                    # near L, a grid end below: limit
     ((7.9, 2.0), 'a:H', ''),                        # near H, the next point did not complete: no limit
     ((2.0, 7.9), 'b:H', 'b:H'),                     # near H, the extension end: limit
-    ((2.0, 0.51), 'b:L', ''),                       # near L = 0 source: no limit
+    ((2.0, 0.51), 'b:L', ''),                       # near positive L, lower neighbour did not complete
 ])
 def test_v64_summarise_uses_the_ga_coordinate_on_a_log_axis(gains, side, limit):
     """S83-6: on a log factor the flag and its side come from the GA coordinate xga = log(gain), not from the
@@ -467,7 +479,7 @@ def test_v68_selected_rows_carry_the_table_ceiling_limit(tmp_path):
     """S04 v6.8 section 2 (C3-7): through read_domain + summarise the table-ceiling limit reaches
     selected.csv (edge_limit) for a selected point at the flagged bound."""
     d = _s03_dir(tmp_path)
-    _edit_levels(d, L_nguon='0', H_nguon='trần bảng chặn', b='8.0')
+    _edit_levels(d, L_nguon='biên W', H_nguon='trần bảng chặn', b='8.0')
     dom = s4.read_domain(str(d), 'PID')
     lo, hi = s4.ga_bounds(dom)
     xga = (lo + hi) / 2
@@ -836,7 +848,7 @@ def test_first_trial_refuses_a_source_s03_did_not_use(tmp_path, monkeypatch, kw,
     arg = dict(plant_src=dict(src, params_py=_other_blob(src['params_py'])) if 'plant_src' in kw else None,
                o1c=dict(s4.o1_constants(), D=0.2) if 'o1c' in kw else None,
                imu=dict(s3.IMU, rate_hz=10.0) if 'imu' in kw else None,
-               script={'dirty': dict(commit=_head(), dirty=True), 'unknown': dict(commit='0' * 40, dirty=False)}
+               script={'dirty': dict(commit=S03_TEST_TREE, dirty=True), 'unknown': dict(commit='0' * 40, dirty=False)}
                .get(kw.get('script')))
     d = _s03_dir(tmp_path, trial=True, mu=(0.5,), **arg)
     monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--tool-check', '--controller', 'PID',
@@ -856,7 +868,7 @@ def test_each_sim_source_is_compared(tmp_path, monkeypatch, capsys, path):
     fp = s4.fingerprint(_DLL, str(tmp_path / 's03'))
     real = s4.blob_at
     monkeypatch.setattr(s4, 'blob_at', lambda c, p: _other_blob(real(c, p)) if p == path else real(c, p))
-    assert [n for n, _, _ in s4.source_diff(_head())] == [path]
+    assert [n for n, _, _ in s4.source_diff(S03_TEST_TREE)] == [path]
     with pytest.raises(SystemExit, match=f'not the sources of the S03 script commit: {path} '):
         s4.check_s03_source(meta, fp, _DLL)
     assert [g['path'] for g in s4.check_s03_source(meta, fp, _DLL, tool_check=True)] == [path]
@@ -869,13 +881,13 @@ S03_COMMIT_OLD_FWSIM = '49bbb50'   # feat/s03-doe, pushed: fwsim/fwsim.py there 
 @needs_dll
 def test_sources_compared_by_class_with_the_s03_commit(tmp_path, monkeypatch, capsys):
     """S4C-2 (Codex round 4): every module of SIM_SOURCES (all S04 imports for simulation and
-    scoring except s04_ga.py) is compared, through git, with its blob at the S03 script commit. At
-    HEAD nothing differs; at the fixed older commit S03_COMMIT_OLD_FWSIM fwsim/fwsim.py differs
+    scoring) is compared, through git, with its recorded S03 blob. At the fixture's
+    tree nothing differs; at the fixed older commit S03_COMMIT_OLD_FWSIM fwsim/fwsim.py differs
     (real git history, no mock): a main trial stops before any lock, a --tool-check only warns and
     returns the difference. A source that differs only through a mocked blob is caught too, and an
     S03 meta.yaml without the plant line is refused."""
     assert set(s4.SIM_SOURCES) == set(s4.SOURCES) | {s4.S03_SCREEN_SCRIPT}   # v6.7 9.6: this script + the
-    assert s4.source_diff(_head()) == []                                   # screening script compared too
+    assert s4.source_diff(S03_TEST_TREE) == []                             # screening script compared too
     old = s4.source_diff(S03_COMMIT_OLD_FWSIM)
     assert 'fwsim/fwsim.py' in [n for n, _, _ in old] and all(now != then for _, now, then in old)
     d = _s03_dir(tmp_path, _runs(), script=dict(commit=S03_COMMIT_OLD_FWSIM, dirty=False))
@@ -2405,10 +2417,10 @@ def test_v67_source_diff_covers_this_script_and_the_screening_script(monkeypatch
     for path in ('fwsim/s04_ga.py', s4.S03_SCREEN_SCRIPT):
         monkeypatch.setattr(s4, 'work_blob',
                             lambda p, path=path: _other_blob(real_w(p) or 'a') if p == path else real_w(p))
-        assert [n for n, _, _ in s4.source_diff(_head())] == [path]
+        assert [n for n, _, _ in s4.source_diff(S03_TEST_TREE)] == [path]
         monkeypatch.setattr(s4, 'work_blob', real_w)
         monkeypatch.setattr(s4, 'blob_at', lambda c, p, path=path: None if p == path else real_b(c, p))
-        assert [n for n, _, _ in s4.source_diff(_head())] == [path]     # missing at the S03 commit
+        assert [n for n, _, _ in s4.source_diff(S03_TEST_TREE)] == [path]     # missing at the S03 commit
         monkeypatch.setattr(s4, 'blob_at', real_b)
 
 

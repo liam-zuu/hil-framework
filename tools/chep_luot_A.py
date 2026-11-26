@@ -45,6 +45,11 @@ import tempfile
 
 import yaml
 
+if __package__:
+    from . import gain_table
+else:
+    import gain_table
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 THESIS = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'CLAUDE_THESIS'))   # worktree D:\HIL_WT\x\tools
 if not os.path.isdir(os.path.join(THESIS, '06_SPECS')):
@@ -798,9 +803,9 @@ def kiem_points(pts, tot, want):
 
 def mien_rows(run):
     """Opens only sweep.csv, levels.csv, kiem_ngoai_mien.csv, meta.yaml at the root of the run (by name). The A
-    domain per gain: the WHOLE sweep grid after the cut at the gain-table ceiling, original and extension points,
-    up to b_n — the largest grid point after the cut (S05 v3.48 §2.5, S03 v8.6 §3.1; omega_o has no extension and
-    goes up to b). The original grid ends at min(b, b_n), or at T = b_n when the cut made its last point b, within
+    domain per gain uses the whole recorded grid (S05 v3.50 §2.5, S03 v8.7 §3.1), from its lowest point
+    (0 only where the gain table accepts it) up to b_n after the ceiling cut (omega_o goes up to b).
+    The original grid ends at min(b, b_n), or at T = b_n when the cut made its last point b, within
     1e-9 below T, equal to T (tran true there; Codex C3-3); nguon_hi is b_n (omega_o: b)."""
     s03_run_ok(run)
     k_pts, k_tot = kiem_check(run)
@@ -869,6 +874,8 @@ def mien_rows(run):
                 raise Refused(f'{c} {fac}: no point of the original grid')
             lo, hi, g_hi, n_diem = vals[0], vals[-1], goc[-1], len(vals)
             has0 = lo == 0.0
+            if has0 and gain_table.lower(c, fac) > 0.0:
+                raise Refused(f'{c} {fac}: sweep.csv contains 0 outside the firmware gain table (S03 v8.7)')
             a_, b_ = _f(L['a'], f'{c} {fac} a'), _f(L['b'], f'{c} {fac} b')
             if not has0 and lo != a_:
                 raise Refused(f'{c} {fac}: lowest grid point {lo} is not a = {a_}')
@@ -934,7 +941,7 @@ def mien(a):
                 s03_date=str(m.get('date', '')),
                 sha256={n: sha256(os.path.join(run, n)) for n in S03_PUBLIC},
                 mien_A_csv_sha256=sha256_bytes(body), script=script_commit(),
-                luc_tinh=now().isoformat(timespec='seconds'), spec='S05 v3.48 §2.5, S03 v8.6 §3.1')
+                luc_tinh=now().isoformat(timespec='seconds'), spec='S05 v3.50 §2.5, S03 v8.7 §3.1')
     js_body = json.dumps(info, ensure_ascii=False, indent=1).encode('utf-8')
     os.makedirs(a.out, exist_ok=True)
     pair = [(os.path.join(a.out, 'mien_A.csv'), body), (os.path.join(a.out, 'mien_A.json'), js_body)]

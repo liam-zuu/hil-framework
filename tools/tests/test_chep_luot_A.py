@@ -13,6 +13,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 import chep_luot_A as C  # noqa: E402
+import gain_table  # noqa: E402
 
 README = ('# Hộp thư\n\n- dòng giới thiệu\n\n'
           '| File | Nguồn | Commit repo luận văn | SHA-256 (16 ký tự đầu) | Ngày chép |\n'
@@ -338,14 +339,14 @@ def test_luot_readme_failure_rolls_back(world, capsys, monkeypatch):
 def test_luot_marks_gain_out_of_domain(world, capsys):
     w = world
     wcsv(w['hop'] / 'mien_A.csv', C.MIEN_COLS,
-         [dict(controller_s03='PID', controller='PID', gain='kp_xy', lo='0.0', hi='1.5', n_diem='5', co_diem_0='true',
+         [dict(controller_s03='PID', controller='PID', gain='kp_xy', lo='0.15', hi='1.5', n_diem='4', co_diem_0='false',
                nguon_hi='b'),
           dict(controller_s03='PID', controller='PID', gain='ki_xy', lo='0.0', hi='1.0', n_diem='5', co_diem_0='true',
                nguon_hi='b')])
     assert C.main(args(w)) == 0
     assert 'ngoài miền' in capsys.readouterr().out
     info = json.loads((w['hop'] / 'luot' / 'A-PID__A1__007' / 'luot.json').read_text(encoding='utf-8'))
-    assert info['ngoai_mien'] == [dict(gain='kp_xy', value=2.0, lo=0.0, hi=1.5)]
+    assert info['ngoai_mien'] == [dict(gain='kp_xy', value=2.0, lo=0.15, hi=1.5)]
 
 
 def test_readme_refuses_pipe_in_cell(world):
@@ -406,6 +407,11 @@ KCOLS = ['dong', 'controller', 'factor', 'value', 'luoi', 'can', 'can_value', 'k
          'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co']
 
 
+def sweep_points(ctrl, gain, omega_hi):
+    pts = [0.5, 1.0, 2.0] + ([omega_hi] if gain.startswith('omega_o') else [4.0, 8.0])
+    return [0.0] + pts if gain_table.lower(ctrl, gain) == 0.0 else pts
+
+
 def kiem_ok_rows(omega_hi=48.0):
     """S03 v8.4 kiem_ngoai_mien.csv of the fixture: every grid point outside [L, H] = [0.5, 2] (0 against L; 4, 8 or
     the omega_o top against H), 'không cờ'; one total per controller, 'đã kiểm đủ', with its counts (S84-5)."""
@@ -414,7 +420,7 @@ def kiem_ok_rows(omega_hi=48.0):
         n = 0
         for g in gs:
             om = g.startswith('omega_o')
-            for x in [0.0, 0.5, 1.0, 2.0] + ([omega_hi] if om else [4.0, 8.0]):
+            for x in sweep_points(c, g, omega_hi):
                 if 0.5 <= x <= 2.0:
                     continue
                 rows.append(dict(dong='diem', controller=c, factor=g, value=repr(x),
@@ -437,16 +443,20 @@ def s03_run(tmp, name='2026-11-20_run03', meta=None, speeds=('0.2', '0.5', '0.8'
                            completed='true'))
         for g in gs:
             om = g.startswith('omega_o')
-            pts = [0.0, 0.5, 1.0, 2.0] + ([omega_hi] if om else [4.0, 8.0])
+            pts = sweep_points(c, g, omega_hi)
             for x in pts:
                 for v in speeds:
                     if drop and drop(c, g, x, v):
                         continue
-                    lu = '0' if x == 0 else ('noi' if (not om and x == 8.0) else 'log')
-                    sw.append(dict(controller=c, factor=g, value=repr(x), v=v, mu='0.5', luoi=lu, completed='true'))
+                    lu = {0.0: '0', 1.0: 'mac_dinh'}.get(x, 'log')
+                    if not om and x == 8.0:
+                        lu = 'noi'
+                    sw.append(dict(controller=c, factor=g, value=repr(x), v=v, mu='0.5', luoi=lu,
+                                   completed='true' if 0.5 <= x <= 2.0 else 'false'))
             lv.append(dict(controller=c, factor=g, L='0.5', H='2.0', default='1.0', a='0.5',
-                           b=repr(omega_hi) if om else '4.0', b_n='' if om else '8.0', L_nguon='0',
-                           H_nguon='trần ω_o' if om else 'điểm kế tiếp không hoàn thành'))
+                           b=repr(omega_hi) if om else '4.0', b_n='' if om else '8.0',
+                           L_nguon='điểm kế tiếp không hoàn thành' if pts[0] == 0 else 'hết lưới dưới',
+                           H_nguon='điểm kế tiếp không hoàn thành'))
         for mu in ('0.4', '0.6'):                         # S84-4: S03 also runs the default gains at the low, high mu
             for v in speeds:
                 sw.append(dict(controller=c, factor='(default)', value='', v=v, mu=mu, luoi='mac_dinh',
@@ -492,17 +502,32 @@ def test_mien_domain(w0, capsys):
     assert len(rows) == 14
     # S03 v8.6 / S05 v3.48: the whole grid after the cut, up to b_n — the extension point 8.0 IS in the domain
     kp = d[('PID', 'kp_xy')]
-    assert (kp['lo'], kp['hi'], kp['nguon_hi']) == ('0.0', '8.0', 'b_n')
-    assert d[('PID', 'kp_xy')]['n_diem'] == '6' and {r['nguon_hi'] for r in rows} == {'b_n', 'b'}
+    assert (kp['lo'], kp['hi'], kp['nguon_hi']) == ('0.5', '8.0', 'b_n')
+    assert kp['n_diem'] == '5' and {r['nguon_hi'] for r in rows} == {'b_n', 'b'}  # four original + one extension
+    zero_gains = {('PID', 'ki_xy'), ('PID', 'ki_wz'), ('PID', 'pos_ki'), ('LADRC', 'pos_ki')}
+    for key, row in d.items():
+        assert (row['co_diem_0'], row['lo']) == (('true', '0.0') if key in zero_gains else ('false', '0.5'))
     assert d[('LADRC', 'omega_o_xy')]['hi'] == '48.0' and d[('LADRC', 'omega_o_xy')]['nguon_hi'] == 'b'
-    assert d[('LADRC', 'omega_o_xy')]['n_diem'] == '5'                       # omega_o: up to b, no extension
+    assert d[('LADRC', 'omega_o_xy')]['n_diem'] == '4'                       # 0.5, 1, 2, b
     js = json.load(open(w0['tmp'] / 'A' / 'mien_A.json', encoding='utf-8'))
     assert js['sha256']['sweep.csv'] == sha(run / 'sweep.csv') and js['s03_run'] == '05_DATA/results/S03/2026-11-20_run03'
     assert js['sha256']['kiem_ngoai_mien.csv'] == sha(run / 'kiem_ngoai_mien.csv')
-    assert 'S03 v8.6' in js['spec'] and 'S05 v3.48' in js['spec']
+    assert 'S03 v8.7' in js['spec'] and 'S05 v3.50' in js['spec']
     assert C.main(mien_args(w0, run)) == 2                                   # no overwrite without --thay
     assert C.main(mien_args(w0, run, None, '--thay')) == 0
     assert len([n for n in os.listdir(w0['tmp'] / 'A') if '__cu_' in n]) == 2
+
+
+@pytest.mark.parametrize('ctrl, factor', [('PID', 'kp_xy'), ('ADRC', 'pos_kp')])
+def test_mien_refuses_firmware_rejected_zero_in_source_sweep(w0, capsys, monkeypatch, ctrl, factor):
+    """S03 v8.7 / S05 v3.50 §2.5: even a fully checked older sweep may include a rejected zero."""
+    points = sweep_points
+    monkeypatch.setattr(sys.modules[__name__], 'sweep_points',
+                        lambda c, g, hi: ([0.0] if (c, g) == (ctrl, factor) else []) + points(c, g, hi))
+    run = s03_run(w0['tmp'])
+    assert C.main(mien_args(w0, run)) == 2
+    assert f'{ctrl} {factor}: sweep.csv contains 0 outside the firmware gain table' in capsys.readouterr().out
+    assert not (w0['tmp'] / 'A' / 'mien_A.csv').exists()
 
 
 def rename_gain(sw):
@@ -564,11 +589,12 @@ def rename_gain(sw):
     # S84-5: the point rows must be exactly the points outside [L, H] of the sweep, the totals must agree
     (dict(kiem_edit=lambda kr: [r for r in kr if r['dong'] == 'tong']), 'do not match'),
     (dict(kiem_edit=lambda kr: [r for r in kr if not (r['dong'] == 'diem' and r['controller'] == 'PID'
-                                                     and r['factor'] == 'kp_xy' and r['can'] == 'L')]), 'do not match'),
+                                                     and r['factor'] == 'ki_xy' and r['can'] == 'L')]), 'do not match'),
     (dict(kiem_edit=lambda kr: [kr[0]] + kr), 'twice'),
-    (dict(kiem_edit=lambda kr: [dict(kr[0], can='H')] + kr[1:]), 'wrong side'),
+    (dict(kiem_edit=lambda kr: [dict(kr[0], can='L')] + kr[1:]), 'wrong side'),
     # S84V2-2: can_value is the L or H of levels.csv, finite, present
-    (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='1.0')] + kr[1:]), 'can_value is not'),          # L side
+    (dict(kiem_edit=lambda kr: [dict(r, can_value='1.0') if r.get('can') == 'L' else r for r in kr]),
+     'can_value is not'),                                                                            # L side
     (dict(kiem_edit=lambda kr: [dict(r, can_value='4.0') if r['dong'] == 'diem' and r['can'] == 'H' else r
                                 for r in kr]), 'can_value is not'),                                  # H side: b, not H
     (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='nan')] + kr[1:]), 'not finite'),
@@ -720,7 +746,7 @@ def test_mien_grid_cut_in_the_original_grid(w0, capsys):
     rows = list(csv.DictReader(open(w0['tmp'] / 'A' / 'mien_A.csv', encoding='utf-8')))
     d = {(r['controller'], r['gain']): r for r in rows}
     assert (d[('PID', 'kp_wz')]['hi'], d[('PID', 'kp_wz')]['nguon_hi'], d[('PID', 'kp_wz')]['n_diem']) == \
-        ('3.0', 'b_n', '5')
+        ('3.0', 'b_n', '4')                  # 0.5, 1, 2, T
 
 
 # ── Codex C3 round 1: C3-3 (b within 1e-9 below the ceiling), C3-5 (omega_o: nguon_hi b) ──────────────────────────
@@ -732,7 +758,7 @@ def c33_run(tmp, b='199.9999999', H='2.0', tran='true', tran_col=True, one_row_f
     """Codex C3-3 on PID pos_kp: the files S03 v8.6 writes when b = 199.9999999 is within 1e-9 below the ceiling
     T = 200 and the first extension point is above T (the same numbers as fwsim/tests/test_s03_doe.py
     test_c3_3_b_within_1e9_below_the_ceiling_is_the_end_of_the_original_grid): the extension is dropped, the point b
-    becomes T and keeps its part of the grid. sweep.csv: original grid 0, 0.5, 1, 2, 200 (luoi log, tran true at
+    becomes T and keeps its part of the grid. sweep.csv: original grid 0.5, 1, 2, 200 (luoi log, tran true at
     200), no extension; levels.csv: b = 199.9999999 (its definition), b_n = 200."""
     me = ('PID', 'pos_kp')
 
@@ -785,7 +811,7 @@ def test_c3_3_mien_accepts_the_original_grid_ending_at_the_ceiling(w0, capsys, k
     rows = list(csv.DictReader(open(w0['tmp'] / 'A' / 'mien_A.csv', encoding='utf-8')))
     d = {(r['controller'], r['gain']): r for r in rows}
     r = d[('PID', 'pos_kp')]
-    assert (r['lo'], r['hi'], r['n_diem'], r['nguon_hi']) == ('0.0', '200.0', '5', 'b_n')
+    assert (r['lo'], r['hi'], r['n_diem'], r['nguon_hi']) == ('0.5', '200.0', '4', 'b_n')  # 0.5, 1, 2, T
     assert len(rows) == 14 and d[('PID', 'kp_xy')]['hi'] == '8.0'           # the other gains as before
 
 

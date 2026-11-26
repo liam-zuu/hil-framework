@@ -851,9 +851,9 @@ def _grid_and_W(ctrl):
           'ADRC': dict(omega_c_xy=150.0, omega_o_xy=48.0, omega_c_wz=150.0, omega_o_wz=48.0,
                        pos_kp=50.0, pos_ki=100.0, k_psi=10.0)}[ctrl]
     gi, W = {}, {}
-    for n in s3.FACTORS[ctrl]:
-        _, gi[(ctrl, n)] = s3.sweep_grid_cut(ctrl, n, defaults[n], 0.5, hi[n])
-        W[n] = s3.w_nodes(ctrl, n, defaults[n], 0.5, hi[n])
+    for n, lo in zip(s3.FACTORS[ctrl], s3.tune_ga.BOUNDS[ctrl][0]):
+        _, gi[(ctrl, n)] = s3.sweep_grid_cut(ctrl, n, defaults[n], lo, hi[n])
+        W[n] = s3.w_nodes(ctrl, n, defaults[n], lo, hi[n])
     return gi, W, defaults
 
 
@@ -887,7 +887,7 @@ def test_levels_rows_labels_and_scale():
 def test_levels_rows_labels_ceiling_with_no_grid_points_removed(monkeypatch):
     ctrl, name = 'PID', 'kp_xy'
     default = FAKE_DEFAULTS[ctrl][name]
-    grid, _ = s3.sweep_grid_n(name, default, 0.5, 50.0)
+    grid, _ = s3.sweep_grid_n(ctrl, name, default, 0.0, 50.0)
     ceiling = s3.ceiling
     monkeypatch.setattr(s3, 'ceiling', lambda c, n: grid[-1] if (c, n) == (ctrl, name) else ceiling(c, n))
     gi, W, defaults = _grid_and_W(ctrl)
@@ -901,15 +901,17 @@ def test_levels_rows_labels_ceiling_with_no_grid_points_removed(monkeypatch):
 
 
 def test_levels_rows_fallback_and_readback(tmp_path):
-    """section 7, item 9: fallback copies the public levels.csv rows (L = 0 kept) with
+    """S03 v8.7 §3.1b item 9: fallback copies the public levels.csv rows (ki_xy keeps L = 0) with
     nguon_mien 'du_phong' and the reasons; read_levels gives the floats back bit-exact."""
     gi, W, defaults = _grid_and_W('PID')
-    pub = [dict(controller='PID', factor='kp_xy', L=0.0, H=50.0, centre=25.0, scale='lin',
-                default=defaults['kp_xy'], rule_note='public', a=0.15, b=50.0, b_n=41.0,
-                L_nguon='biên miền', H_nguon='trần bảng chặn')]
+    info = gi[('PID', 'ki_xy')]
+    pub = [dict(controller='PID', factor='ki_xy', L=0.0, H=info['b'], centre=info['b'] / 2, scale='lin',
+                default=defaults['ki_xy'], rule_note='public', a=info['a'], b=info['b'], b_n=info['b_n'],
+                L_nguon='0', H_nguon='hết lưới')]
     rows = sl.levels_rows('PID', None, {'PID': W}, gi, defaults, pub, 'du_phong_kiem',
                           ['du_phong_kiem: che do giua ...'], [0.5])
     assert len(rows) == 1 and rows[0]['L'] == 0.0 and rows[0]['nguon_mien'] == 'du_phong'
+    assert {key: rows[0][key] for key in s3.LEVEL_COLS} == pub[0]
     assert rows[0]['ly_do'] == 'du_phong_kiem: che do giua ...'
     mien = {n: (W[n][1], W[n][-1]) for n in W}
     all_rows = sl.levels_rows('PID', mien, {'PID': W}, gi, defaults, [], 'nhan', [], [0.5])

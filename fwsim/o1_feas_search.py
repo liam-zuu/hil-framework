@@ -128,7 +128,7 @@ def box_of(ctrl, default):
         d = float(default[name])
         if not (d > 0.0 and math.isfinite(d)):
             raise FeasStop(f'{ctrl} {name}: default {d!r} is not > 0, the box needs a > 0 (dossier 4 (2))')
-        grid = s3.sweep_grid(name, d, lo, hi)
+        grid = s3.sweep_grid(ctrl, name, d, lo, hi)
         pos = [x for x in grid if x > 0.0]
         a, b = float(min(pos)), float(max(pos))
         if not (0.0 < a <= d <= b):

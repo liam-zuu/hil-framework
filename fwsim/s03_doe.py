@@ -6,8 +6,9 @@ evaluate_v7 on the true plant pose).
 Steps, as the spec orders them (section numbers of S03 v6):
   3.1  one-factor sweep per gain (others at firmware default), middle mu, every speed:
        grid = 11 log-spaced points in [a, b] + the default (if not already there) + 0 when
-       the temporary lower bound (tune_ga.BOUNDS) is 0; a = default/10 if that bound is 0,
-       else min(default/10, bound); b = max(10 default, upper bound); omega_o <= 48.
+       both the temporary lower bound (tune_ga.BOUNDS) and gain_table.lower(ctrl, name) are 0.
+       a = default/10 if the temporary bound is 0, else min(default/10, bound);
+       b = max(10 default, upper bound); omega_o <= 48.
        Levels L, H: ends of the longest run of adjacent grid points holding the default in
        which every point completes (y1 'true') at every speed in the gate. Stops (3.1 (i))
        when the default does not complete at a gate speed, and before the main design (ii)
@@ -59,7 +60,7 @@ and gate_outcome (O1 3.5 over G1-G5). G3-G5 belong to the gate and S04, not to t
 
 S03 v8.3 (Liam 15/11, THESIS_SLIDE local_44e97934, C14-2; script: Liam 15/11 CODE_FEAS "Code ngay + Codex",
 design 03_CODE/docs/2026-11-15_Thiet_ke_S03_v83_luoi_noi_v1.md): the sweep grid is extended upward,
-sweep_grid_n = sweep_grid (unchanged; o1_feas_search keeps its box [a, b] with it) + b r^k, k = 1..K,
+sweep_grid_n = sweep_grid (o1_feas_search takes its box [a, b] from it) + b r^k, k = 1..K,
 r = (b/a)^(1/10), K the smallest with r^K >= 10 (1 - 1e-9); omega_o is not extended. levels.csv adds a, b,
 b_n, L_nguon, H_nguon (source of each level); sweep.csv adds luoi (log | mac_dinh | 0 | noi); meta.yaml
 records the grid per gain.
@@ -67,7 +68,8 @@ records the grid per gain.
 S03 v8.4 (Liam 17/11, THESIS_SLIDE local_44e97934 "sua tat ca cho nao ban thay di"; script: Liam 17/11
 CODE_FEAS local_1557d33f "Code + Codex 2 vong", design 03_CODE/docs/2026-11-17_Thiet_ke_S03_v84_kiem_ngoai_mien_v1.md):
 the extension still runs with the sweep but only for a check. The level rule runs on the ORIGINAL grid (11 log
-points, the default, 0); H_nguon 'hết lưới' (H = b), 'trần ω_o' first for omega_o at 48. The out-of-range check
+points, the default, and 0 when both lower bounds are 0); H_nguon 'hết lưới' (H = b), 'trần ω_o' first
+for omega_o at 48. The out-of-range check
 (out_of_range_check) puts every original or extension point outside [L, H] against the run at the nearer level,
 middle mu, gate speeds, in the order of section 3.1 (không cờ / chưa kết luận / cờ / không cờ), writes
 kiem_ngoai_mien.csv (one row per point, one total row per controller: đã kiểm đủ / kiểm dở / không kiểm) and
@@ -331,8 +333,8 @@ def safe_run(fw, path, ctrl, g, v, mu):
 
 # ── 3.1 sweep and levels ────────────────────────────────────────────────────────────
 
-def sweep_grid(name, default, lo, hi):
-    """Grid of S03 section 3.1 for one factor (sorted, unique, the default always in it)."""
+def sweep_grid(ctrl, name, default, lo, hi):
+    """S03 v8.7 §3.1 base grid, including the default. Add zero only if both lower bounds allow it."""
     a = default / 10.0 if lo == 0.0 else min(default / 10.0, lo)
     b = max(default * 10.0, hi)
     if name.startswith('omega_o'):
@@ -340,7 +342,7 @@ def sweep_grid(name, default, lo, hi):
     pts = list(np.geomspace(a, b, N_GRID))
     if not any(math.isclose(x, default, rel_tol=1e-9) for x in pts):
         pts.append(default)
-    if lo == 0.0:
+    if lo == 0.0 and gain_table.lower(ctrl, name) == 0.0:
         pts.append(0.0)
     pts = sorted(set(float(x) for x in pts))
     return [default if math.isclose(x, default, rel_tol=1e-9) else x for x in pts]
@@ -350,13 +352,13 @@ GRID_N_TOL = 1e-9             # S03 v8.3 section 3.1: K smallest with r^K >= 10 
 TRAN_RTOL = 1e-9              # S03 v8.6 section 3.1: a remaining point this near the ceiling T becomes T
 
 
-def sweep_grid_n(name, default, lo, hi):
-    """S03 v8.3 section 3.1 (C14-2): the grid of sweep_grid (unchanged, bit for bit; C12 keeps using it for
+def sweep_grid_n(ctrl, name, default, lo, hi):
+    """S03 v8.3 section 3.1 (C14-2): the grid of sweep_grid (C12 uses its positive endpoints for
     its box [a, b]) plus the points b r^k, k = 1..K, r = (b/a)^(1/10) the step of the 11 log points, K the
     smallest integer with r^K >= 10 (1 - 1e-9); omega_o keeps its cap 48 and is not extended. Returns
     (grid, info) with info = a, b, r, K, b_n (None without extension), n_log, n_noi, n_points, noi (the
     extension points)."""
-    base = sweep_grid(name, default, lo, hi)
+    base = sweep_grid(ctrl, name, default, lo, hi)
     a = default / 10.0 if lo == 0.0 else min(default / 10.0, lo)        # the same expressions as sweep_grid
     b = max(default * 10.0, hi)
     if name.startswith('omega_o'):
@@ -446,7 +448,8 @@ def sweep_grid_cut(ctrl, name, default, lo, hi):
     """The sweep grid of S03 v8.6 section 3.1: sweep_grid_n cut at ceiling(ctrl, name); the
     firmware default must still have its grid point (default_node: itself, or T when the cut made
     it T and both are one float32; a default above its ceiling stops S03)."""
-    grid, info = cut_grid(*sweep_grid_n(name, default, lo, hi), ceiling(ctrl, name))
+    T = ceiling(ctrl, name)
+    grid, info = cut_grid(*sweep_grid_n(ctrl, name, default, lo, hi), T)
     try:
         default_node(grid, info, default)
     except S03Stop as exc:
@@ -461,13 +464,14 @@ def w_nodes(ctrl, name, default, lo, hi):
     (cut_at_ceiling). Not nodes: the 0 point and the default when it was added as a point of its
     own. The nodes are taken from the grid lists, never from the luoi label of sweep.csv; first
     node a, last node w (b_n; b for omega_o, which has no extension)."""
-    grid, info = sweep_grid_n(name, default, lo, hi)
+    T = ceiling(ctrl, name)
+    grid, info = sweep_grid_n(ctrl, name, default, lo, hi)
     logs = [x for x in base_grid(grid, info) if x != 0.0]
     if len(logs) == N_GRID + 1:                         # the default was added beside the 11 log points
         logs.remove(default)
     if len(logs) != N_GRID:
         raise S03Stop(f'{ctrl} {name}: {len(logs)} log points in the grid, not {N_GRID}')
-    return cut_at_ceiling(logs + info['noi'], ceiling(ctrl, name))[0]
+    return cut_at_ceiling(logs + info['noi'], T)[0]
 
 
 def grid_label(x, default, noi):
@@ -485,8 +489,8 @@ H_SOURCES = ('hết lưới', 'trần ω_o', 'trần bảng chặn', 'điểm k�
 
 
 def base_grid(grid, info):
-    """The original grid of S03 v8.4 section 3.1 (11 log points, the default, 0): the grid of sweep_grid_n
-    without its extension points, which come last."""
+    """The original grid of S03 section 3.1 (11 log points, the default, and 0 if both lower bounds are 0).
+    The extension points come last."""
     base = grid[:len(grid) - info['n_noi']]
     if info['n_noi'] and not base[-1] < grid[len(base)]:
         raise S03Stop('the extension points are not after the original grid')
@@ -1557,7 +1561,7 @@ def main():
                          kiem_cong_cu=(dict(n0=a.sangloc_thu_n0, n=a.sangloc_thu_n)
                                        if screening == 'thu' else None))
         kep_channel = bool(getattr(fw, 'kep_cols', 0))
-        text = f"""spec: S03 v8.6 (06_SPECS/2026-11-05_Spec_S03_DOE_chon_gain.md)
+        text = f"""spec: S03 v8.7 (06_SPECS/2026-11-05_Spec_S03_DOE_chon_gain.md)
 date: {time.strftime('%Y-%m-%d')}
 setup: sim                     # fwsim: ESP32 firmware C code (DLL) + rpi5/plant_step.py, NOT hardware
 operator: Claude (phiên CODE)
@@ -1618,7 +1622,8 @@ interpretations:   # of this script, not written in S03 v8 / O1 v7; Liam or THES
   - "v8.2: G1-G5 columns use the names of tools/rq3_log.py GATE_COLS (B81-3); gate_json_sha256 is not written; gate_outcome is the O1 3.5 outcome over G1-G5; with U = 0, lo = hi = q"
   - "v8.2: a failure of the gate scoring (e.g. the rebuilt nearest distance of G4 not the row e_perp) is a run_error, so S03 stops (B8b-20) as for a DLL error"
   - "B81-3 (15/11, Liam CODE_FEAS 'code di'): the G1 fields of O1 3.5 last block and the common domain are written (G1_RUN_COLS after gate_outcome): t_done = t_end when completed 'true', t1 = first tracking-error frame, prog_before_t1 = progress strictly before t1, cond25_before_deadline = cond2_5_ever (o1_gate_eval.g1_fields_v7, from the evaluate_v7 summary, which is unchanged); G1 recomputed from them must agree with the state from completed (o1_gate.gate raises, so a run_error); one way of using the frames: g1_ways 1, g1_t_done_2 and g1_cat_t1 empty, _chung the same as the union; gate_version stays gate_v3.2 (tools/rq3_log.py accepts only that version)"
-  - "v8.3: the sweep grid is the v8 grid (sweep_grid, unchanged; C12 keeps it for its box [a, b]) plus b r^k, k = 1..K, r = (b/a)^(1/10), K the smallest integer with r^K >= 10 (1 - 1e-9), found by a loop on r**k; omega_o is not extended (cap 48); v8.4: the extension still runs with the sweep, only for the out-of-range check; the level rule runs on the original grid (11 log points, the default, 0)"
+  - "v8.3: the sweep grid is sweep_grid (C12 uses its positive endpoints for [a, b]) plus b r^k, k = 1..K, r = (b/a)^(1/10), K the smallest integer with r^K >= 10 (1 - 1e-9), found by a loop on r**k; omega_o is not extended (cap 48); v8.4: the level rule runs on the original grid and the out-of-range check includes the extension"
+  - "S03 v8.7 sections 3.1 and 3.1b item 9: add 0 to the original grid only when both the temporary lower bound in tune_ga.BOUNDS and gain_table.lower(ctrl, name) are 0. Otherwise the grid starts at a and L_q = a has source 'hết lưới dưới'. The fallback copies the sweep levels, so L = 0 is possible only for a gain with a zero point."
   - "v8.3 (agreed with CODE_C13 15/11): luoi of the default value is mac_dinh even when it is on a log point, the (default check) and (default) rows are mac_dinh; L_nguon 'hết lưới dưới' when L is the lowest grid point and L > 0; v8.4: H_nguon 'hết lưới' when H = b, 'trần ω_o' instead for omega_o when b = 48; levels.csv b_n: see v8.6"
   - "v8.4 out-of-range check: a run is comparable when it exists, completed 'true', status 'ok' and its e_perp_max and tv_duty are finite; a point below L is put against the run at L, above H against H; the Y2 threshold is 0.01 m and the Y3 threshold is the absolute 0.4 s^-1 of section 5.2 (v8.6; before: 20 % of the default-gain run), compared exactly as a decimal; the bounds are inclusive and compared exactly, with no tolerance, on the decimal of each number as written in the CSV (repr of the float) (S84-1, S84V2-1, S84V3-1: 0.03 - 0.02 is 0.01, not the binary64 0.009999999999999998; two identical responses never count as lower by a positive threshold; a point a few ULP past a bound is past it; the column nguong_tv holds the threshold as a float); bao_rieng = not flagged and, at one gate speed where both are comparable, e_perp_max lower by >= 0.01 m; buoc is the step of section 3.1 that matched"
   - "v8.4 out-of-range check totals: 'không kiểm' for every controller when S03 stopped at 3.1 (i) or (ii); 'đã kiểm đủ' when every factor of the controller has levels; else 'kiểm dở' (the sweep stopped part way): factors with levels are checked, every grid point (original and extension) of a factor without levels counts in n_chua_kiem, n_gain_chua_kiem counts those factors; every grid is computed before the first sweep run. v8.5 (K6): a flagged or inconclusive point does not stop S03, it is written in kiem_ngoai_mien.csv, printed and kept in meta.yaml kiem_ngoai_mien"

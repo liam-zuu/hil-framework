@@ -224,7 +224,7 @@ def test_box_keeps_the_11_point_ends_not_the_v83_extension():
     for ctrl in F.CONTROLLERS:
         lo_b, hi_b = F.tune_ga.BOUNDS[ctrl]
         for d, lo, hi in zip(F.box_of(ctrl, DEFAULTS[ctrl]), lo_b, hi_b):
-            _, info = F.s3.sweep_grid_n(d['name'], d['default'], lo, hi)
+            _, info = F.s3.sweep_grid_n(ctrl, d['name'], d['default'], lo, hi)
             assert (d['a'], d['b']) == (info['a'], info['b']), (ctrl, d['name'])
             if info['K']:
                 assert d['b'] < info['b_n']
