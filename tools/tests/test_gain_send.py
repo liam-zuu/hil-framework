@@ -522,8 +522,9 @@ def test_spectral_indicator_pid_and_adrc(fake, capsys):
 
 
 def test_spectral_indicator_unstable_still_sends(fake, capsys):
-    """rho >= 1 (PID pos_kp=0, pos_ki=3, inside the table) warns and still sends."""
-    g = dict(PID, pos_kp='0', pos_ki='3')
+    """rho >= 1 (PID pos_kp=0.0004, its lower bound in firmware 1882010, pos_ki=3, inside the
+    table; rho about 1.0011) warns and still sends."""
+    g = dict(PID, pos_kp='0.0004', pos_ki='3')
     assert gs.main(args(fake, '--ctrl', 'PID', '--id', '3', '--gains', gains_arg(g))) == 0
     out = capsys.readouterr().out
     _check_send_output(out)

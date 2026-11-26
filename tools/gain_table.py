@@ -1,8 +1,12 @@
 """gain_table.py: the single PC-side source of the gain range table for tools/gain_send.py.
 
-The numbers are the table "chot chung cau 1 + vong 6 a.7 (Liam 21/11)". The lower bounds are kept
-as in firmware gain_set.c LO_PID / LO_ADRC; the upper bounds are new. The firmware still has the
-old table (firmware chưa đổi bảng (L142)); diff_with_firmware lists the cells that differ.
+The numbers are the L142 campaign table of firmware AGV_MECANUM 1882010 src/controller/gain_set.c
+(LO_PID / HI_PID / LO_ADRC / HI_ADRC; L142-2: the PC table follows that commit cell for cell).
+Upper bounds: "chot chung cau 1 + vong 6 a.7 (Liam 21/11)", S03 v8.6 section 2.1. Lower bounds: the
+1882010 commit message, vong3/ket_luan_da_kiem.md rows 1a-1e: kp_xy, kp_wz 0.001 (1a); omega_c_xy
+0.00585, omega_c_wz 0.0103 (1c); omega_o 0.03 (1d); pos_kp 0.0004, k_psi 0.0027 (1e). 0 is in the
+table only for the integral gains ki_xy, ki_wz, pos_ki. diff_with_firmware lists the cells where a
+gain_set.c differs from this table.
 
 check() looks at one gain set and reports:
   * range violations: a gain not finite, below LO or above HI (the bounds themselves are allowed);
@@ -19,12 +23,13 @@ import struct
 import typing
 from fractions import Fraction
 
-TABLE_VERSION = '2026-11-22 chot chung cau 1 + vong 6 a.7 (Liam 21/11)'
+TABLE_VERSION = '2026-11-26 L142 firmware 1882010 (LO 1a-1e; HI chot chung cau 1 + vong 6 a.7, Liam 21/11)'
 
 NAMES = {'PID': ['kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_psi'],
          'ADRC': ['omega_c_xy', 'omega_o_xy', 'omega_c_wz', 'omega_o_wz', 'pos_kp', 'pos_ki', 'k_psi']}
 ALIASES = {'wc_xy': 'omega_c_xy', 'wo_xy': 'omega_o_xy', 'wc_wz': 'omega_c_wz', 'wo_wz': 'omega_o_wz'}
-LO = {'PID': (0.0,) * 7, 'ADRC': (0.5, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0)}
+LO = {'PID': (0.001, 0.0, 0.001, 0.0, 0.0004, 0.0, 0.0027),
+      'ADRC': (0.00585, 0.03, 0.0103, 0.03, 0.0004, 0.0, 0.0027)}
 HI = {'PID': (41.0, 1500.0, 4.6, 230.0, 200.0, 5500.0, 50.0),
       'ADRC': (200.0, 100.0, 200.0, 100.0, 200.0, 40000.0, 50.0)}
 SUM_MAX = 200.0                        # omega_c + 2*omega_o must stay below on each axis (hard, S03 v8.6 2.1)

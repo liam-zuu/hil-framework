@@ -1,9 +1,11 @@
 """Tests of tools/gain_table.py. Run: python -m pytest tools/tests/test_gain_table.py -q
 
-The two tests that read the real firmware table are skipped when the thesis firmware tree is not
-checked out next to this repo."""
+The two tests that read the real firmware table take gain_set.c from the AGV firmware repo at the
+pinned commit FW_COMMIT (git show, not the working tree), and are skipped when that repo or commit
+is not available on this machine."""
 import os
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -12,38 +14,69 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import gain_send as gs  # noqa: E402
 import gain_table as gt  # noqa: E402
 
-FW = 'D:/CLAUDE_THESIS/03_CODE/AGV_FIRMWARE/src/controller/gain_set.c'
-needs_fw = pytest.mark.skipif(not os.path.isfile(FW), reason='firmware tree not checked out')
+FW_REPO = 'D:/CLAUDE_THESIS/03_CODE/AGV_FIRMWARE'
+FW_COMMIT = '18820107799e417019cfa4c1be2fc4fef9a3b5eb'     # AGV_MECANUM 1882010: L142 campaign table
+FW_PATH = 'src/controller/gain_set.c'
+
+
+@pytest.fixture
+def fw(tmp_path):
+    """gain_set.c of FW_COMMIT written to a temp file; skip when the repo or commit is missing."""
+    try:
+        r = subprocess.run(['git', '-C', FW_REPO, 'show', f'{FW_COMMIT}:{FW_PATH}'],
+                           capture_output=True, check=False)
+    except OSError:
+        pytest.skip('git not available')
+    if r.returncode != 0:
+        pytest.skip(f'firmware repo {FW_REPO} or commit {FW_COMMIT[:7]} not available')
+    f = tmp_path / 'gain_set.c'
+    f.write_bytes(r.stdout)
+    return str(f)
+
 
 PID = dict(kp_xy=1.2, ki_xy=0.4, kp_wz=1.0, ki_wz=0.05, pos_kp=6, pos_ki=3, k_psi=1)
 ADRC = dict(omega_c_xy=8, omega_o_xy=30, omega_c_wz=8, omega_o_wz=30, pos_kp=6, pos_ki=3, k_psi=1)
 
 # expected table contents, written out here by hand (not derived from gt)
-EXPECT_LO = {'PID': (0.0,) * 7, 'ADRC': (0.5, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0)}
+EXPECT_LO = {'PID': (0.001, 0.0, 0.001, 0.0, 0.0004, 0.0, 0.0027),
+             'ADRC': (0.00585, 0.03, 0.0103, 0.03, 0.0004, 0.0, 0.0027)}
 EXPECT_HI = {'PID': (41.0, 1500.0, 4.6, 230.0, 200.0, 5500.0, 50.0),
              'ADRC': (200.0, 100.0, 200.0, 100.0, 200.0, 40000.0, 50.0)}
 
 PC_FW = '''
-static const float LO_PID[GAIN_N]  = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+static const float LO_PID[GAIN_N]  = { 0.001f, 0.0f, 0.001f, 0.0f, 0.0004f, 0.0f, 0.0027f };
 static const float HI_PID[GAIN_N]  = { 41.0f, 1500.0f, 4.6f, 230.0f, 200.0f, 5500.0f, 50.0f };
-static const float LO_ADRC[GAIN_N] = { 0.5f, 1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0.0f };
+static const float LO_ADRC[GAIN_N] = { 0.00585f, 0.03f, 0.0103f, 0.03f, 0.0004f, 0.0f, 0.0027f };
 static const float HI_ADRC[GAIN_N] = { 200.0f, 100.0f, 200.0f, 100.0f, 200.0f, 40000.0f, 50.0f };
 '''
 
-FW_DIFF = ['HI_PID[0] kp_xy: PC 41, firmware 20',
-           'HI_PID[1] ki_xy: PC 1500, firmware 50',
-           'HI_PID[2] kp_wz: PC 4.5999999, firmware 20',
-           'HI_PID[3] ki_wz: PC 230, firmware 50',
-           'HI_PID[4] pos_kp: PC 200, firmware 30',
-           'HI_PID[5] pos_ki: PC 5500, firmware 30',
-           'HI_PID[6] k_psi: PC 50, firmware 10',
-           'HI_ADRC[0] omega_c_xy: PC 200, firmware 50',
-           'HI_ADRC[1] omega_o_xy: PC 100, firmware 49',
-           'HI_ADRC[2] omega_c_wz: PC 200, firmware 50',
-           'HI_ADRC[3] omega_o_wz: PC 100, firmware 49',
-           'HI_ADRC[4] pos_kp: PC 200, firmware 30',
-           'HI_ADRC[5] pos_ki: PC 40000, firmware 30',
-           'HI_ADRC[6] k_psi: PC 50, firmware 10']
+FW_DIFF = []          # the PC table is the table of FW_COMMIT cell for cell (L142-2)
+
+# PC table against the old firmware table GOOD_FW (AGV 5bde4c5, before L142): every cell that differs
+OLD_FW_DIFF = ['LO_PID[0] kp_xy: PC 0.00100000005, firmware 0',
+               'LO_PID[2] kp_wz: PC 0.00100000005, firmware 0',
+               'LO_PID[4] pos_kp: PC 0.00039999999, firmware 0',
+               'LO_PID[6] k_psi: PC 0.00270000007, firmware 0',
+               'HI_PID[0] kp_xy: PC 41, firmware 20',
+               'HI_PID[1] ki_xy: PC 1500, firmware 50',
+               'HI_PID[2] kp_wz: PC 4.5999999, firmware 20',
+               'HI_PID[3] ki_wz: PC 230, firmware 50',
+               'HI_PID[4] pos_kp: PC 200, firmware 30',
+               'HI_PID[5] pos_ki: PC 5500, firmware 30',
+               'HI_PID[6] k_psi: PC 50, firmware 10',
+               'LO_ADRC[0] omega_c_xy: PC 0.00584999984, firmware 0.5',
+               'LO_ADRC[1] omega_o_xy: PC 0.0299999993, firmware 1',
+               'LO_ADRC[2] omega_c_wz: PC 0.0103000002, firmware 0.5',
+               'LO_ADRC[3] omega_o_wz: PC 0.0299999993, firmware 1',
+               'LO_ADRC[4] pos_kp: PC 0.00039999999, firmware 0',
+               'LO_ADRC[6] k_psi: PC 0.00270000007, firmware 0',
+               'HI_ADRC[0] omega_c_xy: PC 200, firmware 50',
+               'HI_ADRC[1] omega_o_xy: PC 100, firmware 49',
+               'HI_ADRC[2] omega_c_wz: PC 200, firmware 50',
+               'HI_ADRC[3] omega_o_wz: PC 100, firmware 49',
+               'HI_ADRC[4] pos_kp: PC 200, firmware 30',
+               'HI_ADRC[5] pos_ki: PC 40000, firmware 30',
+               'HI_ADRC[6] k_psi: PC 50, firmware 10']
 
 GOOD_FW = '''
 static const float LO_PID[GAIN_N]  = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
@@ -64,7 +97,8 @@ def f32_bits(x):
 
 def test_names_aliases_version():
     assert gt.NAMES == gs.NAMES and gt.ALIASES == gs.ALIASES
-    assert gt.TABLE_VERSION == '2026-11-22 chot chung cau 1 + vong 6 a.7 (Liam 21/11)'
+    assert gt.TABLE_VERSION == ('2026-11-26 L142 firmware 1882010 '
+                                '(LO 1a-1e; HI chot chung cau 1 + vong 6 a.7, Liam 21/11)')
 
 
 def test_table_values_and_float32_bits():
@@ -119,10 +153,32 @@ def test_one_ulp_above_upper_is_a_violation(ctrl, base):
 
 
 def test_below_lower_is_a_violation():
-    v, w = gt.check('ADRC', dict(ADRC, omega_c_xy=0.49))
+    v, w = gt.check('ADRC', dict(ADRC, omega_c_xy=0.0058))
     assert any('omega_c_xy' in x and 'lower bound' in x for x in v)
     v, w = gt.check('PID', dict(PID, kp_xy=-1e-6))
     assert any('kp_xy' in x and 'lower bound' in x for x in v)
+    v, w = gt.check('PID', dict(PID, kp_xy=0))
+    assert any('kp_xy' in x and 'lower bound' in x for x in v)
+
+
+def ulp_down(x):
+    """Next float32 below x (x positive), via the bits."""
+    return struct.unpack('<f', struct.pack('<I', struct.unpack('<I', struct.pack('<f', x))[0] - 1))[0]
+
+
+@pytest.mark.parametrize('ctrl', ['PID', 'ADRC'])
+def test_zero_only_for_integral_gains(ctrl):
+    # firmware 1882010: 0 is accepted only for ki_xy, ki_wz, pos_ki; one float32 ulp below every
+    # nonzero LO is a violation, the float32 of LO itself is not
+    base = PID if ctrl == 'PID' else dict(ADRC, omega_o_xy=1, omega_o_wz=1)
+    for i, n in enumerate(gt.NAMES[ctrl]):
+        zero_ok = n in ('ki_xy', 'ki_wz', 'pos_ki')
+        assert (EXPECT_LO[ctrl][i] == 0.0) is zero_ok, (ctrl, n)
+        assert gt.classify(ctrl, dict(base, **{n: 0})).trong_bang is zero_ok, (ctrl, n)
+        if not zero_ok:
+            lo32 = gt._f32(EXPECT_LO[ctrl][i])
+            assert gt.classify(ctrl, dict(base, **{n: lo32})).trong_bang is True, (ctrl, n)
+            assert gt.classify(ctrl, dict(base, **{n: ulp_down(lo32)})).trong_bang is False, (ctrl, n)
 
 
 @pytest.mark.parametrize('bad', [float('nan'), float('inf'), float('-inf'), 1e100])
@@ -186,7 +242,8 @@ def test_wedge_warns_only():
     v, w = gt.check('PID', dict(PID, pos_ki=160, pos_kp=10))
     assert v == [] and any('pos_kp' in x for x in w)
     assert gt.check('PID', dict(PID, pos_ki=160, pos_kp=10.5)) == ([], [])
-    assert gt.check('PID', dict(PID, pos_ki=0, pos_kp=0)) == ([], [])
+    v, w = gt.check('PID', dict(PID, pos_ki=0, pos_kp=0))      # pos_kp 0 is below LO 0.0004 now,
+    assert len(v) == 1 and v[0].startswith('pos_kp=0 < lower bound') and w == []   # but no wedge
     v, w = gt.check('ADRC', dict(ADRC, pos_ki=55, pos_kp=10))
     assert v == [] and any('pos_kp' in x for x in w)
     assert gt.check('ADRC', dict(ADRC, pos_ki=55, pos_kp=10.5)) == ([], [])
@@ -226,7 +283,7 @@ def test_upper_lower_by_name():
             assert gt._f32(gt.upper(c, n)) == gt.pc_arrays()['HI_' + c][i]
     assert gt.upper('PID', 'kp_wz') == 4.6          # the table number as written, binary64
     assert gt.upper('ADRC', 'wc_xy') == 200.0       # aliases accepted
-    assert gt.lower('ADRC', 'wo_wz') == 1.0
+    assert gt.lower('ADRC', 'wo_wz') == 0.03
     with pytest.raises(ValueError, match='PID or ADRC'):
         gt.upper('pid', 'kp_xy')
     with pytest.raises(ValueError):
@@ -242,12 +299,14 @@ def test_classify_parts():
     assert gt.classify('PID', dict(PID, kp_xy=41.0000001)).trong_bang is True     # float32 is 41.0
     assert gt.classify('PID', dict(PID, kp_wz=4.60000001)).trong_bang is True     # float32 is f32(4.6)
     assert gt.classify('PID', dict(PID, kp_wz=4.6000002)).trong_bang is False     # float32 above f32(4.6)
-    # 0 is in the table exactly where LO is 0
-    assert gt.classify('PID', dict(PID, ki_xy=0)).trong_bang is True
-    assert gt.classify('ADRC', dict(ADRC, pos_kp=0, pos_ki=0, k_psi=0)).trong_bang is True
-    assert gt.classify('ADRC', dict(ADRC, omega_c_xy=0)).trong_bang is False      # LO is 0.5
-    assert gt.classify('ADRC', dict(ADRC, omega_o_wz=1.0)).trong_bang is True
-    assert gt.classify('ADRC', dict(ADRC, omega_o_wz=0.9999999403953552)).trong_bang is False
+    # 0 is in the table exactly where LO is 0 (the integral gains)
+    assert gt.classify('PID', dict(PID, ki_xy=0, ki_wz=0, pos_ki=0)).trong_bang is True
+    assert gt.classify('ADRC', dict(ADRC, pos_ki=0)).trong_bang is True
+    assert gt.classify('ADRC', dict(ADRC, pos_kp=0)).trong_bang is False          # LO is 0.0004
+    assert gt.classify('ADRC', dict(ADRC, k_psi=0)).trong_bang is False           # LO is 0.0027
+    assert gt.classify('ADRC', dict(ADRC, omega_c_xy=0)).trong_bang is False      # LO is 0.00585
+    assert gt.classify('ADRC', dict(ADRC, omega_o_wz=0.03)).trong_bang is True
+    assert gt.classify('ADRC', dict(ADRC, omega_o_wz=0.029999997)).trong_bang is False
     v = gt.classify('ADRC', dict(ADRC, omega_c_wz=150, omega_o_wz=48))
     assert (v.trong_bang, v.trong_tam_giac) == (True, False) and v.vi_pham_bang == ()
     assert len(v.vi_pham_tam_giac) == 1 and v.vi_pham_tam_giac[0].startswith('omega_c_wz + 2*omega_o_wz')
@@ -277,13 +336,13 @@ def test_check_is_classify_plus_wedge():
     assert gt.classify(*wedge) == gt.Verdict(True, True, (), ())
 
 
-@needs_fw
-def test_read_firmware_table():
-    assert gt.read_firmware_table(FW) == {
-        'LO_PID': [0.0] * 7,
-        'HI_PID': [20.0, 50.0, 20.0, 50.0, 30.0, 30.0, 10.0],
-        'LO_ADRC': [0.5, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0],
-        'HI_ADRC': [50.0, 49.0, 50.0, 49.0, 30.0, 30.0, 10.0]}
+def test_read_firmware_table(fw):
+    f32 = gt._f32
+    assert gt.read_firmware_table(fw) == {
+        'LO_PID': [f32(0.001), 0.0, f32(0.001), 0.0, f32(0.0004), 0.0, f32(0.0027)],
+        'HI_PID': [41.0, 1500.0, f32(4.6), 230.0, 200.0, 5500.0, 50.0],
+        'LO_ADRC': [f32(0.00585), f32(0.03), f32(0.0103), f32(0.03), f32(0.0004), 0.0, f32(0.0027)],
+        'HI_ADRC': [200.0, 100.0, 200.0, 100.0, 200.0, 40000.0, 50.0]}
 
 
 def test_read_firmware_table_bad(tmp_path):
@@ -346,9 +405,8 @@ def test_firmware_literal_rejected(tmp_path, lit):
         gt.read_firmware_table(str(f))
 
 
-@needs_fw
-def test_diff_with_firmware():
-    assert gt.diff_with_firmware(FW) == FW_DIFF
+def test_diff_with_firmware(fw):
+    assert gt.diff_with_firmware(fw) == FW_DIFF
 
 
 def test_diff_empty_when_equal(tmp_path):
@@ -358,4 +416,4 @@ def test_diff_empty_when_equal(tmp_path):
     f.write_text(PC_FW.replace('41.0f', '40.0f', 1))
     assert gt.diff_with_firmware(str(f)) == ['HI_PID[0] kp_xy: PC 41, firmware 40']
     f.write_text(GOOD_FW)
-    assert gt.diff_with_firmware(str(f)) == FW_DIFF
+    assert gt.diff_with_firmware(str(f)) == OLD_FW_DIFF
