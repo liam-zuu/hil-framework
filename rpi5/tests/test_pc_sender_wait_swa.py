@@ -17,7 +17,7 @@ import pc_sender as ps
 
 RPI5 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 L140_BYPASS = ['--khong-l140', 'SWA-test']
-L140_LINE = '#l140,tat=1,ly_do=SWA-test'
+L140_LINE = '#l140,tat=1,ly_do=SWA-test,window_end_us=,xac_nhan=0'
 PID_LINE = ('#gain_running,sha=5bde4c55bf3a,env=esp32,mac=aa:bb:cc:dd:ee:ff,boot=4753dc47,id=1,applied_n=1,ctrl=PID,'
             'kp_xy=1.5,ki_xy=0.0500000007,kp_wz=1,ki_wz=0.0500000007,pos_kp=6,pos_ki=3,k_psi=1')
 ADRC_LINE = ('#gain_running,sha=5bde4c55bf3a,env=ladrc,mac=aa:bb:cc:dd:ee:ff,boot=4753dc47,id=1,applied_n=1,ctrl=ADRC,'

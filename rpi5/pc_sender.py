@@ -23,9 +23,11 @@ L140 (Liam 20/11, O1 bản khóa) chỉ áp dụng cho xe trên sàn. --o1 yêu 
 --l140-csv <CSV của agv_logger> và --khong-l140 "<lý do>". Sau các bước gain/SWA, cổng đo
 độ dốc yaw IMU trên đoạn đứng yên ít nhất 7 s với bốn encoder không đổi và lệnh bằng 0.
 --l140-nguong mặc định [ĐỀ XUẤT] 0,015 °/s, khóa ở C8. Cổng đo lại theo --l140-poll
-(mặc định 0,5 s của wait) cho tới khi đạt hoặc hết --l140-het-gio (mặc định không giới hạn).
---l140-json lưu đầy đủ kết quả wait (mặc định <CSV>.l140.json, tạo file mới).
-Dòng #l140 trước #test_start ghi kết quả và thời gian chờ hoặc lý do tắt cổng. Giá trị dùng
+(mặc định 0,5 s). Sau lần pass đầu, một lần đo sau ít nhất một nhịp phải pass với
+window_end_us tăng và motor_on=1 ở dòng CSV hoàn chỉnh mới nhất. --l140-het-gio giới hạn
+tổng thời gian chờ (mặc định không giới hạn).
+--l140-json lưu kết quả cổng, gồm lần pass đầu và lần xác nhận nếu có (mặc định <CSV>.l140.json).
+Dòng #l140 được flush trước #test_start. Giá trị dùng
 UTF-8 percent-encoding (giải mã bằng urllib.parse.unquote sau khi tách cặp key=value).
 Nếu hết giờ khi cổng còn giữ lịch hoặc chưa sẵn sàng, hoặc nếu cổng báo lỗi hay bị Ctrl-C,
 sender ghi #l140 và JSON rồi trả 2 trước khi gửi lịch. Ctrl-C ghi thời gian chờ đã qua và
@@ -39,6 +41,7 @@ gui moi goi k co k/50 < T_lenh, roi goi 0 tren CUNG luoi (khong de goi 0 dau de 
 '#test_start' co them truong cuoi t_mono_ns = goc luoi t0 (dong ho don dieu, ns, lam tron xuong; cung dong ho
 voi t_mono_ns cua agv_logger khi ca hai chay tren Pi), Liam 23/11 CODE "Chot + gioi han + t_mono (Recommended)".
 """
+import csv
 import json
 import math
 import os
@@ -395,7 +398,7 @@ def _l140_gate():
     return l140_yaw_gate
 
 
-def _l140_output(csv_path, bypass, json_path):
+def _l140_output(csv_path, bypass, json_path, gain_query_dir):
     """Validate the requested mode and return the JSON path for an enabled gate."""
     if (csv_path is None) == (bypass is None):
         raise L140OptionsError('--o1 requires exactly one of --l140-csv and --khong-l140')
@@ -410,16 +413,101 @@ def _l140_output(csv_path, bypass, json_path):
     if json_path is not None:
         if os.path.lexists(json_path):
             raise L140OptionsError(f'--l140-json {json_path}: file already exists')
-        if csv_path is not None and (
-            os.path.normcase(os.path.realpath(json_path)) == os.path.normcase(os.path.realpath(csv_path))
-        ):
+        resolved_json = os.path.normcase(os.path.realpath(json_path))
+        if csv_path is not None and resolved_json == os.path.normcase(os.path.realpath(csv_path)):
             raise L140OptionsError('--l140-json must differ from --l140-csv')
+        if gain_query_dir:
+            for name in (*QUERY_NAMES, SWA_QUERY_NAME, ACK_NAME):
+                gain_path = os.path.join(gain_query_dir, name)
+                if resolved_json == os.path.normcase(os.path.realpath(gain_path)):
+                    raise L140OptionsError(f'--l140-json {json_path} conflicts with gain output {gain_path}')
     return json_path
 
 
 def _l140_line(**fields):
     return '#l140,' + ','.join(f'{key}={quote("" if value is None else str(value), safe="")}'
                               for key, value in fields.items())
+
+
+def _out_l140(out, **fields):
+    line = _l140_line(**fields)
+    if out is print:
+        out(line, flush=True)
+    else:
+        out(line)
+
+
+def _read_l140_motor_on(path):
+    with open(path, 'rb') as source:
+        header = source.readline()
+        if not header.endswith(b'\n'):
+            raise ValueError('no complete CSV header')
+        columns = next(csv.reader([header.decode('utf-8-sig')], strict=True))
+        if 'motor_on' not in columns:
+            raise ValueError('missing CSV column: motor_on')
+        latest = None
+        for line in source:
+            if not line.endswith(b'\n'):
+                break
+            latest = line
+        if latest is None:
+            raise ValueError('no complete CSV data row')
+        fields = next(csv.reader([latest.rstrip(b'\r\n').decode('utf-8')], strict=True))
+        if len(fields) != len(columns):
+            raise ValueError(f'expected {len(columns)} fields on last complete CSV row, found {len(fields)}')
+        return fields[columns.index('motor_on')]
+
+
+def _confirm_l140(gate, csv_path, first_pass, threshold, poll_s, deadline, started):
+    previous_end = first_pass['window_end_us']
+    holds = list(first_pass.get('holds', []))
+    confirmation = None
+    last = {**first_pass, 'status': 'hold', 'reason': 'het gio truoc khi xac nhan L140'}
+    timed_out = False
+    try:
+        while True:
+            remaining = poll_s if deadline is None else deadline - time.monotonic()
+            if remaining < poll_s:
+                # The remaining time is too short for another confirmation interval.
+                if remaining > 0:
+                    time.sleep(remaining)
+                timed_out = True
+                break
+            time.sleep(poll_s)
+            if deadline is not None and time.monotonic() > deadline:
+                timed_out = True
+                break
+
+            confirmation = gate.check(csv_path, threshold=threshold)
+            last = confirmation
+            if confirmation['status'] == 'pass':
+                try:
+                    motor_on = _read_l140_motor_on(csv_path)
+                except (OSError, ValueError, csv.Error) as exc:
+                    last = {**confirmation, 'status': 'error', 'reason': f'{csv_path}: {exc}'}
+                else:
+                    confirmation = {**confirmation, 'motor_on': motor_on}
+                    end = confirmation['window_end_us']
+                    reasons = []
+                    if end <= previous_end:
+                        reasons.append('log khong lon them')
+                    if motor_on != '1':
+                        reasons.append(f'motor_on={motor_on}')
+                    last = confirmation if not reasons else {**confirmation, 'status': 'hold',
+                                                            'reason': ', '.join(reasons)}
+                    previous_end = end
+
+            if last['status'] == 'pass' and deadline is not None and time.monotonic() > deadline:
+                last = {**confirmation, 'status': 'hold', 'reason': 'het gio khi xac nhan L140'}
+            if last['status'] in ('pass', 'error'):
+                break
+            if last['status'] == 'hold':
+                holds.append({**last, 'waiting_s': time.monotonic() - started})
+    except KeyboardInterrupt:
+        last = {'status': 'interrupted', 'reason': 'Ctrl-C while confirming L140', 'threshold_deg_s': threshold}
+
+    return {**last, 'waiting_s': time.monotonic() - started, 'holds': holds,
+            'timed_out': timed_out, 'first_pass': first_pass, 'confirmation': confirmation}
 
 
 def _run_l140(csv_path, json_path, threshold, timeout_s, poll_s, wait_gate, out) -> bool:
@@ -430,6 +518,7 @@ def _run_l140(csv_path, json_path, threshold, timeout_s, poll_s, wait_gate, out)
     if poll_s is not None:
         options['poll_s'] = poll_s
     started = time.monotonic()
+    deadline = None if timeout_s is None else started + timeout_s
     try:
         record = wait_gate(csv_path, **options)
     except KeyboardInterrupt:
@@ -438,6 +527,9 @@ def _run_l140(csv_path, json_path, threshold, timeout_s, poll_s, wait_gate, out)
             'slope_deg_s': None, 'threshold_deg_s': threshold,
             'waiting_s': time.monotonic() - started, 'holds': None, 'timed_out': False,
         }
+    if record['status'] == 'pass':
+        record = _confirm_l140(gate, csv_path, record, threshold, 0.5 if poll_s is None else poll_s,
+                               deadline, started)
     status, reason = record['status'], record.get('reason')
     try:
         payload = json.dumps(record, allow_nan=False) + '\n'
@@ -447,10 +539,12 @@ def _run_l140(csv_path, json_path, threshold, timeout_s, poll_s, wait_gate, out)
         status, reason = 'error', f'could not write L140 JSON: {exc}'
 
     holds = record.get('holds', [])
-    out(_l140_line(status=status, slope_deg_s=record.get('slope_deg_s'),
-                  threshold_deg_s=record.get('threshold_deg_s', threshold),
-                  waiting_s=record.get('waiting_s', 0.0), n_hold=None if holds is None else len(holds),
-                  timed_out=int(record.get('timed_out', False)), csv=csv_path, json=json_path, reason=reason))
+    confirmation = record.get('confirmation') or {}
+    _out_l140(out, status=status, slope_deg_s=record.get('slope_deg_s'),
+              threshold_deg_s=record.get('threshold_deg_s', threshold),
+              waiting_s=record.get('waiting_s', 0.0), n_hold=None if holds is None else len(holds),
+              timed_out=int(record.get('timed_out', False)), csv=csv_path, json=json_path, reason=reason,
+              window_end_us=confirmation.get('window_end_us'), xac_nhan=int(status == 'pass'))
     return status == 'pass'
 
 
@@ -463,10 +557,10 @@ def o1_main(ip: str, o1: str, gain_query_dir, gain_file, allow_final_set: bool, 
     schedule, question after, as in 9476500. pause_swa: the schedule is checked first; after the ack check the
     question before must be a complete answer, the operator turns SWA on and presses Enter, the running set is
     asked again (with gain_query_dir) and must be the answer before, then the schedule. L140 (module docstring):
-    the yaw drift gate runs after all of these steps, immediately before the schedule; any result other than
-    pass (or Ctrl-C) returns 2 with no packet sent and no question after. A ValueError of the schedule is raised
-    as ScheduleError."""
-    l140_json = _l140_output(l140_csv, khong_l140, l140_json)
+    the schedule is checked again (L140R-10: a refused task never waits at the gate), then the yaw drift gate runs
+    after all of these steps, immediately before the schedule; any result other than pass (or Ctrl-C) returns 2
+    with no packet sent and no question after. A ValueError of the schedule is raised as ScheduleError."""
+    l140_json = _l140_output(l140_csv, khong_l140, l140_json, gain_query_dir)
     set_gain = set_gain or gain_set_file
     query = query or gain_query_file
     ack_check = ack_check or ack_before_problem
@@ -505,8 +599,12 @@ def o1_main(ip: str, o1: str, gain_query_dir, gain_file, allow_final_set: bool, 
             if bad:
                 out(f"{bad}: no task sent")
                 return 2
+    try:
+        test_schedule(o1, allow_final_set)
+    except ValueError as exc:
+        raise ScheduleError(str(exc)) from exc
     if khong_l140 is not None:
-        out(_l140_line(tat=1, ly_do=khong_l140))
+        _out_l140(out, tat=1, ly_do=khong_l140, window_end_us=None, xac_nhan=0)
     elif not _run_l140(l140_csv, l140_json, l140_nguong, l140_het_gio, l140_poll, wait_gate, out):
         return 2
     try:
@@ -552,11 +650,16 @@ if __name__ == "__main__":
     parser.add_argument("--l140-poll", type=float, metavar="S",
                         help="--o1: L140 poll interval (default 0.5 s, from wait)")
     args = parser.parse_args()
+    if args.khong_l140 is not None:
+        for token in sys.argv[1:]:
+            option = token.partition('=')[0]
+            if option.startswith('--k') and '--khong-l140'.startswith(option) and option != '--khong-l140':
+                parser.error('--khong-l140 must be spelled in full')
     if args.test and args.o1:
         parser.error("--test and --o1 exclude each other")
     if args.o1:
         try:
-            _l140_output(args.l140_csv, args.khong_l140, args.l140_json)
+            _l140_output(args.l140_csv, args.khong_l140, args.l140_json, args.gain_query_dir)
         except L140OptionsError as exc:
             parser.error(str(exc))
         for flag, positive in (('l140_nguong', False), ('l140_het_gio', False), ('l140_poll', True)):
