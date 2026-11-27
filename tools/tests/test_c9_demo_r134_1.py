@@ -693,8 +693,8 @@ def test_c9d7_first_seq_near_the_wrap_in_the_events_is_evidence(tmp_path):
 # ── C9D2-1…6 (Codex C9 demo round 2; Liam 17/11 at CODE_C13 "Sửa cả 6 + vòng 3 (Recommended)") ─────────────────────
 def test_c9d2_1_lost_h1_with_a_null_gate(demo_ds):
     _drop_so_h(demo_ds, 'FAKE-A1:2')
-    p = _score_final(demo_ds, 'FAKE-A1:2', 3.0, 'hong_he_do',
-                     edit=lambda d: d['calib_drift']['h1_score'].update(gate_v3=None))
+    folder = _row(demo_ds, 'FAKE-A1:2')['results_dir']
+    p = rl.fake_score_final(folder, 3.0, h1=dict(FAKE=True, outcome='hong_he_do', gate_v3=None), name='sf_test.json')
     r = rl.so_h(demo_ds, 'FAKE-A1:2', p)
     assert (r['outcome_sau'], r['flags']) == ('hong_he_do', 'calib_drift')
 

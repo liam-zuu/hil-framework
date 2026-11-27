@@ -659,7 +659,8 @@ def main(argv=None):
     ap.add_argument('--task')
     ap.add_argument('--hang-so')
     ap.add_argument('--gate-file', default=None)
-    ap.add_argument('--scorer-arg', action='append', help='extra argument passed to c7_score (repeat)')
+    ap.add_argument('--scorer-arg', action='append', help='argument passed to c7_score (repeat). For a relative campaign '
+                    'grid also pass --lan-cham=H0 or H1, --cung-buoi-12b=true or false and --u-so=PATH this way')
     ap.add_argument('--gop-only', action='store_true', help='combine the node files already in --out-dir')
     ap.add_argument('--scorer', default=None, help='scorer script (default tools/c7_score.py; tests)')
     # F19 (CODE 19/11): the cell chain GATE builds from the luoi.json of every run and thu_tu_clip

@@ -2842,31 +2842,35 @@ def tien_de_eval(kc, us, tk, sha_kc, sha_us, sha_tk, thay=None):
 
 def bind_manifests(paths, out, nguon):
     """Attach the identity published by each scoring to its checked run in tung_khung."""
-    from rq3_log import canonical_sha256, written_scoring_id
+    from rq3_log import written_scoring_id
     records = out['sha256']['luot'] or {}
     for path in paths:
         man, digest = load_json_sha(path)
-        rid = man.get('luot_id')
-        record = records.get(rid)
-        if man.get('format') != 'u_moc_manifest_v1' or record is None or 'lan_cham_id' in record:
+        rid = man.get('luot_id') if isinstance(man, dict) else None
+        record = records.get(rid) if isinstance(rid, str) else None
+        if record is None or man.get('format') != 'u_moc_manifest_v1' or 'lan_cham_id' in record:
             raise KCError(f'{path}: expected one scoring manifest of a checked run (luot_id {rid!r})')
+        # tung_khung checks the track from H_a. This premise has h1_ho_tro=false.
+        if man.get('lan_cham') != 'H0':
+            raise KCError(f'{path}: the session premise covers only the H0 scoring of {rid}')
         ref = man['file_cham']
+        if not isinstance(ref, dict) or not isinstance(ref.get('duong_dan'), str):
+            raise KCError(f'{path}: expected file_cham of {rid}')
         sc, raw_sha = load_json_sha(os.path.join(os.path.dirname(os.path.abspath(path)), ref['duong_dan']))
-        block = sc.get('khung_tuong_doi_v1')
+        block = sc.get('khung_tuong_doi_v1') if isinstance(sc, dict) else None
         sid = written_scoring_id(block)
-        lan = man.get('lan_cham')
-        if not sid or sid != man.get('lan_cham_id') or lan != block['luot']['lan_cham'] or man.get('task') != sc['task']:
+        if (not sid or sid != man.get('lan_cham_id') or block['luot']['lan_cham'] != 'H0'
+                or man.get('task') != block['luot']['task'] or sc['task'] != man['task']):
             raise KCError(f'{path}: manifest and scoring disagree on lan_cham_id or lan_cham')
         inputs = man['dau_vao']
         sources = {r['vai_tro']: r['sha256'] for r in block['nguon']}
-        # tung_khung checks the track from H_a. A manifest alone cannot certify a second track from H1.
-        if (ref['sha256'] != raw_sha or man['file_cham_sha256'] != (canonical_sha256(sc) if lan == 'H1' else raw_sha)
+        if (ref['sha256'] != raw_sha or man['file_cham_sha256'] != raw_sha
                 or inputs['frames']['sha256'] != record['frames'] or block['luot']['frames_sha256'] != record['frames']
                 or sources.get('track') != record['track']
                 or not inputs['u_so']['sha256'] == sources.get('u_so') == out['sha256']['u_so']
                 or not inputs['session']['sha256'] == sources.get('session') == out['sha256']['sessions']['H_a']):
             raise KCError(f'{path}: manifest is not of the checked scoring, frames or session ({rid})')
-        record.update(lan_cham_id=sid, lan_cham=lan)
+        record.update(lan_cham_id=sid, lan_cham='H0')
         nguon.append(dict(vai_tro=f'manifest_{rid}', duong_dan=os.path.abspath(path), sha256=digest))
 
 
@@ -3728,7 +3732,7 @@ def main(argv=None):
     d.add_argument('--kiem-cheo', dest='kiem_cheo', required=True)
     d.add_argument('--u-so', dest='u_so', required=True)
     d.add_argument('--tung-khung', dest='tung_khung')
-    d.add_argument('--manifest', action='append', help='campaign scoring manifest for one checked luot_id (repeatable)')
+    d.add_argument('--manifest', action='append', help='H0 campaign scoring manifest for one checked luot_id (repeatable)')
     d.add_argument('--out', required=True)
     d.add_argument('--h-cuoi-thay-the', dest='h_cuoi_thay_the', default=None,
                    help='L170: c8_h_cuoi_thay_the_v1 declaration of the session (GATE); the declared clip H_z of a '

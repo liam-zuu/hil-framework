@@ -495,7 +495,7 @@ def check_score(sc, tr, frames_sha, session_sha, drift, name):
 def checked_scoring(sc, tr, frames_sha, drift, name, base):
     """Check the scored inputs of gop, retaining the grid verdict and the grid's own middle-node offset."""
     session = drift['s0_session_sha256' if name == 'H0' else 's1_session_sha256']
-    if 'nguon_nut' not in sc:
+    if not isinstance(sc, dict) or 'nguon_nut' not in sc:
         check_score(sc, tr, frames_sha, session, drift, name)
         return sc
     import gate_c8
@@ -504,8 +504,11 @@ def checked_scoring(sc, tr, frames_sha, drift, name, base):
     if not written_scoring_id(block) or block['luot']['lan_cham'] != name:
         raise ValueError(f'{name}: grid needs the written identity of this scoring')
     run = block['luot']
-    if (run['task'] != sc['task'] or run['frames_sha256'] != frames_sha
-            or run['video_sha256'] != tr['video_sha256'] or sc.get('outcome') not in OUTCOMES):
+    sources = {r['vai_tro']: r['sha256'] for r in block['nguon']}
+    _dict(tr, f'{name} track.json')
+    if (run['task'] != sc.get('task') or run['frames_sha256'] != frames_sha
+            or run['video_sha256'] != tr.get('video_sha256') or sources.get('session') != session
+            or sc.get('outcome') not in OUTCOMES):
         raise ValueError(f'{name}: grid differs from the tracked run')
     _, _, nodes = gate_c8._node_scores(base, sc, name, {'muc': run['task']}, None)
     mid = sc.get('nut_tam')

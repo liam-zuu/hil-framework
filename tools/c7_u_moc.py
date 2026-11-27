@@ -756,7 +756,8 @@ def run_manifest(a):
         for role in ('frames', 'dets', 'session', 'u_so'):
             p = _doc_ref(ng[role], goc, role)
             man['dau_vao'][role] = dict(duong_dan=os.path.abspath(p), sha256=ng[role]['sha256'])
-    data = (json.dumps(cm._json(man), ensure_ascii=False, indent=1, allow_nan=False) + '\n').encode('utf-8')
+    man = cm._json(man)
+    data = (json.dumps(man, ensure_ascii=False, indent=1, allow_nan=False) + '\n').encode('utf-8')
     if a.u_out:
         u = campaign_u(man, a.out, data)
         u_data = (json.dumps(u, ensure_ascii=False, indent=1, allow_nan=False) + '\n').encode('utf-8')

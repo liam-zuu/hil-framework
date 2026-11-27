@@ -8,6 +8,7 @@ import pytest
 
 import test_c7_score as camera
 import test_c7_tuong_doi as relative
+from test_gate_c8 import BANG_CHUNG, build_c8
 from test_c7_calib_drift import DRIFT_OK, DRIFT_OVER, _run_dir, sc
 from test_c7_kiem_cheo import _doan, _td_inputs
 
@@ -52,6 +53,10 @@ def make_log(d):
     def motor_edge(rows, edge):
         rows[0]['motor_on'] = '0'
     relative.latch_cols(str(p), motor_edge)
+    # agv_logger writes the CSV header first and puts events in the sidecar.
+    header, body = p.read_bytes().split(b'\n', 1)
+    assert header.startswith(b'# synthetic log')
+    p.write_bytes(body)
     with p.open(encoding='utf-8') as f:
         rows = list(csv.DictReader(line for line in f if not line.startswith('#')))
     first, last = int(rows[1]['log_seq']), int(rows[-1]['log_seq'])
@@ -77,7 +82,8 @@ def camera_inputs(d, root, session):
                         tuoi_yaw_max_ms=125., imu=dict(mien_dong={lv: dict(goc_quay_deg=720., wz_dps=200.,
                             alpha_dps2=2000.) for lv in (*c7_score.FIG8, *c7_score.FINAL_SET)}))
     tap = put(d / 'tap_moc.json', dict(moc=[]))
-    lich = put(d / 'lich.json', dict(version=gate_c8.LICH_VERSION, hoi_tu=True, luat={'FAKE': 0},
+    lock = read(root / 'gate.json')['camera']['c8b']['moc_dich']['nguon']
+    lich = put(d / 'lich.json', dict(**lock['luat_lich'], hoi_tu=True,
                                      tap_moc_file_sha256=sha(tap), session_sha256=sha(session)))
     put(d / 'track.json', dict(frames_sha256=sha(frames), frames=len(rows), gates=gates, decoded_shapes=[[1080, 1920]],
                                session=str(session), session_sha256=sha(session), video_sha256=sha(root / 'clip'),
@@ -106,8 +112,8 @@ def camera_inputs(d, root, session):
     assert cli(c7_score, 'tham-chieu', '--frames', frames, '--task', TASK, '--hang-so', d / 'hang_so.json',
                '--out', tc, *calibration) == 0
     dets = put(d / 'dets.json', {'synthetic': True})
-    header = dict(format=um.FORMAT_KHUNG, luot_id='R1', bo_lay_mau=um.SAMPLER,
-                  car_pose=dict(side_m=0.1445, kappa=0., phien_ban='car_pose_v2'),
+    header = dict(format=um.FORMAT_KHUNG, luot_id='R1', bo_lay_mau=lock['bo_lay_mau'],
+                  car_pose=dict(side_m=0.1445, kappa=0., phien_ban=read(session)['car_pose_version']),
                   nguon={key: ref(p) for key, p in dict(lich=lich, session=session, frames=frames, a6=a6, dets=dets,
                            hang_so=d / 'hang_so.json', u_so=root / 'u_so.json').items()})
     moved = dict(dx=0.0001, dy=0., dpsi_p=0.)
@@ -161,24 +167,23 @@ def premise(d, kcr, tk, man):
 @pytest.fixture(scope='module')
 def campaign(tmp_path_factory):
     d = tmp_path_factory.mktemp('campaign')
+    _, goc = build_c8(d, levels=[TASK])
+    evidence = [arg for k, path in BANG_CHUNG.items() for arg in ('--bang-chung', f'{k}={path}')]
+    assert cli(gate_c8, 'ghep', '--goc', goc, '--ke-hoach', 'ke_hoach_c8.json', '--thu-tu-clip', 'thu_tu_clip.csv',
+               '--khoa-c8b', 'c8b_khoa_v5.json', '--tien-de', 'tien_de_c8.json', '--kiem-cheo', 'kiem_cheo.json',
+               '--ho-so', 'chuan_u/ho_so_cli.json', '--out', d / 'gate.json', *evidence) == 0
+    pose = read(d / 'gate.json')['camera']['c8b']['moc_dich']['nguon']['car_pose']
     make_log(d)
     put(d / 'clip', 'synthetic run video')
     for k in kc.CLIPS_REQUIRED:
-        put(d / f'{k}.json', dict(name=k, car_side_m=0.1445, kappa=0., tag_h_m=0.2, car_pose_version='car_pose_v2'))
+        put(d / f'{k}.json', dict(name=k, car_side_m=pose['side_m'], kappa=pose['kappa'],
+                                  tag_h_m=pose['h_m'], car_pose_version=pose['phien_ban']))
     kcr, us, tk = _td_inputs()
     groups = kc.make_groups(kc.ID_KHOA)
     for c, comparators in kc.comparators(groups).items():
         us['chuoi'][c]['tap_tinh'] = [dict(nhom_dich=t, tap=sorted(i for i in kc.ID_KHOA if
              not any(i in groups[e] for e in excluded))) for t, excluded in comparators.items()]
     put(d / 'u_so.json', us)
-    gate = gate_c8.fake_gate()
-    cam = gate['camera']['c8b']
-    cam['mien_car_pose']['phien_ban'] = 'car_pose_v2'
-    source = cam['moc_dich']['nguon']
-    source['car_pose']['phien_ban'] = 'car_pose_v2'
-    source['bo_lay_mau'] = um.SAMPLER
-    source['luat_lich']['version'] = gate_c8.LICH_VERSION
-    put(d / 'gate.json', gate)
     return d, kcr, tk
 
 
@@ -201,8 +206,37 @@ def h0(campaign):
     return scoring(campaign[0], 'H0')
 
 
-def test_x3cd_1_cli_chain(campaign, h0):
-    d, kcr, tk = campaign
+@pytest.fixture(scope='module')
+def td(campaign, h0):
+    return premise(*campaign, h0[1])
+
+
+def ledger_result(ds, luoi, u_files, final, so, td):
+    d = ds.parent
+    ds.mkdir()
+
+    def ledger(*argv):
+        assert cli(log, '--dataset', ds, *argv) == 0
+
+    ledger('begin', '--session', 'S1', '--campaign', 'A-PID', '--controller', 'PID', '--platform', 'HW',
+           '--task', TASK, '--speed', '0.5', '--stage', 'screen', '--gain-set', 'A-PID/G01')
+    qb, qa = fake.write_queries(str(d))
+    outcome = read(luoi)['outcome']
+    assert outcome in ('dat', 'khong_dat')
+    ledger('end', '--outcome', outcome, '--gate-json', luoi, '--gate-file', d / 'gate.json',
+           '--gain-file', d / 'gain.json', '--esp32-log', d / 'esp32.csv', '--results-dir', d,
+           '--query-before', qb, '--query-after', qa)
+    uid = log.read_rows(str(ds / log.TUNING))[0]['run_uid']
+    ledger('so-h', '--run-uid', uid, '--score-final', final, '--drift', so)
+    for lan, u in u_files.items():
+        ledger('u-moc', '--run-uid', uid, '--lan', lan, '--file', u, '--gate-file', d / 'gate.json')
+    ledger('tien-de', '--session', 'S1', '--file', td)
+    row, = log.apply_after(log.live_rows(log.read_rows(str(ds / log.TUNING))), str(ds))
+    return row['run_outcome'], row['moc_flags']
+
+
+def test_x3cd_1_cli_chain(campaign, h0, td):
+    d, _, _ = campaign
     luoi, man, u, args, _ = h0
     block = read(luoi)['khung_tuong_doi_v1']
     sid = block['lan_cham_id']
@@ -212,42 +246,26 @@ def test_x3cd_1_cli_chain(campaign, h0):
     assert data['manifest_sha256'] == sha(man)
     assert {r['vai_tro']: r['sha256'] for r in data['nguon']}['gio'] == sha(d / 'H0/gio.json')
     assert data['ok'] and data['truoc_le'] and all(data[k] == read(man)[k] for k in log.U_FIELDS)
-    td = premise(d, kcr, tk, man)
     assert read(td)['sha256']['luot']['R1']['lan_cham_id'] == sid
     final = d / 'score_final.json'
     so = put(d / 'drift.json', dict(DRIFT_OK, s0_session_sha256=sha(d / 'H_a.json'), s1_session_sha256=sha(d / 'H_z.json')))
     assert cli(drift, 'gop', '--drift', so, '--s0-score', luoi, '--s0-track', d / 'H0/track.json', '--out', final) == 0
-    ds = d / 'ledger'
-    def ledger(*argv):
-        assert cli(log, '--dataset', ds, *argv) == 0
-    ledger('begin', '--session', 'S1', '--campaign', 'A-PID', '--controller', 'PID', '--platform', 'HW',
-           '--task', TASK, '--speed', '0.5', '--stage', 'screen', '--gain-set', 'A-PID/G01')
-    qb, qa = fake.write_queries(str(d))
-    outcome = read(luoi)['outcome']
-    assert outcome in ('dat', 'khong_dat')
-    ledger('end', '--outcome', outcome, '--gate-json', luoi, '--gate-file', d / 'gate.json', '--gate-file-fake',
-           '--gain-file', d / 'gain.json', '--results-dir', d, '--query-before', qb, '--query-after', qa)
-    uid = log.read_rows(str(ds / log.TUNING))[0]['run_uid']
-    ledger('so-h', '--run-uid', uid, '--score-final', final, '--drift', so)
-    ledger('u-moc', '--run-uid', uid, '--lan', 'H0', '--file', u, '--gate-file', d / 'gate.json')
-    ledger('tien-de', '--session', 'S1', '--file', td)
-    row, = log.apply_after(log.live_rows(log.read_rows(str(ds / log.TUNING))), str(ds))
-    assert (row['run_outcome'], row['moc_flags']) == (outcome, '')
+    assert ledger_result(d / 'ledger', luoi, {'H0': u}, final, so, td) == (read(luoi)['outcome'], '')
     bad, bad_u = d / 'incomplete.json', d / 'incomplete_u.json'
     assert cli(um, *args, '--out', bad, '--u-out', bad_u) == 3
     assert read(bad_u)['ok'] is False and read(bad_u)['ly_do'] == read(bad)['ly_do'] != []
     assert read(bad_u)['manifest_sha256'] == sha(bad)
 
 
-def test_x3cd_1_h1_manifest_and_gop(campaign, h0):
+def test_x3cd_1_h1_manifest_and_gop(campaign, h0, td):
     d, _, _ = campaign
-    h0 = h0[0]
+    grid0, _, u0, _, _ = h0
     h1, man, u, args, moved = scoring(d, 'H1')
     only = d / 'H1/manifest_only.json'
     assert cli(um, *args, '--out', only, *moved) == 0
     so = put(d / 'over.json', dict(DRIFT_OVER, s0_session_sha256=sha(d / 'H_a.json'), s1_session_sha256=sha(d / 'H_z.json')))
     final = d / 'over_final.json'
-    assert cli(drift, 'gop', '--drift', so, '--s0-score', h0, '--s0-track', d / 'H0/track.json',
+    assert cli(drift, 'gop', '--drift', so, '--s0-score', grid0, '--s0-track', d / 'H0/track.json',
                '--s1-score', h1, '--s1-track', d / 'H1/track.json', '--out', final) == 0
     cd = read(final)['calib_drift']
     canonical = json.dumps(read(h1), ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
@@ -256,8 +274,11 @@ def test_x3cd_1_h1_manifest_and_gop(campaign, h0):
     assert read(only)['file_cham_sha256'] == read(man)['file_cham_sha256']
     assert read(man)['file_cham']['sha256'] == sha(h1)
     assert read(man)['lan_cham_id'] == read(h1)['khung_tuong_doi_v1']['lan_cham_id']
-    assert read(man)['lan_cham_id'] != read(h0)['khung_tuong_doi_v1']['lan_cham_id']
+    assert read(man)['lan_cham_id'] != read(grid0)['khung_tuong_doi_v1']['lan_cham_id']
     assert read(u)['manifest_sha256'] == sha(man)
+    assert not read(td)['h1_ho_tro']
+    assert ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td) == (
+        'chua_ket_luan', 'tien_de_khong_phu_h1')
 
 
 def test_x3cd_1_gop_hashes_the_embedded_score(tmp_path):

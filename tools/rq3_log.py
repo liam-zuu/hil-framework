@@ -1559,7 +1559,8 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
         if not isinstance(h1, dict) or h1.get('outcome') != o1:
             raise LogError(f'run {uid}: vuot requires an H1 score, and outcome_h1 {o1!r} must match that score '
                            f'(h1_score; C9D-5)')
-        if 'h1_score_sha256' in cd and canonical_sha256(h1) != cd['h1_score_sha256']:
+        h1_sha = cd.get('h1_score_sha256')
+        if h1_sha is not None and canonical_sha256(h1) != h1_sha:
             raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
         g1 = h1.get('gate_v3')                         # C9D2-1: a lost H1 may carry no gate, or null
         h1_kn = 'trang_thai_luot' in h1 and check_luoi_dict(h1, f'run {uid}: h1_score') == KHONG_NUT    # GC6-13
@@ -2695,7 +2696,7 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
             raise LogError(f'{w}: invalid manifest file_cham reference')
         path = os.path.join(os.path.dirname(manifest_path), ref['duong_dan'])
         h1, sha = read_json_sha(path, w)
-        if sha != ref.get('sha256') or h1 != sc:
+        if sha != ref.get('sha256') or canonical_sha256(h1) != mf.get('file_cham_sha256') or h1 != sc:
             raise LogError(f'{w}: manifest file_cham differs from the H1 scoring')
     blocks = [(kt, score_dir)]
     clock_log_sha = None

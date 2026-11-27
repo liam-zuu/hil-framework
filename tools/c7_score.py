@@ -2942,7 +2942,7 @@ def main(argv=None):
         if os.path.isfile(tj):
             with open(tj, 'rb') as f:
                 track_bytes = f.read()
-            track_info = json.loads(track_bytes)
+            track_info = json.loads(track_bytes.decode('utf-8'))
             if a.lan_cham:
                 track_sha = hashlib.sha256(track_bytes).hexdigest()
         fsha = cm.sha256(a.frames)
