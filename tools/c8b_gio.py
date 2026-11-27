@@ -66,7 +66,7 @@ third centres; the bound used is the largest over the C8 runs x 1.25, c8b_u.py).
 
   python tools/c8b_gio.py --frames <run>/frames.csv --esp32 <run>.csv --task O1-F08 --out gio.json \
       [--startup-s 0.5]
-The campaign command omits --khoa (S05 C15). When supplied, a lock provides the drift rate and ranges for reporting.
+The campaign command omits --khoa (S05 C15). An explicit lock can supply the drift rate, pose errors and report ranges.
 Last line: #ket_qua,ma=0,ok=1|0 written (ok = 0: written, the run has no finite clock bound) / 2 refused or error.
 """
 from __future__ import annotations
@@ -528,7 +528,7 @@ def startup(F, t0_log, D_guess, tm, vel, br, t_rv, yaw_rv, startup_s=STARTUP_S, 
     crossing by about 60 ms): lower D >= t_enc(d_k - e_p) - t_k (the true tag displacement is at least the measured
     one minus e_p); upper D <= t_rv - t_cam(a - e_psi) (the true camera angle change reaches a no earlier than the
     measured one reaches a - e_psi). e_p, e_psi bound the error of a DIFFERENCE of two camera poses (the standing place
-    and the frame; C8BS-5): before C8 the [DE XUAT] 5 mm, 0.5 deg of O1 v11.36, after C8 2 U_p, 2 U_psi.
+    and the frame; C8BS-5): 5 mm, 0.5 deg on campaign runs (S05 C15); 2 U_p, 2 U_psi with explicit lock values.
     Nothing bridged (C8BS-3): the wheel path only over count pairs without a break from t0 - 0.5 s to the end of the
     window; the camera crossing only over valid frames next to each other; else 'khong_xac_dinh' for that side."""
     t = F['t_s']
@@ -753,9 +753,13 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
         if not kenh[ch]['ok']:
             hong.append(f'{ch}: {kenh[ch]["why"]}')
             loai['kiem_gio_d1'].append(hong[-1])
+    # S05 C15 / JK-11: campaign commands omit the lock. Keep the explicit-lock startup calibration for other callers.
+    lock = khoa or {}
+    e_p = 2.0 * lock['U_p_m'] if 'U_p_m' in lock else STARTUP_E_P_M
+    e_psi_deg = 2.0 * lock['U_psi_deg'] if 'U_psi_deg' in lock else STARTUP_E_PSI_DEG
     out = dict(format=FORMAT, task=task, t0_log_s=t0, window_log_s=list(win), coarse_s=coarse, kenh=kenh, kiem=kiem,
                moc_mau=True, step_s=STEP_S, le=LE, kenh_xet=list(xet), kiem_tuong_quan=kk_mo_ta,
-               khoi_dong=dict(ket_qua='khong_xac_dinh', e_p_m=STARTUP_E_P_M, e_psi_deg=STARTUP_E_PSI_DEG))
+               khoi_dong=dict(ket_qua='khong_xac_dinh', e_p_m=e_p, e_psi_deg=e_psi_deg))
     if any(kenh[c]['D_s'] is None for c in xet):
         out.update(ok=False, ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails, nodes_s=[],
                    ket_luan='hong_he_do' if hong else 'chua_ket_luan')
@@ -821,8 +825,8 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     out['pts'] = dict(median_s=per, min_s=float(dts.min()), max_s=float(dts.max()),
                       n_over_1_5=int(np.sum(dts > 1.5 * per)), n_under_0_5=int(np.sum(dts < 0.5 * per)))
     # start-up check
-    st = startup(F, t0, c, tm, vel, br, tr, yr, startup_s)
-    rate_b = ((khoa or {}).get('troi_ppm') or 0.0) * 1e-6 or out['rate_luot'] or 0.0
+    st = startup(F, t0, c, tm, vel, br, tr, yr, startup_s, e_p, math.radians(e_psi_deg))
+    rate_b = (lock.get('troi_ppm') or 0.0) * 1e-6 or out['rate_luot'] or 0.0
     wid = 0.0
     if st['t_start_log_s'] is not None:
         mid = 0.5 * (cw[0] + cw[1])
@@ -841,7 +845,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
             loai['khac'].append(hong[-1])
     out['khoi_dong'] = st
     # S05 C15: the ranges describe this run. D1 is decided by the channel fits and L <= U.
-    rg = ((khoa or {}).get('dai') or {}).get(task) or {}
+    rg = (lock.get('dai') or {}).get(task) or {}
     for k in ('width_s', 'gyro_minus_rv_s'):
         if k in rg and out[k] is not None:
             lo, hi = rg[k]

@@ -491,6 +491,10 @@ def test_x3_16_cd_boot_with_independent_clock_slip(ds):
     rows = rl.read_rows(os.path.join(d, rl.TUNING))
     assert rl.c8b_refusals(rows)[rl.map_key(row)] == 1
     assert next(r for r in rl.summary(d) if r['campaign'] == 'A-PID')['san_gio_c8b_n'] == '1'
+    for i in range(3):
+        _lost_gio(d, tmp, f'plain_slip_{i}')
+    with pytest.raises(rl.LogError, match='stopped after 3 reruns'):
+        rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
     with open(gio, 'a') as f:
         f.write(' ')
     with pytest.raises(rl.LogError, match='time file'):
@@ -507,11 +511,14 @@ def test_x3_16_cd_no_independent_slip_or_boot_outside_window(ds):
     slip = dict(trang_thai='truot', truoc_boot=tb)
     with pytest.raises(rl.LogError, match='window'):
         rl.end(d, 'hong_he_do', c8b_gio=_gio(tmp, 'short', kiem_gio_d1=slip, cua_so_ghep_log_s=[1, 2]), **kw)
+    no_boot = dict(trang_thai='truot', truoc_boot=dict(tb, thao_tac=[], t_boot_log_s=3.0))
+    with pytest.raises(rl.LogError, match='thao_tac'):
+        rl.end(d, 'hong_he_do', c8b_gio=_gio(tmp, 'conflict', kiem_gio_d1=no_boot, cua_so_ghep_log_s=[1, 2]), **kw)
     tb.update(du_cua_so=False, trang_thai='khong_kiem')
     path = _gio(tmp, 'short2', kiem_gio_d1=slip, cua_so_ghep_log_s=[1, 2], dem_truot_kiem_gio=False)
     row = rl.end(d, 'hong_he_do', c8b_gio=path, **kw)
     assert row['dem_truot_kiem_gio'] == 'false' and row['c8b_gio_sha256'] == rl.sha256_file(path)
-    assert not rl.c8b_refusals([row], d)
+    assert rl.c8b_refusals([row], d).get(rl.map_key(row), 0) == 0
     with pytest.raises(rl.LogError, match='dem_truot_kiem_gio'):
         rl.c8b_refusals([dict(row, dem_truot_kiem_gio='true')], d)
 
@@ -542,7 +549,8 @@ def test_x3_16_cd_migrate_previous_header_leaves_old_boot_uncounted(ds):
     assert rl.migrate(d)[rl.TUNING] == 'migrated'
     row, = rl.read_rows(path)
     assert row['dem_truot_kiem_gio'] == row['c8b_gio_sha256'] == ''
-    assert row['fail_cause'] == rl.BOOT_FAIL and not rl.c8b_refusals([row], d)
+    assert row['fail_cause'] == rl.BOOT_FAIL
+    assert rl.c8b_refusals([row], d).get(rl.map_key(row), 0) == 0
 
 
 def _luoi(tmp, name, st='chua_ket_luan_khong_nut', n=0, gate=None, gio=None):

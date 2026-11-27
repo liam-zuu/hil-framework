@@ -234,10 +234,13 @@ def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path):
         if options:
             assert not out['kiem']['width_s_in_c8_range']
             assert not out['kiem']['gyro_minus_rv_s_in_c8_range']
+            assert out['khoi_dong']['e_p_m'] == pytest.approx(2 * lock['U_p_m'])
+            assert out['khoi_dong']['e_psi_deg'] == pytest.approx(2 * lock['U_psi_deg'])
+        else:
+            assert out['khoi_dong']['e_p_m'] == pytest.approx(0.005)
+            assert out['khoi_dong']['e_psi_deg'] == pytest.approx(0.5)
         assert out['ok'] and out['kiem_gio_d1']['trang_thai'] == 'dat'
         assert not out['dem_truot_kiem_gio']
-        assert out['khoi_dong']['e_p_m'] == pytest.approx(0.005)
-        assert out['khoi_dong']['e_psi_deg'] == pytest.approx(0.5)
 
 
 def test_f11_blocks_on_a_good_run(tmp_path):

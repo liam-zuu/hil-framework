@@ -2377,6 +2377,8 @@ def _read_clock_evidence(path, task, results_dir, *, boot):
     if boot and (count or isinstance(tb, dict) and tb.get('co_boot') is True):
         if not isinstance(tb, dict):
             raise LogError(f'--c8b-gio {path!r}: missing truoc_boot evidence (J5-9)')
+        if 'thao_tac' in tb and (not isinstance(tb['thao_tac'], list) or 'boot' not in tb['thao_tac']):
+            raise LogError(f'--c8b-gio {path!r}: truoc_boot.thao_tac does not report a boot (M2)')
         try:
             gate_c8._m2(d, ['boot'], f'--c8b-gio {path!r}')
         except gate_c8.GateFileError as exc:
@@ -2420,8 +2422,8 @@ U_MOC_COLS = ['run_uid', 'lan', 'u_file', 'u_sha256', 'gate_file', 'gate_file_sh
                   'khoa_' + k for k in U_COMPONENTS] + ['u_moc_vuot']
 TIEN_DE = 'm7_tien_de_buoi.csv'
 TIEN_DE_COLS = ['session_id', 'ngay', 'ket_qua', 'file', 'sha256', 'ghi_luc']
-# TODO(CẦN QUYẾT, CAM/GATE): identify the campaign v2 writer. c7_u_moc luot produces
-# the pre-scoring v1 file, while manifest produces the evidence of one scoring (v4 §3.2).
+# TODO(CẦN QUYẾT, CAM/GATE): should CAM extend c7_u_moc luot (currently v1) or write
+# the campaign v2 envelope after scoring from its manifest? v4 §3.2 requires both files.
 U_MOC_FORMAT, TIEN_DE_FORMAT = 'u_moc_luot_v2', 'tien_de_buoi_v1'
 LANS = ('H0', 'H1')                       # the scoring of the run (H0) and, after so-h above eps_H, the clip H one (H1)
 U_ROLES = ('frames', 'lich', 'tap_moc', 'u_so', 'dets', 'session')    # design 3.1, + 'gio' for a luoi.json scoring
@@ -2547,13 +2549,39 @@ def frames_of(sc: dict, gio: Optional[tuple], what: str) -> str:
                    "the time file as source 'gio' of the U file; design 3.0)")
 
 
-def _domain_ids_match(domain):
-    if not isinstance(domain, dict) or not isinstance(domain.get('id_khung'), list) or not domain['id_khung']:
+def _u_covers_domains(calculated, block, domains, score_dir, run_dir):
+    """Match the campaign scoring domain (v4 §3.2/§8.4), or the ordered F13 node domains (v6_C8 §10)."""
+    if isinstance(calculated, dict):
+        required = block.get('mien_phai_phu')
+        if (calculated != required or not isinstance(required.get('nut'), list) or not required['nut']
+                or not isinstance(required.get('o_luoi'), list) or not _hex64(required.get('id_khung'))):
+            return False
+        if domains != [required] and required['nut'] != [d['nut'] for d in domains]:
+            return False
+        refs = block.get('nguon')
+        if not isinstance(refs, list):
+            return False
+        for ref in refs:
+            if isinstance(ref, dict) and ref.get('vai_tro') == 'id_khung':
+                if (ref.get('pham_vi') != 'luot' or ref.get('sha256') != required['id_khung']
+                        or not isinstance(ref.get('duong_dan'), str)):
+                    return False
+                path = os.path.join(score_dir, ref['duong_dan'])
+                return _inside(path, run_dir) and _same_file(path, ref['sha256'])
         return False
-    try:
-        return gate_c8.sha256_ids(domain['id_khung']) == domain.get('id_khung_sha256')
-    except gate_c8.GateFileError:
+    if calculated != domains:
         return False
+    for domain in domains:
+        if (not isinstance(domain, dict) or not isinstance(domain.get('id_khung'), list) or not domain['id_khung']
+                or 'nut' not in domain or domain['nut'] is not None and type(domain['nut']) is not int
+                or type(domain.get('D_s')) not in (int, float) or not math.isfinite(domain['D_s'])):
+            return False
+        try:
+            if gate_c8.sha256_ids(domain['id_khung']) != domain.get('id_khung_sha256'):
+                return False
+        except gate_c8.GateFileError:
+            return False
+    return True
 
 
 def _scoring_id(block):
@@ -2562,7 +2590,9 @@ def _scoring_id(block):
         return None
     refs = block.get('nguon')
     run = block.get('luot')
+    domain = block.get('mien_phai_phu')
     if (not isinstance(refs, list) or not isinstance(run, dict) or not _hex64(block.get('cau_hinh_cham_sha256'))
+            or not isinstance(domain, dict) or 'nut' not in domain or not domain.get('id_khung')
             or not isinstance(run.get('task'), str) or run.get('lan_cham') not in LANS
             or type(run.get('t0_log_us')) is not int or not isinstance(run.get('cung_buoi_12b'), bool)
             or not all(_hex64(run.get(k)) for k in ('esp32_sha256', 'video_sha256', 'frames_sha256'))):
@@ -2613,7 +2643,7 @@ def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
     miss = [k for k in (*U_ROLES, 'manifest') if k not in src]
     if miss:
         raise LogError(f'{w}: ok true missing sources {miss}')
-    if (sc_is_luoi(sc) or 'nguon_nut' in sc) and gio is None:
+    if sc_is_luoi(sc) and gio is None:
         raise LogError(f"{w}: a luoi.json scoring needs the source 'gio' (RM2-5)")
     blm = d.get('bo_lay_mau')
     if not isinstance(blm, str) or not blm:
@@ -2657,7 +2687,9 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
         h1, sha = read_json_sha(path, w)
         if sha != ref.get('sha256') or sha != mf.get('file_cham_sha256') or h1 != sc:
             raise LogError(f'{w}: manifest file_cham differs from the H1 scoring')
-    if 'nguon_nut' in sc:
+    blocks = [(kt, score_dir)]
+    clock_log_sha = None
+    if sc_is_luoi(sc):
         if not sc.get('nguon_nut') or not isinstance(sc.get('nodes_ok'), list):
             raise LogError(f'{w}: missing scored nodes of the grid')
         if not _hex64(sc.get('gio_sha256')) or sc['gio_sha256'] != gio[2]:
@@ -2670,13 +2702,11 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
             _, domains, nodes = gate_c8._node_scores(rd, sc, w, {'muc': task}, clock)
         except gate_c8.GateFileError as exc:
             raise LogError(str(exc))
-        if any(keep and not isinstance(n, dict) for n, keep in zip(nodes, sc['nodes_ok'])):
-            raise LogError(f'{w}: grid lacks a score file for a kept node')
+        clock_log_sha = hashes['esp32']
         node_dirs = {ref['nut']: os.path.dirname(os.path.join(rd, ref['duong_dan'])) for ref in sc['nguon_nut']}
-        blocks = [(nodes[i]['khung_tuong_doi_v1'], node_dirs[i]) for i, keep in enumerate(sc['nodes_ok']) if keep]
+        blocks.extend((nodes[i]['khung_tuong_doi_v1'], node_dirs[i]) for i, keep in enumerate(sc['nodes_ok']) if keep)
     else:
         domains = [kt.get('mien_phai_phu')]
-        blocks = [(kt, score_dir)]
 
     mn, inputs = mf.get('nguon'), mf.get('dau_vao')
     if not isinstance(mn, dict) or not isinstance(mn.get('lich'), dict) or not isinstance(inputs, dict):
@@ -2694,9 +2724,11 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
                    lich_moc=mn['lich'].get('sha256'), u_so=input_sha('u_so'), session=input_sha('session'))
     same_frame = (_hex64(score_sha) and mf.get('file_cham_sha256') == score_sha and mf.get('lan_cham') == lan
                   and scoring_id is not None and mf.get('lan_cham_id') == scoring_id
-                  and kt['luot'].get('task') == task and kt['luot'].get('lan_cham') == lan and kt['luot'].get('frames_sha256') == src['frames'][2]
-                  and bool(domains) and all(_domain_ids_match(m) for m in domains)
-                  and mf.get('mien_da_tinh') == domains and all(_hex64(s) for s in sources.values()))
+                  and kt['luot']['task'] == task and kt['luot']['lan_cham'] == lan
+                  and kt['luot']['frames_sha256'] == src['frames'][2]
+                  and (clock_log_sha is None or kt['luot']['esp32_sha256'] == clock_log_sha)
+                  and bool(domains) and _u_covers_domains(mf.get('mien_da_tinh'), kt, domains, score_dir, rd)
+                  and all(_hex64(s) for s in sources.values()))
     checked = {(os.path.realpath(p), sha) for _, p, sha in src.values()}
     for block, base in blocks:
         refs = block.get('nguon')
@@ -2722,8 +2754,9 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
         pose_matches = pose_matches and gate_c8.car_pose_v2_of(mn.get('car_pose'), w) == cp
     except gate_c8.GateFileError:
         pose_matches = False
-    # TODO(CẦN QUYẾT, G-1/G-6): publish the v4 §8.4 inputs on the merged grid and
-    # h1_score_sha256 with the embedded H1, or specify an equivalent binding for these producers.
+    # TODO(CẦN QUYẾT, G-1/G-6): have CAM/KIEMCHEO publish the same v4 §8.4 scoring ID
+    # on the grid, manifest and premise, plus the canonical H1 SHA in score_final, or
+    # agree how existing node files and the embedded H1 establish equivalent identities.
     return dict(same_frame=same_frame and sources['u_so'] == src['u_so'][2] and sources['session'] == src['session'][2],
                same_setup=(pose_matches and blm == mn.get('bo_lay_mau') and sources['tap_moc'] == src['tap_moc'][2]
                            and sources['lich_moc'] == src['lich'][2] and lich.get('hoi_tu') is True
@@ -2732,7 +2765,8 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
 
 
 def sc_is_luoi(sc: dict) -> bool:
-    return not _hex64(sc.get('frames_sha256')) and sc.get('gio_sha256') is not None
+    return ('nguon_nut' in sc or 'trang_thai_luot' in sc
+            or not _hex64(sc.get('frames_sha256')) and sc.get('gio_sha256') is not None)
 
 
 def read_tien_de(path: str, session: str) -> dict:
@@ -2920,13 +2954,15 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
     def scoring_key(r: dict, lan: str):
         u = uinfo.get((r.get('run_uid'), lan))
         if u is not None:
-            return u[0]['frames'], u[0]['lan_cham_id']
-        try:
-            sc = scoring_of(r, ds, lan)
-            frames = frames_of(sc, None, f"run {r.get('run_uid')} {lan}")
-            return frames, _scoring_id(sc.get('khung_tuong_doi_v1'))
-        except LogError:
-            return None
+            frames, sid = u[0]['frames'], u[0]['lan_cham_id']
+        else:
+            try:
+                sc = scoring_of(r, ds, lan)
+                frames = frames_of(sc, None, f"run {r.get('run_uid')} {lan}")
+                sid = _scoring_id(sc.get('khung_tuong_doi_v1'))
+            except LogError:
+                return None
+        return (frames, sid) if sid else None
 
     scope_ok = {}                                      # RM2-2, RM3-1: the session's runs taken from the log
     for s, info in tinfo.items():
@@ -4430,7 +4466,7 @@ def fake_u_moc(run_dir, task, common, lan='H0', frames='', xy=0.004, psi=0.20, n
     values = dict(U_moc_dong_xy_m=xy, U_moc_tham_xy_m=tham_xy, U_moc_hieu_xy_m=xy + tham_xy,
                   U_moc_dong_psi_rad=math.radians(psi), U_moc_tham_psi_rad=math.radians(tham_psi),
                   U_moc_hieu_psi_rad=min(math.pi, math.radians(psi + tham_psi)))
-    mf = dict(format=gate_c8.MANIFEST_FORMAT, ok=True, file_cham_sha256=score_sha, lan_cham=lan,
+    mf = dict(format=gate_c8.MANIFEST_FORMAT, FAKE=True, ok=True, file_cham_sha256=score_sha, lan_cham=lan,
               lan_cham_id=kt['lan_cham_id'], mien_da_tinh=[kt['mien_phai_phu']], **values,
               nguon=dict(bo_lay_mau='FAKE_blm_v1', car_pose=kt['car_pose'], tap_moc=refs['tap_moc']['sha256'],
                          lich=refs['lich_moc']), a6_sha256=refs['a6']['sha256'],
@@ -4444,7 +4480,7 @@ def fake_u_moc(run_dir, task, common, lan='H0', frames='', xy=0.004, psi=0.20, n
     ms = sha256_file(manifest)
     src.append(dict(vai_tro='manifest', duong_dan=os.path.abspath(manifest), sha256=ms))
     with open(p, 'w', encoding='utf-8') as f:
-        json.dump(dict(format=U_MOC_FORMAT, task=task, ok=True, ly_do=[], sha256=dict(frames=sha256_file(frames)),
+        json.dump(dict(format=U_MOC_FORMAT, FAKE=True, task=task, ok=True, ly_do=[], sha256=dict(frames=sha256_file(frames)),
                        nguon=src, manifest_sha256=ms, **values, bo_lay_mau='FAKE_blm_v1', car_pose=kt['car_pose']), f)
     return p
 
