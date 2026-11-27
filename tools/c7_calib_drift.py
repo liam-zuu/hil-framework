@@ -528,6 +528,8 @@ def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None):
                 offset_src_h0=sc0.get('offset_src'), offset_src_h1=sc1.get('offset_src'))
     out['outcome'], info['flags'] = evidence.outcome(o0, o1, drift['vuot'], drift['thieu_H1'])
     info['h1_score'] = sc1                                            # CD1-6: kept whole
+    from rq3_log import canonical_sha256
+    info['h1_score_sha256'] = canonical_sha256(sc1)
     out['calib_drift'] = info
     return out
 

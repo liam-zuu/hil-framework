@@ -2422,8 +2422,6 @@ U_MOC_COLS = ['run_uid', 'lan', 'u_file', 'u_sha256', 'gate_file', 'gate_file_sh
                   'khoa_' + k for k in U_COMPONENTS] + ['u_moc_vuot']
 TIEN_DE = 'm7_tien_de_buoi.csv'
 TIEN_DE_COLS = ['session_id', 'ngay', 'ket_qua', 'file', 'sha256', 'ghi_luc']
-# TODO(CẦN QUYẾT, CAM/GATE): should CAM extend c7_u_moc luot (currently v1) or write
-# the campaign v2 envelope after scoring from its manifest? v4 §3.2 requires both files.
 U_MOC_FORMAT, TIEN_DE_FORMAT = 'u_moc_luot_v2', 'tien_de_buoi_v1'
 LANS = ('H0', 'H1')                       # the scoring of the run (H0) and, after so-h above eps_H, the clip H one (H1)
 U_ROLES = ('frames', 'lich', 'tap_moc', 'u_so', 'dets', 'session')    # design 3.1, + 'gio' for a luoi.json scoring
@@ -2494,8 +2492,12 @@ def h1_needed(so_row: Optional[dict], outcome: str) -> bool:
     return 'thieu_H1' not in (so_row.get('flags') or '').split(',')
 
 
-def _canonical_json(data: dict) -> bytes:
+def _canonical_json(data) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
+def canonical_sha256(data) -> str:
+    return hashlib.sha256(_canonical_json(data)).hexdigest()
 
 
 def _scoring(r: dict, ds: str, lan: str) -> tuple:
@@ -2517,7 +2519,7 @@ def _scoring(r: dict, ds: str, lan: str) -> tuple:
     if not isinstance(cd, dict) or not isinstance(cd.get('h1_score'), dict):
         raise LogError(f'run {uid}: score_final {p!r} has no calib_drift.h1_score')
     h1, expected = cd['h1_score'], cd.get('h1_score_sha256')
-    if expected is not None and hashlib.sha256(_canonical_json(h1)).hexdigest() != expected:
+    if expected is not None and canonical_sha256(h1) != expected:
         raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
     return h1, expected, os.path.dirname(p)
 
@@ -2605,8 +2607,14 @@ def _scoring_id(block):
         return None
     data = {k: block.get(k) for k in ('luot', 'cau_hinh_cham_sha256', 'mien_phai_phu')}
     data['nguon'] = sorted(roles.items())
-    digest = hashlib.sha256(_canonical_json(data)).hexdigest()
+    digest = canonical_sha256(data)
     return digest if block.get('lan_cham_id', digest) == digest else None
+
+
+def written_scoring_id(block):
+    if isinstance(block, dict) and block.get('lan_cham_id'):
+        return _scoring_id(block)
+    return None
 
 
 def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
@@ -2634,7 +2642,7 @@ def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
     if sh['frames'] != frames or ('frames' in src and src['frames'][2] != frames):
         raise LogError(f'{w}: sha256.frames is not the frames of scoring {lan} of the run (the U file of another run '
                        'or scoring? RM1-2)')
-    out = dict(ok=ok, frames=frames, lan_cham_id=_scoring_id(sc.get('khung_tuong_doi_v1')), sha256=file_sha)
+    out = dict(ok=ok, frames=frames, lan_cham_id=written_scoring_id(sc.get('khung_tuong_doi_v1')), sha256=file_sha)
     ly = d.get('ly_do')
     if not ok:                                         # RM2-3: identity, reason, sources present; nothing compared
         if not isinstance(ly, list) or not ly or any(not isinstance(x, str) for x in ly):
@@ -2685,7 +2693,7 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
             raise LogError(f'{w}: invalid manifest file_cham reference')
         path = os.path.join(os.path.dirname(manifest_path), ref['duong_dan'])
         h1, sha = read_json_sha(path, w)
-        if sha != ref.get('sha256') or sha != mf.get('file_cham_sha256') or h1 != sc:
+        if sha != ref.get('sha256') or h1 != sc:
             raise LogError(f'{w}: manifest file_cham differs from the H1 scoring')
     blocks = [(kt, score_dir)]
     clock_log_sha = None
@@ -2731,7 +2739,7 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
                   and all(_hex64(s) for s in sources.values()))
     checked = {(os.path.realpath(p), sha) for _, p, sha in src.values()}
     for block, base in blocks:
-        refs = block.get('nguon')
+        refs = block.get('nguon_chien_dich', block.get('nguon')) if block is not kt else kt.get('nguon')
         # Campaign design v4 section 3.1 names a list of roles on the scoring.
         if not isinstance(refs, list):
             same_frame = False
@@ -2754,9 +2762,6 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
         pose_matches = pose_matches and gate_c8.car_pose_v2_of(mn.get('car_pose'), w) == cp
     except gate_c8.GateFileError:
         pose_matches = False
-    # TODO(CẦN QUYẾT, G-1/G-6): have CAM/KIEMCHEO publish the same v4 §8.4 scoring ID
-    # on the grid, manifest and premise, plus the canonical H1 SHA in score_final, or
-    # agree how existing node files and the embedded H1 establish equivalent identities.
     return dict(same_frame=same_frame and sources['u_so'] == src['u_so'][2] and sources['session'] == src['session'][2],
                same_setup=(pose_matches and blm == mn.get('bo_lay_mau') and sources['tap_moc'] == src['tap_moc'][2]
                            and sources['lich_moc'] == src['lich'][2] and lich.get('hoi_tu') is True
@@ -2959,7 +2964,7 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             try:
                 sc = scoring_of(r, ds, lan)
                 frames = frames_of(sc, None, f"run {r.get('run_uid')} {lan}")
-                sid = _scoring_id(sc.get('khung_tuong_doi_v1'))
+                sid = written_scoring_id(sc.get('khung_tuong_doi_v1'))
             except LogError:
                 return None
         return (frames, sid) if sid else None

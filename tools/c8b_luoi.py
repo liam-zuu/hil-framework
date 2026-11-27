@@ -47,6 +47,7 @@ Last line: #ket_qua,ma=0,outcome=... / 2 refused or error.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import csv
 import json
 import math
@@ -163,6 +164,7 @@ def node_from_files(score_path, rows_path):
             return dict(out, ok=False, kind='loi', why=f'rows file: t_cam_s {r["t_cam_s"]!r} not finite or repeated')
         rows[k] = dict(mien_chung=r['mien_chung'] == '1', **{c: _f(r[f'lo_{c}']) for c in MEASURED})
     out['rows'] = rows
+    out['khung_tuong_doi_v1'] = sc.get('khung_tuong_doi_v1')
     return out
 
 
@@ -533,6 +535,52 @@ def node_sources(gio, out_dir):
     return src, kinds
 
 
+def campaign_grid(nodes, res, out_dir, masked):
+    """Combine the identity inputs and F13 domains of exactly the retained campaign nodes."""
+    import rq3_log
+    kept = [(k, nodes[k].get('khung_tuong_doi_v1') or {}) for k, ok in enumerate(res['nodes_ok']) if ok]
+    if not any('nguon_chien_dich' in b for _, b in kept):
+        return None
+    first = kept[0][1]
+    keys = ('luot', 'cau_hinh_cham_sha256', 'nguon_chien_dich', 'car_pose')
+    ids = set()
+    indices = []
+    for k, b in kept:
+        if any(key not in b or b[key] != first.get(key) for key in keys) or b.get('gio_sha256') != res['gio_sha256']:
+            raise LuoiError(f'node {k}: campaign identity inputs disagree')
+        dom = b['mien_phai_phu']
+        if dom['nut'] != k or dom['D_s'] != res['nodes_s'][k] or not dom['id_khung']:
+            raise LuoiError(f'node {k}: wrong campaign grid domain')
+        indices.append(k)
+        ids.update(dom['id_khung'])
+    refs = list(first['nguon_chien_dich'])
+    tc = next(r for r in refs if r['vai_tro'] == 'tham_chieu')
+    with open(tc['duong_dan'], 'rb') as f:
+        raw = f.read()
+    if hashlib.sha256(raw).hexdigest() != tc['sha256']:
+        raise LuoiError('campaign reference changed since node scoring')
+    ids.update(json.loads(raw)['ids'])
+    data = rq3_log._canonical_json(sorted(ids))
+    digest = hashlib.sha256(data).hexdigest()
+    path = os.path.abspath(os.path.join(out_dir, f'id_khung_{digest}.json'))
+    refs.append(dict(vai_tro='id_khung', pham_vi='luot', duong_dan=path, sha256=digest))
+    if masked:
+        refs.append(dict(vai_tro='mat_na_d2', pham_vi='luot', **_file_ref(masked)))
+    domain = dict(nut=indices, o_luoi=[[a, b] for a, b in zip(indices, indices[1:]) if b == a + 1], id_khung=digest)
+    block = dict(schema='khung_tuong_doi_v1', luot=first['luot'], nguon=refs, car_pose=first['car_pose'],
+                 cau_hinh_cham_sha256=first['cau_hinh_cham_sha256'], mien_phai_phu=domain)
+    block['lan_cham_id'] = rq3_log._scoring_id(block)
+    if not block['lan_cham_id'] or block['luot']['task'] != res['task']:
+        raise LuoiError('incomplete campaign grid identity')
+    try:
+        with open(path, 'xb') as f:
+            f.write(data)
+    except FileExistsError:
+        if cu.sha256(path) != digest:
+            raise LuoiError(f'campaign frame ID file changed: {path}')
+    return block
+
+
 def gio_loai_hong(gio):
     """Lost-run kinds the clock file itself gives: thao_tac (truoc_boot.thao_tac, from the scorer's score.json, one
     source). A clock not bounded with a measurement-system loss gives he_do through the run outcome (main)."""
@@ -705,6 +753,10 @@ def main(argv=None):
             res['mat_na_d2'] = mn_d2                     # None when the clock file is not bounded (no node used)
         res.update(version=VERSION, task=task, nodes_s=gio.get('nodes_s', []), gio_sha256=cu.sha256(a.gio),
                    gate_file_sha256=gsha, script=c8b_gio.repo_state(), scorer=prov_scorer)
+        if res.get('n_nut_cham'):
+            block = campaign_grid(nodes, res, a.out_dir, a.mat_na_d2)
+            if block is not None:
+                res['khung_tuong_doi_v1'] = block
         if a.mat_na_d2:
             # Codex D2-1, D2-2 (C8B 24/11 khuya): the masked grid against luoi.json of the same folder: the same chain
             # fields, and no conclusion made by the mask; luoi.json named with its sha

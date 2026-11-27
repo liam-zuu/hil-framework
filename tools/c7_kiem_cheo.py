@@ -2840,6 +2840,33 @@ def tien_de_eval(kc, us, tk, sha_kc, sha_us, sha_tk, thay=None):
                 **({} if duoi_l170 is None else dict(kiem_h_duoi_nguong_L170=duoi_l170)))
 
 
+def bind_manifests(paths, out, nguon):
+    """Attach the identity published by each scoring to its checked run in tung_khung."""
+    from rq3_log import canonical_sha256, written_scoring_id
+    records = out['sha256']['luot'] or {}
+    for path in paths:
+        man, digest = load_json_sha(path)
+        rid = man.get('luot_id')
+        record = records.get(rid)
+        if man.get('format') != 'u_moc_manifest_v1' or record is None or 'lan_cham_id' in record:
+            raise KCError(f'{path}: expected one scoring manifest of a checked run (luot_id {rid!r})')
+        ref = man['file_cham']
+        sc, raw_sha = load_json_sha(os.path.join(os.path.dirname(os.path.abspath(path)), ref['duong_dan']))
+        block = sc.get('khung_tuong_doi_v1')
+        sid = written_scoring_id(block)
+        lan = man.get('lan_cham')
+        if not sid or sid != man.get('lan_cham_id') or lan != block['luot']['lan_cham']:
+            raise KCError(f'{path}: manifest and scoring disagree on lan_cham_id or lan_cham')
+        inputs = man['dau_vao']
+        if (ref['sha256'] != raw_sha or man['file_cham_sha256'] != (canonical_sha256(sc) if lan == 'H1' else raw_sha)
+                or inputs['frames']['sha256'] != record['frames'] or block['luot']['frames_sha256'] != record['frames']
+                or inputs['u_so']['sha256'] != out['sha256']['u_so']
+                or inputs['session']['sha256'] not in out['sha256']['sessions'].values()):
+            raise KCError(f'{path}: manifest is not of the checked scoring, frames or session ({rid})')
+        record.update(lan_cham_id=sid, lan_cham=lan)
+        nguon.append(dict(vai_tro=f'manifest_{rid}', duong_dan=os.path.abspath(path), sha256=digest))
+
+
 def tien_de(a):
     if not re_date(a.ngay):
         raise KCError(f'--ngay {a.ngay!r}: YYYY-MM-DD (S6-10)')
@@ -2871,6 +2898,8 @@ def tien_de(a):
             nguon.append(_rehash(dd.get('kiem_cheo_khung'), v['nguon']['kiem_cheo_khung_sha256'], f'kiem_cheo_khung_{rid}'))
     if thay is not None:                            # L170: the declaration read, whether it applied or not
         nguon.append(dict(vai_tro='h_cuoi_thay_the', **thay['file']))
+    if getattr(a, 'manifest', None):
+        bind_manifests(a.manifest, out, nguon)
     out.update(ngay=a.ngay, buoi=a.session_id, nguon=nguon)
     write_new(a.out, out)
     _say(f"tien_de_buoi {a.session_id}: {out['ket_qua']} ({', '.join(out['ly_do']) or 'khong ly do'}); "
@@ -3696,6 +3725,7 @@ def main(argv=None):
     d.add_argument('--kiem-cheo', dest='kiem_cheo', required=True)
     d.add_argument('--u-so', dest='u_so', required=True)
     d.add_argument('--tung-khung', dest='tung_khung')
+    d.add_argument('--manifest', action='append', help='campaign scoring manifest for one checked luot_id (repeatable)')
     d.add_argument('--out', required=True)
     d.add_argument('--h-cuoi-thay-the', dest='h_cuoi_thay_the', default=None,
                    help='L170: c8_h_cuoi_thay_the_v1 declaration of the session (GATE); the declared clip H_z of a '
