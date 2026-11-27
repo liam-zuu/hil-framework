@@ -20,6 +20,8 @@ import hil_o1_score as H                                     # noqa: E402
 import o1_gate as G                                          # noqa: E402
 import o1_lanes as L                                         # noqa: E402
 import protocol as P                                         # noqa: E402
+from test_rq3_log import end_with_trial, freeze_for_final, gain_file
+import s05_fake_runs as fr
 import rq3_log as rl                                         # noqa: E402
 from test_hil_o1_score import write_frame_log, k_log         # noqa: E402
 
@@ -117,8 +119,8 @@ def _end(d, outcome, gate=None, **kw):
         gate = rl.floor_gate(gate)
     if outcome in rl.VALID and rl.boot_needed(row.get('platform'), row.get('stage')):     # car, final_hil
         if 'boot_before' not in kw and 'queries' not in kw:      # R134C4-1: two answers, not two strings
-            kw['queries'] = rl.fake_queries('ab')
-    return rl.end(d, outcome, gate=gate, **kw)
+            kw['queries'] = rl.fake_queries(fr.BOOT)
+    return end_with_trial(d, outcome, gate=gate, **kw)
 
 
 def test_gate_columns_written(ds):
@@ -265,7 +267,10 @@ def test_v3_33_final_hil_refused_mapping_counts_with_tool_errors(ds, order):
             rl.summary(d)                                                  # fewer than 3 in a row: not stopped
     with pytest.raises(rl.LogError, match='lost runs in a row'):
         rl.begin(d, 'H', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='RQ2-INIT-PID/G0')
-    _final_hil_tool_error(d, clock, gain_set='RQ2-INIT-PID/G1')           # another gain set: its own streak
+    with pytest.raises(rl.LogError, match='lost runs in a row'):
+        _final_hil_tool_error(d, clock, gain_set='RQ2-INIT-PID/G1')       # same initial PID cell
+    rl.freeze(d, 'B-PID', 'het_ung_vien', 'B-PID/G1', gain_file(d), at='2026-11-19T08:00:00')
+    _final_hil_tool_error(d, clock, gain_set='B-PID/G1')                 # a distinct cell keeps its own streak
     rl.summary(d)
 
 
@@ -338,9 +343,9 @@ def test_s315_4_log_order_not_the_clock(ds):
     for _ in range(rl.MAP_RERUNS_MAX + 1):
         _hil_check(d, clock)
     rows = _rows(d)
-    late = dict(rows[0], run_uid='H:9', iter_no='9', wall_start='2026-11-20T07:59:00', run_outcome='dat')
-    late.update(rl.gate_columns(_gate(u_t=0.0015)))
-    late['fail_cause'] = ''
+    judged = _hil_check(d, clock, gain_set='B-PID/GA2', mapped=True)
+    late = dict(judged, gain_set_id=rows[0]['gain_set_id'], run_uid='H:9', iter_no='9',
+                wall_start='2026-11-20T07:59:00')
     rl._write_all(os.path.join(d, rl.TUNING), rl.TUNING_COLS, rows + [late])
     with pytest.raises(rl.LogError, match='no run after that'):
         rl.summary(d)
@@ -589,8 +594,9 @@ def test_cli_end_with_gate_json(ds, tmp_path):
         json.dump(dict(gate_v3=rl.floor_gate(_gate(e_trk=0.12))), fh)  # a car run: camera scorer output
     _open(d, clock)
     qb, qa = _query_files(tmp_path)                                        # a judged car run: R134 (b)
+    trial = fr.write_trial_gain(os.path.join(d, 'r'))
     assert rl.main(['--dataset', d, 'end', '--outcome', 'khong_dat', '--gate-json', f, '--results-dir', 'r',
-                    '--query-before', qb, '--query-after', qa]) == 0
+                    '--query-before', qb, '--query-after', qa, '--gain-file', trial]) == 0
     r = _rows(d)[-1]
     assert r['g3_state'] == 'khong_dat' and r['gate_json_sha256'] == rl.sha256_file(f)
     assert r['boot_before'] == r['boot_after'] == '4753dc47'
@@ -642,6 +648,8 @@ def test_s315_r3_1_begin_extra_cannot_set_identity(ds):
 
 
 def _final_car(d, clock, outcome, minutes, replaces=''):
+    if not rl.freeze_rows(d):
+        rl.freeze(d, 'A-PID', 'het_ung_vien', 'A-PID/G0', gain_file(d), at='2026-11-19T08:00:00')
     clock[0] = dt.datetime(2026, 11, 20, 8, 0, 0) + dt.timedelta(minutes=minutes)
     rl.begin(d, 'F', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'final', gain_set='A-PID/G0', replaces_run_uid=replaces)
     rl.step(d, 'run')
@@ -762,6 +770,8 @@ def test_cli_end_requires_the_query_files(ds, tmp_path, capsys, platform, stage,
     assert rl.query_files_needed(dict(platform=platform, stage=stage), outcome) is needed
     d, clock = ds
     campaign, gs = {('HW', 'screen'): ('A-PID', 'A-PID/G1'), ('HW', 'final'): ('A-PID', 'A-PID/G0'), ('HIL', 'final_hil'): ('RQ2', 'RQ2-INIT-PID/G0'), ('HIL', 'hil_check'): ('B-PID', 'B-PID/GA1'), ('SIM', 'screen'): ('B-PID', '')}[(platform, stage)]
+    if stage == 'final':
+        freeze_for_final(d, clock, campaign, gs)
     rl.begin(d, 'S', campaign, platform, 'PID', 'O1-F05', '0.5', stage, gain_set=gs)
     rl.step(d, 'run')
     clock[0] += dt.timedelta(seconds=60)
@@ -770,7 +780,11 @@ def test_cli_end_requires_the_query_files(ds, tmp_path, capsys, platform, stage,
         g = _gate(u_t=0.0015 if platform == 'HIL' else 0.0, e_trk=0.12 if outcome == 'khong_dat' else 0.03)
         json.dump(dict(gate_v3=rl.floor_gate(g) if platform == 'HW' else g), fh)          # B81-1, B81-3
     extra = ['--fail-cause', 'mat_khung'] if outcome == 'hong_he_do' else ['--gate-json', f, '--results-dir', 'r']
-    qb, qa = _query_files(tmp_path)
+    if outcome in rl.VALID and platform in ('HW', 'HIL') and stage in ('screen', 'hil_check'):
+        extra += ['--gain-file', fr.write_trial_gain(os.path.join(d, 'r'))]
+    if stage in ('final', 'final_hil'):
+        fr.write_trial_gain(os.path.join(d, 'r'))
+    qb, qa = fr.write_queries(str(tmp_path), gid=fr.sample_gain()['id'])
     for q in ([], ['--query-before', qb]):
         rc = rl.main(['--dataset', d, 'end', '--outcome', outcome] + extra + q)
         err = capsys.readouterr().err

@@ -19,7 +19,11 @@ Commands (the operator types them while working; every time stamp is the PC cloc
                                          (--wait: waiting for the machine, also in t_operator_wait_s)
   pause / resume                         other work in between: not counted (S05 §3.1)
   end    --outcome dat|khong_dat|chua_ket_luan|hong_he_do [--e-perp-max M] [--completed 0|1]
-         [--fail-cause X] [--results-dir D] [--gate-json F] [--gate-file C]   close the run, append its row;
+         [--fail-cause X] [--results-dir D] [--esp32-log CSV] [--gain-ack ACK] [--gate-json F] [--gate-file C]
+                                         close the run and append its row. CSV defaults to D/esp32.csv.
+                                         For final car runs a single named CSV/events pair in D is also accepted.
+                                          ACK defaults to D/gain_ack.txt. On the floor, save the gain setting's
+                                          full gain_send.py stdout under D. On the bench, use pi/<name>_gain_ack.txt.
                                          C = the C8 gate file (O1 v11.33): the conditions that must
                                          decide are recomputed from it (level = task, platform, stage,
                                          campaign); needed when F was scored with it (gate_v3.3)
@@ -37,13 +41,18 @@ Commands (the operator types them while working; every time stamp is the PC cloc
                                          of one gain at one level, then that level is chua_ket_luan
                                          B8-1 (S05 v3.20 C9 (a)-(c), 14/11): a judged car run needs the
                                          camera scorer output (two frame domains, G1 fields: see GATE_COLS);
-                                         a judged car / final_hil run needs both boot answers (API and summary)
+                                         a judged car / final_hil run needs both boot answers (API and summary);
+                                         a judged floor or HIL tune run needs --gain-file for its ESP32 #gain proof
   cancel / status                        drop the open run / show it. cancel only before the "run"
                                          step (S05 §3.3: every started run counts, EA-6); time of the
                                          steps already logged goes to m7_dev_effort_log.csv
   machine --campaign C --controller PID --script-run-id ID --results-dir D --n-sim-evals N
-         --t-machine-s S --wall-start T --wall-end T [--stage script]   summary row of a fwsim
-                                         script run (stage script by default, S05 v3.7 A-R2-4)
+         --t-machine-s S --wall-start T --wall-end T [--n-sim-diagnostic N] [--script-kind S04]
+                                         declare the kind when the result folder or its metadata is unavailable
+  machine-phases --script-kind S03|S3 --script-run-id ID --results-dir D
+         --phase ACCOUNT START END N_PID N_LADRC DIAG_PID DIAG_LADRC SOURCE_TIMES SOURCE_COUNTS
+                                         repeat for each elapsed phase, including bo. Cite both sources
+                                         as FILE:LINE, FILE:FIRST-LAST or FILE@HH:MM:SS (X3-1).
   hoc-start --campaign C --ghi-chu X / hoc-end [--ghi-chu X]   a hoc segment, time stamps written
                                          by the script (S05 §3.1 R-2, EA-7)
   effort --date D --start HH:MM --end HH:MM (--campaign C | --khoan K) [--nhan hoc] --ghi-chu X
@@ -52,13 +61,14 @@ Commands (the operator types them while working; every time stamp is the PC cloc
                                          (refused while a run is open: close it first, EA-1)
   freeze --campaign C --stop-reason R [--stop-cause K] --gain-set C/G --gain-file F [--at T]
                                          (sha256 of F computed; gain set id prefixed by the campaign)
-  summary [--gate-file F] [--out S05_summary.csv]   recompute the summary from the logs;
+  summary [--gate-file F] [--out S05_summary.csv] [--gain-ack-name ACK] [--esp32-name CSV]
+                                         recompute the summary from the logs; ACK/CSV names are for unbound final rows.
                                          F = the locked C8 gate file (gate_c8_v1 JSON, tools/gate_c8.py:
                                          gate levels, so_do conditions per level); its sha256 is
                                          reported; every gate row is checked against it (O1 v11.33)
-  so-h   --run-uid UID --score-final F   S05 v3.37 4.3: outcome of a car run after the clip H comparison at the end
+  so-h   --run-uid UID --score-final F [--drift D]   outcome after the clip H comparison at the end
                                          of the session (F = c7_calib_drift.py gop output); appended to
-                                         m7_so_clip_h.csv; summary, begin, s05_final_table use the outcome after it
+                                         m7_so_clip_h.csv; D = original v2 comparison from c7_calib_drift.py so
   demo   --out DIR                       C9 dry run: made-up campaign in DIR (every judged run with its folder:
                                          s05_fake_runs.py), then summary
   u-moc  --run-uid UID [--lan H0|H1] --file U --gate-file C   C8b v3 §5 (CODE_GATE 18/11, design
@@ -85,9 +95,14 @@ import json
 import math
 import os
 import random
+import re
+import struct
 import sys
 from collections import defaultdict
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
+
+import c7_drift_evidence as drift_evidence
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASET = os.path.normpath(os.path.join(HERE, '..', '..', '..', '05_DATA', 'M7_dataset'))
@@ -103,6 +118,8 @@ SO_H = 'm7_so_clip_h.csv'
 SO_H_COLS = ['run_uid', 'outcome_tam', 'outcome_sau', 'flags', 'vuot', 'D_H_mm', 'score_final_file',
              'score_final_sha256', 'ghi_luc']
 SO_H_FLAGS = ('calib_drift', 'calib_drift_split', 'thieu_H1')
+DRIFT_FIELDS = tuple(k for k in drift_evidence.V2_FIELDS if k != 'D_H_vi_tri_mm')
+SO_H_COLS += ['drift_file', 'drift_sha256', *DRIFT_FIELDS]
 FAIL_SO_H = 'so_clip_h'                  # fail cause of a run that became hong_he_do at the comparison
 SO_H_LOST = '_so_h_lost'                 # C9D2-4: in-memory mark set by apply_so_h only (never a log column)
 RETRO_FLAG = 'sau_dung_hoi_to'           # S05 v3.38 4.3 (B8S2-2): run after a stop the comparison showed
@@ -124,6 +141,7 @@ TUNING_NEW = (['run_uid', 'campaign', 'script_run_id', 'gain_set_id', 'speed_mps
               + ['t_operator_wait_s', 't_machine_s', 'wall_start', 'wall_end', 'n_sim_evals']
               + ['boot_before', 'boot_after']           # R134 (b): S05 4.7 (iv), R3V-9
               + list(QUERY_FILE_COLS)                   # R134 (1), summary reads the two answers again
+              + ['script_kind', 'n_sim_diagnostic', 'trial_gain_file', 'trial_gain_sha256', 'esp32_log', 'gain_ack_file']
               + ['c8b_gio_sha256'])                     # O1 v11.37 D1, S05 v3.43 D3: kiem_gio_c8b (CODE_GATE)
 # tune stop gate v3 (dossier 00_OVERVIEW/2026-11-12_De_xuat_cong_dung_tune_bam_huong_van_toc_v3.md section 6,
 # CG2-12; Liam 12/11 CODE local_87282b70 "làm ngay đi"): per run the measured maximum q, its bound U and
@@ -258,18 +276,20 @@ GAIN_OWNERS = TUNED + ('RQ2-INIT-PID', 'RQ2-INIT-LADRC')   # the six gain sets o
 KHOAN = ('T_H', 'C_chung', 'RQ2')
 STAGES = ('screen', 'confirm', 'final', 'explore', 'hil_check', 'final_hil', 'script')   # script: v3.7 §3.3
 FIG8 = {'O1-F02': 0.2, 'O1-F05': 0.5, 'O1-F08': 0.8}     # same as rpi5/o1_tasks.py FIG8 (a test checks)
+FINAL_SPEEDS = {**FIG8, 'O1-K1': 0.5, 'O1-K2': 0.5}
 MANUAL = '[nhap_tay]'                    # flag of a hoc row typed by hand (S05 §3.1 R-2, EA-7)
 CLIP_H_NOTE = 'clip_h'                   # S05 v3.44 §3.2 H6: ghi_chu of an effort row of clip H filming
 
 
-def is_clip_h(ghi_chu: str) -> bool:
-    """S05 v3.44 H6: an effort row of clip H filming (ghi_chu starts with 'clip_h', after the [nhap_tay] flag)."""
+def floor_effort(ghi_chu: str) -> str:
+    """Campaign work marked clip_h or 12b, including on manually entered rows."""
     g = ghi_chu or ''
     if g.startswith(MANUAL):
         g = g[len(MANUAL):].lstrip()
-    return g.startswith(CLIP_H_NOTE)
+    return next((label for label in (CLIP_H_NOTE, '12b') if g.startswith(label)), '')
 OUTCOMES = ('dat', 'khong_dat', 'chua_ket_luan', 'hong_he_do')
 PLATFORMS = ('SIM', 'HIL', 'HW')
+FINAL_PLATFORMS = {'final': 'HW', 'final_hil': 'HIL'}
 STEPS = ('flash', 'setup', 'run', 'log', 'analysis')
 CAUSES = ('gain', 'cong_cu_HIL', 'phan_cung_ngau_nhien', 'chua_ro')
 CAP_H, CAP_HW = 10.0, 120               # S05 §4.1: per campaign, tune part only
@@ -277,7 +297,7 @@ TUNE_STAGES = ('screen', 'confirm')     # [CÁCH HIỂU] 'explore' is not a tune
 SKIP_PREFIX = ('EXAMPLE', 'PREHIL')      # rows of the June files: examples, reconstruction
 # fields begin / end set themselves; begin refuses them as extra fields (Codex S315-R3-1)
 OWN_FIELDS = ('session_id', 'iter_no', 'run_uid', 'date', 'wall_start', 'wall_end', 'run_outcome', 'fail_cause',
-              'results_dir', 'completed', 'e_perp_max_m', 'c8b_gio_sha256') + tuple(f't_{k}_s' for k in ('flash', 'setup', 'run', 'log',
+              'results_dir', 'esp32_log', 'gain_ack_file', 'script_kind', 'completed', 'e_perp_max_m', 'c8b_gio_sha256') + tuple(f't_{k}_s' for k in ('flash', 'setup', 'run', 'log',
                                                                                         'analysis', 'operator_wait'))
 
 
@@ -286,23 +306,87 @@ class LogError(Exception):
 
 
 def now() -> dt.datetime:
-    """PC clock, local, whole seconds (tests replace this)."""
-    return dt.datetime.now().replace(microsecond=0)
+    """PC clock, local (tests replace this)."""
+    return dt.datetime.now()
 
 
 def _iso(t: dt.datetime) -> str:
-    return t.isoformat(timespec='seconds')
+    return t.isoformat()
 
 
 def _parse_t(s: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(s)
+    t = dt.datetime.fromisoformat(s)
+    # Stored PC clocks are local. Compare an explicit UTC offset on the same clock.
+    return t.astimezone().replace(tzinfo=None) if t.tzinfo else t
+
+
+def _freeze_time(s: str) -> dt.datetime:
+    if not isinstance(s, str) or not ('T' in s or ' ' in s):
+        raise ValueError('frozen_at needs both date and time')
+    return _parse_t(s)
 
 
 def _f(x) -> float:
+    if x is None or x == '':
+        return 0.0
     try:
         return float(x)
     except (TypeError, ValueError):
-        return 0.0
+        raise LogError(f'{x!r}: expected a number')
+
+
+def _nonnegative(value, field, count=False) -> None:
+    if value in (None, ''):
+        return
+    try:
+        n = int(str(value)) if count else float(value)
+    except (ValueError, TypeError, OverflowError):
+        n = -1
+    if isinstance(value, bool) or n < 0 or (not count and not math.isfinite(n)):
+        kind = 'integer' if count else 'finite number'
+        raise LogError(f'{field}: expected a {kind} >= 0, got {value!r}')
+
+
+def check_final_platform(row):
+    stage = row.get('stage')
+    if stage in FINAL_PLATFORMS and row.get('platform') != FINAL_PLATFORMS[stage]:
+        raise LogError(f"{row.get('run_uid')}: {stage} requires platform {FINAL_PLATFORMS[stage]}, "
+                       f"got {row.get('platform')!r}")
+
+
+def check_account_row(row, kind, legacy=False) -> None:
+    campaign = row.get('campaign' if kind == TUNING else 'chien_dich') or ''
+    account = row.get('khoan') or ''
+    pending = legacy and kind == EFFORT and campaign == 'chua_biet'
+    if (campaign and campaign not in CAMPAIGNS and not pending) or (account and account not in KHOAN):
+        raise LogError(f'{kind}: invalid campaign / khoan ({campaign!r}, {account!r})')
+    if kind == EFFORT and (campaign and account or not legacy and not (campaign or account)):
+        raise LogError('exactly one of --campaign, --khoan (S05 §6.2)')
+    ctrl = row.get('controller') or ''
+    if ctrl not in ('', 'PID', 'LADRC'):
+        raise LogError(f'{kind}: controller {ctrl!r}, expected PID, LADRC or empty')
+    if kind == TUNING:
+        check_final_platform(row)
+        owner = campaign.split('-')[-1]
+        if owner in ('PID', 'LADRC') and ctrl != owner:
+            raise LogError(f'{kind}: controller {ctrl!r} does not match {campaign}')
+        for field in ('iter_no', 'n_sim_evals', 'n_sim_diagnostic', 'completed', 'candidate_no'):
+            _nonnegative(row.get(field), field, count=True)
+        for field in (*[f't_{k}_s' for k in STEPS], 't_operator_wait_s', 't_machine_s'):
+            _nonnegative(row.get(field), field)
+    elif kind == EFFORT:
+        _nonnegative(row.get('gio'), 'gio')
+        nhan, note = row.get('nhan') or '', row.get('ghi_chu') or ''
+        if nhan not in ('', 'hoc') or (nhan == 'hoc' and not note):
+            raise LogError('nhan must be empty or hoc with a ghi_chu')
+        work = floor_effort(note)
+        if nhan == 'hoc' and work:
+            raise LogError(f'a {work} row cannot be hoc (S05 §3.2)')
+        if work == '12b' and not campaign:
+            raise LogError('12b effort needs the campaign of the floor session (S05 §3.2)')
+    else:
+        _nonnegative(row.get('gio_sua'), 'gio_sua')
+        _nonnegative(row.get('iter_no'), 'iter_no', count=True)
 
 
 def _fmt(x: float, nd=1) -> str:
@@ -373,6 +457,8 @@ def migrate(ds: str) -> Dict[str, str]:
            for name, cols in ((TUNING, TUNING_COLS), (EFFORT, EFFORT_COLS), (HWFAIL, HWFAIL_COLS))}
     if os.path.exists(os.path.join(ds, FREEZE)):              # v3.6 file without stop_cause (v3.7)
         out[FREEZE] = migrate_file(os.path.join(ds, FREEZE), FREEZE_COLS)
+    if os.path.exists(os.path.join(ds, SO_H)):
+        out[SO_H] = migrate_file(os.path.join(ds, SO_H), SO_H_COLS)
     for name, cols in ((U_MOC, U_MOC_COLS), (TIEN_DE, TIEN_DE_COLS)):   # C8b v3 §5, design section 4 (RC1-5)
         out[name] = migrate_file(os.path.join(ds, name), cols)
     return out
@@ -388,11 +474,13 @@ def check_task(task: str, speed) -> None:
         bad = False                                     # not a number: the figure-8 check below refuses it
     if bad:                                             # Codex S315-R2-1: nan passes abs(nan - x) > tol
         raise LogError(f'speed {speed!r}: not a finite number')
-    if task.startswith('O1-F'):
-        if task not in FIG8:
-            raise LogError(f'task {task!r}: figure-8 names are {sorted(FIG8)} (the name carries the level)')
-        if abs(_f(speed) - FIG8[task]) > 1e-9:
-            raise LogError(f'task {task} is level {FIG8[task]} m/s, speed {speed!r} given')
+    if task.strip().lower() == '12b':
+        raise LogError('task 12b is campaign effort: use effort with ghi_chu starting with 12b')
+    if task.startswith('O1-F') and task not in FIG8:
+        raise LogError(f'task {task!r}: figure-8 names are {sorted(FIG8)} (the name carries the level)')
+    level = FINAL_SPEEDS.get(task)
+    if level is not None and abs(_f(speed) - level) > 1e-9:
+        raise LogError(f'task {task} is level {level} m/s, speed {speed!r} given')
 
 
 def gain_owner(gain_set: str) -> str:
@@ -475,7 +563,8 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
     t = now()
     row = {'session_id': session, 'date': t.date().isoformat(), 'platform': platform, 'controller': controller,
            'trajectory': task, 'iter_no': str(it), 'run_uid': f'{session}:{it}', 'campaign': campaign,
-           'gain_set_id': gain_set, 'speed_mps': speed, 'stage': stage, 'wall_start': _iso(t)}
+           'gain_set_id': gain_set, 'speed_mps': condition_key({'trajectory': task, 'speed_mps': speed})[1],
+           'stage': stage, 'wall_start': t.isoformat(timespec='microseconds')}
     row.update(_parse_gains(gains))
     for k, v in extra.items():
         if v not in (None, ''):
@@ -484,6 +573,7 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
             if k in row or k.startswith('g_') or k in OWN_FIELDS:   # Codex S315-R3-1: the identity fields
                 raise LogError(f'field {k}: set by begin or end, not by an extra field')   # are checked, not given
             row[k] = str(v)
+    check_account_row(row, TUNING)
     tun = apply_so_h(live_rows(read_rows(os.path.join(ds, TUNING))), ds)   # S315-R2-2; v3.37 outcome after so-h
     if _map_counted(row):
         if not gain_set:
@@ -500,6 +590,8 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
     if stage in ('final', 'final_hil') and final_key(row) in _final_stops(tun):
         raise LogError(f'{task}@{speed} of {gain_set or campaign}: stopped after {FINAL_LOST_N} lost runs in a row '
                        '(S05 4.6), no further run')
+    if stage in ('final', 'final_hil'):
+        check_final_freeze(row, ds=ds)
     run = {'row': row, 'segments': [], 'current': None, 'paused_from': None}
     _save_open(ds, run)
     return run
@@ -1235,7 +1327,7 @@ def query_files_needed(row: dict, outcome: str) -> bool:
     return outcome in VALID and boot_needed(row.get('platform'), row.get('stage'))
 
 
-def check_query_rows(tun: List[dict], ds: str) -> None:
+def check_query_rows(tun: List[dict], ds: str, query_before_name=None, query_after_name=None) -> dict:
     """R134 (1) (R134C4-1 summary part, deferred at round 4): the summary reads the two gain_send --query outputs of a
     row again. A judged car / final_hil campaign row (query_files_needed) must name both files with their sha256;
     every named file must be there with that sha256 (a file changed after 'end' is refused); the two answers must be
@@ -1243,6 +1335,7 @@ def check_query_rows(tun: List[dict], ds: str) -> None:
     relative name is looked for in the dataset folder, then in the working folder. Rows outside the campaigns that
     name no file (historic rows) are not checked."""
     import gain_line_check as glc
+    checked = {}
     for r in tun:
         uid = r.get('run_uid')
         need = (r.get('campaign') in CAMPAIGNS and r.get('run_outcome') in VALID
@@ -1265,9 +1358,20 @@ def check_query_rows(tun: List[dict], ds: str) -> None:
             f = next((c for c in cand if os.path.isfile(c)), None)
             if f is None:
                 raise LogError(f'{uid}: {cf} {p!r} not found (tried {cand}; R134 (1))')
-            if sha256_file(f) != sha:
+            try:
+                with open(f, 'rb') as stream:
+                    raw = stream.read()
+            except OSError as exc:
+                raise LogError(f'{uid}: cannot read {cf} {f!r}: {exc}') from exc
+            if hashlib.sha256(raw).hexdigest() != sha:
                 raise LogError(f'{uid}: {f} changed after the run was logged (sha256 differs from {cs}; R134 (1))')
-            qs.append(glc.read_query(f))
+            name = query_before_name if when == 'before' else query_after_name
+            if name is not None and r.get('stage') in ('final', 'final_hil'):
+                folder = _results_dir(r, ds)
+                expected = os.path.join(folder, name) if folder else ''
+                if not expected or os.path.normcase(os.path.realpath(expected)) != os.path.normcase(os.path.realpath(f)):
+                    raise LogError(f'{uid}: --query-{when}-name {name!r} differs from the logged query file {p!r}')
+            qs.append(glc.parse_query(raw, f))
         if not need:
             continue
         why = glc.query_problem(qs[0], qs[1], check_run_boot=False)
@@ -1275,8 +1379,10 @@ def check_query_rows(tun: List[dict], ds: str) -> None:
             raise LogError(f'{uid}: the two saved answers: {why} (R134 (1), R134C4-1)')
         cols = ((r.get('boot_before') or '').lower(), (r.get('boot_after') or '').lower())
         if cols != (qs[0]['boot'].lower(), qs[1]['boot'].lower()):
-            raise LogError(f"{uid}: boot columns {cols} differ from the saved answers ({qs[0]['boot']}, "
+            raise LogError(f"{uid}: boot cua dong log / boot columns {cols} differ from the saved answers ({qs[0]['boot']}, "
                            f"{qs[1]['boot']}; R134 (1))")
+        checked[uid] = tuple(qs)
+    return checked
 
 
 # ── S05 v3.37 §4.3 (B8S-3): the outcome after the clip H comparison ────────────────────────────────────────────────
@@ -1285,27 +1391,67 @@ def so_h_outcome(o0: str, o1: Optional[str], vuot: bool, thieu: bool) -> tuple:
     the H0 outcome, no flag; clip H at the end missing: chua_ket_luan, flag thieu_H1, a lost run stays lost; above
     eps_H: lost in either -> hong_he_do, the same -> kept, different -> chua_ket_luan; flag calib_drift, plus
     calib_drift_split when the two differ (a lost run in one of the two is no split)."""
-    if thieu:
-        return ('hong_he_do' if o0 == 'hong_he_do' else 'chua_ket_luan'), ['thieu_H1']
-    if not vuot:
-        return o0, []
-    if o1 not in OUTCOMES:
-        raise LogError(f'above eps_H the H1 outcome must be one of {OUTCOMES}, got {o1!r}')
-    if 'hong_he_do' in (o0, o1):
-        return 'hong_he_do', ['calib_drift']
-    if o0 == o1:
-        return o0, ['calib_drift']
-    return 'chua_ket_luan', ['calib_drift', 'calib_drift_split']
+    try:
+        return drift_evidence.outcome(o0, o1, vuot, thieu)
+    except ValueError as exc:
+        raise LogError(str(exc)) from exc
 
 
-def _results_dir(r: dict, ds: str) -> Optional[str]:
+def _results_dir(r: dict, ds: str, *, existing=True) -> Optional[str]:
     """The results_dir of a logged row as a folder that exists (a relative name: in the dataset folder, then in the
-    working folder, as check_query_rows), or None."""
+    working folder, as check_query_rows), or None. For path containment alone, existing=False also resolves
+    a recorded folder of a lost run whose capture is absent."""
     p = r.get('results_dir', '')
     if not p:
         return None
     cand = [p] if os.path.isabs(p) else [os.path.join(ds, p), p]
-    return next((c for c in cand if os.path.isdir(c)), None)
+    return next((c for c in cand if os.path.isdir(c)), None if existing else cand[0])
+
+
+def esp32_path(row, results_dir, default='esp32.csv'):
+    # An explicit run path is relative to its results_dir, including bench names under pi/.
+    name = row.get('esp32_log') or default
+    path = os.path.join(results_dir or '', name)
+    if results_dir or row.get('esp32_log'):
+        if not results_dir or not all(_inside(p, results_dir) for p in (path, path + '.events.txt')):
+            raise LogError(f'{name!r}: ESP32 CSV and events must resolve under the results_dir of the run')
+    return path
+
+
+def gain_ack_path(row, results_dir, default='gain_ack.txt'):
+    name = row.get('gain_ack_file') or default
+    path = os.path.join(results_dir or '', name)
+    if (results_dir or row.get('gain_ack_file')) and not (results_dir and _inside(path, results_dir)):
+        raise LogError(f'{name!r}: gain ACK must resolve under the results_dir of the run')
+    return path
+
+
+def check_final_ack_files(rows, ds, default='gain_ack.txt'):
+    """Each saved gain-setting output belongs to one final run, even if copied or renamed."""
+    paths, hashes = {}, {}
+    for row in rows:
+        if row.get('stage') not in FINAL_PLATFORMS or row.get('campaign') not in CAMPAIGNS:
+            continue
+        if not row.get('gain_ack_file') and row.get('run_outcome') not in VALID:
+            continue  # A lost run need not have an ACK.
+        folder = _results_dir(row, ds, existing=False)
+        if not folder:
+            continue
+        path = gain_ack_path(row, folder, default)
+        uid = row.get('run_uid')
+        key = os.path.normcase(os.path.realpath(path))
+        if key in paths:
+            raise LogError(f'{uid}: gain ACK {path!r} already used by {paths[key]}')
+        paths[key] = uid
+        try:
+            digest = sha256_file(path)
+        except FileNotFoundError:
+            continue  # Required evidence is checked against the outcome after so-h.
+        except OSError as exc:
+            raise LogError(f'{uid}: cannot read gain ACK {path!r}: {exc}') from exc
+        if digest in hashes:
+            raise LogError(f'{uid}: gain ACK {path!r} has the same SHA-256 as the ACK of {hashes[digest]}')
+        hashes[digest] = uid
 
 
 def _inside(path: str, folder: str) -> bool:
@@ -1345,20 +1491,21 @@ def h0_file(r: dict, ds: str) -> str:
     raise LogError(f'run {uid}: no file under {d} with the gate_json_sha256 of the log (the H0 scorer file, C9D-1)')
 
 
-def _finite_number(x, what: str) -> float:
-    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0:
-        raise LogError(f'{what}: {x!r} is not a finite number >= 0')
-    return float(x)
+def check_drift_thresholds(cd, uid, original=False):
+    try:
+        return drift_evidence.check_file(cd, tuple(FINAL_SPEEDS)) if original else drift_evidence.check(cd)
+    except ValueError as exc:
+        raise LogError(f'run {uid}: {exc} (C9D-5)') from exc
 
 
-def check_score_final(r: dict, path: str, ds: str) -> tuple:
+def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tuple:
     """The output of c7_calib_drift.py gop for logged car run r, checked (command so-h and apply_so_h); returns
     (outcome after the comparison, flags, the calib_drift block). Checks:
       * the run is a car run of a campaign; outcome_h0 = its logged (provisional) outcome;
       * C9D-1: the file is under the run's results_dir and is the H0 scorer file of the run (h0_file) with only
         'outcome' and 'calib_drift' changed: a file of another run with the same outcome and gate is refused;
-      * C9D-5: vuot is computed again, D_H_mm > eps_H_mm (clip H at the end missing: no D_H_mm, vuot true); above
-        eps_H, outcome_h1 = the outcome of the kept H1 score (h1_score) and its gate, recomputed, gives it;
+      * J v6 §5: vuot is computed from position, heading and missing quantities; above a threshold or when a
+        quantity is missing with H1 present, recompute the outcome of the kept H1 score (h1_score) and its gate;
       * the outcome and flags of the file = so_h_outcome; the gate of the file (the H0 scoring) = the logged gate."""
     uid = r.get('run_uid')
     if r.get('platform') != 'HW' or r.get('campaign') not in CAMPAIGNS:
@@ -1367,12 +1514,26 @@ def check_score_final(r: dict, path: str, ds: str) -> tuple:
         with open(path, encoding='utf-8') as f:
             d = json.load(f)
         cd = d['calib_drift']
-        o0, o1, flags = cd['outcome_h0'], cd.get('outcome_h1'), list(cd['flags'])
+        o0, o1, flags = cd['outcome_h0'], cd.get('outcome_h1'), cd['flags']
         vuot, thieu = cd['vuot'], cd['thieu_H1']
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LogError(f'score_final {path!r}: not an output of c7_calib_drift.py gop ({exc})')
-    if not isinstance(vuot, bool) or not isinstance(thieu, bool) or not set(flags) <= set(SO_H_FLAGS):
-        raise LogError(f'score_final {path!r}: vuot, thieu_H1 must be true/false, flags in {SO_H_FLAGS}')
+    if drift is not None:
+        version = check_drift_thresholds(drift, uid, original=True)
+        historical = 'version' not in cd and not any(k in cd for k in drift_evidence.V2_FIELDS)
+        if historical:
+            cd['version'] = version
+            cd.update({k: drift[k] for k in drift_evidence.V2_FIELDS if k in drift})
+        for k in (*drift_evidence.SESSIONS, *drift_evidence.BASE_FIELDS, *drift_evidence.V2_FIELDS):
+            if k in drift and (k not in cd or cd[k] != drift[k]):
+                raise LogError(f'run {uid}: score_final and --drift disagree in {k}')
+    elif new and 'version' not in cd and not any(k in cd for k in drift_evidence.V2_FIELDS):
+        raise LogError(f'run {uid}: unversioned position-only gop: give --drift with the original v1 or v2 comparison')
+    combined_version = check_drift_thresholds(cd, uid)
+    if drift is not None and combined_version != version:
+        raise LogError(f'run {uid}: score_final and --drift disagree in version')
+    if not isinstance(flags, list) or any(flag not in SO_H_FLAGS for flag in flags):
+        raise LogError(f'score_final {path!r}: expected a list of flags in {SO_H_FLAGS}')
     if o0 != r.get('run_outcome'):
         raise LogError(f"run {uid}: outcome_h0 {o0!r} of the file is not the logged outcome "
                        f"{r.get('run_outcome')!r} (another run, or the log was written with another scoring)")
@@ -1388,18 +1549,15 @@ def check_score_final(r: dict, path: str, ds: str) -> tuple:
             {k: v for k, v in h0.items() if k != 'outcome'}:
         raise LogError(f'run {uid}: score_final {path!r} is not the H0 scorer file of the run ({h0p}) with only '
                        f'outcome and calib_drift added (C9D-1)')
-    if thieu:                                                                      # C9D-5
-        if cd.get('D_H_mm') is not None or not vuot:
-            raise LogError(f'run {uid}: thieu_H1 comes with vuot true and no D_H_mm (C9D-5)')
-    else:
-        dh = _finite_number(cd.get('D_H_mm'), f'run {uid}: D_H_mm')
-        eps = _finite_number(cd.get('eps_H_mm'), f'run {uid}: eps_H_mm')
-        if vuot != (dh > eps):
-            raise LogError(f'run {uid}: vuot {vuot} but D_H_mm {dh} vs eps_H_mm {eps} (C9D-5)')
+    if drift is not None:
+        try:
+            drift_evidence.check_score_scope(h0, drift, 'H0')
+        except ValueError as exc:
+            raise LogError(f'run {uid}: {exc}') from exc
     if vuot and not thieu:
         h1 = cd.get('h1_score')
         if not isinstance(h1, dict) or h1.get('outcome') != o1:
-            raise LogError(f'run {uid}: above eps_H, outcome_h1 {o1!r} must be the outcome of the kept H1 score '
+            raise LogError(f'run {uid}: vuot requires an H1 score, and outcome_h1 {o1!r} must match that score '
                            f'(h1_score; C9D-5)')
         g1 = h1.get('gate_v3')                         # C9D2-1: a lost H1 may carry no gate, or null
         h1_kn = 'trang_thai_luot' in h1 and check_luoi_dict(h1, f'run {uid}: h1_score') == KHONG_NUT    # GC6-13
@@ -1436,6 +1594,8 @@ def check_score_final(r: dict, path: str, ds: str) -> tuple:
                 check_outcome_vs_gate(o1, g1, 'HW', fc, sd)
             except LogError as exc:
                 raise LogError(f'run {uid}: outcome_h1 {o1} and the gate of the H1 score: {exc} (C9D-5, C9D2-2)')
+    elif cd.get('h1_score') is not None:
+        raise LogError(f'run {uid}: unexpected h1_score without a second scoring')
     final, want = so_h_outcome(o0, o1, vuot, thieu)
     if d.get('outcome') != final or sorted(flags) != sorted(want):
         raise LogError(f"score_final {path!r}: outcome {d.get('outcome')!r}, flags {flags} disagree with "
@@ -1451,7 +1611,13 @@ def check_score_final(r: dict, path: str, ds: str) -> tuple:
     return final, flags, cd
 
 
-def so_h(ds: str, run_uid: str, score_final: str) -> dict:
+def drift_columns(cd):
+    return {k: _num(cd.get(k)) if k.startswith(('D_', 'eps_')) else
+            ('true' if cd[k] else 'false') if k == 'vuot_do_thieu' and k in cd else cd.get(k) or ''
+            for k in DRIFT_FIELDS}
+
+
+def so_h(ds: str, run_uid: str, score_final: str, drift_file='') -> dict:
     """Command so-h: one row of SO_H for car run `run_uid` from the output of c7_calib_drift.py gop (score_final.json:
     'outcome' and the 'calib_drift' block), checked by check_score_final; any run below eps_H too (outcome kept,
     C9D-2: the row shows the comparison was made). The run must be in the log and not given before."""
@@ -1463,12 +1629,16 @@ def so_h(ds: str, run_uid: str, score_final: str) -> dict:
         raise LogError(f'run {run_uid}: the clip H comparison is for car runs of a campaign (O1 §4)')
     if any(x.get('run_uid') == run_uid for x in read_rows(os.path.join(ds, SO_H))):
         raise LogError(f'run {run_uid}: already in {SO_H} (one row per run, append only)')
-    final, flags, cd = check_score_final(r, score_final, ds)
+    drift, drift_sha = read_json_sha(drift_file, '--drift') if drift_file else (None, '')
+    if drift_file and not isinstance(drift, dict):
+        raise LogError('--drift: expected a JSON object')
+    final, flags, cd = check_score_final(r, score_final, ds, drift, new=True)
     o0, vuot = cd['outcome_h0'], cd['vuot']
     row = dict(run_uid=run_uid, outcome_tam=o0, outcome_sau=final, flags=','.join(flags),
                vuot='true' if vuot else 'false', D_H_mm=_num(cd.get('D_H_mm')),
                score_final_file=os.path.abspath(score_final), score_final_sha256=sha256_file(score_final),
-               ghi_luc=_iso(now()))
+               ghi_luc=_iso(now()), drift_file=os.path.abspath(drift_file) if drift_file else '',
+               drift_sha256=drift_sha, **drift_columns(cd))
     append_row(os.path.join(ds, SO_H), SO_H_COLS, row)
     return row
 
@@ -1513,11 +1683,21 @@ def apply_so_h(tun: List[dict], ds: str) -> List[dict]:
         if not os.path.isfile(p) or sha256_file(p) != s.get('score_final_sha256'):
             raise LogError(f"{SO_H}: run {r.get('run_uid')}: {p!r} missing or changed since so-h")
         try:                                           # C9D-1, C9D-5: the same checks as at so-h
-            final, want, cd = check_score_final(r, p, ds)
+            drift_path, drift_sha = s.get('drift_file'), s.get('drift_sha256')
+            drift = None
+            if drift_path or drift_sha:
+                drift, sha = read_json_sha(drift_path or '', 'drift_file')
+                if sha != drift_sha or not isinstance(drift, dict):
+                    raise LogError(f'{drift_path!r}: drift_file changed since so-h')
+            final, want, cd = check_score_final(r, p, ds, drift)
         except LogError as exc:
             raise LogError(f'{SO_H}: {exc}')
+        if any((s.get(k) or '') != v for k, v in drift_columns(cd).items()):
+            raise LogError(f"{SO_H}: run {r.get('run_uid')}: drift fields differ from the comparison file")
         if s.get('vuot') != ('true' if cd['vuot'] else 'false'):      # RC1-1: vuot decides the H1 scoring (apply_moc)
             raise LogError(f"{SO_H}: run {r.get('run_uid')}: vuot {s.get('vuot')!r} is not that of the score_final file")
+        if (s.get('D_H_mm') or '') != _num(cd['D_H_mm']):
+            raise LogError(f"{SO_H}: run {r.get('run_uid')}: D_H_mm differs from the comparison file")
         if (final, sorted(want)) != (s.get('outcome_sau'), sorted(flags)):
             raise LogError(f"{SO_H}: run {r.get('run_uid')}: outcome_sau / flags disagree with the rule of O1 §4")
         r = dict(r, run_outcome=final, so_h_flags=','.join(flags))
@@ -1584,7 +1764,13 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
     to summary, not to freeze; S05 v3.40 4.3 Q1, Liam 17/11 at THESIS "Nhờ C13 thêm kiểm (Recommended)"): at least
     CONFIRM_PER_LEVEL valid runs at every level (trajectory) of the gate. tun_after: the live rows after apply_so_h
     (a row without so-h keeps its logged outcome)."""
-    conf = [r for r in tun_after if r.get('campaign') == campaign and r.get('platform') == 'HW'
+    try:
+        t_frz = _parse_t(frozen_at)
+        history = [r for r in tun_after if r.get('campaign') == campaign and r.get('stage') in TUNE_STAGES
+                   and _parse_t(r.get('wall_end') or r['wall_start']) <= t_frz]
+    except (ValueError, TypeError, KeyError) as exc:
+        return f'time stamps not readable ({exc})'
+    conf = [r for r in history if r.get('platform') == 'HW'
             and r.get('stage') == 'confirm' and r.get('gain_set_id') == gain_set]
     if not conf:
         return f'no confirm car run of {gain_set} in the log'
@@ -1598,7 +1784,7 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
     # levels of the block)
     levels = None if levels is None else tuple(levels)          # GT3-2: an iterator is read once, used twice
     lv = set(levels) if levels is not None else {r.get('trajectory') for r in block}
-    stop = sorted(f'{k[2]}@{k[3]}' for k, n in c8b_refusals(tun_after).items()
+    stop = sorted(f'{k[2]}@{k[3]}' for k, n in c8b_refusals(history).items()
                   if k[0] == campaign and k[1] == gain_set and k[2] in lv and n > C8B_RERUNS_MAX)
     if stop:
         return (f"{gain_set}: level(s) {', '.join(stop)} stopped after {C8B_RERUNS_MAX} reruns for the C8b time check "
@@ -1621,7 +1807,6 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
                     '(S05 4.3, 2 x |G|)')
     try:
         last = max(_parse_t(so[r['run_uid']]['ghi_luc']) for r in block if r.get('run_uid') in so)
-        t_frz = _parse_t(frozen_at)
     except (ValueError, TypeError, KeyError) as exc:
         return f'block {bid}: time stamps not readable ({exc})'
     if t_frz < last:
@@ -1705,6 +1890,7 @@ def check_gate_rows(tun: List[dict], gate_file=None) -> None:
     O1 v11.33: gate_file (gate_c8.GateC8, the summary's --gate-file) gives the so_do set of every gate row
     (row_so_do) and the SHA its gate must carry (gate_file_problem)."""
     for r in tun:
+        check_final_platform(r)
         if r.get('gate_report_only'):                   # SD1-7 (Codex 24/11 round 2): on every row, also one that
             raise LogError(f"{r.get('run_uid')}: gate_report_only {r.get('gate_report_only')!r}: report only is no "
                            'rule since 23/11; the column of before is refused on every row (SD1-7)')   # has no gate
@@ -1860,14 +2046,25 @@ def _num_text(s) -> str:
         return str(s)
 
 
+def gain_bits(row):
+    import gain_line_check as glc
+    try:
+        return {x: glc.f32_bits(row['g_' + x]) for x in GAINS if row.get('g_' + x) not in (None, '')}
+    except glc.InputError as exc:
+        raise LogError(f"{row.get('run_uid')}: {exc}") from exc
+
+
 def map_key(r: dict) -> tuple:
     """One candidate at one level (S05 v3.15 4.5 step 2): (campaign, gain set id, task, speed as a number).
     The stage is not in it (Codex S315-3: a run of the same gain at the same level in another HIL stage counts
     against the same reruns); the gain values are checked for agreement in map_refusals (S315-2). A figure-8
     task gives its level FIG8[task], not the speed as typed (S315-R2-1: check_task allows 1e-9 around it)."""
+    return (r.get('campaign', ''), r.get('gain_set_id', ''), *condition_key(r))
+
+
+def condition_key(r: dict) -> tuple:
     task = r.get('trajectory', '')
-    speed = repr(float(FIG8[task])) if task in FIG8 else _num_text(r.get('speed_mps'))
-    return (r.get('campaign', ''), r.get('gain_set_id', ''), task, speed)
+    return task, repr(FINAL_SPEEDS[task]) if task in FINAL_SPEEDS else _num_text(r.get('speed_mps'))
 
 
 def live_rows(tun: List[dict]) -> List[dict]:
@@ -1896,7 +2093,7 @@ def map_refusals(tun: List[dict]) -> Dict[tuple, int]:
             raise LogError(f'{uid}: a HIL run carries its gain set id (--gain-set; S05 v3.15 4.5 step 2 counts '
                            'reruns per candidate)')
         k = map_key(r)
-        g = {x: _num_text(r.get('g_' + x)) for x in GAINS if r.get('g_' + x, '') != ''}
+        g = gain_bits(r)
         old = gains.setdefault(k, g)
         diff = sorted(x for x in set(g) & set(old) if g[x] != old[x])
         if diff:
@@ -1928,10 +2125,22 @@ def check_map_rows(tun: List[dict]) -> None:
                            'step 2 needs it to tell a mapped run from a refused one')
 
 
+def final_gain_key(gs):
+    owner = (gs or '').partition('/')[0]
+    return owner if owner in ('RQ2-INIT-PID', 'RQ2-INIT-LADRC') else gs
+
+
 def final_key(r: dict) -> tuple:
     """A condition of the final session (S05 4.6), as in _final_stops."""
-    return (r.get('stage', ''), r.get('campaign', ''), r.get('gain_set_id', ''), r.get('platform', ''),
-            r.get('trajectory', ''), r.get('speed_mps', ''))
+    gs = r.get('gain_set_id', '')
+    if r.get('stage') in ('final', 'final_hil'):
+        gs = final_gain_key(gs)
+        if r.get('stage') == 'final' and r.get('campaign') in ('RQ2-INIT-PID', 'RQ2-INIT-LADRC'):
+            if gs and gs != r['campaign']:
+                raise LogError(f"{r.get('run_uid')}: gain set {gs} does not belong to {r['campaign']}")
+            gs = r['campaign']  # Historical floor rows can identify the initial set by campaign alone.
+    return (r.get('stage', ''), r.get('campaign', ''), gs, r.get('platform', ''),
+            *condition_key(r))
 
 
 def final_lost_streak(tun: List[dict], key: tuple) -> int:
@@ -1973,7 +2182,7 @@ def c8b_refusals(tun: List[dict]) -> Dict[tuple, int]:
                            'chua_ket_luan), no run after that')
         old = gains.setdefault(k, {})
         if own:
-            g = {x: _num_text(r.get('g_' + x)) for x in GAINS if r.get('g_' + x, '') != ''}
+            g = gain_bits(r)
             diff = sorted(x for x in set(g) & set(old) if g[x] != old[x])
             if diff:
                 raise LogError(f"{uid}: gain set {r.get('gain_set_id')} with other values of {', '.join(diff)} than an "
@@ -2619,11 +2828,68 @@ def boot_problem(before, after) -> Optional[str]:
     return None
 
 
+def final_boot_problem(row, ds, queries, gain_ack_name='gain_ack.txt', esp32_name=None):
+    from s05_final_table import run_evidence_problem
+    rd = _results_dir(row, ds)
+    name = esp32_name or 'esp32.csv'
+    if (rd and row.get('platform') == 'HW' and not row.get('esp32_log') and esp32_name is None
+            and not os.path.exists(os.path.join(rd, name))):
+        # Floor logging is separate. A single named CSV/events pair identifies the capture.
+        names = [f for f in os.listdir(rd) if f.lower().endswith('.csv') and
+                 os.path.isfile(os.path.join(rd, f + '.events.txt'))]
+        if len(names) > 1:
+            return 'multiple ESP32 captures: give --esp32-log', None
+        if names:
+            name = names[0]
+    why = run_evidence_problem(row, queries, gain_ack_name, name, None, rd, boot_only=True)
+    return why, row.get('esp32_log') or name
+
+
+def check_trial_gain(row, ds, fill=False):
+    """Compare logged gains as firmware floats. At end, fill omitted gains from the SHA-verified file.
+    Pre-esp32_log rows could store just the tuned subset. Complete those in memory before counting."""
+    if not (row.get('campaign') in TUNED and row.get('stage') in (*TUNE_STAGES, 'hil_check')
+            and row.get('platform') in ('HW', 'HIL') and row.get('run_outcome') in VALID):
+        return
+    import gain_line_check as glc
+    from s05_final_table import run_gain_problem
+
+    uid = row.get('run_uid')
+    p, sha = row.get('trial_gain_file'), row.get('trial_gain_sha256')
+    if not p or not sha:
+        raise LogError(f'{uid}: judged tune run needs --gain-file (trial_gain_file / trial_gain_sha256; S05 6.3 L90)')
+    try:
+        _, want, _ = read_gain(p, row.get('controller'), ds, sha)
+        for name in GAINS:
+            col = 'g_' + name
+            bits = want['gains'].get(glc.ALIASES.get(name, name))
+            value = row.get(col)
+            if value not in (None, ''):
+                if glc.f32_bits(value) != bits:
+                    raise LogError(f'{uid}: {col}={value!r} differs from {p!r} as float32')
+            elif bits is not None:
+                if not fill and row.get('esp32_log'):
+                    raise LogError(f'{uid}: missing {col} from trial gain file {p!r}')
+                row[col] = repr(struct.unpack('<f', bits)[0])
+    except (OSError, ValueError) as exc:
+        raise LogError(f'{uid}: {exc}') from exc
+    rd = _results_dir(row, ds)
+    if not rd:
+        raise LogError(f'{uid}: results_dir missing, cannot verify #gain against the trial gain file')
+    why = run_gain_problem(esp32_path(row, rd), want, expected_boot=row.get('boot_before'),
+                           exact_first_seq=True)
+    if why:
+        raise LogError(f'{uid}: {why} (S05 6.3 L90): hong_he_do if gain evidence is missing or differs')
+    if fill:
+        row['esp32_log'] = row.get('esp32_log') or 'esp32.csv'
+
+
 def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Optional[float] = None,
         fail_cause: str = '', results_dir: str = '', notes: str = '', gate: Optional[dict] = None,
         gate_sha256: str = '', boot_before: Optional[str] = None, boot_after: Optional[str] = None,
         query_problem: Optional[str] = None, queries: Optional[tuple] = None, gate_file=None,
-        c8b_gio: Optional[str] = None, gate_khong_nut: bool = False, gate_path: str = '') -> dict:
+        c8b_gio: Optional[str] = None, gate_khong_nut: bool = False, gate_path: str = '', gain_file: str = '',
+        esp32_log: str = '', gain_ack: str = '') -> dict:
     """gate_khong_nut (F11): the scorer file (gate_sha256) is a c8b_luoi file of a run where no node could be scored
     (read_luoi_khong_nut): only chua_ket_luan on the floor, logged with fail cause KHONG_NUT. GC6-12: end reads that
     file itself (gate_path, its sha256 = gate_sha256) and needs the time file c8b_gio (under results_dir, c8b_gio_v1 of
@@ -2631,7 +2897,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
     query_problem (R134C3-3): why the two query answer files given on the command line are not two
     questions before and after the run (gain_line_check.query_problem); handled as missing / different boot.
     queries (R134C4-1): the two answers as read by gain_line_check.read_query (before, after; None = missing);
-    end checks them itself (query_problem, without the run's boot) and takes boot_before / boot_after from them.
+    end checks the two replies and takes boot_before / boot_after from them. A judged final_hil
+    or final car run also checks the ACK and the starts in the run's ESP32 CSV and events.
     A judged car / final_hil run needs them: two boot strings alone do not show two questions.
     gate_file (O1 v11.33): the C8 gate file (gate_c8.GateC8, CLI --gate-file); the run's so_do set is taken from it
     (row_so_do), and a gate scored with a gate file needs it (gate_file_problem)."""
@@ -2653,6 +2920,14 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
     if not bbad and queries is None and outcome in VALID and boot_needed(plat, stage):
         bbad = ('the two query answers (gain_send --query outputs read by gain_line_check.read_query) not given: '
                 'two boot strings do not show two questions (R134C4-1)')
+    evidence_row = dict(run['row'], results_dir=results_dir, esp32_log=esp32_log, gain_ack_file=gain_ack)
+    if esp32_log:
+        esp32_path(evidence_row, _results_dir(evidence_row, ds, existing=False))
+    if gain_ack:
+        gain_ack_path(evidence_row, _results_dir(evidence_row, ds, existing=False))
+    final_boot = stage in FINAL_PLATFORMS and plat == FINAL_PLATFORMS[stage]
+    if not bbad and final_boot and fail_cause == BOOT_FAIL and queries:
+        bbad, _ = final_boot_problem(evidence_row, ds, queries)
     if bbad and not (outcome == 'hong_he_do' and fail_cause == BOOT_FAIL):   # R134 (b)
         raise LogError(f'{bbad}: a run failed by operation, outcome hong_he_do with fail cause {BOOT_FAIL} '
                        '(S05 4.7 (iv), R3V-9)')
@@ -2729,11 +3004,11 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         raise LogError('paused: "resume" first (or the pause is lost time of the next segment)')
     t = now()
     _close_segment(run, t)
-    row = dict(run['row'])
+    row = evidence_row
     row.update({k: _fmt(v, 0) for k, v in segment_totals(run['segments']).items()})
-    row.update(run_outcome=outcome, wall_end=_iso(t), fail_cause=fail_cause, results_dir=results_dir)
+    row.update(run_outcome=outcome, wall_end=_iso(t), fail_cause=fail_cause)
     if completed is not None:
-        row['completed'] = str(int(completed))
+        row['completed'] = str(completed)
     if e_perp_max is not None:
         row['e_perp_max_m'] = f'{e_perp_max:.4f}'
     if gate is not None:
@@ -2748,12 +3023,32 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
             p = (q or {}).get('_path')
             if p and os.path.isfile(p):
                 row.update({cf: os.path.abspath(p), cs: sha256_file(p)})
+    if final_boot and outcome in VALID:
+        pair = check_query_rows([row], ds)[row['run_uid']]
+        why, name = final_boot_problem(row, ds, pair)
+        if why:
+            raise LogError(f'{why}: a run failed by operation, outcome hong_he_do with fail cause {BOOT_FAIL}')
+        row['esp32_log'] = name
+        row['gain_ack_file'] = gain_ack or 'gain_ack.txt'
     if notes:
         row['notes'] = (row.get('notes', '') + ' ' + notes).strip()
     if c8b_sha:
         row['c8b_gio_sha256'] = c8b_sha
+    if gain_file:
+        try:
+            row.update(trial_gain_file=os.path.abspath(gain_file), trial_gain_sha256=sha256_file(gain_file))
+        except OSError as exc:
+            raise LogError(f'--gain-file {gain_file!r}: {exc}') from exc
+    check_account_row(row, TUNING)
+    if stage in ('final', 'final_hil'):
+        check_final_freeze(row, ds=ds)
     # Codex S315-5: the log as it will be, this row included, checked before the row is written
+    check_trial_gain(row, ds, fill=True)
     after = live_rows(read_rows(os.path.join(ds, TUNING))) + [row]
+    if stage in ('final', 'final_hil'):
+        # Earlier clip-H comparisons already known at end can free a slot or reveal a stop.
+        check_final_limits(apply_so_h(after[:-1], ds) + [row])
+        check_final_ack_files(after, ds)
     check_map_rows([row])
     check_c8b_rows(after)                              # GT1-8: the time file of no other run
     if any(r.get('fail_cause') == KHONG_NUT for r in after):
@@ -2822,10 +3117,11 @@ def cancel(ds: str) -> dict:
     row = run['row']
     if active > 0:
         t0 = _parse_t(row['wall_start'])
-        eff = {'ngay': t0.date().isoformat(), 'bat_dau': t0.strftime('%H:%M:%S'), 'ket_thuc': t.strftime('%H:%M:%S'),
+        eff = {'ngay': t0.date().isoformat(), 'bat_dau': t0.time().isoformat(), 'ket_thuc': t.time().isoformat(),
                'gio': f'{active / 3600:.4f}', 'chien_dich': row['campaign'],
                'ghi_chu': f"rq3_log cancel truoc buoc run: {row['run_uid']} ({row['trajectory']} {row['speed_mps']}); "
                           f"gio = tong cac buoc da ghi"}
+        check_account_row(eff, EFFORT)
         append_row(os.path.join(ds, EFFORT), EFFORT_COLS, eff)
         run['effort_row'] = eff
     os.remove(_open_path(ds))
@@ -2833,44 +3129,235 @@ def cancel(ds: str) -> dict:
 
 
 # ── rows not tied to one live run ─────────────────────────────────────────
-def machine(ds: str, campaign: str, controller: str, script_run_id: str, results_dir: str, n_sim_evals: int,
-            t_machine_s: float, wall_start: str, wall_end: str, platform: str = 'SIM', stage: str = 'script',
-            session: str = 'MACHINE', notes: str = '', **active) -> dict:
-    """Summary row of a script run (S5-23 v2): one per (controller, account); n_sim_evals and
-    t_machine_s are this row's part, the rows of one script run add up to the run. Stage `script`
-    by default (S05 v3.7 §3.3, A-R2-4: an `explore` row would be left out of T and N, §4.8)."""
+PHASE_KINDS = ('S03', 'S3')
+MACHINE_KINDS = (*PHASE_KINDS, 'S04')
+
+
+def check_machine_rows(rows):
+    seen = set()
+    kinds = {}
+    for r in rows:
+        sid = r.get('script_run_id')
+        if not sid:
+            continue
+        c, ctrl, kind = r.get('campaign'), r.get('controller'), r.get('script_kind') or ''
+        accounts = {'': CAMPAIGNS, 'S04': CAMPAIGNS, 'S03': ('B-chung', 'RQ2'), 'S3': ('RQ2',)}
+        if (not ctrl or c not in accounts.get(kind, ()) or
+                (kind in PHASE_KINDS and (r.get('platform'), r.get('stage')) != ('SIM', 'script'))):
+            raise LogError(f'{sid}: invalid controller/account for script {kind!r} ({ctrl!r}, {c!r})')
+        if _f(r.get('n_sim_diagnostic')) > _f(r.get('n_sim_evals')):
+            raise LogError(f'{sid}: diagnostic count exceeds actual count')
+        key = sid, ctrl, c
+        if key in seen:
+            raise LogError(f'{sid}: duplicate script row for {ctrl}, {c}')
+        phase_kind = kind if kind in PHASE_KINDS else ''  # Older allocated rows have no kind.
+        if kinds.setdefault(sid, phase_kind) != phase_kind:
+            raise LogError(f'{sid}: inconsistent script_kind')
+        seen.add(key)
+
+
+def _machine_row(it, campaign, controller, script_run_id, results_dir, n_sim_evals, t_machine_s, wall_start,
+                 wall_end, platform, stage, session, notes, script_kind, n_sim_diagnostic, active):
     if campaign not in CAMPAIGNS:
         raise LogError(f'--campaign {campaign!r}: one of {CAMPAIGNS}')
-    if stage not in STAGES:
-        raise LogError(f'--stage one of {STAGES}')
-    it = next_iter_no(ds, session)
+    if stage not in STAGES or platform not in PLATFORMS:
+        raise LogError(f'--stage one of {STAGES}, --platform one of {PLATFORMS}')
+    if not script_run_id:
+        raise LogError('--script-run-id is required')
     row = {'session_id': session, 'iter_no': str(it), 'run_uid': f'{session}:{it}', 'date': wall_start[:10],
            'platform': platform, 'controller': controller, 'campaign': campaign, 'stage': stage,
-           'script_run_id': script_run_id, 'results_dir': results_dir, 'n_sim_evals': str(int(n_sim_evals)),
-           't_machine_s': _fmt(t_machine_s, 0), 'wall_start': wall_start, 'wall_end': wall_end, 'notes': notes}
+           'script_run_id': script_run_id, 'results_dir': results_dir, 'n_sim_evals': str(n_sim_evals),
+           'script_kind': script_kind, 'n_sim_diagnostic': str(n_sim_diagnostic),
+           't_machine_s': str(t_machine_s), 'wall_start': wall_start, 'wall_end': wall_end, 'notes': notes}
     for k in STEPS:
-        v = active.get(f't_{k}_s')
-        if v is not None:
-            row[f't_{k}_s'] = _fmt(float(v), 0)
-    append_row(os.path.join(ds, TUNING), TUNING_COLS, row)
+        field = f't_{k}_s'
+        if active.get(field) is not None:
+            row[field] = str(active[field])
+    check_account_row(row, TUNING)
     return row
+
+
+def _metadata_script_kind(path):
+    try:
+        import yaml
+    except ImportError as exc:
+        raise LogError(f'{path}: reading script metadata requires PyYAML') from exc
+    try:
+        with open(path, encoding='utf-8-sig') as f:
+            meta = yaml.safe_load(f)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return None
+    if isinstance(meta, dict):
+        spec = str(meta.get('spec', '')).split()
+        labels = (meta.get('script_kind'), spec[0] if spec else '')
+        return next((kind for kind in MACHINE_KINDS if kind in labels), None)
+
+
+def _check_machine_kind(ds, results_dir, declared):
+    phase_error = 'S03/S3: use machine-phases to allocate each controller/account from cited phases'
+    if declared in PHASE_KINDS:
+        raise LogError(phase_error)
+    result = _results_dir({'results_dir': results_dir}, ds, existing=False)
+    if not result:
+        raise LogError('machine needs --results-dir')
+    folder = Path(result).resolve()
+    dataset = Path(ds).resolve()
+    ancestors = (folder, *folder.parents)
+    # The dataset and its sibling results tree may be outside the working directory.
+    root = next((p for p in ancestors if p == dataset or p.name.lower() == '05_data'), None)
+    if root is None:
+        root = next((p for p in reversed(ancestors) if p.name.lower() == 'results'), None)
+    if root is None:
+        root = next((p for p in ancestors if p in (dataset.parent, Path.cwd())), folder)
+    identified = False
+    unknown = None
+    for parent in ancestors:
+        path = parent / 'meta.yaml'
+        if path.is_file():
+            kind = _metadata_script_kind(path)
+            if kind in PHASE_KINDS:
+                raise LogError(f'{path}: {phase_error}')
+            if kind:
+                identified = True
+            else:
+                unknown = path
+        if parent == root:
+            break
+    if not declared and (not folder.is_dir() or not identified or unknown):
+        raise LogError(f'{unknown or folder}: declare --script-kind to identify the script run')
+
+
+def machine(ds: str, campaign: str, controller: str, script_run_id: str, results_dir: str, n_sim_evals: int,
+            t_machine_s: float, wall_start: str, wall_end: str, platform: str = 'SIM', stage: str = 'script',
+            session: str = 'MACHINE', notes: str = '', script_kind: str = '', n_sim_diagnostic: int = 0,
+            **active) -> dict:
+    """Record one already allocated row of a script run."""
+    _check_machine_kind(ds, results_dir, script_kind)
+    row = _machine_row(next_iter_no(ds, session), campaign, controller, script_run_id, results_dir, n_sim_evals,
+                       t_machine_s, wall_start, wall_end, platform, stage, session, notes, script_kind,
+                       n_sim_diagnostic, active)
+    path = os.path.join(ds, TUNING)
+    check_machine_rows(live_rows(read_rows(path)) + [row])
+    append_row(path, TUNING_COLS, row)
+    return row
+
+
+def _phase_source(ds, text, what, script_run_id):
+    """Comparison key for a citation, with relative paths based at the dataset, then the working folder."""
+    s = text.strip() if isinstance(text, str) else ''
+    # Accept a path (including a Windows drive) and a line/range or clock time.
+    locator = r'(?:0*[1-9]\d*(?:-0*[1-9]\d*)?|(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?)'
+    match = re.fullmatch(r'((?:[A-Za-z]:)?[^:*?"<>|\r\n]+)[:@](' + locator + ')', s)
+    if not match or re.split(r'[/\\]', match[1])[-1].strip() in ('', '.', '..'):
+        raise LogError(f'{script_run_id}: source of the phase {what}: use FILE:LINE, FILE:FIRST-LAST '
+                       'or FILE@HH:MM:SS on one line')
+    path, position = match.groups()
+    dataset_path = os.path.join(ds, path)
+    if os.path.isfile(dataset_path) or not os.path.isfile(path):
+        path = dataset_path
+    if ':' in position:
+        if '.' in position:
+            position = position.rstrip('0').rstrip('.')
+    else:
+        first, _, last = position.partition('-')
+        first, last = int(first), int(last or first)
+        if last < first:
+            raise LogError(f'{script_run_id}: source of the phase {what}: reversed line range {match[2]}')
+        position = (first, last)
+    return os.path.normcase(os.path.realpath(path)), position
+
+
+def _logged_phase_sources(ds, rows):
+    """Read individual citations, since a machine row may aggregate several phase intervals."""
+    sources = set()
+    for r in rows:
+        if r.get('script_kind') not in ('S03', 'S3'):
+            continue
+        marker = f"{MANUAL} nguon pha {r.get('campaign')}: "
+        _, found, citations = (r.get('notes') or '').rpartition(marker)
+        if found:
+            for citation in citations.split(' | '):
+                m = re.fullmatch(r'(.+?)\.\.(.+?) PID \d+/\d+ LADRC \d+/\d+ \(gio: (.+); so: (.+)\)', citation)
+                if not m:
+                    raise LogError(f"{r.get('run_uid')}: cannot read logged phase source {citation!r}")
+                sources.add((_parse_t(m[1]), _parse_t(m[2]), _phase_source(ds, m[3], 'start/end', r['run_uid']),
+                             _phase_source(ds, m[4], 'counts', r['run_uid'])))
+    return sources
+
+
+def machine_phases(ds, script_kind, script_run_id, results_dir, phases, notes=''):
+    """Allocate each elapsed phase by actual counts, then write one row per controller and account.
+
+    A phase is (ACCOUNT, START, END, N_PID, N_LADRC, DIAG_PID, DIAG_LADRC, SOURCE_TIMES, SOURCE_COUNTS). The
+    numbers are typed by hand until S03 section 7 names a notes.json field for them (X3-1, CODE 26/11): each
+    phase carries the source of its START/END (file, line of the run log) and of its four counts (file, line of
+    sealed/notes.json); both are required and written, with the typed numbers, in the notes of every row the
+    phase goes into, after the [nhap_tay] flag."""
+    totals = {}
+    cited = {}
+    intervals = set()
+    path = os.path.join(ds, TUNING)
+    existing = read_rows(path)
+    if any(r.get('script_run_id') == script_run_id for r in existing):
+        raise LogError(f'{script_run_id}: duplicate script import')
+    sources = _logged_phase_sources(ds, existing)
+    for ph in phases:
+        if len(ph) != 9:
+            raise LogError(f'{script_run_id}: a phase needs 9 fields (ACCOUNT START END N_PID N_LADRC DIAG_PID '
+                           f'DIAG_LADRC SOURCE_TIMES SOURCE_COUNTS), got {len(ph)}')
+        account, start, end_, pid, ladrc, pid_diag, ladrc_diag, src_t, src_n = ph
+        time_ref = _phase_source(ds, src_t, 'start/end', script_run_id)
+        count_ref = _phase_source(ds, src_n, 'counts', script_run_id)
+        try:
+            t0, t1 = _parse_t(start), _parse_t(end_)
+            elapsed = (t1 - t0).total_seconds()
+        except (ValueError, TypeError) as exc:
+            raise LogError(f'{script_run_id}: invalid phase interval {start!r} to {end_!r}') from exc
+        interval = (account, t0, t1)
+        source = (t0, t1, time_ref, count_ref)
+        if interval in intervals or source in sources:
+            raise LogError(f'{script_run_id}: duplicate phase {account} {start}..{end_}')
+        intervals.add(interval)
+        sources.add(source)
+        _nonnegative(elapsed, 'phase elapsed seconds')
+        for v in (pid, ladrc, pid_diag, ladrc_diag):
+            _nonnegative(v, 'phase count', count=True)
+        try:
+            pid, ladrc, pid_diag, ladrc_diag = map(int, (pid, ladrc, pid_diag, ladrc_diag))
+        except (ValueError, TypeError) as exc:
+            raise LogError('phase counts are required') from exc
+        for ctrl, n, diag in (('PID', pid, pid_diag), ('LADRC', ladrc, ladrc_diag)):
+            if diag > n:
+                raise LogError('phase diagnostic count exceeds actual count')
+            total = totals.setdefault((account, ctrl), [0, 0, 0.0, t0, t1])
+            total[0] += n
+            total[1] += diag
+            total[2] += elapsed * (n / (pid + ladrc) if pid + ladrc else 0.5)
+            total[3], total[4] = min(total[3], t0), max(total[4], t1)
+        cited.setdefault(account, []).append(
+            f'{start}..{end_} PID {pid}/{pid_diag} LADRC {ladrc}/{ladrc_diag} '
+            f'(gio: {src_t.strip()}; so: {src_n.strip()})')
+    session = 'MACHINE'
+    it = next_iter_no(ds, session)
+
+    def row_notes(account):
+        return (f'{notes} ' if notes else '') + f'{MANUAL} nguon pha {account}: ' + ' | '.join(cited[account])
+
+    rows = [_machine_row(it + i, c, ctrl, script_run_id, results_dir, n, seconds, t0.isoformat(), t1.isoformat(),
+                         'SIM', 'script', session, row_notes(c), script_kind, diag, {})
+            for i, ((c, ctrl), (n, diag, seconds, t0, t1)) in enumerate(totals.items())]
+    if not rows:
+        raise LogError('at least one phase is required')
+    check_machine_rows(rows)
+    if os.path.exists(path) and _header(path) != TUNING_COLS:
+        raise LogError(f'{TUNING}: header differs from S05 §6; run "rq3_log.py migrate" first')
+    _write_all(path, TUNING_COLS, existing + rows)
+    return rows
 
 
 def effort(ds: str, date: str, start: str, end_: str, campaign: str = '', khoan: str = '', nhan: str = '',
            ghi_chu: str = '', **extra) -> dict:
     """One row of m7_dev_effort_log.csv from the times Liam reports (never made up)."""
-    if bool(campaign) == bool(khoan):
-        raise LogError('exactly one of --campaign, --khoan (S05 §6.2)')
-    if campaign and campaign not in CAMPAIGNS or khoan and khoan not in KHOAN:
-        raise LogError(f'--campaign one of {CAMPAIGNS}, --khoan one of {KHOAN}')
-    if nhan not in ('', 'hoc'):
-        raise LogError('--nhan hoc or nothing')
-    if nhan == 'hoc' and not ghi_chu:
-        raise LogError('a hoc row names what was read (S05 §3.1)')
-    if nhan == 'hoc' and is_clip_h(ghi_chu):                    # RS1-1: clip H filming is work in the caps
-        raise LogError(f'ghi_chu {CLIP_H_NOTE}: clip H filming is campaign work, not hoc (S05 v3.44 §3.2 H6)')
-    if nhan == 'hoc' and not ghi_chu.startswith(MANUAL):
-        ghi_chu = f'{MANUAL} {ghi_chu}'                 # EA-7: times typed, not stamped by the script
     t0 = dt.datetime.fromisoformat(f'{date}T{start}')
     t1 = dt.datetime.fromisoformat(f'{date}T{end_}')
     if t1 <= t0:
@@ -2880,6 +3367,9 @@ def effort(ds: str, date: str, start: str, end_: str, campaign: str = '', khoan:
     row = {'ngay': date, 'bat_dau': start, 'ket_thuc': end_, 'gio': f'{(t1 - t0).total_seconds() / 3600:.4f}',
            'chien_dich': campaign, 'khoan': khoan, 'nhan': nhan, 'ghi_chu': ghi_chu}
     row.update({k: v for k, v in extra.items() if v not in (None, '')})
+    check_account_row(row, EFFORT)
+    if nhan == 'hoc' and not row['ghi_chu'].startswith(MANUAL):
+        row['ghi_chu'] = f"{MANUAL} {row['ghi_chu']}"     # EA-7: times typed, not stamped by the script
     append_row(os.path.join(ds, EFFORT), EFFORT_COLS, row)
     return row
 
@@ -2900,10 +3390,7 @@ def hoc_start(ds: str, campaign: str, ghi_chu: str) -> dict:
     """EA-7 (S05 §3.1 R-2): open a hoc segment; the script stamps its start (PC clock)."""
     if campaign not in TUNED:
         raise LogError(f'--campaign one of {TUNED} (hoc of a campaign, S05 §3.1)')
-    if not ghi_chu:
-        raise LogError('a hoc row names what was read (S05 §3.1)')
-    if is_clip_h(ghi_chu):                                       # RS1-1
-        raise LogError(f'ghi_chu {CLIP_H_NOTE}: clip H filming is campaign work, not hoc (S05 v3.44 §3.2 H6)')
+    check_account_row(dict(chien_dich=campaign, nhan='hoc', ghi_chu=ghi_chu), EFFORT)
     if _load_hoc(ds):
         raise LogError('a hoc segment is open: "hoc-end" first (one segment at a time)')
     if _load_open(ds):
@@ -2921,9 +3408,10 @@ def hoc_end(ds: str, ghi_chu: str = '') -> dict:
     if not seg:
         raise LogError('no open hoc segment: "hoc-start" first')
     t0, t1 = _parse_t(seg['start']), now()
-    row = {'ngay': t0.date().isoformat(), 'bat_dau': t0.strftime('%H:%M:%S'), 'ket_thuc': t1.strftime('%H:%M:%S'),
+    row = {'ngay': t0.date().isoformat(), 'bat_dau': t0.time().isoformat(), 'ket_thuc': t1.time().isoformat(),
            'gio': f'{(t1 - t0).total_seconds() / 3600:.4f}', 'chien_dich': seg['campaign'], 'nhan': 'hoc',
            'ghi_chu': (seg['ghi_chu'] + (' ' + ghi_chu if ghi_chu else '')).strip()}
+    check_account_row(row, EFFORT)
     append_row(os.path.join(ds, EFFORT), EFFORT_COLS, row)
     os.remove(_hoc_path(ds))
     return row
@@ -2936,9 +3424,11 @@ def hwfail(ds: str, date: str, session: str, campaign: str, platform: str, what:
                        'time is in no run (S05 v3.7 §3.3, EA-1)')
     if campaign not in CAMPAIGNS or cause not in CAUSES:
         raise LogError(f'--campaign one of {CAMPAIGNS}, --cause one of {CAUSES}')
+    _nonnegative(fix_h, 'gio_sua')
     row = {'ngay': date, 'session_id': session, 'chien_dich': campaign, 'nen_tang': platform, 'thu_hong': what,
            'nguyen_nhan': cause, 'gio_sua': f'{fix_h:.2f}', 'iter_no': iter_no, 'ghi_chu': notes}
     row.update({k: v for k, v in extra.items() if v not in (None, '')})
+    check_account_row(row, HWFAIL)
     append_row(os.path.join(ds, HWFAIL), HWFAIL_COLS, row)
     return row
 
@@ -2979,9 +3469,17 @@ def freeze(ds: str, campaign: str, stop_reason: str, gain_set: str, gain_file: s
         # L81 (Liam 11/11): .gitattributes keeps 05_DATA/**/*gain_*.json byte-exact (-text), so the
         # sha256 still matches after a checkout; another name would get its line ends converted
         raise LogError(f'--gain-file {base!r}: name must contain "gain_" and end in .json (.gitattributes L81)')
-    if any(r['campaign'] == campaign for r in read_rows(os.path.join(ds, FREEZE))):
+    if campaign in freeze_rows(ds, campaign):
         raise LogError(f'{campaign} already frozen')
-    at = at or _iso(now())
+    try:
+        _, _, gain_sha = read_gain(gain_file, campaign.split('-')[-1])
+    except ValueError as exc:
+        raise LogError(str(exc)) from exc
+    try:
+        t = _freeze_time(at) if at else now()
+    except (ValueError, TypeError) as exc:
+        raise LogError(f'--at {at!r}: invalid frozen_at') from exc
+    at = t.isoformat(timespec='microseconds')
     if stop_reason == 'khoi_xac_nhan_dat':                                         # C9D-4
         why = confirm_block_problem(apply_after(live_rows(read_rows(os.path.join(ds, TUNING))), ds), ds, campaign,
                                     gain_set, at)
@@ -2989,9 +3487,93 @@ def freeze(ds: str, campaign: str, stop_reason: str, gain_set: str, gain_file: s
             raise LogError(f'--stop-reason khoi_xac_nhan_dat: {why} (C9D-4)')
     row = {'campaign': campaign, 'frozen_at': at, 'stop_reason': stop_reason,
            'stop_cause': stop_cause, 'gain_set_id': gain_set, 'gain_file': gain_file.replace('\\', '/'),       # same text on any OS
-           'gain_sha256': sha256_file(gain_file), 'notes': notes}
+           'gain_sha256': gain_sha, 'notes': notes}
     append_row(os.path.join(ds, FREEZE), FREEZE_COLS, row)
     return row
+
+
+def freeze_rows(ds, campaign=None, *, defer_gain_errors=False):
+    rows = {}
+    for r in read_rows(os.path.join(ds, FREEZE)):
+        c = r.get('campaign')
+        if campaign is not None and c != campaign:
+            continue
+        if c in rows:
+            raise LogError(f'{FREEZE}: {c} is frozen twice')
+        gs = r.get('gain_set_id')
+        if c not in TUNED or gain_owner(gs) != c:
+            raise LogError(f'{FREEZE}: gain_set_id {gs!r} does not belong to campaign {c!r}')
+        try:
+            _freeze_time(r['frozen_at'])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LogError(f'{FREEZE}: {gs}: invalid frozen_at {r.get("frozen_at")!r}') from exc
+        try:
+            path, want, _ = read_gain(r.get('gain_file') or '', c.split('-')[-1], ds, r.get('gain_sha256') or '')
+        except ValueError as exc:
+            why = f'{FREEZE}: {gs}: {exc}'
+            if not defer_gain_errors:
+                raise LogError(why) from exc
+            rows[c] = dict(r, gain_error=why)
+            continue
+        rows[c] = dict(r, gain_file=path, want=want)
+    return rows
+
+
+def read_gain(path, controller, ds=None, expected_sha=None):
+    """Resolve the logged name and decode exactly the bytes used for its SHA-256."""
+    import gain_line_check as glc
+    candidates = [os.path.join(ds, path), path] if ds and not os.path.isabs(path) else [path]
+    problems = []
+    for p in candidates:
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, 'rb') as f:
+                raw = f.read()
+        except OSError as exc:
+            problems.append(f'{p}: khong doc duoc ({exc})')
+            continue
+        sha = hashlib.sha256(raw).hexdigest()
+        if expected_sha is not None and sha != expected_sha:
+            problems.append(f'{p}: khac gain_sha256 (SHA-256 {sha})')
+            continue
+        want = glc.parse_gain_file(raw, p)
+        if want['ctrl'] != {'PID': 'PID', 'LADRC': 'ADRC'}.get(controller):
+            raise ValueError(f"gain file {p}: ctrl {want['ctrl']}, the set is of {controller}")
+        return p, want, sha
+    details = '; '.join(problems) if problems else f'not found (tried {candidates})'
+    raise ValueError(f'gain_file {path!r}: {details}')
+
+
+def check_final_freeze(row, freezes=None, *, ds=None):
+    c, uid = row.get('campaign'), row.get('run_uid')
+    gs = row.get('gain_set_id')
+    if row.get('stage') == 'final_hil':
+        if c != 'RQ2':
+            raise LogError(f'{uid}: a final_hil run is account RQ2 (§4.6)')
+        c = gain_owner(gs)
+    elif gs:
+        check_gain_set(c, 'final', gs)
+    elif c in CAMPAIGNS and c not in GAIN_OWNERS:
+        raise LogError(f'{uid}: a final car run must belong to the campaign of its gain set (got {c})')
+    if c in GAIN_OWNERS and row.get('controller') != c.split('-')[-1]:
+        raise LogError(f"{uid}: controller {row.get('controller')!r} does not match the gain set of {c}")
+    if c not in TUNED:
+        return
+    if freezes is None:
+        freezes = freeze_rows(ds, c)
+    f = freezes.get(c)
+    if not f:
+        raise LogError(f'{uid}: final run of {c} needs a row in {FREEZE}')
+    gs = f.get('gain_set_id')
+    if not gs or row.get('gain_set_id') != gs:
+        raise LogError(f"{uid}: final run of {c} with gain set {row.get('gain_set_id')}, frozen is {gs}")
+    try:
+        after = _parse_t(row['wall_start']) > _parse_t(f['frozen_at'])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise LogError(f'{uid}: invalid wall_start or frozen_at ({exc})') from exc
+    if not after:
+        raise LogError(f"{uid}: final run must start after frozen_at {f['frozen_at']}")
 
 
 # ── summary (S05 §6.3) ─────────────────────────────────────────────────────
@@ -3001,10 +3583,11 @@ SUMMARY_HEAD = ['campaign', 'T_operator_h', 'T_operator_no_hoc_h', 'T_machine_h'
                 'N_HW', 'N_hong', 'T_sua_h', 'stop_reason', 'stop_cause', 'stop_reason_check', 'cap_hit',
                 'T_tune_no_hoc_h', 'N_HW_tune', 'gate_result', 'gate_sha256', 'T_wall_end_src', 'B_chung_share',
                 'B_chung_after_freeze_h', 'hoc_nhap_tay_n', 'explore_T_operator_h', 'explore_N_SIM',
-                'explore_N_HIL', 'explore_N_HW', 'so_h_chua_n', 'moc_cho_n', 'moc_ha_n', 'T_clip_h_h']
+                'explore_N_HIL', 'explore_N_HW', 'so_h_chua_n', 'moc_cho_n', 'moc_ha_n', 'T_clip_h_h',
+                'T_12b_h', 'T_operator_no_12b_h', 'N_SIM_diagnostic']
 VALID = ('dat', 'khong_dat', 'chua_ket_luan')
 _COUNT = {'dat': 'pass', 'khong_dat': 'fail', 'chua_ket_luan': 'inconclusive', 'hong_he_do': 'invalid'}
-_SAME_CONDITION = ('campaign', 'platform', 'stage', 'trajectory', 'speed_mps', 'gain_set_id')
+_SAME_CONDITION = ('stage', 'campaign', 'gain_set_id', 'platform', 'trajectory', 'speed_mps')
 
 
 def read_gate_file(path: str, allow_fake: bool = False):
@@ -3082,7 +3665,7 @@ def _check_replacements(tun: List[dict]) -> None:
         old = by_uid.get(ref)
         if not old or old.get('run_outcome') != 'hong_he_do':
             raise LogError(f"{r.get('run_uid')}: replaces_run_uid {ref} is not a hong_he_do run (§4.7)")
-        diff = [k for k in _SAME_CONDITION if old.get(k, '') != r.get(k, '')]
+        diff = [k for k, a, b in zip(_SAME_CONDITION, final_key(old), final_key(r)) if a != b]
         if diff:
             raise LogError(f"{r.get('run_uid')}: replaces {ref} with another {', '.join(diff)} (a replacement "
                            f"runs the same condition, §4.3, §4.6)")
@@ -3100,8 +3683,7 @@ def _final_stops(tun: List[dict]) -> set:
     groups = defaultdict(list)
     for r in tun:
         if r.get('stage') in ('final', 'final_hil'):
-            groups[(r['stage'], r.get('campaign', ''), r.get('gain_set_id', ''), r.get('platform', ''),
-                    r.get('trajectory', ''), r.get('speed_mps', ''))].append(r)
+            groups[final_key(r)].append(r)
     stopped = set()
     for key, runs in groups.items():
         # S315-R2-3: the order of the log rows (as map_refusals, S315-4, and final_lost_streak), not wall_start
@@ -3118,7 +3700,27 @@ def _final_stops(tun: List[dict]) -> set:
     return stopped
 
 
-def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = '', gate_file=None) -> List[dict]:
+def check_final_limits(tun):
+    stopped = _final_stops(tun)
+    valid = defaultdict(int)
+    for r in tun:
+        if r.get('stage') == 'final_hil' and r.get('campaign') != 'RQ2':
+            raise LogError(f"{r.get('run_uid')}: a final_hil run is account RQ2 (§4.6)")
+        if r.get('stage') in ('final', 'final_hil') and not r.get(RETRO_FLAG) and r.get('run_outcome') in VALID:
+            key = final_key(r)
+            valid[key] += 1
+            if valid[key] > FINAL_N:
+                raise LogError(f'{key[2] or key[1]} {key[0]}_{key[4]}@{key[5]}: more than {FINAL_N} valid runs (§4.7)')
+    return stopped
+
+
+def check_finals(tun):
+    _check_replacements(tun)
+    return check_final_limits(tun)
+
+
+def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = '', gate_file=None,
+            gain_ack_name='gain_ack.txt', esp32_name=None) -> List[dict]:
     """S05_summary.csv rows (S05 v3.7). Accounts (§3.2):
       * a tuning row counts for its `campaign`; an effort row for `chien_dich`, or `khoan` when it is empty;
         a hardware-failure row for `chien_dich` (B-chung split like the effort rows);
@@ -3144,9 +3746,8 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
       * so_h_chua_n (C9D-2): judged car runs of the campaign without their clip H comparison (so-h);
       * moc_cho_n, moc_ha_n (C8b v3 §5, apply_moc): car runs waiting for a file / lowered by a check; they stay in
         N_HW, N_HW_tune and the time like any chua_ket_luan run (S05 v3.44 §4.3 H4-H5);
-      * T_clip_h_h (S05 v3.44 §3.2 H6): hours of the effort rows whose ghi_chu starts with 'clip_h' (clip H filming
-        of the floor sessions); they are in T_operator and T_tune like any effort row, given apart so that §6.4
-        reports T without clip H too;
+      * T_clip_h_h and T_12b_h (§3.2): tagged floor effort in T_operator and in the hour cap.
+        T_operator_no_12b_h excludes the recorded 12b hours.
       * final (§4.7 [v3.6]): final_<task>@<speed>_* by run_outcome (hong_he_do out of n_valid);
         final_hil rows are account RQ2 (§4.6) and their final_hil_<task>@<speed>_* columns go on the row
         of the campaign whose frozen gain_set_id they carry, or of RQ2-INIT-* by the prefix of the id;
@@ -3169,6 +3770,11 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
         gate, gate_sha256 = list(gate_file.levels), gate_file.sha256
     gate = None if gate is None else list(gate)     # used per campaign (gate_result, Q1)
     raw = live_rows(read_rows(os.path.join(ds, TUNING)))
+    check_gate_rows(raw, gate_file)                 # The provisional outcomes and query boots as originally logged.
+    queries = check_query_rows(raw, ds)
+    check_map_rows(raw)                             # HIL scoring evidence is checked before counting candidates.
+    for r in raw:
+        check_trial_gain(r, ds)                     # Bind sparse historical g_* before copies, counts or post-scoring.
     tun = apply_after(raw, ds)                      # S05 v3.37 4.3 clip H comparison, then C8b v3 §5 (apply_moc)
     if gate_file is not None:                       # design 6: the U rows were checked with this gate file
         bad = sorted({x.get('run_uid') for x in read_rows(os.path.join(ds, U_MOC))
@@ -3185,14 +3791,8 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
         so_h_open[r.get('campaign', '')] += 1
     eff = read_rows(os.path.join(ds, EFFORT))
     hw = read_rows(os.path.join(ds, HWFAIL))
-    frz = {r['campaign']: r for r in read_rows(os.path.join(ds, FREEZE))}
-    by_gain = {}
-    for r in frz.values():
-        gs = r.get('gain_set_id', '')
-        if gs:
-            if gain_owner(gs) != r['campaign'] or gs in by_gain:
-                raise LogError(f"S05_freeze.csv: gain_set_id {gs!r} of {r['campaign']} (prefix = campaign, unique)")
-            by_gain[gs] = r['campaign']
+    frz = freeze_rows(ds)
+    by_gain = {r['gain_set_id']: r['campaign'] for r in frz.values()}
 
     acc = defaultdict(lambda: defaultdict(float))
     times = defaultdict(list)
@@ -3201,18 +3801,26 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
     unassigned = 0
 
     for r in tun:
-        if r.get('stage') == 'final_hil' and r.get('campaign') != 'RQ2':
-            raise LogError(f"{r.get('run_uid')}: a final_hil run is account RQ2 (§4.6)")
+        check_account_row(r, TUNING, legacy=True)
         if r.get('platform') in ('HIL', 'HW'):
             try:
                 check_task(r.get('trajectory', ''), r.get('speed_mps', ''))
             except LogError as exc:
                 raise LogError(f"{r.get('run_uid')}: {exc}")
-    _check_replacements(tun)
-    check_gate_rows(raw, gate_file)                 # GV3-1, GV3-R2-1: gate rows recomputed (logged outcome)
-    check_query_rows(raw, ds)                       # R134 (1): the two saved answers read again
-    stopped = _final_stops(tun)
-    check_map_rows(tun)                             # S05 v3.15 4.5 step 2 (Codex S315-1)
+    check_machine_rows(tun)
+    stopped = check_finals(tun)
+    check_final_ack_files(raw, ds, gain_ack_name)
+    for r in tun:
+        if r.get('esp32_log'):
+            esp32_path(r, _results_dir(r, ds, existing=False))
+        if r.get('gain_ack_file'):
+            gain_ack_path(r, _results_dir(r, ds, existing=False))
+        if r.get('stage') in ('final', 'final_hil'):
+            check_final_freeze(r, frz)
+            if r.get('run_outcome') in VALID and not r.get(RETRO_FLAG) and r.get('run_uid') in queries:
+                why, _ = final_boot_problem(r, ds, queries[r['run_uid']], gain_ack_name, esp32_name)
+                if why:
+                    raise LogError(f"{r.get('run_uid')}: {why}")
     check_c8b_rows(tun)                             # O1 v11.37 D1, S05 v3.43 D3
     check_khong_nut_rows(tun, ds)                   # GC6-12, GC7-4
     c8b_rep = defaultdict(lambda: {'n': 0, 'stopped': []})
@@ -3262,6 +3870,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
         act, mach = _active_s(r), _f(r.get('t_machine_s'))
         plat = r.get('platform')
         n_sim = (_f(r.get('n_sim_evals')) if r.get('n_sim_evals', '') != '' else 1.0) if plat == 'SIM' else 0.0
+        diag = _f(r.get('n_sim_diagnostic'))
         targets = b_split(c, r.get('controller'))
         if stage == 'explore':                          # S05 v3.7 §4.8: reported apart only
             for tgt, share in targets:
@@ -3274,6 +3883,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
             add('B-chung', 'T_noh_s', act)
             add('B-chung', 'T_mach_s', mach)
             add('B-chung', 'N_SIM', n_sim)
+            add('B-chung', 'N_SIM_diagnostic', diag)
             for t in (t0, t1):
                 if t:
                     times['B-chung'].append(t)
@@ -3289,6 +3899,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
                     add(tgt, 'Bc_after_s', act, share)
             if plat == 'SIM':
                 add(tgt, 'N_SIM', n_sim, share if c != 'B-chung' else 1.0)
+                add(tgt, 'N_SIM_diagnostic', diag, share)
             elif plat == 'HIL':
                 add(tgt, 'N_HIL', 1.0)
             elif plat == 'HW':
@@ -3301,63 +3912,58 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
         if stage in ('final', 'final_hil') and r.get(RETRO_FLAG):     # S05 v3.38 4.3: time, N_HW above only
             finals[c][f'{RETRO_FLAG}_n'] += 1
         elif stage in ('final', 'final_hil'):
-            task, o, sp = r.get('trajectory', ''), r.get('run_outcome', ''), r.get('speed_mps', '')
-            gs = r.get('gain_set_id', '')
+            _, _, key, _, task, sp = final_key(r)
+            o = r.get('run_outcome', '')
             if stage == 'final':
                 home, cond = c, f"final_{task}@{sp}"
-                frozen_gs = (frz.get(c) or {}).get('gain_set_id', '')
-                if gs and frozen_gs and gs != frozen_gs:
-                    raise LogError(f"{r.get('run_uid')}: final run of {c} with gain set {gs}, frozen is {frozen_gs}")
                 final_tasks[c][task].append(o)
             else:
-                owner = gain_owner(gs) if gs else ''
-                if gs in by_gain:
-                    home = by_gain[gs]
-                elif owner in ('RQ2-INIT-PID', 'RQ2-INIT-LADRC'):
-                    home = owner
-                else:
-                    raise LogError(f"{r.get('run_uid')}: final_hil gain set {gs!r} is no frozen set and no "
-                                   f"RQ2-INIT-* set (S05 v3.7 §6.3, EA-5)")
+                home = by_gain.get(key, key)  # check_final_freeze validated the frozen ID or the initial owner.
                 cond = f"final_hil_{task}@{sp}"
             f = finals[home]
             if o in VALID:
                 f[f'{cond}_n_valid'] += 1
-                if f[f'{cond}_n_valid'] > FINAL_N:
-                    raise LogError(f'{home} {cond}: more than {FINAL_N} valid runs (§4.7)')
             f[f'{cond}_' + _COUNT.get(o, 'invalid')] += 1
-            key = (stage, c, gs, r.get('platform', ''), task, sp)
-            if key in stopped:
+            if final_key(r) in stopped:
                 f[f'{cond}_stopped_n3'] = 1
 
+    pending_hours = []
     for r in eff:
+        check_account_row(r, EFFORT, legacy=True)
         c, k = r.get('chien_dich', ''), r.get('khoan', '')
+        if c == 'chua_biet':
+            pending_hours.append(_f(r.get('gio')))
+            continue
         if not c and not k:
             continue                       # rows before S05 §6.2 (no account): not in any line
         h = _f(r.get('gio')) * 3600
         hoc = r.get('nhan') == 'hoc'
         t, t_end = _effort_span(r)
-        clip_h = is_clip_h(r.get('ghi_chu', ''))                 # S05 v3.44 H6: in T and the caps, also apart
-        if clip_h and hoc:                                        # RS1-1: a row typed into the CSV by hand
-            raise LogError(f"{EFFORT}: row {r.get('ngay')} {r.get('bat_dau')}: a clip_h row cannot be hoc "
-                           '(S05 v3.44 §3.2 H6: clip H filming counts in the hour cap)')
+        floor_work = floor_effort(r.get('ghi_chu', ''))
         if c == 'B-chung':
             add('B-chung', 'T_op_s', h)
             if not hoc:
                 add('B-chung', 'T_noh_s', h)
-            if clip_h:
-                add('B-chung', 'clip_h_s', h)
+            if floor_work:
+                add('B-chung', f'{floor_work}_s', h)
         targets = b_split(c) if c else [(k, 1.0)]
         for tgt, share in targets:
             add(tgt, 'T_op_s', h, share)
-            if clip_h:
-                add(tgt, 'clip_h_s', h, share)
+            if floor_work:
+                add(tgt, f'{floor_work}_s', h, share)
             if hoc:
                 if r.get('ghi_chu', '').startswith(MANUAL):
                     add(tgt, 'hoc_manual', 1.0)
             else:
                 add(tgt, 'T_noh_s', h, share)
-                spans_freeze(tgt, t, t_end, f"effort row {r.get('ngay')} {r.get('bat_dau')}")
-                if not frozen_before(tgt, t):
+                start = t
+                if tgt in frz and t and len(r['bat_dau']) == 5:
+                    # The minute-only start is ambiguous only when the interval extends beyond the freeze.
+                    cut = _parse_t(frz[tgt]['frozen_at'])
+                    if cut.replace(second=0, microsecond=0) == t and t_end and t_end > cut:
+                        start = cut
+                spans_freeze(tgt, start, t_end, f"effort row {r.get('ngay')} {r.get('bat_dau')}")
+                if not frozen_before(tgt, start):
                     add(tgt, 'T_tune_s', h, share)
                 elif c == 'B-chung':
                     add(tgt, 'Bc_after_s', h, share)
@@ -3365,6 +3971,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
                 times[tgt].append(t)
 
     for r in hw:
+        check_account_row(r, HWFAIL, legacy=True)
         c = r.get('chien_dich', '')
         if not c:
             continue
@@ -3433,7 +4040,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
                'stop_reason_check': check, 'cap_hit': '+'.join(cap),
                'T_tune_no_hoc_h': _fmt(a.get('T_tune_s', 0) / 3600, 3),
                'N_HW_tune': str(int(a.get('N_HW_tune', 0))), 'gate_result': gres,
-               'gate_sha256': gate_sha256 if gres else '', 'T_wall_end_src': src,
+               'gate_sha256': gate_sha256 if c in TUNED or gres else '', 'T_wall_end_src': src,
                'B_chung_share': 'unsplit total' if c == 'B-chung' else '',
                'B_chung_after_freeze_h': _fmt(a.get('Bc_after_s', 0) / 3600, 3) if c in ('B-PID', 'B-LADRC') else '',
                'hoc_nhap_tay_n': str(int(a.get('hoc_manual', 0))),
@@ -3441,7 +4048,10 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
                'explore_N_SIM': str(int(round(a.get('X_N_SIM', 0)))), 'explore_N_HIL': str(int(a.get('X_N_HIL', 0))),
                'explore_N_HW': str(int(a.get('X_N_HW', 0))), 'so_h_chua_n': str(so_h_open.get(c, 0)),
                'moc_cho_n': str(moc_cho.get(c, 0)), 'moc_ha_n': str(moc_ha.get(c, 0)),
-               'T_clip_h_h': _fmt(a.get('clip_h_s', 0) / 3600, 3)}
+               'T_clip_h_h': _fmt(a.get('clip_h_s', 0) / 3600, 3),
+               'T_12b_h': _fmt(a.get('12b_s', 0) / 3600, 3),
+               'T_operator_no_12b_h': _fmt((a.get('T_op_s', 0) - a.get('12b_s', 0)) / 3600, 3),
+               'N_SIM_diagnostic': str(int(a.get('N_SIM_diagnostic', 0)))}
         row.update({k: str(v) for k, v in sorted(finals.get(c, {}).items())})
         if c in map_rep:                            # extra columns, only for a campaign with refused mappings
             row['hil_map_refused_n'] = str(map_rep[c]['n'])
@@ -3450,14 +4060,16 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
             row['san_gio_c8b_n'] = str(c8b_rep[c]['n'])
             row['san_gio_c8b_dung'] = '; '.join(sorted(c8b_rep[c]['stopped']))
         out.append(row)
+    if pending_hours:
+        print(f'note: {len(pending_hours)} effort row(s) chua_biet, {sum(pending_hours):g} h unallocated', file=sys.stderr)
     if unassigned:
         print(f'note: {unassigned} tuning row(s) without campaign left out', file=sys.stderr)
     return out
 
 
 def write_summary(ds: str, out_path: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = '',
-                  gate_file=None) -> List[dict]:
-    rows = summary(ds, gate, gate_sha256, gate_file)
+                  gate_file=None, gain_ack_name='gain_ack.txt', esp32_name=None) -> List[dict]:
+    rows = summary(ds, gate, gate_sha256, gate_file, gain_ack_name=gain_ack_name, esp32_name=esp32_name)
     extra = sorted({k for r in rows for k in r} - set(SUMMARY_HEAD))
     _write_all(out_path, SUMMARY_HEAD + extra, rows)
     return rows
@@ -3555,7 +4167,8 @@ def fake_score_final(folder: str, d_h_mm: Optional[float], h1: Optional[dict] = 
     vuot = thieu or d_h_mm > eps_h_mm
     o1 = h1['outcome'] if vuot and not thieu else None
     final, flags = so_h_outcome(o0, o1, vuot, thieu)
-    cd = dict(eps_H_mm=eps_h_mm, D_H_mm=d_h_mm, vuot=vuot, thieu_H1=thieu, outcome_h0=o0, outcome_h1=o1, flags=flags)
+    cd = dict(version=drift_evidence.V1, s0_session_sha256='FAKE-H0', s1_session_sha256=None if thieu else 'FAKE-H1',
+              eps_H_mm=eps_h_mm, D_H_mm=d_h_mm, vuot=vuot, thieu_H1=thieu, outcome_h0=o0, outcome_h1=o1, flags=flags)
     if o1 is not None:
         cd['h1_score'] = h1
     p = os.path.join(folder, name)
@@ -3659,10 +4272,12 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
             d = run_dir(name)
             extra = dict(outcome=outcome, gate_v3=g)
             if platform == 'HW':                       # C8b v3 §5: the frames of the car scoring (design 3.0)
+                extra['task'] = _require_open(out_dir)['row']['trajectory']
                 extra['frames_sha256'] = sha256_file(fake_frames(d, name))
             qp = fr.write_final_run(d, platform, gain, score_extra=extra)
             sp = os.path.join(d, 'score.json')
-            kw = dict(results_dir=d, gate=read_gate_json(sp), gate_sha256=sha256_file(sp), gate_file=gf)
+            kw = dict(results_dir=d, gate=read_gate_json(sp), gate_sha256=sha256_file(sp), gate_file=gf,
+                      gain_file=gfile)
             if ask:
                 kw['queries'] = tuple(glc.read_query(p) for p in qp)
             return kw
@@ -3670,6 +4285,7 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         def tick(s):
             clock[0] += dt.timedelta(seconds=s)
 
+        gfile = fr.write_gain_file(os.path.join(out_dir, 'FAKE_gain_G00.json'), gain)
         clock[0] -= dt.timedelta(minutes=30)
         hoc_start(out_dir, 'A-PID', 'FAKE: doc huong dan tune')     # stamps by the script (EA-7)
         tick(1800)
@@ -3702,13 +4318,26 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         tien_de(out_dir, 'FAKE-A1', fake_tien_de(
             os.path.join(out_dir, 'FAKE_moc', 'tien_de_FAKE-A1.json'), 'FAKE-A1', a1[0]['date'],
             [(f'a1_{k + 1}', os.path.join(run_dir(f'a1_{k + 1}'), 'frames.csv')) for k in range(len(a1))], moc_common))
-        gfile = fr.write_gain_file(os.path.join(out_dir, 'FAKE_gain_G00.json'), gain)   # gain_send file format
         freeze(out_dir, 'A-PID', 'khong_du_luot_xac_nhan', 'A-PID/G00', gfile, at=_iso(clock[0]),
                notes='FAKE')
-        machine(out_dir, 'B-chung', 'PID', 'FAKE-S03', 'results/S03/FAKE', 2739, 5400, _iso(clock[0]),
-                _iso(clock[0] + dt.timedelta(seconds=5400)), t_setup_s=600)
-        machine(out_dir, 'B-chung', 'LADRC', 'FAKE-S03', 'results/S03/FAKE', 2739, 5400, _iso(clock[0]),
-                _iso(clock[0] + dt.timedelta(seconds=5400)))
+
+        def phase(account, start, end_, pid, ladrc, pid_diag=0, ladrc_diag=0):
+            return (account, (clock[0] + dt.timedelta(seconds=start)).isoformat(),
+                    (clock[0] + dt.timedelta(seconds=end_)).isoformat(), pid, ladrc, pid_diag, ladrc_diag,
+                    f'FAKE/console.txt@{(clock[0] + dt.timedelta(seconds=start)):%H:%M:%S}', 'FAKE/sealed/notes.json:1')
+
+        machine_phases(out_dir, 'S03', 'FAKE-S03', 'results/S03/FAKE', [
+            phase('B-chung', 0, 900, 100, 200),             # overlapping sweep: a single 15-minute interval
+            phase('B-chung', 900, 901, 0, 0),               # aborted before the first run (bo)
+            phase('B-chung', 901, 1501, 50, 100, 1, 2),   # replacement S0
+            phase('B-chung', 1501, 3901, 90, 120, 3, 1),  # screening
+            phase('B-chung', 3901, 9301, 2313, 2313),     # 257 design points per controller
+            phase('RQ2', 9301, 9901, 126, 126),           # axis
+            phase('RQ2', 9901, 10801, 300, 300),         # test set
+        ], 'FAKE: quet, S0 bo va thay, sang loc, thiet ke, truc, tap kiem')
+        machine_phases(out_dir, 'S3', 'FAKE-S3', 'results/S04/FAKE/doi_chung_s3', [
+            phase('RQ2', 10801, 12601, 1000, 1000, 1, 2),
+        ], 'FAKE: doi chung S3')
         effort(out_dir, '2026-11-20', '13:00', '14:00', campaign='B-chung', ghi_chu='FAKE: doc S03 chung')
         effort(out_dir, '2026-11-20', '14:00', '14:30', khoan='C_chung', ghi_chu='FAKE: script video')
         tick(7200)
@@ -3787,6 +4416,9 @@ def main(argv=None) -> int:
                    'the level (O1 v11.33); needed when the scorer used it')
     e.add_argument('--query-before', default='', help='gain_send.py --query output just before the run (R134 (b))')
     e.add_argument('--query-after', default='', help='gain_send.py --query output just after the run (R134 (b))')
+    e.add_argument('--esp32-log', default='', help='ESP32 CSV, absolute or relative to --results-dir (default esp32.csv)')
+    e.add_argument('--gain-ack', default='', help='saved gain_send.py setting output under --results-dir (default gain_ack.txt)')
+    e.add_argument('--gain-file', default='', help='trial gain file of this tune run (S05 §6.3 L90)')
     for name in ('fail-cause', 'results-dir', 'notes'):
         e.add_argument('--' + name, default='')
     m = sub.add_parser('machine')
@@ -3794,11 +4426,21 @@ def main(argv=None) -> int:
         m.add_argument('--' + name, required=True)
     m.add_argument('--n-sim-evals', type=int, required=True)
     m.add_argument('--t-machine-s', type=float, required=True)
+    m.add_argument('--n-sim-diagnostic', type=int, default=0)
+    m.add_argument('--script-kind', choices=MACHINE_KINDS, default='', help='S03 and S3 require machine-phases')
     m.add_argument('--platform', default='SIM', choices=PLATFORMS)
     m.add_argument('--stage', default='script', choices=STAGES)
     m.add_argument('--notes', default='')
     for k in STEPS:
         m.add_argument(f'--t-{k}-s', type=float)
+    mp = sub.add_parser('machine-phases', help='allocate elapsed S03 or S3 phases and record their totals')
+    mp.add_argument('--script-kind', required=True, choices=PHASE_KINDS)
+    mp.add_argument('--script-run-id', required=True)
+    mp.add_argument('--results-dir', required=True)
+    mp.add_argument('--phase', nargs=9, action='append', required=True,
+                    metavar=('ACCOUNT', 'START', 'END', 'N_PID', 'N_LADRC', 'DIAG_PID', 'DIAG_LADRC', 'SOURCE_TIMES',
+                             'SOURCE_COUNTS'))
+    mp.add_argument('--notes', default='')
     hs = sub.add_parser('hoc-start')
     hs.add_argument('--campaign', required=True, choices=TUNED)
     hs.add_argument('--ghi-chu', required=True)
@@ -3825,6 +4467,8 @@ def main(argv=None) -> int:
     z.add_argument('--stop-cause', default='', choices=('',) + STOP_CAUSES)
     o = sub.add_parser('summary')
     o.add_argument('--out', default='')
+    o.add_argument('--gain-ack-name', default='gain_ack.txt', help='ACK for final rows without a logged ACK path')
+    o.add_argument('--esp32-name', help='ESP32 CSV for final rows without a logged CSV path')
     o.add_argument('--gate-file-fake', action='store_true', help='accept a FAKE gate file (tests, demo only; GC6-14)')
     o.add_argument('--gate-file', default=None, help='the locked C8 gate file (gate_c8_v1 JSON, tools/gate_c8.py)')
     d = sub.add_parser('demo')
@@ -3832,6 +4476,7 @@ def main(argv=None) -> int:
     sh = sub.add_parser('so-h', help='outcome of a car run after the clip H comparison (S05 v3.37 4.3)')
     sh.add_argument('--run-uid', required=True)
     sh.add_argument('--score-final', required=True, help='output of c7_calib_drift.py gop for that run')
+    sh.add_argument('--drift', default='', help='original so JSON (v1 or v2), required to identify an old position-only gop')
     um = sub.add_parser('u-moc', help='U file of one scoring of a car run (C8b v3 §5, design section 4)')
     um.add_argument('--run-uid', required=True)
     um.add_argument('--lan', default='H0', choices=LANS)
@@ -3899,16 +4544,20 @@ def main(argv=None) -> int:
                       gate_sha256=gj_sha,
                       gate_path=a.gate_json if kn else '',
                       gate_file=read_gate_file(a.gate_file, a.gate_file_fake) if a.gate_file else None, c8b_gio=a.c8b_gio or None,
-                      **boots)
+                      gain_file=a.gain_file, esp32_log=a.esp32_log, gain_ack=a.gain_ack, **boots)
             print('row', row['run_uid'], {k: row[f't_{k}_s'] for k in STEPS}, 'wait', row['t_operator_wait_s'])
             note = refusal_note(ds, row)
             if note:
                 print(note)
         elif a.cmd == 'machine':
             row = machine(ds, a.campaign, a.controller, a.script_run_id, a.results_dir, a.n_sim_evals, a.t_machine_s,
-                          a.wall_start, a.wall_end, a.platform, a.stage, notes=a.notes,
+                          a.wall_start, a.wall_end, a.platform, a.stage, notes=a.notes, script_kind=a.script_kind,
+                          n_sim_diagnostic=a.n_sim_diagnostic,
                           **{f't_{k}_s': getattr(a, f't_{k}_s') for k in STEPS})
             print('row', row['run_uid'])
+        elif a.cmd == 'machine-phases':
+            for row in machine_phases(ds, a.script_kind, a.script_run_id, a.results_dir, a.phase, a.notes):
+                print('row', row['run_uid'])
         elif a.cmd == 'hoc-start':
             print('hoc open', hoc_start(ds, a.campaign, a.ghi_chu)['start'])
         elif a.cmd == 'hoc-end':
@@ -3927,7 +4576,8 @@ def main(argv=None) -> int:
             print('frozen', a.campaign, row['gain_sha256'])
         elif a.cmd == 'summary':
             gf = read_gate_file(a.gate_file, a.gate_file_fake) if a.gate_file else None
-            rows = write_summary(ds, a.out or os.path.join(ds, SUMMARY), gate_file=gf)
+            rows = write_summary(ds, a.out or os.path.join(ds, SUMMARY), gate_file=gf,
+                                 gain_ack_name=a.gain_ack_name, esp32_name=a.esp32_name)
             for r in rows:
                 print(r['campaign'], r['T_operator_h'], 'h', 'N_HW', r['N_HW'], 'gate', r['gate_result'] or '-')
             n_old = count_no_gate(read_rows(os.path.join(ds, TUNING)))         # R134C2-11 (SC3-2)
@@ -3935,7 +4585,7 @@ def main(argv=None) -> int:
                 print(f'{NO_GATE_EVIDENCE}: {n_old} dat row(s) outside the campaigns without gate columns '
                       '(historic; not in gate_result nor in a stop rule)')
         elif a.cmd == 'so-h':
-            r = so_h(ds, a.run_uid, a.score_final)
+            r = so_h(ds, a.run_uid, a.score_final, a.drift)
             print('so-h', r['run_uid'], r['outcome_tam'], '->', r['outcome_sau'], r['flags'] or '(khong co)')
         elif a.cmd == 'u-moc':
             r = u_moc(ds, a.run_uid, a.lan, a.file, a.gate_file)

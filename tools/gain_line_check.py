@@ -94,6 +94,7 @@ OPT_FIELDS = ('boot',)           # Liam 14/11 "Them boot vao #gain" (firmware af
 SEGMENT_STATUS_BAD = ('conflict', 'ambiguous')
 HEX = set('0123456789abcdefABCDEF')
 GAIN_US_WINDOW_S = 0.5           # [DE XUAT] '#gain' to '#us,ev=start' of one run (same tick, ms apart)
+LEGACY_GAIN_FW = ('16702ff0e688', '54b7269ce21d')
 
 
 class InputError(ValueError):
@@ -268,7 +269,7 @@ def run_start(events, seq0: int, window_s: float = GAIN_US_WINDOW_S) -> dict:
     if events is None:
         out['why'].append('no events file (#gain, #us lines)')
         return out
-    starts, gains = [], []
+    starts, gains, firmware = [], [], set()
     for line in events:
         t, text = split_event(line)
         if text.startswith('#gain,'):
@@ -279,6 +280,9 @@ def run_start(events, seq0: int, window_s: float = GAIN_US_WINDOW_S) -> dict:
             f = _fields(text)
             if f.get('ev') == 'start' and _int(f.get('first_seq')) == seq0:
                 starts.append((t, f))
+        elif text.startswith('#fw,'):
+            f = _fields(text)
+            firmware.add((f.get('sha', '').lower(), f.get('env', ''), f.get('dirty')))
     if not starts:
         out['why'].append(f'no #us,ev=start line with first_seq = {seq0}: the boot of the run is not shown')
         return out
@@ -302,6 +306,12 @@ def run_start(events, seq0: int, window_s: float = GAIN_US_WINDOW_S) -> dict:
             out['why'].append(f'no #gain line with first_seq = {seq0} and boot {boot} (the boot of the run)')
             return out
     else:
+        if not firmware or any(not env or dirty != '0' or not set(sha) <= HEX
+                               or not any(sha == old[:7] or sha.startswith(old) for old in LEGACY_GAIN_FW)
+                               for sha, env, dirty in firmware):
+            out['why'].append(f'no #gain line with boot {boot} for first_seq = {seq0}; '
+                              'the 0.5 s rule needs #fw of a known legacy build')
+            return out
         gs = [g for t, g in gains if t is not None and abs(t - t_us) <= window_s]
         out.update(n_gain_lines=len(gs), n_gain_outside=len(gains) - len(gs), gain_rule='time_window')
         if not gs:
@@ -323,8 +333,16 @@ def read_query(path):
     file, or None (no file, not exactly one such line, the last line is not '#ket_qua,ma=0', no hex boot)."""
     if not path or not os.path.isfile(path):
         return None
-    with open(path, encoding='utf-8') as f:
-        lines = [x.strip() for x in f if x.strip()]
+    with open(path, 'rb') as f:
+        return parse_query(f.read(), path)
+
+
+def parse_query(raw, path):
+    """Parse an answer from the bytes read (and, during replay, hashed) for this path."""
+    try:
+        lines = [x.strip() for x in raw.decode('utf-8').splitlines() if x.strip()]
+    except UnicodeDecodeError:
+        return None
     run = [x for x in lines if x.startswith('#gain_running,')]
     if len(run) != 1 or not lines or lines[-1] != '#ket_qua,ma=0':
         return None
@@ -363,6 +381,8 @@ def query_problem(before, after, run_boot=None, check_run_boot=True):
     tb, ta = times[1], times[2]
     if tb > ta:
         return f'hoi truoc xong luc {tb:.3f} sau khi hoi sau bat dau {ta:.3f}: khong phai truoc va sau luot'
+    if before.get('tx') and before['tx'] == after.get('tx'):
+        return 'hai file hoi co cung tx: khong phai hai lan hoi'
     bb, ba = before['boot'].lower(), after['boot'].lower()
     if bb != ba:
         return f'boot truoc {before["boot"]} khac boot sau {after["boot"]}: ESP32 khoi dong lai giua luot'
@@ -412,6 +432,10 @@ def ack_problem(ack, before, run_gain=None):
                 'lai sau khi dat gain (gain da mat) hay file ack cu')
     if (ack.get('mac') or '').lower() != (before.get('mac') or '').lower():
         return f'mac #gain_ack {ack.get("mac")} khac mac hai lan hoi {before.get("mac")}: board khac'
+    if 'applied_n' in ack and 'applied_n' in before:
+        a, b = ack['applied_n'], before['applied_n']
+        if not _dec(a) or not _dec(b) or int(a) != int(b):
+            return f'applied_n #gain_ack {a!r} khong khop lan hoi truoc {b!r}'
     if run_gain is not None:
         # R134C6-2 (Codex round 6): both ids present and decimal before they are compared; two missing or two empty
         # ids are no match
@@ -460,6 +484,15 @@ def run_boot_of(csv_path, events_path=None):
 # ---------------------------------------------------------------- gain file
 def load_gain_file(path: str) -> dict:
     """{'ctrl', 'id', 'gains' {name: float32 bytes}} of a gain file (gain_send.load_file format)."""
+    try:
+        with open(path, 'rb') as f:
+            return parse_gain_file(f.read(), path)
+    except OSError as exc:
+        raise InputError(f'{path}: {exc}') from exc
+
+
+def parse_gain_file(raw: bytes, path: str) -> dict:
+    """Parse the same bytes the caller hashed when verifying a logged gain file."""
     def no_dup(pairs):
         d = {}
         for k, v in pairs:
@@ -468,14 +501,13 @@ def load_gain_file(path: str) -> dict:
             d[k] = v
         return d
     try:
-        with open(path, encoding='utf-8') as f:
-            d = json.load(f, object_pairs_hook=no_dup)
-    except (OSError, ValueError) as e:
+        d = json.loads(raw.decode('utf-8'), object_pairs_hook=no_dup)
+    except ValueError as e:
         raise InputError(f'{path}: {e}')
     if not isinstance(d, dict) or not isinstance(d.get('gains'), dict):
         raise InputError(f'{path}: an object with "ctrl", "id" and "gains" expected')
     ctrl, set_id = d.get('ctrl'), d.get('id')
-    if ctrl not in NAMES:
+    if not isinstance(ctrl, str) or ctrl not in NAMES:
         raise InputError(f'{path}: ctrl {ctrl!r}')
     if isinstance(set_id, bool) or not isinstance(set_id, int) or not 1 <= set_id <= ID_MAX:
         raise InputError(f'{path}: id must be an integer 1..{ID_MAX}, got {set_id!r}')

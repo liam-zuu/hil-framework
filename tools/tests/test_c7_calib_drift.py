@@ -488,6 +488,136 @@ def _drop(d, k):
     return {kk: v for kk, v in d.items() if kk != k}
 
 
+V2_OK = dict(DRIFT_OK, version=cd.DRIFT_VERSION, D_H_vi_tri_mm=0.5, D_H_huong_deg=0.01, eps_H_huong_deg=0.1,
+             trang_thai_vi_tri='so', trang_thai_huong='so', vuot_do_thieu=False)
+V2_MISS_PSI = dict(V2_OK, vuot=True, D_H_huong_deg=None, trang_thai_huong='thieu', vuot_do_thieu=True)
+V2_MISS_XY = dict(V2_OK, vuot=True, D_H_mm=None, D_H_vi_tri_mm=None, trang_thai_vi_tri='thieu', vuot_do_thieu=True)
+V2_MISS_H1 = dict(DRIFT_MISS, version=cd.DRIFT_VERSION, D_H_vi_tri_mm=None, D_H_huong_deg=None, eps_H_huong_deg=0.1,
+                  trang_thai_vi_tri='thieu', trang_thai_huong='thieu', vuot_do_thieu=True)
+
+
+@pytest.mark.parametrize('drift', [DRIFT_OK, V2_OK])
+@pytest.mark.parametrize('task,bad', [('O1-F05', dict(tasks=['O1-F08'])),
+                                      ('O1-K1', dict(k_start=[99., 0., 0.])),
+                                      ('O1-K2', dict(k_start=[99., 0., 0.]))])
+def test_x3v3_5_round4_so_h_checks_drift_scope(tmp_path, drift, task, bad):
+    import rq3_log as rl
+    ds = str(tmp_path)
+    drift = dict(drift, tasks=[task])
+    h0 = dict(sc('dat'), task=task, k_start=list(KS_K), gate_v3=rl.floor_gate(rl.fake_gate()))
+    combined = cd.combine(drift, h0, tr('s0'), 'f0')
+    if 'version' not in drift:
+        combined['calib_drift'].pop('version')  # original v1 gop
+    h, raw, final = (tmp_path / n for n in ('h0.json', 'drift.json', 'score_final.json'))
+    h.write_text(json.dumps(h0), encoding='utf-8')
+    final.write_text(json.dumps(combined), encoding='utf-8')
+    row = dict(run_uid='S:1', platform='HW', campaign='A-PID', trajectory=task, run_outcome='dat',
+               results_dir=ds, **rl.gate_columns(h0['gate_v3'], rl.sha256_file(str(h))))
+    rl.append_row(str(tmp_path / rl.TUNING), rl.TUNING_COLS, row)
+    raw.write_text(json.dumps(dict(drift, **bad)), encoding='utf-8')
+    with pytest.raises(rl.LogError, match='(task|k_start)'):
+        rl.so_h(ds, 'S:1', str(final), str(raw))
+    raw.write_text(json.dumps(drift), encoding='utf-8')
+    saved = rl.so_h(ds, 'S:1', str(final), str(raw))
+    raw.write_text(json.dumps(dict(drift, **bad)), encoding='utf-8')
+    rl._write_all(str(tmp_path / rl.SO_H), rl.SO_H_COLS, [dict(saved, drift_sha256=rl.sha256_file(str(raw)))])
+    with pytest.raises(rl.LogError, match='(task|k_start)'):
+        rl.apply_so_h([row], ds)
+
+
+@pytest.mark.parametrize('drift', [dict(V2_MISS_XY, eps_H_huong_deg=None),
+                                   dict(V2_MISS_PSI, eps_H_huong_deg=None), DRIFT_OK])
+def test_x3_18_x3v2_5_x3v2_6_round3_gop_to_so_h(tmp_path, drift):
+    import rq3_log as rl
+    ds = str(tmp_path)
+    h0 = dict(sc('dat'), gate_v3=rl.floor_gate(rl.fake_gate()))
+    h1 = dict(sc('dat', frames='f1'), gate_v3=h0['gate_v3'])
+    both = (h1, tr('s1', frames='f1'), 'f1') if drift['vuot'] else ()
+    combined = cd.combine(drift, h0, tr('s0'), 'f0', *both)
+    version = drift.get('version', 'c7_calib_drift_v1')
+    p, raw, final = (tmp_path / name for name in ('h0.json', 'drift.json', 'score_final.json'))
+    p.write_text(json.dumps(h0), encoding='utf-8')
+    raw.write_text(json.dumps(drift), encoding='utf-8')
+    row = dict(run_uid='S:1', platform='HW', campaign='A-PID', run_outcome='dat', results_dir=ds,
+               **rl.gate_columns(h0['gate_v3'], rl.sha256_file(str(p))))
+    rl.append_row(str(tmp_path / rl.TUNING), rl.TUNING_COLS, row)
+    for external in ('', str(raw)):
+        if external and version.endswith('_v1'):
+            combined['calib_drift'].pop('version', None)   # historical unversioned gop + original v1 drift
+        final.write_text(json.dumps(combined), encoding='utf-8')
+        saved = rl.so_h(ds, 'S:1', str(final), external)
+        assert saved['outcome_sau'] == 'dat' and saved['vuot'] == str(bool(both)).lower()
+        assert rl.apply_so_h([row], ds)[0]['run_outcome'] == 'dat'
+        (tmp_path / rl.SO_H).unlink()
+        if not external:
+            assert combined['calib_drift']['version'] == version
+    if not drift['vuot']:
+        with pytest.raises(ValueError, match='second score'):
+            cd.combine(drift, h0, tr('s0'), 'f0', h1, tr('s1', frames='f1'), 'f1')
+        combined['calib_drift']['h1_score'] = h1
+        final.write_text(json.dumps(combined), encoding='utf-8')
+        with pytest.raises(rl.LogError, match='h1_score'):
+            rl.so_h(ds, 'S:1', str(final), str(raw))
+    if version.endswith('_v2'):
+        malformed = _drop(drift, 'tag_offset')
+        raw.write_text(json.dumps(malformed), encoding='utf-8')
+        with pytest.raises(rl.LogError, match='tag_offset'):
+            rl.so_h(ds, 'S:1', str(final), str(raw))
+        with pytest.raises(ValueError, match='tag_offset'):
+            cd.check_drift(malformed)
+
+
+@pytest.mark.parametrize('drift', [dict(V2_OK, D_H_mm=0, D_H_vi_tri_mm=0, eps_H_mm=0),
+                                   dict(V2_MISS_XY, eps_H_huong_deg=-1), dict(V2_MISS_PSI, eps_H_huong_deg=0),
+                                   _drop(V2_MISS_H1, 'D_H_huong_deg')])
+def test_x3v2_5_round3_gop_and_so_h_reject_invalid_evidence(drift):
+    import rq3_log as rl
+    with pytest.raises(rl.LogError):
+        rl.check_drift_thresholds(drift, 'run')
+    with pytest.raises(ValueError):
+        cd.check_drift(drift)
+
+
+@pytest.mark.parametrize('drift', [V2_MISS_PSI, V2_MISS_XY, dict(V2_MISS_XY, D_H_huong_deg=None, trang_thai_huong='thieu')])
+@pytest.mark.parametrize('o0,o1', [('dat', 'dat'), ('dat', 'khong_dat'), ('khong_dat', 'hong_he_do')])
+def test_j2_8_clip_h_end_there_one_quantity_missing_scored_twice(drift, o0, o1):
+    """J v6 J2-8: clip H at the end there, a quantity not measured (thieu, null): vuot, the run scored twice like above
+    eps_H (same table); gop copies the v2 states and nulls into calib_drift (rq3_log so-h reads them), no number made."""
+    r = cd.combine(drift, sc(o0), tr('s0'), 'f0', sc(o1, frames='f1'), tr('s1', frames='f1'), 'f1')
+    assert r['outcome'] == expected(o0, o1) and r['calib_drift']['h1_score']['outcome'] == o1
+    c = r['calib_drift']
+    assert {k: c[k] for k in cd.V2_FIELDS} == {k: drift[k] for k in cd.V2_FIELDS}
+    assert c['vuot'] and not c['thieu_H1'] and c['vuot_do_thieu'] and c['D_H_mm'] == drift['D_H_mm']
+    with pytest.raises(ValueError, match='--s1-score'):                 # H0 only is not enough
+        cd.combine(drift, sc(o0), tr('s0'), 'f0')
+
+
+def test_j2_8_v2_measured_and_missing_h1_carry_the_states():
+    r = cd.combine(V2_OK, sc('dat'), tr('s0'), 'f0')
+    assert r['outcome'] == 'dat' and r['calib_drift']['trang_thai_huong'] == 'so'
+    assert r['calib_drift']['D_H_huong_deg'] == 0.01 and r['calib_drift']['vuot_do_thieu'] is False
+    m = cd.combine(V2_MISS_H1, sc('dat'), tr('s0'), 'f0')
+    assert m['outcome'] == 'chua_ket_luan' and m['calib_drift']['flags'] == ['thieu_H1']
+    assert (m['calib_drift']['trang_thai_vi_tri'], m['calib_drift']['trang_thai_huong']) == ('thieu', 'thieu')
+    o = cd.combine(DRIFT_OK, sc('dat'), tr('s0'), 'f0')                  # v1 file: unchanged, no v2 keys
+    assert not any(k in o['calib_drift'] for k in cd.V2_FIELDS)
+
+
+@pytest.mark.parametrize('bad', [
+    dict(V2_MISS_PSI, vuot=False),                                     # missing written as below
+    dict(V2_MISS_PSI, vuot_do_thieu=False), dict(V2_OK, vuot_do_thieu=True, vuot=True),
+    dict(V2_MISS_PSI, D_H_huong_deg=0.0),                              # a number for a quantity not measured
+    dict(V2_MISS_XY, D_H_mm=0.5, D_H_vi_tri_mm=0.5),
+    dict(V2_MISS_XY, D_H_vi_tri_mm=0.5), dict(V2_OK, D_H_vi_tri_mm=0.6), _drop(V2_OK, 'D_H_vi_tri_mm'),
+    dict(V2_OK, trang_thai_huong='khong_ap_dung'), dict(V2_OK, trang_thai_vi_tri=None),
+    dict(V2_OK, D_H_huong_deg=None), dict(V2_OK, D_H_huong_deg=0.2),     # heading above its threshold, vuot false
+    dict(V2_MISS_H1, trang_thai_huong='so'), dict(V2_MISS_H1, vuot_do_thieu=False)])
+def test_j2_8_bad_v2_states_refused(bad):
+    args = (sc('dat', frames='f1'), tr('s1', frames='f1'), 'f1') if bad['vuot'] and not bad['thieu_H1'] else ()
+    with pytest.raises(ValueError):
+        cd.combine(bad, sc('dat'), tr('s0'), 'f0', *args)
+
+
 # each bad drift.json is given with the inputs its valid twin accepts (DRIFT_OK and DRIFT_MISS: H0 only;
 # DRIFT_OVER: both scores), so only the defect can make it fail (CD2-7)
 @pytest.mark.parametrize('bad,two', [

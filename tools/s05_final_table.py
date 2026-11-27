@@ -10,8 +10,9 @@ tv_duty (S03 Y3, S05 4.7 (1)), from the cumulative firmware counters dpwm_fl..dp
 (AGV 54b7269: vel_ctrl_applied() adds |pwm_k - pwm_k-1| after motor_set(), only while the motor is on):
   t = 0     the first data line with run_active = 1 (motor on and a VALID trajectory: the command pose
             starts there, pos_ctrl.h); it must follow a line with run_active = 0 whose log_seq is the
-            one before (no lost line at the edge), or come within EDGE_MAX_MS of it
-  t_end     t = 0 + t_end of the run (seconds after t = 0, from the scorer of that run)
+            one before (on HIL, a gap within EDGE_MAX_MS is allowed). A supplied camera t0_log_us
+            must equal the timestamp of that edge in the same logger segment.
+  t_end     t = 0 + the scored duration (camera: t_end_union, HIL: t_end)
   a, b      the first and the last data line with t = 0 <= timestamp_us <= t_end, motor_on = 1
   tv_duty = sum over 4 wheels (dpwm(b) - dpwm(a)) / PWM_MAX / ((t_b - t_a) s)        [1/s]
   no number (tv_duty empty, reason given) when:
@@ -52,7 +53,7 @@ tv_duty (S03 Y3, S05 4.7 (1)), from the cumulative firmware counters dpwm_fl..dp
     file of S05_freeze.csv (sha256 checked), the initial gain the file of --init-gain <ctrl>=F; no file for the
     set stops the table too. R134C7-1, -2, -3 (round 7; Liam 15/11 "Kiem gain moi doan (Recommended)"): the '#gain'
     line of every motor-on stretch of the log, the running id of the question after = the file id; a frozen file
-    that cannot be proved refuses only the judged runs of its set; a relative frozen name takes the first
+    that cannot be proved rejects the judged runs of that set (R134C7-2); a relative frozen name takes the first
     candidate (dataset folder, then working folder) whose sha256 matches. The files and their sha256 go to S05_final_gain_files.csv and S05_final_runs.csv.
     The data lines are read by gain_line_check.read_esp32_log (R134C-3, S05 6.3): lines marked
     'duplicate' in <log>.segments.csv dropped (counted, tv_rows_dropped), 'conflict' / 'ambiguous'
@@ -67,7 +68,7 @@ Comparison table (4.7 (2)): from m7_tuning_log.csv rows of stage 'final' (car, p
 'final_hil' (HIL); gain set from the prefix of gain_set_id (RQ2-INIT-<ctrl> = khoi_dau, A-<ctrl> = A,
 B-<ctrl> = B); condition from 'trajectory' (O1-F02, O1-F05, O1-F08, O1-K1, O1-K2); valid = run_outcome
 dat / khong_dat / chua_ket_luan (hong_he_do out). Per run, from <results_dir>/<--score-name> (the JSON of
-hil_o1_score.py, or of the camera scorer with the same keys) and <results_dir>/<--esp32-name>:
+hil_o1_score.py, or of the camera scorer with the same keys) and the run's logged ESP32 CSV (older rows: <results_dir>/<--esp32-name>):
   e_perp_max                         e_perp_max
   e_theta_lane_max_deg               figure 8 only (K1, K2 compare the command heading only, O1 3.7)
   e_theta_cmd_max_deg                figure 8: e_theta_cmd_max_deg; K1, K2: e_theta_start_max_deg
@@ -101,9 +102,9 @@ every valid run without a number. The quantity list is fixed here (do not change
       [--gain-ack A] [--no-boot] [--no-gain-line]   (F: stdout of gain_send.py --query, with its '#gain_running'
       line; A: stdout of gain_send.py setting the set, with its '# ack' line)
   python tools/s05_final_table.py table [--dataset 05_DATA/M7_dataset] --out <dir>
-      [--score-name score.json] [--esp32-name esp32.csv]
-      [--query-before-name gain_query_before.txt] [--query-after-name gain_query_after.txt]
+      [--score-name score.json] [--esp32-name esp32.csv] [--query-before-name F] [--query-after-name F]
       [--gain-ack-name gain_ack.txt] [--init-gain PID=F] [--init-gain LADRC=F]
+  table reads both query replies from the paths and SHA-256 values in the tuning log.
   table writes <out>/S05_final_table.csv (one row per cell and quantity), S05_final_table.md (the
   three gain sets side by side), S05_final_runs.csv (the value of every valid run: appendix) and
   S05_final_gain_files.csv (gain file and sha256 of every set; R134C6-1).
@@ -131,7 +132,20 @@ CONDITIONS = ('O1-F02', 'O1-F05', 'O1-F08', 'O1-K1', 'O1-K2')
 PLATFORMS = (('HW', 'xe', 'final'), ('HIL', 'HIL', 'final_hil'))
 GAIN_SETS = ('khoi_dau', 'A', 'B')
 CONTROLLERS = ('PID', 'LADRC')
-QUANTITIES = ('e_perp_max', 'e_theta_lane_max_deg', 'e_theta_cmd_max_deg', 'e_s_absmax', 'e_trk_max', 'tv_duty')
+QUANTITIES = ('e_perp_max', 'e_theta_lane_max_deg', 'e_theta_cmd_max_deg', 'e_s_absmax', 'e_trk_max',
+              'e_bao_max', 'e_bao_phys_max', 'tv_duty')
+GATE_RUN_FIELDS = [f'g{i}_{k}' for i in range(1, 6) for k in ('q', 'lo', 'hi', 'state')]
+GATE_COUNTS = [f'n_g{i}_dat' for i in range(1, 6)]
+# Scalar outputs of evaluate_v7/evaluate_k, o1_gate_eval and hil_o1_score, beyond the table quantities.
+APPENDIX_QUANTITIES = (
+    'v', 'T', 'T_r', 'T_cmd', 'S', 't_deadline', 't_end', 't_progress', 't_first_track_err', 'log_end_t',
+    'track_err_frames', 'n_upper_frames', 'n_back_frames', 'g4_tie_frames', 'e_perp_max_cens', 'e_perp_global_max',
+    'e_meas_perp_max', 'e_theta_start_max_deg', 'ds_absmax', 'ds_max', 'ds_min', 'e_perp_rms', 'e_trk_rms',
+    'e_do_max', 'stop_dist_end', 'stop_dist_origin', 'stop_heading_err_deg', 'stop_x', 'stop_y', 's_car_end',
+    'sat_frac', 'sat_any_frac', 'tv_duty_h7_1khz', 'k0', 'k_run', 't0_step', 'frames_scored', 'pi_period_ppm',
+    'pi_period_n', 'miso_crc_bad', 'miso_empty',
+)
+HIL_SCORE_BLOCKS = ('edge_map', 'start_pose', 'pi_period_steps', 'imu_noise', 'gate_v3')
 VALID = ('dat', 'khong_dat', 'chua_ket_luan')
 # t_end error (S05 4.7 (i), Liam 14/11 CODE_RS4 Q4)
 # ESP_PPM_NOISE: noise of the per-run esp_pi_ppm estimate, an estimate of Claude (not a bound). Source (recomputed
@@ -174,9 +188,14 @@ def t_end_err_ms(t_end_s, esp_pi_ppm=None, pi_period_ppm=None):
 # ---------------------------------------------------------------- tv_duty
 def _int(v):
     try:
-        return int(float(v))
+        return int(str(v))
     except (TypeError, ValueError):
-        return None
+        # Accept an integral decimal representation, while rejecting fractional counters.
+        try:
+            n = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return int(n) if n.is_integer() else None
 
 
 def read_esp32_log_info(path):
@@ -220,28 +239,43 @@ def tv_duty_esp32(rows, t_end_s, edge_max_ms=EDGE_MAX_MS, t0_us=None, queries=No
         out['reason'] = 'log thieu cot ' + ','.join(k for k in need if not rows or k not in rows[0])
         return out
     ts = [_int(r['timestamp_us']) for r in rows]
+    if None in ts:
+        out['reason'] = 'timestamp_us khong phai so nguyen'
+        return out
+    if any(r.get('run_active') not in ('0', '1') for r in rows):
+        out['reason'] = 'run_active khong phai 0/1: khong xac minh duoc canh len duy nhat'
+        return out
     ra = [r['run_active'] == '1' for r in rows]
     rises = [i for i in range(len(rows)) if ra[i] and (i == 0 or not ra[i - 1])]
     out['n_run_active_rises'] = len(rises)
-    if t0_us is None:
-        if len(rises) != 1:
-            out['reason'] = f'{len(rises)} lan run_active len trong file (can dung 1)'
-            return out
-        i0 = rises[0]
-        if i0 == 0:
-            out['reason'] = 'dong dau file da run_active = 1: khong thay canh len'
-            return out
-        prev, first = rows[i0 - 1], rows[i0]
-        contiguous = _int(first['log_seq']) == _int(prev['log_seq']) + 1
-        gap_ms = (ts[i0] - ts[i0 - 1]) / 1000
-        out.update(t0_edge_contiguous=contiguous, t0_edge_gap_ms=gap_ms)
-        if not contiguous and gap_ms > edge_max_ms:
-            out['reason'] = f'mat dong o canh t = 0 ({gap_ms:.1f} ms > {edge_max_ms:g} ms)'
-            return out
-        t0_us = ts[i0]
-        out['t0_src'] = 'run_active_edge'
-    else:
-        out['t0_src'] = 'given'
+    if len(rises) != 1:
+        out['reason'] = f'{len(rises)} lan run_active len trong file (can dung 1)'
+        return out
+    i0 = rises[0]
+    if i0 == 0:
+        out['reason'] = 'dong dau file da run_active = 1: khong thay canh len'
+        return out
+    prev, first = rows[i0 - 1], rows[i0]
+    if prev.get('_segment') != first.get('_segment'):
+        out['reason'] = 'canh run_active qua hai doan logger'
+        return out
+    prev_seq, first_seq = _int(prev['log_seq']), _int(first['log_seq'])
+    if None in (prev_seq, first_seq) or first_seq <= prev_seq or ts[i0] <= ts[i0 - 1]:
+        out['reason'] = 'log_seq hay timestamp_us khong xac dinh duoc canh run_active'
+        return out
+    contiguous = first_seq == prev_seq + 1
+    gap_ms = (ts[i0] - ts[i0 - 1]) / 1000
+    out.update(t0_edge_contiguous=contiguous, t0_edge_gap_ms=gap_ms)
+    # S05 §4.7(i): a car score supplies t0_log_us and needs the preceding line.
+    # On HIL a short gap at the edge is permitted.
+    if not contiguous and (t0_us is not None or gap_ms > edge_max_ms):
+        out['reason'] = f'mat dong o canh t = 0 ({gap_ms:.1f} ms)'
+        return out
+    if t0_us is not None and t0_us != ts[i0]:
+        out['reason'] = f't0_log_us {t0_us} khac timestamp_us {ts[i0]} o canh run_active'
+        return out
+    out['t0_src'] = 'run_active_edge' if t0_us is None else 'given'
+    t0_us = ts[i0]
     t_end_us = t0_us + t_end_s * 1e6
     out.update(t0_us=t0_us, t_end_s=t_end_s)
     win = [i for i in range(len(rows)) if t0_us <= ts[i] <= t_end_us]
@@ -268,7 +302,7 @@ def tv_duty_esp32(rows, t_end_s, edge_max_ms=EDGE_MAX_MS, t0_us=None, queries=No
         return out
     tk = [_int(rows[i]['tick']) for i in win]
     sq = [_int(rows[i]['log_seq']) for i in win]
-    if any(y <= x for x, y in zip(tk, tk[1:])) or any(y <= x for x, y in zip(sq, sq[1:])):
+    if None in tk or None in sq or any(y <= x for x, y in zip(tk, tk[1:])) or any(y <= x for x, y in zip(sq, sq[1:])):
         out['reason'] = 'tick hay log_seq khong tang deu (dat lai bo dem hay khoi dong lai)'
         return out
     # RS-5 tail (R134C-4): the line right after b in the normalized lines, same logger segment,
@@ -300,6 +334,16 @@ def tv_duty_esp32(rows, t_end_s, edge_max_ms=EDGE_MAX_MS, t0_us=None, queries=No
     if d_tick != d_seq:
         out['reason'] = f'tick tang {d_tick}, log_seq tang {d_seq}: motor tat o mot tick trong cua so'
         return out
+    duty_steps = []
+    for w in WHEELS:
+        try:
+            counts = [int(str(rows[i].get(w))) for i in win]
+        except (ValueError, TypeError):
+            counts = []
+        if not counts or counts[0] < 0 or any(y < x for x, y in zip(counts, counts[1:])):
+            out['reason'] = f'{w}: bo dem trong cua so phai la so nguyen khong am va khong giam'
+            return out
+        duty_steps.append(counts[-1] - counts[0])
     if check_gain_line or check_boot:
         # the run's start (R134C-1, -2): '#us,ev=start' with first_seq = first motor-on data line gives
         # the boot of the run; the '#gain' lines next to it give the set (gain_line_check.run_start)
@@ -330,7 +374,7 @@ def tv_duty_esp32(rows, t_end_s, edge_max_ms=EDGE_MAX_MS, t0_us=None, queries=No
         if bad:
             out['reason'] = bad
             return out
-    num = sum(_int(rows[b][w]) - _int(rows[a][w]) for w in WHEELS) / PWM_MAX
+    num = sum(duty_steps) / PWM_MAX
     dt = (ts[b] - ts[a]) / 1e6
     out.update(tv_duty=num / dt, sum_abs_dduty=num, t_a_s=(ts[a] - t0_us) / 1e6, t_b_s=(ts[b] - t0_us) / 1e6)
     return out
@@ -357,10 +401,13 @@ def _a_number(v):
 
 def run_values(score, task, tv):
     fig8 = task.startswith('O1-F')
+    e_bao = score.get('e_bao_max')
     v = dict(e_perp_max=score.get('e_perp_max'),
              e_theta_lane_max_deg=score.get('e_theta_lane_max_deg') if fig8 else None,
              e_theta_cmd_max_deg=score.get('e_theta_cmd_max_deg') if fig8 else score.get('e_theta_start_max_deg'),
-             e_s_absmax=score.get('e_s_absmax'), e_trk_max=score.get('e_trk_max'), tv_duty=tv.get('tv_duty'))
+             e_s_absmax=score.get('e_s_absmax'), e_trk_max=score.get('e_trk_max'),
+             e_bao_max=e_bao, e_bao_phys_max=max(0, e_bao) if _a_number(e_bao) else e_bao,
+             tv_duty=tv.get('tv_duty'))
     miss = {}
     for q in QUANTITIES:
         if q == 'e_theta_lane_max_deg' and not fig8:
@@ -373,83 +420,85 @@ def run_values(score, task, tv):
     return v, miss
 
 
-def gain_files(dataset, init_gain=None):
+def gain_files(dataset, init_gain=None, frozen=None):
     """R134C6-1 (Codex round 6; Liam 15/11 CODE_R134 hop chon "Tham so cua lenh bang (Recommended)"): the gain file
     of every gain set the table may meet, {gain_set_id or 'RQ2-INIT-<ctrl>': dict(file, sha256, source, want)}.
-    A, B: the rows of <dataset>/S05_freeze.csv (rq3_log freeze); the file as written there (a relative name is
-    looked for in the dataset folder first, then in the working folder) whose sha256 equals gain_sha256: the first
-    candidate that matches is taken (R134C7-3). A frozen set whose file is not found, matches no sha256 or does not
-    load gives an entry dict(error=..) instead: only a judged run of that set is refused for it (R134C7-2; a set
-    with no judged run in the table does not stop the table).
+    A, B: the validated freeze rows, with the first readable file matching each recorded SHA.
     Initial gain (RQ2-INIT-<ctrl>): init_gain {ctrl: file} of --init-gain, its sha256 written to the output; a bad
     --init-gain stops the table at once (the argument the operator gave).
     want = gain_line_check.load_gain_file of the file; its ctrl must be the controller of the set."""
     import rq3_log as rl
-    out = {}
-    for r in rl.read_rows(os.path.join(dataset, rl.FREEZE)):
-        gs, p = r.get('gain_set_id', ''), r.get('gain_file', '')
-        if not gs:
-            continue
-        cand = [p] if os.path.isabs(p) else [os.path.join(dataset, p), p]
-        # R134C8-2 (Codex round 8): one candidate at a time, its read error kept for it alone; the first that
-        # matches gain_sha256 is taken and the rest is not read
-        f = sha = None
-        tried, n_there = [], 0
-        for c in cand:
-            if not os.path.isfile(c):
-                tried.append(f'{c}: khong co')
-                continue
-            n_there += 1
-            try:
-                h = rl.sha256_file(c)
-            except OSError as e:
-                tried.append(f'{c}: khong doc duoc ({e})')
-                continue
-            if h == r.get('gain_sha256', ''):
-                f, sha = c, h
-                break
-            tried.append(f'{c}: sha256 {h}')
+    if frozen is None:
         try:
-            if f is None and not n_there:
-                raise ValueError(f'S05_freeze.csv: gain_file {p!r} of {gs} not found (tried {cand})')
-            if f is None:
-                raise ValueError(f'S05_freeze.csv: gain_file {p!r} of {gs}: moi ung vien doc duoc deu khac gain_sha256 '
-                                 f'{r.get("gain_sha256")!r} ({"; ".join(tried)})')
-            out[gs] = dict(file=f, sha256=sha, source='S05_freeze.csv',
-                           want=_want(f, gs.split('/')[0].split('-')[-1]))
-        except (ValueError, OSError) as e:
-            out[gs] = dict(error=str(e))
+            frozen = rl.freeze_rows(dataset, defer_gain_errors=True)
+        except rl.LogError as exc:
+            raise ValueError(str(exc)) from exc
+    out = {r['gain_set_id']: dict(file=r['gain_file'], sha256=r['gain_sha256'], source=rl.FREEZE, want=r['want'])
+           for r in frozen.values() if 'gain_error' not in r}
     for ctrl, f in (init_gain or {}).items():
         if ctrl not in CONTROLLERS:
             raise ValueError(f'--init-gain {ctrl}=...: controller one of {CONTROLLERS}')
         if not os.path.isfile(f):
             raise ValueError(f'--init-gain {ctrl}={f}: no such file')
-        out[f'RQ2-INIT-{ctrl}'] = dict(file=f, sha256=rl.sha256_file(f), source='--init-gain', want=_want(f, ctrl))
+        path, want, sha = rl.read_gain(f, ctrl)
+        out[f'RQ2-INIT-{ctrl}'] = dict(file=path, sha256=sha, source='--init-gain', want=want)
     return out
-
-
-FW_CTRL = {'PID': 'PID', 'LADRC': 'ADRC'}     # controller of the log -> ctrl of the gain file / '#gain' line
-
-
-def _want(path, ctrl):
-    try:
-        w = glc.load_gain_file(path)
-    except glc.InputError as e:
-        raise ValueError(f'gain file: {e}')
-    if w['ctrl'] != FW_CTRL.get(ctrl):
-        raise ValueError(f'gain file {path}: ctrl {w["ctrl"]}, the set is of {ctrl} (ctrl {FW_CTRL.get(ctrl)})')
-    return w
 
 
 def gain_file_of(gain_set_id, files):
     """The entry of gain_files() for one row: the frozen set by its id (A, B), the initial gain by its prefix."""
-    g = (gain_set_id or '').split('/')[0]
-    return files.get(g) if g.startswith('RQ2-INIT-') else files.get(gain_set_id or '')
+    from rq3_log import final_gain_key
+    return files.get(final_gain_key(gain_set_id))
 
 
-def load_runs(dataset, score_name, esp32_name, query_before_name='gain_query_before.txt',
-              query_after_name='gain_query_after.txt', gain_ack_name='gain_ack.txt', init_gain=None, gate_file=None,
-              gate_file_fake=False):
+def read_run_score(row, dataset, score_name):
+    """Read the score bound to the row. A C8b grid binds its representative camera score by SHA."""
+    import rq3_log as rl
+    d = rl._results_dir(row, dataset)
+    uid = row.get('run_uid')
+    if not d:
+        raise ValueError(f'{uid}: results_dir missing')
+    p = os.path.join(d, score_name)
+    if not rl._inside(p, d):
+        raise ValueError(f'{uid}: score file must be under results_dir')
+    if (row.get('platform') == 'HIL' and row.get('run_outcome') == 'hong_he_do'
+            and not rl._same_file(p, row.get('gate_json_sha256'))):
+        p = rl.h0_file(row, dataset)
+    score, sha = rl.read_json_sha(p, f'{uid}: score')
+    if sha != row.get('gate_json_sha256'):
+        raise ValueError(f'{uid}: {p} SHA-256 differs from gate_json_sha256')
+    if not isinstance(score, dict):
+        raise ValueError(f'{uid}: score file must contain a JSON object')
+    if row.get('platform') == 'HW' and 'trang_thai_luot' in score:
+        if score['trang_thai_luot'] == rl.KHONG_NUT:
+            return {}
+        node = (score.get('gate_v3', {}).get('luoi') or {}).get('nut_tam')
+        ref = next((s for s in score.get('nguon_nut', []) if s.get('nut') == node), None)
+        if ref is None or not ref.get('duong_dan'):
+            raise ValueError(f'{uid}: luoi score lacks the bound camera score for nut_tam')
+        np = ref['duong_dan']
+        if not os.path.isabs(np) or not os.path.isfile(np):
+            np = os.path.join(os.path.dirname(p), os.path.basename(np))
+        if not rl._inside(np, d):
+            raise ValueError(f'{uid}: camera score of nut_tam must be under results_dir')
+        score, sha = rl.read_json_sha(np, f'{uid}: nut_tam score')
+        if sha != ref.get('sha256') or not isinstance(score, dict):
+            raise ValueError(f'{uid}: {np} SHA-256 differs from nguon_nut or invalid score')
+    return score
+
+
+def score_window(score, platform):
+    end_key = 't_end_union' if platform == 'HW' else 't_end'
+    end = score.get(end_key)
+    t0 = score.get('t0_log_us') if platform == 'HW' else None
+    for key, v in [(end_key, end)] + ([('t0_log_us', t0)] if platform == 'HW' else []):
+        if not _a_number(v) or v < 0:
+            return None, None, f'diem cham thieu {key} hop le'
+    return t0, end, ''
+
+
+def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', init_gain=None, gate_file=None,
+              gate_file_fake=False, query_before_name=None, query_after_name=None):
     path = os.path.join(dataset, 'm7_tuning_log.csv')
     with open(path, newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
@@ -466,65 +515,107 @@ def load_runs(dataset, score_name, esp32_name, query_before_name='gain_query_bef
     try:
         # O1 v11.33 (CODE_GATE): the rows checked against the C8 gate file (path, --gate-file): report-only conditions
         # recomputed from it, the gate file SHA of every run (rq3_log.check_gate_rows)
-        rl.check_gate_rows(rows, rl.read_gate_file(gate_file, gate_file_fake) if gate_file else None)   # GC6-14
+        gf_c8 = rl.read_gate_file(gate_file, gate_file_fake) if gate_file else None
+        rl.check_gate_rows(rows, gf_c8)   # GC6-14
         rl.check_map_rows(rows)
+        queries = rl.check_query_rows(rows, dataset, query_before_name, query_after_name)
         miss = rl.so_h_missing(rows, dataset, stages=('final',))
         if miss:          # C9D-2 (Liam 17/11 at CODE_C13 "Sửa cả 7 + vòng 2 (Recommended)"): no table before so-h
             raise rl.LogError('luot xe kiem cuoi da phan chua so clip H (lenh rq3_log so-h, ca luot duoi nguong): '
                               + ', '.join(r.get('run_uid', '') for r in miss) + ' (C9D-2)')
+        rl.check_final_ack_files(rows, dataset, gain_ack_name)
         rows = rl.apply_after(rows, dataset)    # S05 v3.37 4.3 clip H comparison, then C8b v3 §5 (rq3_log.apply_moc)
-        rl._final_stops(rows)      # C9D2-3: a run after a known N = 3 stop (4.6) stops the table as the summary
+        stopped = rl.check_finals(rows)
+        frozen = rl.freeze_rows(dataset, defer_gain_errors=True)
+        for r in rows:
+            if r.get('stage') in ('final', 'final_hil'):
+                rl.check_task(r.get('trajectory', ''), r.get('speed_mps', ''))
     except rl.LogError as e:
         raise ValueError(f'm7_tuning_log.csv: {e}')
-    files = gain_files(dataset, init_gain)                                              # R134C6-1
+    files = gain_files(dataset, init_gain, frozen)
     runs, bad = [], []
     for r in rows:
         plat = next((p for p in PLATFORMS if r.get('platform') == p[0] and r.get('stage') == p[2]), None)
-        if plat is not None and r.get(rl.RETRO_FLAG):         # S05 v3.38 4.3 (B8S2-2): not in the final table
+        if plat is None:
+            continue
+        try:
+            rl.check_final_freeze(r, frozen)
+        except rl.LogError as exc:
+            bad.append(str(exc))
+            continue
+        if r.get(rl.RETRO_FLAG):                             # S05 v3.38 4.3 (B8S2-2): not in the final table
             problems.append(f"run {r.get('run_uid')}: thu sau diem dung N = 3 lo ra khi so clip H "
                             f'({rl.RETRO_FLAG}), khong vao bang (S05 v3.38 4.3)')
             continue
-        if plat is None:
-            continue
-        ctrl, task = r.get('controller', ''), r.get('trajectory', '')
-        gs = gain_set_of(r.get('gain_set_id'), ctrl)
+        ctrl = r.get('controller', '')
+        _, _, gain_key, _, task, speed = rl.final_key(r)
+        gs = gain_set_of(gain_key, ctrl)
         if ctrl not in CONTROLLERS or task not in CONDITIONS or gs is None:
             problems.append(f"run {r.get('run_uid')}: controller {ctrl!r}, trajectory {task!r}, gain_set_id "
                             f"{r.get('gain_set_id')!r} khong vao bang")
             continue
-        gf = gain_file_of(r.get('gain_set_id'), files)
+        gf = files.get(gain_key)
+        d = rl._results_dir(r, dataset, existing=False)
+        try:
+            ep = rl.esp32_path(r, d, esp32_name)
+            ap = rl.gain_ack_path(r, d, gain_ack_name)
+        except rl.LogError as exc:
+            raise ValueError(f"{r.get('run_uid')}: {exc}") from exc
+        qs = queries.get(r.get('run_uid'))
         if r.get('run_outcome') in VALID:           # R134C5-1, -3, R134C6-1: the run's evidence, whatever tv_duty
-            why = run_evidence_problem(r, query_before_name, query_after_name, gain_ack_name, esp32_name, gf)
+            freeze_error = frozen.get(gain_key.split('/')[0], {}).get('gain_error')
+            if freeze_error:
+                bad.append(f"run {r.get('run_uid')}: {freeze_error}")
+                continue
+            why = run_evidence_problem(r, qs, gain_ack_name, esp32_name, gf, d)
             if why:
                 bad.append(f"run {r.get('run_uid')}: {why}")
+                continue
         run = dict(run_uid=r.get('run_uid'), platform=plat[1], controller=ctrl, condition=task, gain_set=gs,
                    outcome=r.get('run_outcome'), results_dir=r.get('results_dir', ''),
+                   speed_mps=speed, fail_cause=r.get('fail_cause', ''),
+                   stop_reason='N=3 hong_he_do lien tiep' if rl.final_key(r) in stopped else '',
+                   **{k: r.get(k, '') for k in (*rl.G1_COLS, *GATE_RUN_FIELDS)},
                    cat_t1=r.get('g1_cat_t1') == 'true',      # R134C4-6: O1 3.5 R2V-4, counted per cell
-                   gain_set_id=r.get('gain_set_id', ''), gain_file=(gf or {}).get('file', ''),
+                   gain_set_id=r.get('gain_set_id') or gain_key, gain_file=(gf or {}).get('file', ''),
                    gain_sha256=(gf or {}).get('sha256', ''), gain_source=(gf or {}).get('source', ''),
                    so_h_flags=r.get('so_h_flags', ''),                 # S05 v3.37 4.3, O1 4 clip H
                    moc_flags=r.get('moc_flags', ''), U_moc_xy_m=r.get('U_moc_xy_m', ''),
                    U_moc_psi_deg=r.get('U_moc_psi_deg', ''))           # C8b v3 §5 (CODE_GATE design 6)
+        if run['outcome'] in VALID or (plat[0] == 'HIL' and r.get('gate_json_sha256')):
+            try:
+                score = read_run_score(r, dataset, score_name)
+            except rl.LogError as exc:
+                raise ValueError(str(exc)) from exc
+            run['values'] = {k: score[k] for k in APPENDIX_QUANTITIES if _a_number(score.get(k))}
+            if plat[0] == 'HIL':
+                run.update({k: json.dumps(score[k], ensure_ascii=False, separators=(',', ':'))
+                            for k in HIL_SCORE_BLOCKS if score.get(k) is not None})
+                # The G1 fields and per-gate counts in the appendix come from the checked row.
+                # Verify that the scorer file bound by its SHA actually produced those columns.
+                try:
+                    gate = rl.gate_of(score, score_name, allow_null=run['outcome'] == 'hong_he_do')
+                    if gate is not None:
+                        rl.validate_gate(gate, 'HIL', rl.row_so_do(r, gf_c8))
+                        cols = rl.gate_columns(gate, r['gate_json_sha256'])
+                        different = [k for k in rl.GATE_COLS if cols.get(k, '') != r.get(k, '')]
+                        if different:
+                            raise ValueError(f"{r['run_uid']}: scorer and logged gate differ in {', '.join(different)}")
+                    elif rl.has_gate(r):
+                        raise ValueError(f"{r['run_uid']}: logged gate missing from scorer file")
+                except rl.LogError as exc:
+                    raise ValueError(f"{r['run_uid']}: {exc}") from exc
+                run['values'].update({k: score[k] for k in QUANTITIES if k != 'tv_duty' and _a_number(score.get(k))})
         if run['outcome'] in VALID:
-            d = run['results_dir']
-            score, tv = {}, dict(reason='')
-            sp = os.path.join(d, score_name)
-            if os.path.isfile(sp):
-                with open(sp, encoding='utf-8') as f:
-                    score = json.load(f)
-            else:
-                tv['reason'] = f'thieu {score_name}'
-            ep = os.path.join(d, esp32_name)
-            if score.get('t_end') is not None and os.path.isfile(ep):
+            t0, t_end, reason = score_window(score, plat[0])
+            tv = dict(reason=reason)
+            if not reason:
                 rows_ep, n_drop = read_esp32_log_info(ep)
-                tv = tv_duty_esp32(rows_ep, float(score['t_end']),
-                                   queries=(read_query(os.path.join(d, query_before_name)),
-                                            read_query(os.path.join(d, query_after_name))),
-                                   events=read_events(ep), ack=glc.read_ack(os.path.join(d, gain_ack_name)))
+                tv = tv_duty_esp32(rows_ep, t_end, t0_us=t0, queries=qs,
+                                   events=read_events(ep), ack=glc.read_ack(ap))
                 tv['rows_dropped'] = n_drop
-            elif not tv['reason']:
-                tv['reason'] = f'thieu {esp32_name}' if not os.path.isfile(ep) else 'diem cham khong co t_end'
-            run['values'], run['missing'] = run_values(score, task, tv)
+            values, run['missing'] = run_values(score, task, tv)
+            run['values'].update(values)
             run['flag'] = (int(score.get('track_err_frames') or 0) > 0 if plat[1] == 'HIL'
                            else int(score.get('n_back_frames') or 0) > 0)
             run['tv_check'] = tv
@@ -564,7 +655,7 @@ def seq_wrap_evidence(data_seqs, end_seqs):
     return None
 
 
-def run_gain_problem(esp32_path, want):
+def run_gain_problem(esp32_path, want, expected_boot=None, exact_first_seq=False):
     """R134C6-1, R134C7-1 (Codex rounds 6, 7; Liam 15/11 CODE_R134 hop chon "Kiem gain moi doan (Recommended)"):
     None, or why the run does not show the set of the gain file `want` in EVERY motor-on stretch of its ESP32 log:
     each stretch (a data line with motor_on = 1 after one with 0) must have its own '#gain' line, next to its
@@ -582,6 +673,7 @@ def run_gain_problem(esp32_path, want):
           d log_seq != d tick (the motor was off at some tick between them: log_seq counts every pushed line, tick
           only the motor-on ticks; a lost data line moves both by one). A lost first data line of a stretch is
           therefore no problem when its start is shown. A boundary without a start refuses the run."""
+    # end/summary of final_hil use the same start/boundary evidence to compare only the boot.
     if not os.path.isfile(esp32_path):
         return f'thieu {os.path.basename(esp32_path)}: khong so duoc dong #gain cua luot voi file gain'
     try:
@@ -621,11 +713,16 @@ def run_gain_problem(esp32_path, want):
             where = f'moc bat dau first_seq={seq} ({len(seqs)} moc trong events)'
             if st['gain'] is None:
                 return f'dong #gain cua {where}: {"; ".join(st["why"])} (S05 6.3)'
-            why = glc.gain_mismatch(st['gain'], want)
-            if why:
-                return f'dong #gain cua {where} khac file gain: {"; ".join(why)}'
+            if expected_boot and st['boot'] != expected_boot.lower():
+                return f'boot cua luot {st["boot"]} (#us,ev=start) khac boot cua hai lan hoi {expected_boot}'
+            if want is not None:
+                why = glc.gain_mismatch(st['gain'], want)
+                if why:
+                    return f'dong #gain cua {where} khac file gain: {"; ".join(why)}'
         seq_of = [_int(x.get('log_seq')) for x in rows]
         tick_of = [_int(x.get('tick')) for x in rows]
+        if exact_first_seq and seq_of[on.index(True)] not in seqs:
+            return '#gain first_seq khong khop log_seq cua dong du lieu dau luot'
         for i in range(1, len(rows)):                                                    # (2)
             if not on[i]:
                 continue
@@ -648,52 +745,54 @@ def run_gain_problem(esp32_path, want):
     return None
 
 
-def run_evidence_problem(row, query_before_name='gain_query_before.txt', query_after_name='gain_query_after.txt',
-                         gain_ack_name='gain_ack.txt', esp32_name='esp32.csv', gain_file=None):
+def run_evidence_problem(row, queries, gain_ack_name, esp32_name, gain_file, results_dir, *, boot_only=False):
     """R134C5-1, R134C5-3 (Codex round 5; Liam 14/11 CODE_R134 hop chon "Bat buoc ack moi luot (Recommended)"):
     None, or why a judged final run (car or HIL) lacks the evidence S05 4.7 (iv) asks for, checked at the level of
-    the run, apart from tv_duty: two answers in <results_dir> that are two questions one after the other
-    (gain_line_check.query_problem), their boots equal to the two boot columns of the row, and the '#gain_ack' of
+    the run, apart from tv_duty: the two answers checked by rq3_log.check_query_rows, and the '#gain_ack' of
     the gain setting (every final run, the initial gain too, sets its gain from a file with --gain-file): present,
     readable, of the boot, MAC and running id of the question before the run.
     R134C6-1 (Codex round 6): and the set of the row's cell (gain_file: entry of gain_files(), None = no file for
     the gain_set_id): the run's '#gain' line equals that file bit for bit (run_gain_problem), and the id of the file
     is the running id of the question before (so of the ack too).
     R134C7-1, -2 (Codex round 7): the '#gain' line of every motor-on stretch; the running id of the question after
-    equals the file id too; a frozen set whose file could not be proved (entry with 'error') refuses its runs."""
-    d = row.get('results_dir', '')
-    qb, qa = read_query(os.path.join(d, query_before_name)), read_query(os.path.join(d, query_after_name))
-    why = glc.query_problem(qb, qa, check_run_boot=False)
-    if why:
-        return why
-    cols = ((row.get('boot_before') or '').lower(), (row.get('boot_after') or '').lower())
-    if cols != (qb['boot'].lower(), qa['boot'].lower()):
-        return f'boot cua dong log {cols} khac hai file hoi ({qb["boot"]}, {qa["boot"]})'
-    ap = os.path.join(d, gain_ack_name)
+    equals the file id too. end and summary request only the boot evidence here."""
+    if not results_dir or not os.path.isdir(results_dir):
+        return 'thieu results_dir cua luot'
+    d = results_dir
+    qb, qa = queries
+    import rq3_log as rl
+    try:
+        ap = rl.gain_ack_path(row, d, gain_ack_name)
+        esp32_log = rl.esp32_path(row, d, esp32_name)
+    except rl.LogError as exc:
+        return str(exc)
     ack = glc.read_ack(ap)
     if ack is None:
-        return (f'{gain_ack_name} hong (khong mot dong # ack ok=1, hay dong cuoi khong ma=0)' if os.path.exists(ap)
-                else f'thieu {gain_ack_name}: moi luot kiem cuoi dat gain bang --gain-file (Liam 14/11)')
+        name = row.get('gain_ack_file') or gain_ack_name
+        return (f'{name} hong (khong mot dong # ack ok=1, hay dong cuoi khong ma=0)' if os.path.exists(ap)
+                else f'thieu {name}: moi luot kiem cuoi dat gain bang --gain-file (Liam 14/11)')
     why = glc.ack_problem(ack, qb, {'id': qb.get('id')})
     if why:
         return why
+    if boot_only:
+        return run_gain_problem(esp32_log, None, expected_boot=qb['boot'])
     if gain_file is None:
         g = (row.get('gain_set_id') or '').split('/')[0]
         return (f'khong co file gain cua {row.get("gain_set_id")!r}: '
                 + (f'cho --init-gain {g.split("-")[-1]}=<file>' if g.startswith('RQ2-INIT-')
                    else 'bo gain khong co dong trong S05_freeze.csv'))
-    if 'error' in gain_file:                                                         # R134C7-2
-        return f'file gain cua {row.get("gain_set_id")!r}: {gain_file["error"]}'
     want = gain_file['want']
     if int(qb['id']) != want['id']:
         return f'id dang chay {qb["id"]} cua lan hoi truoc khac id {want["id"]} cua file gain {gain_file["file"]}'
     if not glc._dec(qa.get('id')) or int(qa['id']) != want['id']:                    # R134C7-1
         return (f'id dang chay {qa.get("id")!r} cua lan hoi sau khac id {want["id"]} cua file gain '
                 f'{gain_file["file"]}: bo gain doi trong luot')
-    return run_gain_problem(os.path.join(d, esp32_name), want)
+    return run_gain_problem(esp32_log, want, expected_boot=qb['boot'])
 
 
 def build_table(runs):
+    from rq3_log import FINAL_N
+
     cells = defaultdict(list)
     for r in runs:
         cells[(r['controller'], r['condition'], r['platform'], r['gain_set'])].append(r)
@@ -704,7 +803,13 @@ def build_table(runs):
                 for gs in GAIN_SETS:
                     rs = cells.get((ctrl, cond, plat, gs), [])
                     val = [r for r in rs if r['outcome'] in VALID]
-                    base = dict(controller=ctrl, condition=cond, platform=plat, gain_set=gs, n_valid=len(val),
+                    if len(val) > FINAL_N:
+                        raise ValueError(f'{ctrl} {cond} {plat} {gs}: more than {FINAL_N} valid runs (§4.7)')
+                    base = dict(controller=ctrl, condition=cond, platform=plat, gain_set=gs, n_planned=FINAL_N,
+                                n_valid=len(val), stop_reason=next((r['stop_reason'] for r in rs
+                                                                  if r.get('stop_reason')), ''),
+                                **{f'n_g{i}_dat': sum(r.get(f'g{i}_state') == 'dat' for r in val)
+                                   for i in range(1, 6)},
                                 n_dat=sum(r['outcome'] == 'dat' for r in val),
                                 n_khong_dat=sum(r['outcome'] == 'khong_dat' for r in val),
                                 n_chua_ket_luan=sum(r['outcome'] == 'chua_ket_luan' for r in val),
@@ -714,6 +819,8 @@ def build_table(runs):
                     for q in QUANTITIES:
                         xs = [r['values'][q] for r in val if _a_number(r['values'].get(q))]   # B81-16
                         why = '; '.join(f"{r['run_uid']}: {r['missing'][q]}" for r in val if q in r['missing'])
+                        if not val:
+                            why = 'khong co luot hop le'
                         out.append(dict(base, quantity=q, n_m=len(xs),
                                         median=statistics.median(xs) if xs else None,
                                         max=max(xs) if xs else None, missing=why))
@@ -727,35 +834,42 @@ def markdown(table):
     for ctrl in CONTROLLERS:
         for cond in CONDITIONS:
             for plat in ('xe', 'HIL'):
-                head = ' | '.join(
-                    f"n {by[(ctrl, cond, plat, g, QUANTITIES[0])]['n_valid']}: "
-                    f"{by[(ctrl, cond, plat, g, QUANTITIES[0])]['n_dat']}/"
-                    f"{by[(ctrl, cond, plat, g, QUANTITIES[0])]['n_khong_dat']}/"
-                    f"{by[(ctrl, cond, plat, g, QUANTITIES[0])]['n_chua_ket_luan']}, co {by[(ctrl, cond, plat, g, QUANTITIES[0])]['n_flag']}, "
-                    f"cat_t1 {by[(ctrl, cond, plat, g, QUANTITIES[0])]['n_cat_t1']}"
-                    for g in GAIN_SETS)
+                head = []
+                for g in GAIN_SETS:
+                    t = by[(ctrl, cond, plat, g, QUANTITIES[0])]
+                    counts = '/'.join(str(t[k]) for k in GATE_COUNTS)
+                    cell = (f"n {t['n_valid']}/{t['n_planned']}: {t['n_dat']}/{t['n_khong_dat']}/{t['n_chua_ket_luan']}, "
+                            f"hong {t['n_hong_he_do']}, co {t['n_flag']}, cat_t1 {t['n_cat_t1']}, G1–G5 {counts}")
+                    head.append(f"{cell}; {t['stop_reason']}" if t['stop_reason'] else cell)
+                head = ' | '.join(head)
                 L.append(f'| {ctrl} | {cond} | {plat} | n_valid: dat/khong/chua, co | {head} |')
                 for q in QUANTITIES:
                     cells = []
                     for g in GAIN_SETS:
                         t = by[(ctrl, cond, plat, g, q)]
-                        cells.append('–' if t['n_m'] == 0 else f"{t['median']:.4g} / {t['max']:.4g} (n_m {t['n_m']})")
+                        cell = '–' if t['n_m'] == 0 else f"{t['median']:.4g} / {t['max']:.4g} (n_m {t['n_m']})"
+                        why = t['missing'].replace('|', r'\|').replace('\n', ' ')
+                        cells.append(f'{cell} ({why})' if why else cell)
                     L.append(f'| | | | {q} (trung vi / lon nhat) | ' + ' | '.join(cells) + ' |')
     return '\n'.join(L) + '\n'
 
 
 def write_table(runs, out_dir):
+    from rq3_log import G1_COLS
+    gate_fields = (*GATE_RUN_FIELDS, *G1_COLS)
     os.makedirs(out_dir, exist_ok=True)
     table = build_table(runs)
-    cols = ['controller', 'condition', 'platform', 'gain_set', 'n_valid', 'n_dat', 'n_khong_dat', 'n_chua_ket_luan',
-            'n_hong_he_do', 'n_flag', 'n_cat_t1', 'quantity', 'n_m', 'median', 'max', 'missing']
+    cols = ['controller', 'condition', 'platform', 'gain_set', 'n_planned', 'n_valid', 'n_dat', 'n_khong_dat',
+            'n_chua_ket_luan', 'n_hong_he_do', 'n_flag', 'n_cat_t1', 'stop_reason', *GATE_COUNTS,
+            'quantity', 'n_m', 'median', 'max', 'missing']
     with open(os.path.join(out_dir, 'S05_final_table.csv'), 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows({k: ('' if t[k] is None else t[k]) for k in cols} for t in table)
     with open(os.path.join(out_dir, 'S05_final_table.md'), 'w', encoding='utf-8') as f:
         f.write(markdown(table))
-    rcols = ['run_uid', 'platform', 'controller', 'condition', 'gain_set', 'outcome', 'flag'] + list(QUANTITIES) + \
+    rcols = ['run_uid', 'platform', 'controller', 'condition', 'speed_mps', 'gain_set', 'outcome', 'flag',
+             'fail_cause', 'stop_reason', *gate_fields, *QUANTITIES, *APPENDIX_QUANTITIES, *HIL_SCORE_BLOCKS, 'missing'] + \
             ['tv_reason', 'tv_d_tick', 'tv_d_seq', 'tv_end_gap_ms', 'tv_rows_dropped', 't_end_err_ms', 't_end_err_src',
              'results_dir', 'gain_set_id', 'gain_file', 'gain_sha256', 'so_h_flags', 'moc_flags', 'U_moc_xy_m',
              'U_moc_psi_deg']
@@ -767,7 +881,10 @@ def write_table(runs, out_dir):
             tv = r.get('tv_check', {})
             w.writerow(dict(run_uid=r['run_uid'], platform=r['platform'], controller=r['controller'],
                             condition=r['condition'], gain_set=r['gain_set'], outcome=r['outcome'],
-                            flag=r.get('flag', ''), **{q: ('' if v.get(q) is None else v[q]) for q in QUANTITIES},
+                            **{k: r.get(k, '') for k in ('speed_mps', 'fail_cause', 'stop_reason', *gate_fields)},
+                            flag=r.get('flag', ''), **{k: r.get(k, '') for k in HIL_SCORE_BLOCKS},
+                            **{q: v.get(q) for q in (*QUANTITIES, *APPENDIX_QUANTITIES)},
+                            missing='; '.join(f'{q}: {why}' for q, why in r.get('missing', {}).items()),
                             tv_reason=tv.get('reason', ''), tv_d_tick=tv.get('d_tick', ''), tv_d_seq=tv.get('d_seq', ''),
                             tv_end_gap_ms=tv.get('end_gap_ms', ''), tv_rows_dropped=tv.get('rows_dropped', ''),
                             t_end_err_ms='' if r.get('t_end_err_ms') is None else r['t_end_err_ms'],
@@ -803,8 +920,8 @@ def main(argv=None):
     a2.add_argument('--out', required=True)
     a2.add_argument('--score-name', default='score.json')
     a2.add_argument('--esp32-name', default='esp32.csv')
-    a2.add_argument('--query-before-name', default='gain_query_before.txt')
-    a2.add_argument('--query-after-name', default='gain_query_after.txt')
+    for when in ('before', 'after'):
+        a2.add_argument(f'--query-{when}-name', help=f'expected logged query {when} the run, relative to results_dir')
     a2.add_argument('--gain-ack-name', default='gain_ack.txt')
     a2.add_argument('--init-gain', action='append', default=[], metavar='CTRL=FILE',
                     help='gain file of the initial gain RQ2-INIT-<CTRL> (PID, LADRC; R134C6-1)')
@@ -827,9 +944,8 @@ def main(argv=None):
                 if not sep or not f or c in init:
                     raise ValueError(f'--init-gain {x!r}: write CTRL=FILE, once per controller')
                 init[c] = f
-            runs, problems = load_runs(a.dataset, a.score_name, a.esp32_name, a.query_before_name,
-                                       a.query_after_name, a.gain_ack_name, init, a.gate_file or None,
-                                       a.gate_file_fake)
+            runs, problems = load_runs(a.dataset, a.score_name, a.esp32_name, a.gain_ack_name, init, a.gate_file or None,
+                                       a.gate_file_fake, a.query_before_name, a.query_after_name)
             for p in problems:
                 print('CANH BAO:', p)
             write_table(runs, a.out)

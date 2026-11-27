@@ -69,6 +69,11 @@ gop  --drift drift.json --s0-score score.json --s0-track <dir0>/track.json
      chua_ket_luan (calib_drift_split); hong_he_do in either -> hong_he_do (Q3, rerun, O1 3.5).
      thieu_H1: chua_ket_luan with flag thieu_H1 (Q2); hong_he_do of H0 stays hong_he_do. The whole H1
      score is kept in the result; nothing is averaged.
+     v2 drift with the clip H at the end there but a quantity not measured (trang_thai_vi_tri / _huong 'thieu', its
+     value null, vuot_do_thieu true; J v6 J2-8): vuot, so the run is scored twice as above eps_H. gop copies the v2
+     states and values (D_H_vi_tri_mm, D_H_huong_deg, eps_H_huong_deg, trang_thai_*, vuot_do_thieu) into calib_drift.
+     calib_drift.version identifies the v1 or v2 comparison. For an old position-only gop without a version,
+     give rq3_log so-h --drift the original so JSON.
 Last line: #ket_qua,ma=0 done / 2 error.
 """
 from __future__ import annotations
@@ -85,6 +90,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (os.path.join(HERE, '..', 'rpi5'), os.path.join(HERE, '..', 'fwsim'), HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+import c7_drift_evidence as evidence
+from c7_drift_evidence import V2 as DRIFT_VERSION, V2_FIELDS, pose_triple as _triple
 import c7_clip_probe as cp                                               # noqa: E402
 import c7_measure as cm                                                  # noqa: E402
 import o1_lanes                                                          # noqa: E402
@@ -92,7 +99,6 @@ from o1_feasibility import Path8                                         # noqa:
 from o1_tasks import FIG8, FINAL_SET                                     # noqa: E402
 
 EPS_MM = 2.0           # eps_H [DE XUAT], locked at C8 (design Q1; O1 v11.28 4)
-DRIFT_VERSION = 'c7_calib_drift_v2'    # CAM v4 section 3 TC3-10: position and heading, a state per quantity (gate_c8)
 MARK_PX = 2.0          # own corner residual growth of one mark that names it [DE XUAT]
 STEP_M = 0.05          # spacing of the lane samples (arc length)
 MIN_MARKS = 6          # common floor marks needed for the pose refit (calibrate needs 6 too)
@@ -420,51 +426,9 @@ def _sha(x, name):
     return x
 
 
-def _triple(x, name):
-    if not isinstance(x, (list, tuple)) or len(x) != 3:
-        raise ValueError(f'{name}: 3 numbers expected ({x!r})')
-    return [_finite(v, name) for v in x]
-
-
 def check_drift(d):
     """Schema and consistency of a drift.json (CD1-7, CD2-6)."""
-    _dict(d, 'drift.json')
-    if d.get('kind') != 'c7_calib_drift':
-        raise ValueError('not a c7_calib_drift file')
-    _need(d, ('vuot', 'thieu_H1', 'eps_H_mm', 's0_session_sha256', 's1_session_sha256', 'D_H_mm', 'tasks', 'k_start',
-              'tag_offset'), 'drift.json')
-    for k in ('vuot', 'thieu_H1'):
-        if not isinstance(d[k], bool):
-            raise ValueError(f'drift.json: {k!r} not true/false')
-    eps = _finite(d['eps_H_mm'], 'drift.json eps_H_mm', 0.0, strict=True)
-    _sha(d['s0_session_sha256'], 'drift.json s0_session_sha256')
-    tasks = d['tasks']
-    if not isinstance(tasks, list) or not tasks or not all(isinstance(t, str) for t in tasks):
-        raise ValueError(f'drift.json: tasks {tasks!r}')
-    parse_tasks(','.join(tasks))
-    if any(t in FINAL_SET for t in tasks) or d['k_start'] is not None:
-        _triple(d['k_start'], 'drift.json k_start')
-    _triple(d['tag_offset'], 'drift.json tag_offset')
-    if d['thieu_H1']:
-        if not d['vuot'] or d['D_H_mm'] is not None or d['s1_session_sha256'] is not None:
-            raise ValueError('drift.json: thieu_H1 must come with vuot true, no D_H_mm, no s1 session')
-    else:
-        dh = _finite(d['D_H_mm'], 'drift.json D_H_mm', 0.0)
-        _sha(d['s1_session_sha256'], 'drift.json s1_session_sha256')
-        want = dh > eps
-        if d.get('version') == DRIFT_VERSION:              # v2: the heading too, when its threshold is given
-            dpsi = _finite(d.get('D_H_huong_deg'), 'drift.json D_H_huong_deg', 0.0)
-            if d.get('D_H_vi_tri_mm') != dh or d.get('trang_thai_vi_tri') != 'so' \
-                    or d.get('trang_thai_huong') != 'so' or d.get('vuot_do_thieu') is not False:
-                raise ValueError('drift.json v2: D_H_vi_tri_mm = D_H_mm, both quantities measured (so), '
-                                 'vuot_do_thieu false')
-            ep = d.get('eps_H_huong_deg')
-            if ep is not None:
-                want = want or dpsi > _finite(ep, 'drift.json eps_H_huong_deg', 0.0, strict=True)
-        if d['vuot'] != want:
-            raise ValueError(f'drift.json: vuot {d["vuot"]} does not match D_H {dh} / eps_H {eps}'
-                             + (f', heading {d.get("D_H_huong_deg")} / {d.get("eps_H_huong_deg")}'
-                                if d.get('version') == DRIFT_VERSION else ''))
+    return evidence.check_file(d, tuple(FIG8) + FINAL_SET)
 
 
 def check_score(sc, tr, frames_sha, session_sha, drift, name):
@@ -503,14 +467,8 @@ def check_score(sc, tr, frames_sha, session_sha, drift, name):
             _finite(v, f'{name} score thresholds.{k}', 0.0)
     _sha(sc['esp32_sha256'], f'{name} score esp32_sha256')
     _sha(sc['frames_sha256'], f'{name} score frames_sha256')
-    ks = _triple(sc['k_start'], f'{name} score k_start')
-    # CD2-5: the run is one the drift was computed for, on the same nominal start pose
-    if sc['task'] not in drift['tasks']:
-        raise ValueError(f'{name} score is task {sc["task"]!r}, drift.json covers {drift["tasks"]}')
-    if sc['task'] in FINAL_SET:
-        dk = _triple(drift['k_start'], 'drift.json k_start')
-        if max(abs(a - b) for a, b in zip(ks, dk)) > 1e-9:
-            raise ValueError(f'{name} score k_start {ks} is not the k_start of drift.json {dk}')
+    _triple(sc['k_start'], f'{name} score k_start')
+    evidence.check_score_scope(sc, drift, name)
     # CD1-4, CD2-3: score -> frames.csv -> track.json -> session
     if tr['session_sha256'] != session_sha:
         raise ValueError(f'{name} track.json used session {tr["session_sha256"]!r}, drift.json has {session_sha!r}')
@@ -536,19 +494,19 @@ def check_score(sc, tr, frames_sha, session_sha, drift, name):
 
 def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None):
     """score_final dict of design section 3."""
-    check_drift(drift)
+    version = check_drift(drift)
     check_score(sc0, tr0, fr0_sha, drift['s0_session_sha256'], drift, 'H0')
     o0 = sc0['outcome']
     out = dict(sc0)
-    info = dict(eps_H_mm=drift['eps_H_mm'], D_H_mm=drift.get('D_H_mm'), vuot=drift['vuot'],
+    info = dict(version=version, eps_H_mm=drift['eps_H_mm'], D_H_mm=drift.get('D_H_mm'), vuot=drift['vuot'],
                 thieu_H1=drift['thieu_H1'], outcome_h0=o0, outcome_h1=None, flags=[],
                 s0_session_sha256=drift['s0_session_sha256'], s1_session_sha256=drift.get('s1_session_sha256'))
+    if version == DRIFT_VERSION:          # J2-8: the v2 states go along, a missing quantity marked thieu
+        info.update({k: drift.get(k) for k in V2_FIELDS})
     if not drift['vuot'] or drift['thieu_H1']:
         if sc1 is not None or tr1 is not None:
             raise ValueError('drift.json: below eps_H or clip H at the end missing, but a second score was given')
-        if drift['thieu_H1']:
-            info['flags'] = ['thieu_H1']
-            out['outcome'] = 'hong_he_do' if o0 == 'hong_he_do' else 'chua_ket_luan'
+        out['outcome'], info['flags'] = evidence.outcome(o0, None, drift['vuot'], drift['thieu_H1'])
         out['calib_drift'] = info
         return out
     if sc1 is None or tr1 is None or fr1_sha is None:
@@ -568,16 +526,8 @@ def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None):
     # Liam 17/11 "Moi lan tu ghep gio": each score matched the clocks on its own frames; both kept, not averaged
     info.update(offset_s_h0=sc0['offset_s'], offset_s_h1=sc1['offset_s'],          # null: that scoring lost it
                 offset_src_h0=sc0.get('offset_src'), offset_src_h1=sc1.get('offset_src'))
-    info['flags'] = ['calib_drift']
-    if 'hong_he_do' in (o0, o1):
-        final = 'hong_he_do'                                          # Q3
-    elif o0 == o1:
-        final = o0
-    else:
-        final = 'chua_ket_luan'
-        info['flags'].append('calib_drift_split')
+    out['outcome'], info['flags'] = evidence.outcome(o0, o1, drift['vuot'], drift['thieu_H1'])
     info['h1_score'] = sc1                                            # CD1-6: kept whole
-    out['outcome'] = final
     out['calib_drift'] = info
     return out
 
