@@ -228,6 +228,8 @@ def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path):
     out = json.loads(gio.read_text(encoding='utf-8'))
     assert out['khoi_dong']['e_p_m'] == pytest.approx(0.005)
     assert out['khoi_dong']['e_psi_deg'] == pytest.approx(0.5)
+    assert all(math.isfinite(out[k]) for k in ('width_s', 'gyro_minus_rv_s'))
+    assert out['kiem_gio_d1']['trong_dai_c8'] is None
     assert out['ok'] and out['kiem_gio_d1']['trang_thai'] == 'dat'
     assert not out['dem_truot_kiem_gio']
 

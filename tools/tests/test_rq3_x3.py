@@ -1051,9 +1051,15 @@ def test_x3v5_2_round6_session_ack(tmp_path, borrow):
 def test_x3v4_3_round5_lost_after_so_h(tmp_path):
     ds = str(tmp_path)
     row = write_run(tmp_path, 'r', 'HW', 'final', 'PID', 'O1-F05', 'RQ2-INIT-PID/G1', 'dat', .03)
-    rl._write_all(str(tmp_path / rl.TUNING), rl.TUNING_COLS, [row])
     d = Path(row['results_dir'])
-    rl.so_h(ds, 'r', rl.fake_score_final(str(d), 3., h1=dict(outcome='hong_he_do')))
+    score = d / 'score.json'
+    h0 = json.loads(score.read_bytes())
+    h0['khung_tuong_doi_v1'] = rl.fake_h_score_block(d, 'H0', row['trajectory'])
+    score.write_text(json.dumps(h0), encoding='utf-8')
+    row['gate_json_sha256'] = rl.sha256_file(score)
+    rl._write_all(str(tmp_path / rl.TUNING), rl.TUNING_COLS, [row])
+    h1 = dict(outcome='hong_he_do', khung_tuong_doi_v1=rl.fake_h_score_block(d, 'H1', row['trajectory']))
+    rl.so_h(ds, 'r', rl.fake_score_final(str(d), 3., h1=h1))
     for name in ('gain_ack.txt', 'esp32.csv', 'esp32.csv.events.txt'):
         (d / name).unlink()
     assert LR(ds, init_gain={})[0][0]['outcome'] == 'hong_he_do'

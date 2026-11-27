@@ -449,15 +449,18 @@ def test_x3cd_umf_endpoint_differs_with_valid_total(w, field):
         rl.u_moc(w.ds, uid, 'H0', wj(path, data), w.gate)
 
 
-@pytest.mark.parametrize('role', ['session_H_a', 'session_H_z'])
-def test_x3cd_4_session_must_match_its_rehashed_role(w, role):
+@pytest.mark.parametrize('wrong_role', [None, 'session_H_b'])
+def test_x3cd_4_session_must_match_its_rehashed_role(w, wrong_role):
     uid = w.run(1)
     rl.u_moc(w.ds, uid, 'H0', w.u(uid), w.gate)
     path = w.td()
     premise = json.load(open(path))
     other = wt(w.tmp / 'other.json', 'session B')
-    premise['nguon'][1].update(vai_tro=role, duong_dan=other, sha256=sha(other))
-    premise['nguon'].append(dict(vai_tro='session_H_b', duong_dan=w.ses, sha256=sha(w.ses)))
+    premise['sha256']['sessions'] = {'H_a': sha(w.ses)}
+    premise['nguon'] = [r for r in premise['nguon'] if r['vai_tro'] != 'session_H_z']
+    premise['nguon'][1].update(duong_dan=other, sha256=sha(other))
+    if wrong_role:
+        premise['nguon'].append(dict(vai_tro=wrong_role, duong_dan=w.ses, sha256=sha(w.ses)))
     with pytest.raises(rl.LogError, match='sessions'):
         rl.tien_de(w.ds, 'S1', wj(path, premise))
 
@@ -662,8 +665,8 @@ def h1_setup(w, uid, h1_in_luot=True, thieu=(), xy_h1=0.005):
 
 
 @pytest.mark.parametrize('fault', ['other_run', 'task', 't0', 'esp32', 'video', 'same_session',
-                                    'other_segment', 'other_closing_clip', 'missing_segment'])
-def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault):
+                                    'other_segment', 'other_closing_clip', 'missing_segment', 'no_run_blocks'])
+def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault, monkeypatch):
     uid = w.run(1, so_h=False)
     run = w.runs[uid]
     gf = rl.read_gate_file(w.gate, allow_fake=True)
@@ -674,6 +677,8 @@ def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault):
     s0['khung_tuong_doi_v1']['luot']['doan_buoi'] = segment
     del s0['khung_tuong_doi_v1']['lan_cham_id']
     s0['khung_tuong_doi_v1']['lan_cham_id'] = rl._scoring_id(s0['khung_tuong_doi_v1'])
+    if fault == 'no_run_blocks':
+        del s0['khung_tuong_doi_v1']
     w.rows[0].update(rl.gate_columns(gate, sha(wj(run['score'], s0))))
     w.save()
     frames = wt(run['rd'] / 'frames1.csv', 'H1 frames')
@@ -695,13 +700,22 @@ def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault):
     del block['lan_cham_id']
     block['lan_cham_id'] = rl._scoring_id(block)
     h1 = dict(outcome='dat', gate_v3=gate, frames_sha256=sha(frames), khung_tuong_doi_v1=block)
+    if fault == 'no_run_blocks':
+        del h1['khung_tuong_doi_v1']
     final = rl.fake_score_final(run['rd'], 3, h1)
-    if fault == 'missing_segment':
+    if fault in ('missing_segment', 'no_run_blocks'):
         row = rl.so_h(w.ds, uid, final)
         assert row['outcome_sau'] == 'chua_ket_luan' and 'h1_khac_doan_buoi' in row['flags']
+        assert rl.apply_after(w.rows, w.ds)[0]['run_outcome'] == 'chua_ket_luan'
     else:
         with pytest.raises(rl.LogError, match='H1'):
             rl.so_h(w.ds, uid, final)
+        if fault == 'other_run':
+            with monkeypatch.context() as legacy_writer:
+                legacy_writer.setattr(rl, '_h1_segment', lambda *args: sha(w.ses1), raising=False)
+                assert rl.so_h(w.ds, uid, final)['outcome_sau'] == 'dat'
+            with pytest.raises(rl.LogError, match='H1.*luot'):
+                rl.apply_after(w.rows, w.ds)
 
 
 def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, monkeypatch):
@@ -717,15 +731,13 @@ def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, m
 
     uid = w.run(1, so_h=False)
     monkeypatch.setattr(rl, 'fake_moc_block', other_run)
-    # Simulate the old writer which accepted all these mutually bound files.
-    with monkeypatch.context() as writer:
-        writer.setattr(rl, '_h1_segment', lambda *args: True, raising=False)
-        h1_setup(w, uid)
+    h1_setup(w, uid)
     with pytest.raises(rl.LogError, match='H1.*luot'):
         w.moc()
 
 
-def test_x3cd_4_h1_session_absent_from_verified_premise(w):
+@pytest.mark.parametrize('have_u', [False, True])
+def test_x3cd_4_h1_session_absent_from_verified_premise(w, have_u):
     uid = w.run(1, so_h=False)
     h1_setup(w, uid)
     path = rl.read_rows(os.path.join(w.ds, rl.TIEN_DE))[0]['file']
@@ -734,9 +746,11 @@ def test_x3cd_4_h1_session_absent_from_verified_premise(w):
     td['nguon'] = [r for r in td['nguon'] if r['vai_tro'] != 'session_H_z']
     w.drop_row(rl.TIEN_DE, lambda _: False)
     rl.tien_de(w.ds, 'S1', wj(path, td))
+    if not have_u:
+        w.drop_row(rl.U_MOC, lambda r: r['lan'] != 'H1')
     row = w.moc()[uid]
     assert row['run_outcome'] == 'chua_ket_luan'
-    assert set(row['moc_flags'].split(',')) == {'u_moc_khac_buoi', 'h1_khac_doan_buoi'}
+    assert set(row['moc_flags'].split(',')) == {'u_moc_khac_buoi' if have_u else 'cho_u_moc', 'h1_khac_doan_buoi'}
 
 
 def test_8b_h1_covered_and_below_the_lock_keeps_dat(w):

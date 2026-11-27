@@ -476,9 +476,13 @@ def test_f11_only_a_d1_slip_is_a_kiem_gio_c8b_run(ds):
 
 
 def _boot_gio(tmp, name, times=range(1000000, 2000001, 50000), l_le_u=False):
+    from c8b_gio import LOWER, kenh_theo_bai
     tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot', thao_tac=['boot'])
+    lower, upper = (0.02 if l_le_u else 0.04), 0.03
+    channels = {k: dict(ok=True, D_s=lower if k in LOWER else upper, window_log_s=[1.0, 2.0])
+                for k in kenh_theo_bai('O1-F05')}
     gio = _gio(tmp, name, kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb, L_le_U=l_le_u, ghep_ok=True),
-               cua_so_ghep_log_s=[1.0, 2.0])
+               L_s=lower, U_s=upper, kenh=channels, cua_so_ghep_log_s=[1.0, 2.0], kiem=dict(t_boot_log_s=3.0))
     log = tmp / f'{name}_esp32.csv'
     log.write_text('timestamp_us\n' + ''.join(f'{t}\n' for t in times), encoding='utf-8')
     data = json.load(open(gio))
@@ -488,23 +492,33 @@ def _boot_gio(tmp, name, times=range(1000000, 2000001, 50000), l_le_u=False):
     return gio, log
 
 
-@pytest.mark.parametrize('defect', ['review', 'components', 'empty', 'hole', 'short', 'another_log', 'bounds', 'channels', 'channel_window', 'boot_time'])
+@pytest.mark.parametrize('defect', ['review', 'components', 'empty', 'hole', 'short', 'reset', 'another_log', 'bounds',
+                                    'channels', 'missing_offset', 'offset_bounds', 'wrong_channels', 'channel_window', 'boot_time',
+                                    'wrong_cause'])
 def test_x3cd_5_refuses_unproven_preboot_slip(ds, defect):
     d, _, tmp = ds
     rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
-    times = {'review': [], 'empty': [], 'hole': [1000000, 2000000], 'short': [1500000, 1550000]}.get(
-        defect, range(1000000, 2000001, 50000))
+    full = range(1000000, 2000001, 50000)
+    times = {'review': [], 'empty': [], 'hole': [1000000, 2000000], 'short': [1500000, 1550000],
+             'reset': [*full[:4], 0, *full]}.get(defect, full)
     gio, log = _boot_gio(tmp, 'bad', times, l_le_u=defect in ('review', 'components'))
-    if defect in ('bounds', 'channels', 'channel_window', 'boot_time'):
+    if defect in ('bounds', 'channels', 'missing_offset', 'offset_bounds', 'wrong_channels', 'channel_window', 'boot_time'):
         data = json.load(open(gio))
         if defect == 'bounds':
             data.update(L_s=0.0, U_s=0.01)
         elif defect == 'boot_time':
             data['kiem'] = dict(t_boot_log_s=None)
         else:
-            from c8b_gio import kenh_theo_bai
-            data['kenh'] = {k: dict(ok=defect != 'channels', D_s=0, window_log_s=[1, 4])
-                            for k in kenh_theo_bai(data['task'])}
+            if defect == 'channels':
+                data['kenh']['speed_cnt']['ok'] = False
+            if defect == 'channel_window':
+                data['kenh']['speed_cnt']['window_log_s'] = [1, 4]
+            if defect == 'missing_offset':
+                data['kenh']['speed_cnt']['D_s'] = None
+            if defect == 'offset_bounds':
+                data['kenh']['speed_cnt']['D_s'] = 0.5
+            if defect == 'wrong_channels':
+                data['kenh_xet'] = ['speed_cnt']
         with open(gio, 'w', encoding='utf-8') as f:
             json.dump(data, f)
     if defect == 'another_log':
@@ -512,9 +526,13 @@ def test_x3cd_5_refuses_unproven_preboot_slip(ds, defect):
         log.write_text('timestamp_us\n0\n', encoding='utf-8')
     before, _ = rl.fake_queries()
     _, after = rl.fake_queries(boot='12345678')
+    cause = rl.BOOT_FAIL
+    if defect == 'wrong_cause':
+        cause = rl.C8B_GIO_FAIL
+        before, after = rl.fake_queries()
     with pytest.raises(rl.LogError):
         rl.end(d, 'hong_he_do', completed=1, results_dir=str(tmp), queries=(before, after),
-               fail_cause=rl.BOOT_FAIL, c8b_gio=gio, esp32_log=log.name)
+               fail_cause=cause, c8b_gio=gio, esp32_log=log.name)
 
 
 def test_x3_16_cd_boot_with_independent_clock_slip(ds):
@@ -530,6 +548,10 @@ def test_x3_16_cd_boot_with_independent_clock_slip(ds):
     assert row['dem_truot_kiem_gio'] == 'true'
     rows = rl.read_rows(os.path.join(d, rl.TUNING))
     assert rl.c8b_refusals(rows)[rl.map_key(row)] == 1
+    wrong_log = tmp / 'other_run.csv'
+    wrong_log.write_text('timestamp_us\n', encoding='utf-8')
+    with pytest.raises(rl.LogError, match='ESP32 log of the run'):
+        rl.c8b_refusals([dict(row, esp32_log=wrong_log.name)], d)
     assert next(r for r in rl.summary(d) if r['campaign'] == 'A-PID')['san_gio_c8b_n'] == '1'
     for i in range(3):
         _lost_gio(d, tmp, f'plain_slip_{i}')

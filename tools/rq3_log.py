@@ -1500,7 +1500,7 @@ def check_drift_thresholds(cd, uid, original=False):
 
 
 def _h1_segment(h0, h1, h0_dir, h1_dir):
-    """Check supplied H1 identity evidence. Return False for an incomplete segment."""
+    """Return the verified closing session SHA, or None when either scoring lacks evidence."""
     blocks = [score.get('khung_tuong_doi_v1', {}) for score in (h0, h1)]
     if any(not isinstance(block, dict) for block in blocks):
         raise LogError('H1 comparison: invalid scoring block')
@@ -1543,14 +1543,24 @@ def _h1_segment(h0, h1, h0_dir, h1_dir):
     segments = [run.get('doan_buoi') for run in runs]
     for segment in segments:
         if segment is None:
+            complete = False
             continue
-        if not isinstance(segment, dict) or not all(_hex64(segment.get(k)) for k in ('h_mo_sha256', 'h_dong_sha256')):
-            raise LogError('H1 luot.doan_buoi requires both clip hashes')
-        if sessions[1] and sessions[1][1] is not None and sessions[1][1] != segment['h_dong_sha256']:
+        if not isinstance(segment, dict):
+            raise LogError('H1 luot.doan_buoi must identify the opening and closing clips')
+        for key in ('h_mo_sha256', 'h_dong_sha256'):
+            if segment.get(key) is None:
+                complete = False
+            elif not _hex64(segment[key]):
+                raise LogError(f'H1 luot.doan_buoi.{key} is invalid')
+        closing = segment.get('h_dong_sha256')
+        if closing and sessions[1] and sessions[1][1] is not None and sessions[1][1] != closing:
             raise LogError('H1 session video differs from the closing clip of doan_buoi')
-    if all(segments) and segments[0] != segments[1]:
+    if all(segments) and any(segments[0].get(k) and segments[1].get(k) and segments[0][k] != segments[1][k]
+                             for k in ('h_mo_sha256', 'h_dong_sha256')):
         raise LogError('H1 luot.doan_buoi differs from H0')
-    return bool(complete and all(segments) and all(sessions) and _hex64(sessions[1][1]))
+    if complete and all(sessions) and _hex64(sessions[1][1]):
+        return sessions[1][0]
+    return None
 
 
 def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tuple:
@@ -1618,9 +1628,7 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
         h1_sha = cd.get('h1_score_sha256')
         if h1_sha is not None and canonical_sha256(h1) != h1_sha:
             raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
-        campaign_identity = any(isinstance(sc.get('khung_tuong_doi_v1'), dict)
-                                and 'luot' in sc['khung_tuong_doi_v1'] for sc in (h0, h1))
-        segment_missing = campaign_identity and not _h1_segment(h0, h1, os.path.dirname(h0p), os.path.dirname(path))
+        segment_missing = not _h1_segment(h0, h1, os.path.dirname(h0p), os.path.dirname(path))
         g1 = h1.get('gate_v3')                         # C9D2-1: a lost H1 may carry no gate, or null
         h1_kn = 'trang_thai_luot' in h1 and check_luoi_dict(h1, f'run {uid}: h1_score') == KHONG_NUT    # GC6-13
         if h1_kn and o1 != 'chua_ket_luan':
@@ -2442,9 +2450,10 @@ def _check_preboot_log(path, digest, window, boot_time):
 
 def _campaign_d1(clock, k1, require_components):
     l_ok, fit = k1.get('L_le_U'), k1.get('ghep_ok')
-    if not require_components and 'L_le_U' not in k1 and 'ghep_ok' not in k1:
+    if (not require_components and 'L_le_U' not in k1 and 'ghep_ok' not in k1
+            and not any(k in clock for k in ('L_s', 'U_s', 'kenh'))):
         return  # Historical files without component results cannot establish the M2 exception.
-    if (l_ok is not None and type(l_ok) is not bool) or type(fit) is not bool:
+    if ((require_components or l_ok is not None) and type(l_ok) is not bool) or type(fit) is not bool:
         raise LogError('D1: invalid L_le_U or ghep_ok')
     if 'L_s' in clock or 'U_s' in clock:
         lower, upper = clock.get('L_s'), clock.get('U_s')
@@ -2455,7 +2464,7 @@ def _campaign_d1(clock, k1, require_components):
         if measured is not l_ok:
             raise LogError('D1: L_le_U disagrees with the clock bounds')
     if 'kenh' in clock:
-        from c8b_gio import kenh_theo_bai
+        from c8b_gio import LOWER, UPPER, kenh_theo_bai
         channels = clock['kenh']
         judged = kenh_theo_bai(clock.get('task'))
         if not isinstance(channels, dict) or any(not isinstance(channels.get(k), dict)
@@ -2463,6 +2472,19 @@ def _campaign_d1(clock, k1, require_components):
             raise LogError('D1: missing judged channel results')
         if all(channels[k]['ok'] for k in judged) != fit:
             raise LogError('D1: ghep_ok disagrees with the judged channels')
+        if 'kenh_xet' in clock and clock['kenh_xet'] != list(judged):
+            raise LogError('D1: kenh_xet differs from the judged channels of this task')
+        offsets = [channels[k].get('D_s') for k in judged]
+        if any(t is not None and (type(t) not in (int, float) or not math.isfinite(t)) for t in offsets):
+            raise LogError('D1: invalid judged channel offset')
+        if None in offsets and l_ok is not None:
+            raise LogError('D1: finite clock bounds without all judged channel offsets')
+        if None not in offsets:
+            lowers = [channels[k]['D_s'] for k in judged if k in LOWER]
+            uppers = [channels[k]['D_s'] for k in judged if k in UPPER]
+            if ((clock.get('L_s') is not None and clock['L_s'] != max(lowers))
+                    or (uppers and clock.get('U_s') is not None and clock['U_s'] != min(uppers))):
+                raise LogError('D1: clock bounds differ from the judged channel offsets')
         if require_components:
             windows = [channels[k].get('window_log_s') for k in judged]
             if any(not isinstance(w, list) or len(w) != 2 or any(type(t) not in (int, float)
@@ -2504,6 +2526,8 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
                        f'(truot) is a {C8B_GIO_FAIL} run counted against the reruns; a run lost by cap_dem / ho_log '
                        'alone is hong_he_do with another fail cause, not counted (F11)')
     tb = k1.get('truoc_boot')
+    if not boot and isinstance(tb, dict) and tb.get('co_boot') is True:
+        raise LogError('M2: the clock file reports a boot, which requires the boot fail cause')
     if boot and (count or isinstance(tb, dict) and tb.get('co_boot') is True):
         if not isinstance(tb, dict):
             raise LogError(f'--c8b-gio {path!r}: missing truoc_boot evidence (J5-9)')
@@ -2530,7 +2554,8 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
                            f'({C8B_GIO_FORMAT}, the inputs of the run; GT1-8)')
         if boot and count:
             checks = d.get('kiem', {})
-            if not isinstance(checks, dict) or checks.get('t_boot_log_s', tb['t_boot_log_s']) != tb['t_boot_log_s']:
+            if (not isinstance(checks, dict) or ('t_boot_log_s' in checks
+                    and not gate_c8._same(checks['t_boot_log_s'], tb['t_boot_log_s']))):
                 raise LogError('M2: pre-boot evidence disagrees with the boot time of the clock check')
             _check_preboot_log(esp32_path(row, results_dir), sh['esp32'], window, tb['t_boot_log_s'])
         have = _hashes_under(results_dir, skip=path)
@@ -2687,46 +2712,51 @@ def frames_of(sc: dict, gio: Optional[tuple], what: str) -> str:
                    "the time file as source 'gio' of the U file; design 3.0)")
 
 
-def _u_covers_domains(calculated, block, domains, score_dir, run_dir, is_grid):
-    """Match the campaign scoring domain (v4 §3.2/§8.4), or the ordered F13 node domains (v6_C8 §10)."""
+def _aggregate_domain_ok(block, domains, score_dir, run_dir, is_grid):
+    """Verify the v4 frame-ID file and, for a grid, rebuild its contents and cells from the scoring."""
     required = block.get('mien_phai_phu')
-    aggregate_grid = is_grid and isinstance(required, dict) and isinstance(required.get('nut'), list)
+    if (not isinstance(required, dict) or not isinstance(required.get('nut'), list) or not required['nut']
+            or not isinstance(required.get('o_luoi'), list) or not _hex64(required.get('id_khung'))):
+        return False
+    refs = {r['vai_tro']: r for r in block['nguon']}
+    ref = refs.get('id_khung', {})
+    if (ref.get('pham_vi') != 'luot' or ref.get('sha256') != required['id_khung']
+            or not isinstance(ref.get('duong_dan'), str)):
+        return False
+    path = os.path.join(score_dir, ref['duong_dan'])
+    if not _inside(path, run_dir):
+        return False
+    if not is_grid:
+        return _same_file(path, ref['sha256'])
+    indices = [d['nut'] for d in domains]
+    cells = [[a, b] for a, b in zip(indices, indices[1:]) if b == a + 1]
+    if _canonical_json([required['nut'], required['o_luoi']]) != _canonical_json([indices, cells]):
+        return False
+    tc = refs.get('tham_chieu', {})
+    if not isinstance(tc.get('duong_dan'), str):
+        return False
+    try:
+        ids, digest = read_json_sha(path, 'grid frame IDs')
+        reference, tc_sha = read_json_sha(os.path.join(score_dir, tc['duong_dan']), 'grid reference')
+    except LogError:
+        return False
+    window = reference.get('ids') if isinstance(reference, dict) else None
+    if (digest != ref['sha256'] or not isinstance(ids, list) or any(type(k) is not int for k in ids)
+            or tc_sha != tc.get('sha256') or not isinstance(window, list) or not window
+            or any(type(k) is not int for k in window) or gate_c8.sha256_ids(window) != reference.get('ids_sha256')):
+        return False
+    return set(ids) == set(window).union(*(d['id_khung'] for d in domains))
+
+
+def _u_covers_domains(calculated, block, domains, score_dir, run_dir, is_grid):
+    """Match the aggregate v4 domain or the ordered F13 node domains (v6_C8 §10)."""
+    required = block['mien_phai_phu']
+    if is_grid and any(type(d['nut']) is not int for d in domains):
+        return False
+    aggregate_grid = is_grid and ('o_luoi' in required or isinstance(required.get('nut'), list)
+                                  or isinstance(required.get('id_khung'), str))
     if isinstance(calculated, dict) or aggregate_grid:
-        if (not isinstance(required, dict) or not isinstance(required.get('nut'), list) or not required['nut']
-                or not isinstance(required.get('o_luoi'), list) or not _hex64(required.get('id_khung'))):
-            return False
-        refs = {r['vai_tro']: r for r in block['nguon']}
-        ref = refs.get('id_khung', {})
-        if (ref.get('pham_vi') != 'luot' or ref.get('sha256') != required['id_khung']
-                or not isinstance(ref.get('duong_dan'), str)):
-            return False
-        path = os.path.join(score_dir, ref['duong_dan'])
-        if not _inside(path, run_dir):
-            return False
-        if is_grid:
-            indices = [d['nut'] for d in domains]
-            cells = [[a, b] for a, b in zip(indices, indices[1:]) if b == a + 1]
-            if (required['nut'] != indices or required['o_luoi'] != cells
-                    or any(type(k) is not int for k in required['nut'])
-                    or any(type(k) is not int for pair in required['o_luoi'] for k in pair)):
-                return False
-            try:
-                ids, digest = read_json_sha(path, 'grid frame IDs')
-            except LogError:
-                return False
-            tc = refs.get('tham_chieu', {})
-            if not isinstance(tc.get('duong_dan'), str):
-                return False
-            reference, tc_sha = read_json_sha(os.path.join(score_dir, tc['duong_dan']), 'grid reference')
-            window = reference.get('ids') if isinstance(reference, dict) else None
-            if (digest != required['id_khung'] or not isinstance(ids, list) or any(type(k) is not int for k in ids)
-                    or tc_sha != tc.get('sha256') or not isinstance(window, list) or not window
-                    or any(type(k) is not int for k in window) or gate_c8.sha256_ids(window) != reference.get('ids_sha256')):
-                return False
-            expected = set(window).union(*(d['id_khung'] for d in domains))
-            if set(ids) != expected:
-                return False
-        elif not _same_file(path, ref['sha256']):
+        if not _aggregate_domain_ok(block, domains, score_dir, run_dir, is_grid):
             return False
         if isinstance(calculated, dict):
             # JSON booleans compare equal to 0 and 1 in Python.
@@ -2803,9 +2833,6 @@ def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
         raise LogError(f'{w}: sha256.frames is not the frames of scoring {lan} of the run (the U file of another run '
                        'or scoring? RM1-2)')
     out = dict(ok=ok, frames=frames, lan_cham_id=written_scoring_id(sc.get('khung_tuong_doi_v1')), sha256=file_sha)
-    if lan == 'H1':
-        h0, _, base = _scoring(r, ds, 'H0')
-        out['segment_ok'] = _h1_segment(h0, sc, base, score_dir)
     ly = d.get('ly_do')
     if not ok:                                         # RM2-3: identity, reason, sources present; nothing compared
         if not isinstance(ly, list) or not ly or any(not isinstance(x, str) for x in ly):
@@ -3161,6 +3188,12 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
         if any(v is None for v in fr.values()):
             fl.add('khong_gan_duoc_lan_cham')
         td = tinfo.get(r.get('session_id'))
+        if 'H1' in lans:
+            h0, _, h0_dir = _scoring(r, ds, 'H0')
+            h1, _, h1_dir = _scoring(r, ds, 'H1')
+            session = _h1_segment(h0, h1, h0_dir, h1_dir)
+            if not session or (td and td['ket_qua'] == 'dat' and session not in td['sessions']):
+                fl.add('h1_khac_doan_buoi')
         if td is None:
             fl.add('cho_tien_de')
         elif td['ket_qua'] != 'dat':
@@ -3183,9 +3216,6 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
                 fl.add('cho_u_moc')
                 continue
             info, lock, domain, exceeds = u
-            if lan == 'H1' and (not info['segment_ok'] or td and td['ket_qua'] == 'dat'
-                                and info.get('session') and info['session'] not in td['sessions']):
-                fl.add('h1_khac_doan_buoi')
             if not info['ok']:
                 fl.add('u_moc_khong_tinh')
                 continue
@@ -3845,8 +3875,6 @@ def hwfail(ds: str, date: str, session: str, campaign: str, platform: str, what:
 
 
 def sha256_file(path: str) -> str:
-    import hashlib
-import io
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1 << 16), b''):
@@ -4593,7 +4621,7 @@ def fake_score_final(folder: str, d_h_mm: Optional[float], h1: Optional[dict] = 
     return p
 
 
-def fake_moc_sources(folder: str) -> dict:
+def fake_moc_sources(folder: str, lan='H0') -> dict:
     """Common files of the FAKE camera session used by the demo."""
     os.makedirs(folder, exist_ok=True)
     common = {}
@@ -4601,7 +4629,7 @@ def fake_moc_sources(folder: str) -> dict:
         common[role] = os.path.join(folder, f'FAKE_{role}.json')
         with open(common[role], 'w', encoding='utf-8') as f:
             if role == 'session':
-                json.dump(dict(video_sha256='a' * 64), f)
+                json.dump(dict(video_sha256=('a' if lan == 'H0' else 'b') * 64), f)
             else:
                 f.write(f'FAKE {role}')
     return common
@@ -4638,6 +4666,13 @@ def fake_moc_block(run_dir, frames, common, lan='H0', task='O1-F05'):
                 mien_phai_phu=domain)
     block['lan_cham_id'] = _scoring_id(block)
     return block
+
+
+def fake_h_score_block(folder, lan, task):
+    """Synthetic identity and camera files for a comparison fixture."""
+    base = os.path.join(folder, lan)
+    common = fake_moc_sources(base, lan)
+    return fake_moc_block(base, fake_frames(base, lan), common, lan, task)
 
 
 def fake_u_moc(run_dir, task, common, lan='H0', frames='', xy=0.004, psi=0.20, name='', score_sha=None,

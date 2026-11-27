@@ -532,8 +532,18 @@ def test_x3_18_x3v2_5_x3v2_6_round3_gop_to_so_h(tmp_path, drift):
     ds = str(tmp_path)
     h0 = dict(sc('dat'), gate_v3=rl.floor_gate(rl.fake_gate()))
     h1 = dict(sc('dat', frames='f1'), gate_v3=h0['gate_v3'])
-    both = (h1, tr('s1', frames='f1'), 'f1') if drift['vuot'] else ()
-    combined = cd.combine(drift, h0, tr('s0'), 'f0', *both)
+    scorings = []
+    for lan, score in (('H0', h0), ('H1', h1)):
+        block = rl.fake_h_score_block(tmp_path, lan, score['task'])
+        score['khung_tuong_doi_v1'] = block
+        run = block['luot']
+        score.update({k: run[k] for k in ('t0_log_us', 'esp32_sha256', 'frames_sha256')})
+        session = next(r['sha256'] for r in block['nguon'] if r['vai_tro'] == 'session')
+        drift = dict(drift, **{f's{lan[1]}_session_sha256': session})
+        frames = score['frames_sha256']
+        scorings.append((score, tr(session, video=run['video_sha256'], frames=frames), frames))
+    both = scorings[1] if drift['vuot'] else ()
+    combined = cd.combine(drift, *scorings[0], *both)
     version = drift.get('version', 'c7_calib_drift_v1')
     p, raw, final = (tmp_path / name for name in ('h0.json', 'drift.json', 'score_final.json'))
     p.write_text(json.dumps(h0), encoding='utf-8')
@@ -553,7 +563,7 @@ def test_x3_18_x3v2_5_x3v2_6_round3_gop_to_so_h(tmp_path, drift):
             assert combined['calib_drift']['version'] == version
     if not drift['vuot']:
         with pytest.raises(ValueError, match='second score'):
-            cd.combine(drift, h0, tr('s0'), 'f0', h1, tr('s1', frames='f1'), 'f1')
+            cd.combine(drift, *scorings[0], *scorings[1])
         combined['calib_drift']['h1_score'] = h1
         final.write_text(json.dumps(combined), encoding='utf-8')
         with pytest.raises(rl.LogError, match='h1_score'):

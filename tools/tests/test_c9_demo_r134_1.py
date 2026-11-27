@@ -265,7 +265,8 @@ def _score_final(ds, uid, d_h, o1=None, h1_gate=None, name='sf_test.json', edit=
     folder = folder or _row(ds, uid)['results_dir']
     h1 = None
     if o1 is not None:
-        h1 = dict(FAKE=True, outcome=o1)
+        task = _row(ds, uid)['trajectory']
+        h1 = dict(FAKE=True, outcome=o1, khung_tuong_doi_v1=rl.fake_h_score_block(folder, 'H1', task))
         if h1_gate is not None or o1 in GATES:
             h1['gate_v3'] = h1_gate if h1_gate is not None else GATES[o1](_gf(ds))
     p = rl.fake_score_final(folder, d_h, h1=h1, name=name)
@@ -341,8 +342,10 @@ def test_b8s2_1_end_refuses_a_score_final_file(demo_ds, tmp_path):
 def _judged_run(ds, d, campaign, ctrl, stage, outcome, gain_set, block_id='', platform='HW'):
     """A judged run with its folder and scorer file score.json (outcome, gate_v3) given to end with its sha256."""
     gain = fr.sample_gain(ctrl)
-    qs = tuple(T.glc.read_query(p) for p in fr.write_final_run(
-        d, platform, gain, score_extra=dict(outcome=outcome, gate_v3=GATES[outcome](_gf(ds)))))
+    score = dict(outcome=outcome, gate_v3=GATES[outcome](_gf(ds)))
+    if platform == 'HW':
+        score['khung_tuong_doi_v1'] = rl.fake_h_score_block(d, 'H0', 'O1-F05')
+    qs = tuple(T.glc.read_query(p) for p in fr.write_final_run(d, platform, gain, score_extra=score))
     trial = fr.write_gain_file(os.path.join(d, 'gain_trial.json'), gain)
     sp = os.path.join(d, 'score.json')
     rl.begin(ds, 'FAKE-' + stage, campaign, platform, ctrl, 'O1-F05', '0.5', stage, gain_set=gain_set,
@@ -694,7 +697,9 @@ def test_c9d7_first_seq_near_the_wrap_in_the_events_is_evidence(tmp_path):
 def test_c9d2_1_lost_h1_with_a_null_gate(demo_ds):
     _drop_so_h(demo_ds, 'FAKE-A1:2')
     folder = _row(demo_ds, 'FAKE-A1:2')['results_dir']
-    p = rl.fake_score_final(folder, 3.0, h1=dict(FAKE=True, outcome='hong_he_do', gate_v3=None), name='sf_test.json')
+    block = rl.fake_h_score_block(folder, 'H1', 'O1-F05')
+    p = rl.fake_score_final(folder, 3.0, h1=dict(FAKE=True, outcome='hong_he_do', gate_v3=None,
+                                                khung_tuong_doi_v1=block), name='sf_test.json')
     r = rl.so_h(demo_ds, 'FAKE-A1:2', p)
     assert (r['outcome_sau'], r['flags']) == ('hong_he_do', 'calib_drift')
 

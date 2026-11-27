@@ -294,6 +294,7 @@ def test_x3cd_1_gop_hashes_the_embedded_score(tmp_path):
     raw = json.dumps(cd['h1_score'], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
     assert cd['h1_score_sha256'] == hashlib.sha256(raw).hexdigest()
 
+
 def test_x3cd_3_campaign_grid_includes_reference_only_frame(tmp_path):
     tc = put(tmp_path / 'reference.json', dict(ids=[99], ids_sha256=gate_c8.sha256_ids([99])))
     run = dict(task=TASK, lan_cham='H0', t0_log_us=1, cung_buoi_12b=True,

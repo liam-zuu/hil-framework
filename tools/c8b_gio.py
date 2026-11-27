@@ -39,11 +39,12 @@ Checks that BLOCK (section 7, C8B4-13; O1 v11.34 3.5, Liam 17/11 at THESIS Q2 "H
 reruns, at most 3 per gain set and level, is kept outside this script): fewer than PAIR_MIN (95 % [DE XUAT]) of the
 consecutive line pairs of the log window valid, a log hole above LOG_HOLE_S (100 ms [DE XUAT]), and the per-run
 checks of section 3: a channel fit not ok (correlation, start / end thirds, o1_time_sync limits), L > U~, the
-start-up estimate not meeting the scoring interval. The C8 width and gyro - RV ranges are reported (S05 C15). No finite clock
+start-up estimate not meeting the scoring interval. With an explicit diagnostic lock the C8 width and gyro - RV
+ranges also decide D1. Campaign runs record the two values (S05 C15). No finite clock
 bound (ket_luan chua_ket_luan: G1-G5 not concluded; design 7): reset_n not constant (the IMU chip reset count,
 AGV logger.c 147 / main.c 299, NOT a firmware boot: the IMU report counters restart; the scorer loses the run to the
 command path, J v6 5 (1)), g_valid or r_valid 0 in the log
-window (no negative age limit: J v6 J4-14, item 12(f); the ages
+window, or an explicit lock without the range for the level (no negative age limit: J v6 J4-14, item 12(f); the ages
 are recorded only). F11 (design C8B v7 section 7a): kiem_gio_d1 / cap_dem / ho_log split the lost-run reasons;
 M2 (J v6 J5-9): kiem_gio_d1.truoc_boot and dem_truot_kiem_gio say whether a failed clock check counts; the operator
 kinds (boot, khoa_sieu_am, loi_nap_gain) come from ONE source, the scorer's score.json of the run (--score, field
@@ -887,8 +888,8 @@ def score_thao_tac(score_path, log_path):
 
 
 def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
-    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a; O1 v11.37 D1 line 342: the per-run clock check is only
-    L <= U~ and every judged channel matched, plus the level ranges with an explicit diagnostic lock). ket_luan is kept for compatibility.
+    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a). Campaign D1 checks L <= U~ and every judged channel fit.
+    An explicit diagnostic lock adds the two ranges of the level (S05 C15).
     M2 (J v6 section 5, item 12(e) approved, J5-9): a run with a firmware restart (boot) does not count as a failed
     clock check unless the check failed on log rows before the boot and its whole window lies before the boot."""
     xet = out.get('kenh_xet') or CHANNELS                 # the channels judged for the task (Liam 22/11)
