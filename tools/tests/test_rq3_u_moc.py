@@ -1,13 +1,14 @@
 """C8b v3 §5 in rq3_log: session premise and shifted-anchor bound of campaign car runs (CODE_GATE 18/11/2026).
 
 Design CLAUDE_THESIS 03_CODE/docs/2026-11-18_Thiet_ke_rq3_u_moc_v4.md (Liam 18/11 at CODE_GATE, hop chon, nguyen van:
-"Duyệt, code luôn (Recommended)"); the numbers in the test test names refer to its section 8. Every file here is FAKE
-(made-up content, no measured number): the U files (u_moc_luot_v1, CODE_CAM), the premise files (tien_de_buoi_v1,
-CODE_KIEMCHEO) and the C8 gate file with a camera.c8b lock (c8b_khoa_v4, CODE_C8B) follow the field names of the design.
+"Duyệt, code luôn (Recommended)"); the numbers in the original test names refer to its section 8. Every file here is FAKE
+(made-up content, no measured number): the U files (u_moc_luot_v2, CODE_CAM), the premise files (tien_de_buoi_v1,
+CODE_KIEMCHEO) and the four locked bounds of gate_c8_v2 follow relative-scoring design v4 §3.2 and v6_C8 §10.
 """
 import csv
 import hashlib
 import json
+import math
 import os
 import sys
 
@@ -17,13 +18,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 import gate_c8  # noqa: E402
 import rq3_log as rl  # noqa: E402
+import s05_fake_runs as fr  # noqa: E402
 
-# CODE_GATE 19/11 (CODE's choice (a)): these tests build a gate_c8_v1 shifted-anchor lock, refused since the gate
-# is gate_c8_v2; they wait for the campaign part (the one text below, grep CAMPAIGN_V2_TODO).
-pytestmark = pytest.mark.skip(reason=rl.CAMPAIGN_V2_TODO)
-
-LOCK_XY, LOCK_PSI = 0.010, 0.50          # FAKE lock numbers (m, deg, before the margin)
-CP = dict(tag_offset=None, side_m=0.1445, h_m=0.20)
+LOCK_XY, LOCK_PSI = 0.010, 0.50          # FAKE moving-anchor limits in m and degrees
+CP = dict(tag_offset=None, side_m=0.1445, h_m=0.20, kappa=0.0, phien_ban='FAKE')
 
 
 def sha(p) -> str:
@@ -58,10 +56,13 @@ class World:
 
     def gate_file(self, p, lock=None, **md_over):
         g = gate_c8.fake_gate()
-        md = dict(U_moc_xy_m=LOCK_XY, U_moc_psi_deg=LOCK_PSI, phuong_phap_duyet='FAKE', tien_de_buoi='dat',
-                  nguon=dict(bo_lay_mau='blm_FAKE_v1', car_pose=dict(CP), tap_moc=sha(self.tap)))
+        md = g['camera']['c8b']['moc_dich']
+        md.update(U_moc_dong_xy_m=LOCK_XY, U_moc_dong_psi_rad=math.radians(LOCK_PSI))
+        md['nguon']['luat_lich']['version'] = gate_c8.LICH_VERSION
+        md['nguon'].update(md_over.pop('nguon', {}))
         md.update(md_over)
-        g['camera'] = {'c8b': {'moc_dich': md if lock is None else lock, 'khoa_sha256': 'a' * 64}}
+        if lock is not None:
+            g['camera']['c8b']['moc_dich'] = lock
         return wj(p, g)
 
     def save(self):
@@ -72,14 +73,14 @@ class World:
         uid = f'{session}:{it}'
         rd = self.tmp / 'runs' / uid.replace(':', '_')
         frames = wt(rd / 'frames.csv', f'FAKE frames {uid}')
+        self.common = dict(tap_moc=self.tap, u_so=self.u_so, session=self.ses)
+        kt = rl.fake_moc_block(rd, frames, self.common)
         gio = None
         if luoi:                                       # RM2-5: the time file outside the results_dir
             gio = wj(self.tmp / 'gio' / f"{uid.replace(':', '_')}.json", {'sha256': {'frames': sha(frames)}})
-            score = wj(rd / 'luoi' / 'luoi.json', {'gio_sha256': sha(gio), 'outcome': outcome})
+            score = wj(rd / 'luoi' / 'luoi.json', {'gio_sha256': sha(gio), 'outcome': outcome, 'khung_tuong_doi_v1': kt})
         else:
-            score = wj(rd / 'score.json', {'frames_sha256': sha(frames), 'outcome': outcome})
-        wt(rd / 'lich.json', f'FAKE lich {uid}')
-        wt(rd / 'dets.npz', f'FAKE dets {uid}')
+            score = wj(rd / 'score.json', {'frames_sha256': sha(frames), 'outcome': outcome, 'khung_tuong_doi_v1': kt})
         self.rows.append(dict(session_id=session, date=date, platform='HW', controller='PID', trajectory='O1-F05',
                               iter_no=str(it), run_uid=uid, campaign='A-PID', gain_set_id='A-PID/G1',
                               speed_mps='0.5', stage=stage, block_id=block, run_outcome=outcome, results_dir=str(rd),
@@ -98,21 +99,24 @@ class World:
         run = self.runs[uid]
         rd = run['rd']
         fr = frames or run['frames']
-        ng = [dict(vai_tro='frames', duong_dan=fr, sha256=sha(fr)),
-              dict(vai_tro='lich', duong_dan='lich.json', sha256=sha(rd / 'lich.json')),
-              dict(vai_tro='tap_moc', duong_dan=self.tap, sha256=sha(self.tap)),
-              dict(vai_tro='u_so', duong_dan=self.u_so, sha256=sha(self.u_so)),
-              dict(vai_tro='dets', duong_dan='dets.npz', sha256=sha(rd / 'dets.npz')),
-              dict(vai_tro='session', duong_dan=self.ses, sha256=sha(self.ses))]
+        score_sha = sha(run['score']) if lan == 'H0' else sha(rd / 'score_H1.json')
+        up = rl.fake_u_moc(rd, 'O1-F05', self.common, lan, fr, xy, psi, name or f'u_moc_{lan}.json', score_sha,
+                           over.pop('tham_xy', 0.0), over.pop('tham_psi', 0.0))
+        d = json.loads(open(up).read())
         if run['gio']:
-            ng.append(dict(vai_tro='gio', duong_dan=run['gio'], sha256=sha(run['gio'])))
-        ng = [e for e in ng if e['vai_tro'] not in drop]
-        d = dict(format='u_moc_luot_v1', task='O1-F05', ok=ok, ly_do=[] if ok else ['khop thu loi (FAKE)'],
-                 thieu=list(drop), sha256=dict(frames=sha(fr)), nguon=ng, U_moc_xy_m=xy if ok else None,
-                 U_moc_psi_deg=psi if ok else None, bo_lay_mau='blm_FAKE_v1' if ok else None,
-                 car_pose=dict(CP) if ok else None, n_khung=10, n_to_hop=200)
+            d['nguon'].append(dict(vai_tro='gio', duong_dan=run['gio'], sha256=sha(run['gio'])))
+        d['nguon'] = [e for e in d['nguon'] if e['vai_tro'] not in drop]
+        if not ok:
+            d.update(ok=False, ly_do=['khop thu loi (FAKE)'], **dict.fromkeys(rl.U_FIELDS))
         d.update(over)
         return wj(rd / (name or f'u_moc_{lan}.json'), d)
+
+    def record(self, path, lan='H0'):
+        folder = os.path.dirname(path)
+        if os.path.basename(folder) == 'h1':
+            folder = os.path.dirname(folder)
+        kt = rl.fake_moc_block(folder, path, self.common, lan)
+        return dict(frames=sha(path), lan_cham=lan, lan_cham_id=kt['lan_cham_id'])
 
     def td(self, session='S1', ngay='2026-11-20', kq='dat', luot=None, thieu=(), name=None, h1=False, **over):
         """A premise file of a session; luot: {id: frames path}, by default every run of the session."""
@@ -122,8 +126,8 @@ class World:
                  nguon=[dict(vai_tro='u_so', duong_dan=self.u_so, sha256=sha(self.u_so)),
                         dict(vai_tro='sessions', duong_dan=self.ses, sha256=sha(self.ses))],
                  sha256=dict(u_so=sha(self.u_so), sessions={'H_a': sha(self.ses)},
-                             luot={k: (dict(frames=sha(p)) if isinstance(p, str) else
-                                       dict(frames=sha(p[0]), lan_cham=p[1])) for k, p in luot.items()}),
+                             luot={k: self.record(p) if isinstance(p, str) else self.record(*p)
+                                   for k, p in luot.items()}),
                  luot=list(luot), luot_thieu_kiem=list(thieu), mau_thuan=[], tap_neo={}, h1_ho_tro=h1)
         d.update(over)
         return wj(self.tmp / 'td' / (name or f'{session}_{kq}.json'), d)
@@ -155,7 +159,7 @@ def full(w, *uids, session='S1', **td):
 
 # ── 1, 2: every condition, missing files ────────────────────────────────────────────────────────────────────────
 
-def test_1_all_conditions_hold_keep_dat_and_khong_dat(w):
+def test_x3_3_cd_complete_runs_keep_dat_and_khong_dat(w):
     a, b = w.run(1), w.run(2, outcome='khong_dat')
     full(w, a, b)
     got = w.after()
@@ -250,6 +254,38 @@ def test_4_luoi_scoring_through_the_time_file_outside_the_results_dir(w):
     assert got[a]['run_outcome'] == got[b]['run_outcome'] == 'dat'
 
 
+@pytest.mark.parametrize('cover_all', [True, False])
+def test_x3_3_cd_grid_manifest_covers_every_kept_node(w, cover_all):
+    a = w.run(1, luoi=True)
+    run = w.runs[a]
+    clock = {'sha256': dict(frames=sha(run['frames']), esp32='e' * 64), 'nodes_s': [0.0, 0.001]}
+    wj(run['gio'], clock)
+    grid = json.loads(open(run['score']).read())
+    kt = grid['khung_tuong_doi_v1']
+    domains, refs = [], []
+    for i, offset in enumerate(clock['nodes_s']):
+        dom = dict(kt['mien_phai_phu'], nut=i, D_s=offset)
+        block = dict(kt, mien_phai_phu=dom, gio_sha256=sha(run['gio']))
+        node = wj(run['rd'] / f'node{i}.json', dict(task='O1-F05', outcome='dat', frames_sha256=sha(run['frames']),
+                  esp32_sha256=clock['sha256']['esp32'], khung_tuong_doi_v1=block))
+        domains.append(dom)
+        refs.append(dict(nut=i, duong_dan=node, sha256=sha(node)))
+    grid.update(nguon_nut=refs, nodes_ok=[True, True], hong_nut=[False, False], nodes_s=clock['nodes_s'],
+                gio_sha256=sha(run['gio']))
+    w.rows[0]['gate_json_sha256'] = sha(wj(run['score'], grid))
+    w.save()
+    path = w.u(a)
+    u = json.loads(open(path).read())
+    ref = next(x for x in u['nguon'] if x['vai_tro'] == 'manifest')
+    mf = json.loads(open(ref['duong_dan']).read())
+    mf['mien_da_tinh'] = domains if cover_all else domains[:1]
+    u['manifest_sha256'] = ref['sha256'] = sha(wj(ref['duong_dan'], mf))
+    rl.u_moc(w.ds, a, 'H0', wj(path, u), w.gate)
+    rl.tien_de(w.ds, 'S1', w.td())
+    assert w.after()[a]['run_outcome'] == ('dat' if cover_all else 'chua_ket_luan')
+    assert w.after()[a]['moc_flags'] == ('' if cover_all else 'u_moc_khac_khung')
+
+
 def test_4_luoi_scoring_needs_the_gio_source(w):
     b = w.run(1, luoi=True)
     with pytest.raises(rl.LogError, match='gio'):
@@ -280,11 +316,26 @@ def test_7_each_component_against_the_lock(w, xy, psi, want):
     assert w.after()[a]['moc_flags'] == want
 
 
+@pytest.mark.parametrize('field,value', [('xy', 0.011), ('tham_xy', 0.006), ('psi', 0.51), ('tham_psi', 0.24)])
+def test_x3_3_cd_one_endpoint_exceeds_while_total_is_smaller(w, field, value):
+    a = w.run(1)
+    values = dict(xy=0.0, psi=0.0, tham_xy=0.0, tham_psi=0.0)
+    values[field] = value
+    row = rl.u_moc(w.ds, a, 'H0', w.u(a, **values), w.gate)
+    assert row['u_moc_vuot'] == 'true'
+    rl.tien_de(w.ds, 'S1', w.td())
+    assert (w.after()[a]['run_outcome'], w.after()[a]['moc_flags']) == ('chua_ket_luan', 'u_moc_vuot')
+    rows = [dict(row, u_moc_vuot='false')]
+    rl._write_all(os.path.join(w.ds, rl.U_MOC), rl.U_MOC_COLS, rows)
+    with pytest.raises(rl.LogError, match='comparison'):
+        w.after()
+
+
 @pytest.mark.parametrize('bad', [float('nan'), -0.001, True, '0.005', None])
 def test_7_invalid_u_numbers_refused(w, bad):
     a = w.run(1)
     with pytest.raises(rl.LogError):
-        rl.u_moc(w.ds, a, 'H0', w.u(a, U_moc_xy_m=bad), w.gate)
+        rl.u_moc(w.ds, a, 'H0', w.u(a, U_moc_dong_xy_m=bad), w.gate)
 
 
 def test_8_ok_false_null_branch(w):
@@ -309,13 +360,62 @@ def test_8_ok_true_needs_every_source(w):
 @pytest.mark.parametrize('over, want', [
     (dict(car_pose=dict(CP, side_m=0.145)), 'u_moc_nguon_khac_khoa'),
     (dict(car_pose=dict(CP, tag_offset=[0.0, 0.0, 0.0])), ''),            # null = [0, 0, 0] (C8B 18/11)
-    (dict(car_pose=dict(CP, tag_offset=[0.0, 0.001, 0.0])), 'u_moc_nguon_khac_khoa'),
+    (dict(car_pose=dict(CP, h_m=0.22)), 'u_moc_nguon_khac_khoa'),
     (dict(bo_lay_mau='blm_FAKE_v2'), 'u_moc_nguon_khac_khoa')])
 def test_7_sources_against_the_lock(w, over, want):
     a = w.run(1)
     rl.u_moc(w.ds, a, 'H0', w.u(a, **over), w.gate)
     rl.tien_de(w.ds, 'S1', w.td())
     assert w.after()[a]['moc_flags'] == want
+
+
+@pytest.mark.parametrize('change', [dict(manifest_sha256='0' * 64), dict(U_moc_hieu_xy_m=0.001),
+                                    dict(U_moc_hieu_psi_rad=1)])
+def test_x3_3_cd_manifest_and_both_totals_verified(w, change):
+    a = w.run(1)
+    with pytest.raises(rl.LogError, match='manifest_sha256|U_moc_hieu'):
+        rl.u_moc(w.ds, a, 'H0', w.u(a, **change), w.gate)
+
+
+def test_x3_3_cd_partial_run_identity_cannot_keep_the_verdict(w):
+    uid = w.run(1)
+    path = w.runs[uid]['score']
+    with open(path, encoding='utf-8') as f:
+        sc = json.load(f)
+    block = sc['khung_tuong_doi_v1']
+    del block['luot']['video_sha256']
+    assert rl._scoring_id(block) is None
+    w.rows[0]['gate_json_sha256'] = sha(wj(path, sc))
+    w.save()
+    rl.u_moc(w.ds, uid, 'H0', w.u(uid), w.gate)
+    rl.tien_de(w.ds, 'S1', w.td())
+    run = w.after()[uid]
+    assert run['run_outcome'] == 'chua_ket_luan' and 'u_moc_khac_khung' in run['moc_flags']
+
+
+def test_x3_3_cd_nonzero_tag_offset_refused(w):
+    a = w.run(1)
+    with pytest.raises(rl.LogError, match='tag_offset'):
+        rl.u_moc(w.ds, a, 'H0', w.u(a, car_pose=dict(CP, tag_offset=[0, 0.001, 0])), w.gate)
+
+
+def test_x3_3_cd_run_pose_at_domain_edge_can_differ_from_lock_pose(w):
+    a = w.run(1)
+    score_path = w.runs[a]['score']
+    score = json.loads(open(score_path).read())
+    cp = dict(CP, h_m=0.21)  # C8 lock pose 0.20 m, valid domain [0.19, 0.21] m
+    score['khung_tuong_doi_v1']['car_pose'] = cp
+    w.rows[0]['gate_json_sha256'] = sha(wj(score_path, score))
+    w.save()
+    path = w.u(a, car_pose=cp)
+    u = json.loads(open(path).read())
+    ref = next(x for x in u['nguon'] if x['vai_tro'] == 'manifest')
+    mf = json.loads(open(ref['duong_dan']).read())
+    mf['nguon']['car_pose'] = cp
+    u['manifest_sha256'] = ref['sha256'] = sha(wj(ref['duong_dan'], mf))
+    rl.u_moc(w.ds, a, 'H0', wj(path, u), w.gate)
+    rl.tien_de(w.ds, 'S1', w.td())
+    assert w.after()[a]['run_outcome'] == 'dat'
 
 
 def test_7_another_tap_moc_file(w):
@@ -336,10 +436,11 @@ def test_8c_u_so_and_session_of_another_session(w):
     rl.u_moc(w.ds, b, 'H0', w.u(b), w.gate)
     # RM2-4: the session sha256 of b is a KEY of the mapping, not a value
     rl.tien_de(w.ds, 'S1', w.td(sha256=dict(u_so=sha(w.u_so), sessions={sha(w.ses): 'e' * 64},
-                                            luot={f'L{k}': dict(frames=sha(w.runs[u]['frames']))
+                                            luot={f'L{k}': w.record(w.runs[u]['frames'])
                                                   for k, u in enumerate((a, b))})))
     got = w.after()
-    assert got[a]['moc_flags'] == got[b]['moc_flags'] == 'u_moc_khac_buoi'
+    assert got[b]['moc_flags'] == 'u_moc_khac_buoi'
+    assert set(got[a]['moc_flags'].split(',')) == {'u_moc_khac_buoi', 'u_moc_khac_khung'}
 
 
 def test_8c_sessions_must_be_a_mapping(w):
@@ -364,8 +465,8 @@ def test_3_refusals_at_the_command(w):
     with pytest.raises(rl.LogError, match='task'):
         rl.u_moc(w.ds, a, 'H0', w.u(a, task='O1-F02'), w.gate)
     with pytest.raises(rl.LogError, match='format'):
-        rl.u_moc(w.ds, a, 'H0', w.u(a, format='u_moc_luot_v0'), w.gate)
-    g2 = w.gate_file(w.tmp / 'gate2.json', U_moc_xy_m=0.02)
+        rl.u_moc(w.ds, a, 'H0', w.u(a, format='u_moc_luot_v1'), w.gate)
+    g2 = w.gate_file(w.tmp / 'gate2.json', U_moc_dong_xy_m=0.02)
     with pytest.raises(rl.LogError, match='not the one of the run'):
         rl.u_moc(w.ds, a, 'H0', w.u(a), g2)
     with pytest.raises(rl.LogError, match='H1'):
@@ -377,7 +478,6 @@ def test_3_refusals_at_the_command(w):
 
 def test_3_gate_file_without_the_lock_refused(tmp_path):
     w = World(tmp_path, lock='x')
-    w.gate = wj(tmp_path / 'g_old.json', dict(gate_c8.fake_gate()))      # camera {}: a lock before c8b_khoa_v4
     a = w.run(1)
     with pytest.raises(rl.LogError, match='moc_dich'):
         rl.u_moc(w.ds, a, 'H0', w.u(a), w.gate)
@@ -400,21 +500,20 @@ def test_lock_numbers_read_again(w):
     full(w, a)
     p = os.path.join(w.ds, rl.U_MOC)
     rows = rl.read_rows(p)
-    rows[0]['khoa_xy_m'] = '0.5'
+    rows[0]['khoa_U_moc_dong_xy_m'] = '0.5'
     rl._write_all(p, rl.U_MOC_COLS, rows)
     with pytest.raises(rl.LogError, match='lock numbers'):
         w.after()
 
 
-@pytest.mark.parametrize('md_over', [dict(U_moc_xy_m=True), dict(U_moc_psi_deg=float('inf')),
-                                     dict(U_moc_xy_m=-1.0), dict(nguon=dict(bo_lay_mau='', car_pose=CP, tap_moc='a' * 64)),
-                                     dict(nguon=dict(bo_lay_mau='b', car_pose=dict(CP, tag_offset=[0, 0]),
-                                                     tap_moc='a' * 64)),
-                                     dict(nguon=dict(bo_lay_mau='b', car_pose=dict(CP, side_m=0), tap_moc='a' * 64))])
+@pytest.mark.parametrize('md_over', [
+    dict(U_moc_dong_xy_m=True), dict(U_moc_tham_psi_rad=float('inf')), dict(U_moc_tham_xy_m=-1.0),
+    dict(nguon=dict(bo_lay_mau='')), dict(nguon=dict(car_pose=dict(CP, tag_offset=[0, 0]))),
+    dict(nguon=dict(car_pose=dict(CP, side_m=0)))])
 def test_moc_dich_of_refuses_bad_locks(w, md_over):
-    g = gate_c8.read_gate_c8(w.gate_file(w.tmp / 'gbad.json', **md_over))
+    path = w.gate_file(w.tmp / 'gbad.json', **md_over)
     with pytest.raises(gate_c8.GateFileError):
-        gate_c8.moc_dich_of(g)
+        gate_c8.read_gate_c8(path)
 
 
 # ── H1 (RM2-1, RM3-2, RM4-1) ───────────────────────────────────────────────────────────────────────────────────
@@ -423,7 +522,9 @@ def h1_setup(w, uid, h1_in_luot=True, thieu=(), xy_h1=0.005):
     """so-h above eps_H, H0 and H1 judged dat (so-h row written directly: apply_moc is tested alone here)."""
     rd = w.runs[uid]['rd']
     f1 = wt(rd / 'h1' / 'frames.csv', f'FAKE frames H1 {uid}')
-    sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': {'frames_sha256': sha(f1)},
+    h1 = dict(frames_sha256=sha(f1), khung_tuong_doi_v1=rl.fake_moc_block(rd, f1, w.common, 'H1'))
+    h1_sha = sha(wt(rd / 'score_H1.json', json.dumps(h1, sort_keys=True, separators=(',', ':'), ensure_ascii=False)))
+    sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': h1, 'h1_score_sha256': h1_sha,
                                                                          'vuot': True, 'thieu_H1': False}})
     rl.append_row(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS,
                   dict(run_uid=uid, outcome_tam='dat', outcome_sau='dat', flags='calib_drift', vuot='true',
@@ -443,6 +544,20 @@ def test_8b_h1_covered_and_below_the_lock_keeps_dat(w):
     h1_setup(w, a)
     got = w.moc()
     assert got[a]['run_outcome'] == 'dat' and got[b]['run_outcome'] == 'dat'
+
+
+def test_x3_3_cd_h1_embedded_scoring_hash_recomputed(w):
+    uid = w.run(1, so_h=False)
+    h1_setup(w, uid)
+    rows = rl.read_rows(os.path.join(w.ds, rl.SO_H))
+    path = rows[0]['score_final_file']
+    with open(path, encoding='utf-8') as f:
+        score = json.load(f)
+    score['calib_drift']['h1_score']['changed'] = True
+    rows[0]['score_final_sha256'] = sha(wj(path, score))
+    rl._write_all(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS, rows)
+    with pytest.raises(rl.LogError, match='canonical embedded H1'):
+        w.moc()
 
 
 def test_8b_h1_above_the_lock(w):
@@ -495,9 +610,13 @@ def test_10_summary_counts_and_gate_file(w, monkeypatch):
     a, b = w.run(1), w.run(2)
     rl.u_moc(w.ds, a, 'H0', w.u(a, xy=0.02), w.gate)                  # lowered
     rl.tien_de(w.ds, 'S1', w.td())                                     # b waits for its U file
+    for recorded in w.rows:
+        gain = fr.write_trial_gain(recorded['results_dir'])
+        recorded.update(trial_gain_file=gain, trial_gain_sha256=sha(gain), boot_before=fr.BOOT)
+    w.save()
     row = {r['campaign']: r for r in rl.summary(w.ds)}['A-PID']
     assert (row['moc_ha_n'], row['moc_cho_n']) == ('1', '1')
-    g2 = rl.read_gate_file(w.gate_file(w.tmp / 'gate2.json', U_moc_xy_m=0.02))
+    g2 = rl.read_gate_file(w.gate_file(w.tmp / 'gate2.json', U_moc_dong_xy_m=0.02), allow_fake=True)
     with pytest.raises(rl.LogError, match='another gate file'):
         rl.summary(w.ds, gate_file=g2)
 
@@ -505,18 +624,20 @@ def test_10_summary_counts_and_gate_file(w, monkeypatch):
 def test_11_freeze_confirm_block(w, monkeypatch):
     monkeypatch.setattr(rl, 'apply_so_h', lambda tun, ds: tun)        # so-h rows written directly below
     a = w.run(1, stage='confirm', block='B1')                         # its so-h row: ghi_luc 2026-01-01
-    gain = wt(w.tmp / 'gain_A_PID_G1.json', '{"FAKE": 1}')
+    gain = fr.write_gain_file(str(w.tmp / 'gain_A_PID_G1.json'), fr.sample_gain())
     with pytest.raises(rl.LogError, match='not all dat'):             # no U / premise files: chua_ket_luan
         rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00')
     full(w, a)
     with pytest.raises(rl.LogError, match='u-moc / tien-de'):           # u-moc / tien-de rows written now
-        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2026-01-02T00:00:00')
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2026-11-20T23:00:00')
     rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00')
 
 
 def test_12_final_table_uses_the_outcome_after_both(w, monkeypatch):
     import s05_final_table as s5
     w.run(1, stage='final', outcome='hong_he_do')
+    w.rows[0].update(gate_json_sha256='', gate_file_sha256='', fail_cause='mat_khung_FAKE')
+    w.save()
     seen = []
 
     def spy(tun, ds):
@@ -524,7 +645,7 @@ def test_12_final_table_uses_the_outcome_after_both(w, monkeypatch):
         raise rl.LogError('SPY')
     monkeypatch.setattr(rl, 'apply_after', spy)
     with pytest.raises(ValueError, match='SPY'):
-        s5.load_runs(w.ds, 'score.json', 'esp32.csv', gate_file=w.gate)
+        s5.load_runs(w.ds, 'score.json', 'esp32.csv', gate_file=w.gate, gate_file_fake=True)
     assert seen == [1]
 
 
@@ -574,7 +695,9 @@ def test_s6_10_h1_frames_under_the_h0_id_do_not_cover_h1(w):
     """TD3-1: the H1 scoring with the same frames sha256 as H0 (one id in luot) is not an H1 coverage, h1_ho_tro or not."""
     a = w.run(1, so_h=False)
     rd, f0 = w.runs[a]['rd'], w.runs[a]['frames']
-    sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': {'frames_sha256': sha(f0)}}})
+    h1 = dict(frames_sha256=sha(f0), khung_tuong_doi_v1=rl.fake_moc_block(rd, f0, w.common, 'H1'))
+    h1_sha = sha(wt(rd / 'score_H1.json', json.dumps(h1, sort_keys=True, separators=(',', ':'), ensure_ascii=False)))
+    sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': h1, 'h1_score_sha256': h1_sha}})
     rl.append_row(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS,
                   dict(run_uid=a, outcome_tam='dat', outcome_sau='dat', flags='calib_drift', vuot='true',
                        D_H_mm='3', score_final_file=sf, score_final_sha256=sha(sf), ghi_luc='2026-11-20T10:00:00'))
@@ -582,6 +705,9 @@ def test_s6_10_h1_frames_under_the_h0_id_do_not_cover_h1(w):
     rl.u_moc(w.ds, a, 'H1', w.u(a, lan='H1'), w.gate)
     rl.tien_de(w.ds, 'S1', w.td(h1=True))                       # luot = [L0] with the frames of H0 = H1
     assert w.moc()[a]['moc_flags'] == 'tien_de_khong_phu_h1'
+    w.drop_row(rl.TIEN_DE, lambda _: False)
+    rl.tien_de(w.ds, 'S1', w.td(h1=True, luot={'L0': f0, 'L0@H1': (f0, 'H1')}))
+    assert w.moc()[a]['run_outcome'] == 'dat'
 
 
 def test_rc1_3_h1_record_needs_lan_cham_h1(w):
@@ -679,7 +805,7 @@ def test_demo_rc1_2_so_h_row_removed_waits(demo):
     got = _after(demo)[uid]
     assert (got['run_outcome'], got['moc_flags']) == ('chua_ket_luan', 'cho_so_h')
     row = {r['campaign']: r for r in rl.summary(demo, gate_file=rl.read_gate_file(
-        os.path.join(demo, 'FAKE_gate_c8.json')))}['A-PID']
+        os.path.join(demo, 'FAKE_gate_c8.json'), allow_fake=True))}['A-PID']
     assert row['moc_cho_n'] == '1'
 
 
@@ -689,15 +815,15 @@ def test_demo_real_so_h_above_eps_needs_and_checks_h1(demo):
     uid = 'FAKE-A1:2'
     r = next(x for x in rl.read_rows(os.path.join(demo, rl.TUNING)) if x['run_uid'] == uid)
     d = r['results_dir']
-    gf = rl.read_gate_file(os.path.join(demo, 'FAKE_gate_c8.json'))
+    gf = rl.read_gate_file(os.path.join(demo, 'FAKE_gate_c8.json'), allow_fake=True)
     f1 = rl.fake_frames(os.path.join(d, 'h1'), 'H1 ' + uid)
-    h1 = dict(FAKE=True, outcome='khong_dat', frames_sha256=sha(f1), gate_v3=rl.floor_gate(rl.fake_gate(
+    common = {k: os.path.join(demo, 'FAKE_moc', f'FAKE_{k}.json') for k in ('tap_moc', 'u_so', 'session')}
+    h1 = dict(khung_tuong_doi_v1=rl.fake_moc_block(d, f1, common, 'H1'), FAKE=True, outcome='khong_dat', frames_sha256=sha(f1), gate_v3=rl.floor_gate(rl.fake_gate(
         e_trk=0.5, gate_file=gf, level=r['trajectory'], stage='screen')))
     _drop(demo, rl.SO_H, rl.SO_H_COLS, lambda x: x['run_uid'] != uid)
     rl.so_h(demo, uid, rl.fake_score_final(d, 3.0, h1=h1, name='sf_h1.json'))
     got = _after(demo)[uid]
     assert (got['run_outcome'], got['moc_flags']) == ('chua_ket_luan', 'tien_de_khong_phu_h1,cho_u_moc')
-    common = {k: os.path.join(demo, 'FAKE_moc', f'FAKE_{k}.json') for k in ('tap_moc', 'u_so', 'session')}
     rl.u_moc(demo, uid, 'H1', rl.fake_u_moc(d, r['trajectory'], common, lan='H1', frames=f1, xy=0.02),
              os.path.join(demo, 'FAKE_gate_c8.json'))
     got = _after(demo)[uid]
@@ -707,7 +833,7 @@ def test_demo_real_so_h_above_eps_needs_and_checks_h1(demo):
 # ── S05 v3.44 (O1 v11.40): caps and clip H hours (CODE 18/11) ─────────────────────────────────────────────────────
 
 def _summary_rows(ds):
-    gf = rl.read_gate_file(os.path.join(ds, 'FAKE_gate_c8.json'))
+    gf = rl.read_gate_file(os.path.join(ds, 'FAKE_gate_c8.json'), allow_fake=True)
     return {r['campaign']: r for r in rl.summary(ds, gate_file=gf)}
 
 
@@ -739,9 +865,9 @@ def test_s05_h6_clip_h_hours_in_t_and_apart(demo):
 
 def test_rs1_1_clip_h_is_never_hoc(demo):
     """RS1-1: clip H filming counts in the hour cap, so a clip_h row cannot carry the hoc label."""
-    with pytest.raises(rl.LogError, match='not hoc'):
+    with pytest.raises(rl.LogError, match='clip_h row cannot be hoc'):
         rl.effort(demo, '2026-11-20', '07:00', '07:15', campaign='A-PID', nhan='hoc', ghi_chu='clip_h FAKE')
-    with pytest.raises(rl.LogError, match='not hoc'):
+    with pytest.raises(rl.LogError, match='clip_h row cannot be hoc'):
         rl.hoc_start(demo, 'A-PID', 'clip_h FAKE')
     p = os.path.join(demo, rl.EFFORT)
     rows = rl.read_rows(p)

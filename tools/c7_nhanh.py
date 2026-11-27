@@ -483,8 +483,13 @@ def cham(a):
     sc = ['--tuong-doi', '--c8b-khoa', cfg['khoa_gop'], '--cua-so', cua, '--tham-chieu', ref,
           '--lan-lap', ll, *a6, *xoay, *tx, *run_id]
 
+    clock_commands = {}
+
     def step(name, script, *args):
         cmd = [sys.executable, '-X', 'utf8', '-I', '-B', f'tools/{script}.py', *map(str, args)]
+        if script == 'c8b_gio':
+            # C15: record the exact argv passed to subprocess, including paths with spaces.
+            clock_commands[name] = cmd
         start = perf_counter()
         with (out / f'{name}.txt').open('xb') as stdout:
             rc = subprocess.run(cmd, cwd=HERE.parent, stdin=subprocess.DEVNULL, stdout=stdout,
@@ -540,6 +545,9 @@ def cham(a):
                           ('tham_chieu', ref), ('mot_nut', node), ('gio_cuoi', out / 'gio.json')):
             if path.is_file():
                 result['sha256'][key] = cm.sha256(path)
+        if clock_commands:
+            # JSON is a YAML mapping. This run owns its freshly created output directory.
+            write_json(out / 'meta.yaml', dict(c8b_gio=clock_commands))
         write_json(out / 'ket_luan_nhanh.json', result)
 
 

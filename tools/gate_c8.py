@@ -1381,6 +1381,12 @@ def _range(x, what: str) -> Tuple[float, float]:
     return lo, hi
 
 
+def car_pose_trong_mien(cp: dict, domain: dict) -> bool:
+    """Check a normalized v2 pose against the C8 camera domain, including both endpoints."""
+    return (all(cp[k] == domain[k] for k in ('side_m', 'phien_ban'))
+            and all(domain[k][0] <= cp[k] <= domain[k][1] for k in ('h_m', 'kappa')))
+
+
 def _check_camera(d: dict) -> dict:
     cam = d['camera']
     w = 'camera.c8b'
@@ -1409,10 +1415,9 @@ def _check_camera(d: dict) -> dict:
     if mc['trang_thai'] != 'dat':
         raise GateFileError(f'{w}.mien_car_pose.trang_thai {mc["trang_thai"]!r}: dat needed (the C8b lock could not '
                             f'state the camera domain: {mc["ly_do"]!r}); C8 is not locked')
-    hl, hh = _range(mc['h_m'], f'{w}.mien_car_pose.h_m')
-    kl, kh = _range(mc['kappa'], f'{w}.mien_car_pose.kappa')
-    if mc['side_m'] != cp['side_m'] or mc['phien_ban'] != cp['phien_ban'] or not hl <= cp['h_m'] <= hh \
-            or not kl <= cp['kappa'] <= kh:
+    _range(mc['h_m'], f'{w}.mien_car_pose.h_m')
+    _range(mc['kappa'], f'{w}.mien_car_pose.kappa')
+    if not car_pose_trong_mien(cp, mc):
         raise GateFileError(f'{w}.moc_dich.nguon.car_pose: outside mien_car_pose (side_m, phien_ban equal; h_m, kappa '
                             'in their ranges)')
     eh = _obj(c8b['eps_H'], ('mm', 'huong_deg'), f'{w}.eps_H')

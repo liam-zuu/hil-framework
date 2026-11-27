@@ -221,6 +221,25 @@ def test_negative_age_has_no_limit(tmp_path, age):
     assert out['ok'] and out['kiem']['n_age_neg'] >= 1 and out['kiem']['age_min_ms'] == pytest.approx(float(age))
 
 
+def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path):
+    fp, lp = make_run(str(tmp_path))
+    lock = dict(U_p_m=0.2, U_psi_deg=4, dai={'O1-F05': {
+        'width_s': [8, 9], 'gyro_minus_rv_s': [8, 9]}})
+    path = tmp_path / 'khoa.json'
+    path.write_text(json.dumps(lock), encoding='utf-8')
+    for options in ([], ['--khoa', str(path)]):
+        gio = tmp_path / ('locked.json' if options else 'campaign.json')
+        assert G.main(['--frames', fp, '--esp32', lp, '--task', 'O1-F05', '--out', str(gio), *options]) == 0
+        out = json.loads(gio.read_text(encoding='utf-8'))
+        if options:
+            assert not out['kiem']['width_s_in_c8_range']
+            assert not out['kiem']['gyro_minus_rv_s_in_c8_range']
+        assert out['ok'] and out['kiem_gio_d1']['trang_thai'] == 'dat'
+        assert not out['dem_truot_kiem_gio']
+        assert out['khoi_dong']['e_p_m'] == pytest.approx(0.005)
+        assert out['khoi_dong']['e_psi_deg'] == pytest.approx(0.5)
+
+
 def test_f11_blocks_on_a_good_run(tmp_path):
     fp, lp = make_run(str(tmp_path))
     out, _, _ = G.analyse(fp, lp, 'O1-F05')
@@ -331,7 +350,7 @@ def test_cli_operator_kinds_from_the_score(tmp_path, base_run):
 def test_f11_missing_c8_range_is_not_checked(tmp_path):
     fp, lp = make_run(str(tmp_path))
     out, _, _ = G.analyse(fp, lp, 'O1-F05', khoa=dict(dai={}))
-    assert out['kiem_gio_d1']['trong_dai_c8'] is None and out['kiem_gio_d1']['trang_thai'] == 'khong_kiem'
+    assert out['ok'] and out['kiem_gio_d1']['trong_dai_c8'] is None and out['kiem_gio_d1']['trang_thai'] == 'dat'
 
 
 def test_repeated_log_seq_refused(tmp_path):
@@ -347,10 +366,11 @@ def test_c8_range_check(tmp_path, base_run):
     w = out['width_s']
     khoa = dict(dai={'O1-F05': dict(width_s=[w + 0.002, w + 0.004], gyro_minus_rv_s=[-1, 1])})
     out2, _, _ = G.analyse(base_run[1], base_run[2], 'O1-F05', khoa)
-    assert out2['ket_luan'] == 'hong_he_do' and any('C8 range' in x for x in out2['ly_do_hong'])
+    assert out2['ok'] and not out2['kiem']['width_s_in_c8_range'] and out2['kiem']['gyro_minus_rv_s_in_c8_range']
+    assert out2['kiem_gio_d1']['trang_thai'] == 'dat' and out2['kiem_gio_d1']['trong_dai_c8'] is False
     khoa['dai']['O1-F05']['width_s'] = [w - 0.001, w + 0.001]
     out3, _, _ = G.analyse(base_run[1], base_run[2], 'O1-F05', khoa)
-    assert out3['ok']
+    assert out3['ok'] and out3['kiem_gio_d1']['trong_dai_c8'] is True
 
 
 def _startup_inputs(fp, lp):

@@ -39,12 +39,11 @@ Checks that BLOCK (section 7, C8B4-13; O1 v11.34 3.5, Liam 17/11 at THESIS Q2 "H
 reruns, at most 3 per gain set and level, is kept outside this script): fewer than PAIR_MIN (95 % [DE XUAT]) of the
 consecutive line pairs of the log window valid, a log hole above LOG_HOLE_S (100 ms [DE XUAT]), and the per-run
 checks of section 3: a channel fit not ok (correlation, start / end thirds, o1_time_sync limits), L > U~, the
-start-up estimate not meeting the scoring interval, and, with a C8 lock file, the width U~ - L or the gyro - RV
-difference outside the range of the C8 runs of the same level (at C8 itself only the first two). No finite clock
+start-up estimate not meeting the scoring interval. The C8 width and gyro - RV ranges are reported (S05 C15). No finite clock
 bound (ket_luan chua_ket_luan: G1-G5 not concluded; design 7): reset_n not constant (the IMU chip reset count,
 AGV logger.c 147 / main.c 299, NOT a firmware boot: the IMU report counters restart; the scorer loses the run to the
 command path, J v6 5 (1)), g_valid or r_valid 0 in the log
-window, a lock file without the range of the level (no negative age limit: J v6 J4-14, item 12(f); the ages
+window (no negative age limit: J v6 J4-14, item 12(f); the ages
 are recorded only). F11 (design C8B v7 section 7a): kiem_gio_d1 / cap_dem / ho_log split the lost-run reasons;
 M2 (J v6 J5-9): kiem_gio_d1.truoc_boot and dem_truot_kiem_gio say whether a failed clock check counts; the operator
 kinds (boot, khoa_sieu_am, loi_nap_gain) come from ONE source, the scorer's score.json of the run (--score, field
@@ -66,7 +65,8 @@ intervals reported), and the drift rate of this run on the two bound channels (|
 third centres; the bound used is the largest over the C8 runs x 1.25, c8b_u.py).
 
   python tools/c8b_gio.py --frames <run>/frames.csv --esp32 <run>.csv --task O1-F08 --out gio.json \
-      [--khoa c8b_khoa.json (troi_ppm, U_p_m, U_psi_deg, dai)] [--startup-s 0.5]
+      [--startup-s 0.5]
+The campaign command omits --khoa (S05 C15). When supplied, a lock provides the drift rate and ranges for reporting.
 Last line: #ket_qua,ma=0,ok=1|0 written (ok = 0: written, the run has no finite clock bound) / 2 refused or error.
 """
 from __future__ import annotations
@@ -108,8 +108,8 @@ STARTUP_LEAVE_M = 0.005    # [DE XUAT] the car has left when the tag is 5 mm fro
 STARTUP_MIN_S_M = 0.030    # [DE XUAT] lower estimate only with at least 30 mm of tag path in the window
 STARTUP_USE_S_M = 0.010    # [DE XUAT] frames with less tag displacement are below the camera noise: not used
 STARTUP_MIN_PSI_DEG = 1.0  # [DE XUAT] upper estimate only with at least 1 deg turned one way
-STARTUP_E_P_M = 0.005      # [DE XUAT] O1 v11.36: allowed error of a camera displacement before C8 (2 U_p after C8)
-STARTUP_E_PSI_DEG = 0.5    # [DE XUAT] O1 v11.36: allowed error of a camera angle change before C8 (2 U_psi after C8)
+STARTUP_E_P_M = 0.005      # S05 C15: 5 mm displacement
+STARTUP_E_PSI_DEG = 0.5    # S05 C15: 0.5 degree angle change
 PRE_S = (1.0, 0.1)         # s before t0: standing place from the frames in [t0 - 1.0, t0 - 0.1] (camera clock)
 KIEM_SG_HALF = 6           # frames: c7_measure.SG_HALF, the half window of the camera wz column (design 3.8; a test
                            # holds the two equal). The judged correlation of the turn channels (L157)
@@ -754,7 +754,8 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
             hong.append(f'{ch}: {kenh[ch]["why"]}')
             loai['kiem_gio_d1'].append(hong[-1])
     out = dict(format=FORMAT, task=task, t0_log_s=t0, window_log_s=list(win), coarse_s=coarse, kenh=kenh, kiem=kiem,
-               moc_mau=True, step_s=STEP_S, le=LE, kenh_xet=list(xet), kiem_tuong_quan=kk_mo_ta)
+               moc_mau=True, step_s=STEP_S, le=LE, kenh_xet=list(xet), kiem_tuong_quan=kk_mo_ta,
+               khoi_dong=dict(ket_qua='khong_xac_dinh', e_p_m=STARTUP_E_P_M, e_psi_deg=STARTUP_E_PSI_DEG))
     if any(kenh[c]['D_s'] is None for c in xet):
         out.update(ok=False, ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails, nodes_s=[],
                    ket_luan='hong_he_do' if hong else 'chua_ket_luan')
@@ -820,11 +821,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     out['pts'] = dict(median_s=per, min_s=float(dts.min()), max_s=float(dts.max()),
                       n_over_1_5=int(np.sum(dts > 1.5 * per)), n_under_0_5=int(np.sum(dts < 0.5 * per)))
     # start-up check
-    kk = khoa or {}
-    # C8BS-5: the allowance bounds the DIFFERENCE of two poses (standing place and frame): 2 U_p, 2 U_psi after C8
-    e_p = 2.0 * kk['U_p_m'] if 'U_p_m' in kk else STARTUP_E_P_M
-    e_psi = math.radians(2.0 * kk['U_psi_deg'] if 'U_psi_deg' in kk else STARTUP_E_PSI_DEG)
-    st = startup(F, t0, c, tm, vel, br, tr, yr, startup_s, e_p, e_psi)
+    st = startup(F, t0, c, tm, vel, br, tr, yr, startup_s)
     rate_b = ((khoa or {}).get('troi_ppm') or 0.0) * 1e-6 or out['rate_luot'] or 0.0
     wid = 0.0
     if st['t_start_log_s'] is not None:
@@ -843,23 +840,14 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
             hong.append('start-up estimate does not meet the scoring interval')
             loai['khac'].append(hong[-1])
     out['khoi_dong'] = st
-    # C8 range of the same level (campaign runs)
-    if khoa is not None:
-        rg = (khoa.get('dai') or {}).get(task)
-        if rg is None:
-            fails.append(f'khoa file: no C8 range for {task}')
-        else:
-            for k_, v_ in (('width_s', out['width_s']), ('gyro_minus_rv_s', out['gyro_minus_rv_s'])):
-                if v_ is None:
-                    continue                       # K: no IMU channel judged (Liam 22/11); the c8b_u range: later (c)
-                lo_, hi_ = rg[k_]
-                inr = lo_ - 1e-12 <= v_ <= hi_ + 1e-12
-                kiem[f'{k_}_in_c8_range'] = inr
-                if not inr:
-                    hong.append(f'{k_} {v_ * 1e3:.1f} ms outside the C8 range [{lo_ * 1e3:.1f}, {hi_ * 1e3:.1f}] ms')
-                    loai['kiem_gio_d1'].append(hong[-1])
-    else:
-        kiem['c8_range'] = 'khong kiem (luot C8 hay chua khoa)'
+    # S05 C15: the ranges describe this run. D1 is decided by the channel fits and L <= U.
+    rg = ((khoa or {}).get('dai') or {}).get(task) or {}
+    for k in ('width_s', 'gyro_minus_rv_s'):
+        if k in rg and out[k] is not None:
+            lo, hi = rg[k]
+            kiem[f'{k}_in_c8_range'] = bool(lo - 1e-12 <= out[k] <= hi + 1e-12)
+    if not rg:
+        kiem['c8_range'] = 'khong kiem (khong co dai cho muc nay)'
     out.update(ok=not (fails or hong), ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails,
                ket_luan='hong_he_do' if hong else ('chua_ket_luan' if fails else 'ok'))
     out.update(f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac))
@@ -887,7 +875,7 @@ def score_thao_tac(score_path, log_path):
 
 def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
     """c8b_gio_v1 F11 blocks (design C8B v7 section 7a; O1 v11.37 D1 line 342: the per-run clock check is only
-    L <= U~, every channel matched, and the C8 range of the level). ket_luan is kept for compatibility.
+    L <= U~ and every judged channel matched). ket_luan is kept for compatibility.
     M2 (J v6 section 5, item 12(e) approved, J5-9): a run with a firmware restart (boot) does not count as a failed
     clock check unless the check failed on log rows before the boot and its whole window lies before the boot."""
     xet = out.get('kenh_xet') or CHANNELS                 # the channels judged for the task (Liam 22/11)
@@ -897,10 +885,10 @@ def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
     ghep_ok = all(bool(kenh[c].get('ok')) for c in xet)
     keys = [k for k in ('width_s_in_c8_range', 'gyro_minus_rv_s_in_c8_range') if k in kiem]
     dai = None if khoa is None or len(keys) < 2 else all(kiem[k] for k in keys)
-    if l_le_u is False or (have_d and not ghep_ok) or dai is False:
+    if l_le_u is False or (have_d and not ghep_ok):
         st = 'truot'                    # the check ran and failed (a failure found is kept even if a part is missing)
-    elif not have_d or (khoa is not None and dai is None):
-        st = 'khong_kiem'               # no data to check, or a lock file without the C8 range of the level
+    elif not have_d:
+        st = 'khong_kiem'               # no data to check
     else:
         st = 'dat'
     # CODE 19/11 (J v6 section 5 'do thao tac' + M2, J5-9; CT3-6): the operator kinds of the run come from the

@@ -475,6 +475,76 @@ def test_f11_only_a_d1_slip_is_a_kiem_gio_c8b_run(ds):
     assert rl.c8b_refusals(rl.live_rows(rl.read_rows(os.path.join(d, rl.TUNING))))[rl.map_key(row)] == 1
 
 
+def test_x3_16_cd_boot_with_independent_clock_slip(ds):
+    d, _, tmp = ds
+    rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
+    rl.step(d, 'run')
+    before, _ = rl.fake_queries()
+    _, after = rl.fake_queries(boot='12345678')
+    tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot', thao_tac=['boot'])
+    gio = _gio(tmp, 'boot_slip', kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb),
+               cua_so_ghep_log_s=[1.0, 2.0])
+    row = rl.end(d, 'hong_he_do', completed=1, results_dir=str(tmp), queries=(before, after),
+                 fail_cause=rl.BOOT_FAIL, c8b_gio=gio)
+    assert row['fail_cause'] == rl.BOOT_FAIL and row['c8b_gio_sha256'] == rl.sha256_file(gio)
+    assert row['dem_truot_kiem_gio'] == 'true'
+    rows = rl.read_rows(os.path.join(d, rl.TUNING))
+    assert rl.c8b_refusals(rows)[rl.map_key(row)] == 1
+    assert next(r for r in rl.summary(d) if r['campaign'] == 'A-PID')['san_gio_c8b_n'] == '1'
+    with open(gio, 'a') as f:
+        f.write(' ')
+    with pytest.raises(rl.LogError, match='time file'):
+        rl.summary(d)
+
+
+def test_x3_16_cd_no_independent_slip_or_boot_outside_window(ds):
+    d, _, tmp = ds
+    rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
+    before, _ = rl.fake_queries()
+    _, after = rl.fake_queries(boot='12345678')
+    kw = dict(completed=1, results_dir=str(tmp), queries=(before, after), fail_cause=rl.BOOT_FAIL)
+    tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=1.5, trang_thai='truot', thao_tac=['boot'])
+    slip = dict(trang_thai='truot', truoc_boot=tb)
+    with pytest.raises(rl.LogError, match='window'):
+        rl.end(d, 'hong_he_do', c8b_gio=_gio(tmp, 'short', kiem_gio_d1=slip, cua_so_ghep_log_s=[1, 2]), **kw)
+    tb.update(du_cua_so=False, trang_thai='khong_kiem')
+    path = _gio(tmp, 'short2', kiem_gio_d1=slip, cua_so_ghep_log_s=[1, 2], dem_truot_kiem_gio=False)
+    row = rl.end(d, 'hong_he_do', c8b_gio=path, **kw)
+    assert row['dem_truot_kiem_gio'] == 'false' and row['c8b_gio_sha256'] == rl.sha256_file(path)
+    assert not rl.c8b_refusals([row], d)
+    with pytest.raises(rl.LogError, match='dem_truot_kiem_gio'):
+        rl.c8b_refusals([dict(row, dem_truot_kiem_gio='true')], d)
+
+
+def test_x3_16_cd_final_counts_three_boot_losses(ds):
+    d, _, tmp = ds
+    rl.freeze(d, 'A-PID', 'het_ung_vien', 'A-PID/G00', gain_file(d), at='2026-11-19T08:00:00')
+    begin = ('S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'final')
+    for i in range(3):
+        rl.begin(d, *begin, gain_set='A-PID/G00')
+        before, _ = rl.fake_queries()
+        _, after = rl.fake_queries(boot='12345678')
+        tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot')
+        path = _gio(tmp, f'final_{i}', kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb), cua_so_ghep_log_s=[1, 2])
+        row = rl.end(d, 'hong_he_do', completed=1, results_dir=str(tmp), queries=(before, after),
+                     fail_cause=rl.BOOT_FAIL, c8b_gio=path)
+        rows = rl.read_rows(os.path.join(d, rl.TUNING))
+        assert rl.final_lost_streak(rows, rl.final_key(row)) == i + 1 and not rl.c8b_refusals(rows, d)
+    with pytest.raises(rl.LogError, match='3 lost runs'):
+        rl.begin(d, *begin, gain_set='A-PID/G00')
+
+
+def test_x3_16_cd_migrate_previous_header_leaves_old_boot_uncounted(ds):
+    d, _, _ = ds
+    path = os.path.join(d, rl.TUNING)
+    cols = [c for c in rl.TUNING_COLS if c != 'dem_truot_kiem_gio']
+    rl._write_all(path, cols, [dict(run_uid='S:1', platform='HW', run_outcome='hong_he_do', fail_cause=rl.BOOT_FAIL)])
+    assert rl.migrate(d)[rl.TUNING] == 'migrated'
+    row, = rl.read_rows(path)
+    assert row['dem_truot_kiem_gio'] == row['c8b_gio_sha256'] == ''
+    assert row['fail_cause'] == rl.BOOT_FAIL and not rl.c8b_refusals([row], d)
+
+
 def _luoi(tmp, name, st='chua_ket_luan_khong_nut', n=0, gate=None, gio=None):
     """A FAKE c8b_luoi file (F11; GC6-12: every key, the outcome of its state, the gio_sha256 of the time file gio)."""
     p = os.path.join(str(tmp), f'{name}.json')

@@ -71,9 +71,9 @@ Commands (the operator types them while working; every time stamp is the PC cloc
                                          m7_so_clip_h.csv; D = original v2 comparison from c7_calib_drift.py so
   demo   --out DIR                       C9 dry run: made-up campaign in DIR (every judged run with its folder:
                                          s05_fake_runs.py), then summary
-  u-moc  --run-uid UID [--lan H0|H1] --file U --gate-file C   C8b v3 §5 (CODE_GATE 18/11, design
-                                         03_CODE/docs/2026-11-18_Thiet_ke_rq3_u_moc_v4.md): the U file of one scoring
-                                         of a car run (u_moc_luot_v1, CODE_CAM; H1 after so-h above eps_H), checked
+  u-moc  --run-uid UID [--lan H0|H1] --file U --gate-file C   relative-scoring design v4 §3.2:
+                                         the U file of one scoring
+                                         of a car run (u_moc_luot_v2, CODE_CAM; H1 after so-h above eps_H), checked
                                          and appended to m7_u_moc.csv with the C8 lock read from C (camera.c8b)
   tien-de --session S --file F           the premise file of a session (tien_de_buoi_v1, CODE_KIEMCHEO), appended
                                          to m7_tien_de_buoi.csv. summary, freeze and s05_final_table use the outcome
@@ -142,7 +142,7 @@ TUNING_NEW = (['run_uid', 'campaign', 'script_run_id', 'gain_set_id', 'speed_mps
               + ['boot_before', 'boot_after']           # R134 (b): S05 4.7 (iv), R3V-9
               + list(QUERY_FILE_COLS)                   # R134 (1), summary reads the two answers again
               + ['script_kind', 'n_sim_diagnostic', 'trial_gain_file', 'trial_gain_sha256', 'esp32_log', 'gain_ack_file']
-              + ['c8b_gio_sha256'])                     # O1 v11.37 D1, S05 v3.43 D3: kiem_gio_c8b (CODE_GATE)
+              + ['c8b_gio_sha256', 'dem_truot_kiem_gio'])                     # O1 v11.37 D1, S05 v3.43 D3: kiem_gio_c8b (CODE_GATE)
 # tune stop gate v3 (dossier 00_OVERVIEW/2026-11-12_De_xuat_cong_dung_tune_bam_huong_van_toc_v3.md section 6,
 # CG2-12; Liam 12/11 CODE local_87282b70 "làm ngay đi"): per run the measured maximum q, its bound U and
 # the state of each condition, so stopping, the S05 4.4 ranking and gate_result can be recomputed.
@@ -230,8 +230,8 @@ MAP_RERUNS_MAX = 3
 # (Recommended)", "Tổng (Recommended)", "Bắt buộc file (Recommended)", "Luật §4.6: 3 hỏng liên tiếp (Recommended)";
 # the code: CODE_GATE design v2 section 6, Liam 17/11 at CODE_GATE "Duyệt, code luôn (Recommended)"): a floor run
 # that fails the per-run check of the C8b time file is lost to the measurement, fail cause C8B_GIO_FAIL, with that
-# file (format c8b_gio_v1, ok false, ket_luan hong_he_do) whose sha256 goes to c8b_gio_sha256. Only these runs are counted, in total (not
-# in a row), per campaign, gain set and level (map_key), in the order of the log, stages other than final (final:
+# file (format c8b_gio_v1, ok false, ket_luan hong_he_do) whose SHA goes to c8b_gio_sha256. M2 also counts
+# the verified independent slips on boot losses. Count in total per campaign, gain set and level (map_key), in log order (final:
 # S05 4.6, FINAL_LOST_N lost runs in a row, every cause); the fourth one (1 + C8B_RERUNS_MAX) makes the level of that
 # gain set chua_ket_luan, a run of it after that is refused.
 C8B_GIO_FAIL = 'kiem_gio_c8b'
@@ -297,7 +297,7 @@ TUNE_STAGES = ('screen', 'confirm')     # [CÁCH HIỂU] 'explore' is not a tune
 SKIP_PREFIX = ('EXAMPLE', 'PREHIL')      # rows of the June files: examples, reconstruction
 # fields begin / end set themselves; begin refuses them as extra fields (Codex S315-R3-1)
 OWN_FIELDS = ('session_id', 'iter_no', 'run_uid', 'date', 'wall_start', 'wall_end', 'run_outcome', 'fail_cause',
-              'results_dir', 'esp32_log', 'gain_ack_file', 'script_kind', 'completed', 'e_perp_max_m', 'c8b_gio_sha256') + tuple(f't_{k}_s' for k in ('flash', 'setup', 'run', 'log',
+              'results_dir', 'esp32_log', 'gain_ack_file', 'script_kind', 'completed', 'e_perp_max_m', 'c8b_gio_sha256', 'dem_truot_kiem_gio') + tuple(f't_{k}_s' for k in ('flash', 'setup', 'run', 'log',
                                                                                         'analysis', 'operator_wait'))
 
 
@@ -584,7 +584,7 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
     if _c8b_counted(row) and campaign in GAIN_OWNERS and not gain_set:                     # GT1-7
         raise LogError(f'a floor run of {campaign} outside the final session needs --gain-set (the reruns after the C8b '
                        'time check are counted per gain set, O1 3.5 v11.37; GT1-7)')
-    if _c8b_counted(row) and c8b_refusals(tun + [row]).get(map_key(row), 0) > C8B_RERUNS_MAX:
+    if _c8b_counted(row) and c8b_refusals(tun + [row], ds).get(map_key(row), 0) > C8B_RERUNS_MAX:
         raise LogError(f'{task}@{speed} of {gain_set}: stopped after {C8B_RERUNS_MAX} reruns for the C8b time check '
                        '(O1 3.5 v11.37): the level is chua_ket_luan, no further run')
     if stage in ('final', 'final_hil') and final_key(row) in _final_stops(tun):
@@ -1784,7 +1784,7 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
     # levels of the block)
     levels = None if levels is None else tuple(levels)          # GT3-2: an iterator is read once, used twice
     lv = set(levels) if levels is not None else {r.get('trajectory') for r in block}
-    stop = sorted(f'{k[2]}@{k[3]}' for k, n in c8b_refusals(history).items()
+    stop = sorted(f'{k[2]}@{k[3]}' for k, n in c8b_refusals(history, ds).items()
                   if k[0] == campaign and k[1] == gain_set and k[2] in lv and n > C8B_RERUNS_MAX)
     if stop:
         return (f"{gain_set}: level(s) {', '.join(stop)} stopped after {C8B_RERUNS_MAX} reruns for the C8b time check "
@@ -2156,7 +2156,7 @@ def _c8b_counted(r: dict) -> bool:
     return r.get('platform') == 'HW' and r.get('stage') != 'final'
 
 
-def c8b_refusals(tun: List[dict]) -> Dict[tuple, int]:
+def c8b_refusals(tun: List[dict], ds: str = '.') -> Dict[tuple, int]:
     """O1 v11.37 D1: kiem_gio_c8b runs per (campaign, gain set, level) (map_key), stages but final, in the order of
     the log. A counted run of a key after its 1 + C8B_RERUNS_MAX-th such run is an error (LogError), as is a
     kiem_gio_c8b run without gain set id.
@@ -2168,6 +2168,7 @@ def c8b_refusals(tun: List[dict]) -> Dict[tuple, int]:
     gains = {}
     stopped = defaultdict(list)                  # (campaign, task, speed) -> [(gain set id, its gain values)]
     for r in tun:
+        slip = _clock_slip(r, ds)
         if not _c8b_counted(r):
             continue
         uid, k = r.get('run_uid'), map_key(r)
@@ -2199,7 +2200,7 @@ def c8b_refusals(tun: List[dict]) -> Dict[tuple, int]:
                                f'told from {twin[0]}, stopped after {C8B_RERUNS_MAX} reruns for the C8b time check: no '
                                'gain known for both with another value (one candidate under another name is refused; '
                                'give the gains of a new candidate with --gains; GT1-7)')
-        if r.get('fail_cause') == C8B_GIO_FAIL:
+        if slip:
             if not r.get('gain_set_id'):
                 raise LogError(f"{uid}: a {C8B_GIO_FAIL} run carries its gain set id (counted per gain set)")
             n[k] += 1
@@ -2269,9 +2270,27 @@ def check_khong_nut_rows(tun: List[dict], ds: str) -> None:
             book[sha] = uid
 
 
-def check_c8b_rows(tun: List[dict]) -> None:
-    """S05 v3.43 D3 on logged rows: a kiem_gio_c8b row is a floor hong_he_do row with the sha256 of its C8b time file;
-    c8b_gio_sha256 only on such a row, never the same file on two runs (GT1-8); and the count (c8b_refusals)."""
+def _clock_slip(r: dict, ds: str) -> bool:
+    cause, flag = r.get('fail_cause'), r.get('dem_truot_kiem_gio', '')
+    sha = r.get('c8b_gio_sha256', '')
+    if cause != BOOT_FAIL or not (flag or sha):
+        if flag:
+            raise LogError(f"{r.get('run_uid')}: unexpected dem_truot_kiem_gio for {cause}")
+        return cause == C8B_GIO_FAIL
+    if r.get('platform') != 'HW' or r.get('run_outcome') != 'hong_he_do' or flag not in ('true', 'false') or not _hex64(sha):
+        raise LogError(f"{r.get('run_uid')}: a boot with clock evidence needs a floor loss, time file SHA and verified count flag")
+    rd = _results_dir(r, ds)
+    path = rd and _file_by_sha(rd, sha)
+    if not path:
+        raise LogError(f"{r.get('run_uid')}: time file {sha} missing or changed")
+    got, count = _read_clock_evidence(path, r.get('trajectory'), rd, boot=True)
+    if got != sha or flag != str(count).lower():
+        raise LogError(f"{r.get('run_uid')}: dem_truot_kiem_gio or SHA differs from its time file")
+    return count
+
+
+def check_c8b_rows(tun: List[dict], ds: str = '.') -> dict:
+    """Validate time-file ownership and return D1 counts, including the independent boot slips (M2)."""
     seen = {}
     for r in tun:
         sha = r.get('c8b_gio_sha256', '')
@@ -2279,14 +2298,14 @@ def check_c8b_rows(tun: List[dict]) -> None:
             if r.get('platform') != 'HW' or r.get('run_outcome') != 'hong_he_do' or not _hex64(sha):
                 raise LogError(f"{r.get('run_uid')}: fail cause {C8B_GIO_FAIL} on a row that is not a floor hong_he_do "
                                'run with the sha256 of its C8b time file (S05 v3.43 6.1)')
-        elif sha and r.get('fail_cause') != KHONG_NUT:                       # GC6-12: and its F11 time file
-            raise LogError(f"{r.get('run_uid')}: c8b_gio_sha256 without fail cause {C8B_GIO_FAIL} or {KHONG_NUT}")
+        elif sha and r.get('fail_cause') not in (BOOT_FAIL, KHONG_NUT):                       # GC6-12: and its F11 time file
+            raise LogError(f"{r.get('run_uid')}: c8b_gio_sha256 without fail cause {C8B_GIO_FAIL}, {BOOT_FAIL} or {KHONG_NUT}")
         if sha:
             if sha in seen:
                 raise LogError(f"{r.get('run_uid')}: the C8b time file {sha[:12]}... is that of another run "
                                f'({seen[sha]}): one file per run (GT1-8)')
             seen[sha] = r.get('run_uid')
-    c8b_refusals(tun)
+    return c8b_refusals(tun, ds)
 
 
 def _hex64(x) -> bool:
@@ -2324,19 +2343,25 @@ def read_c8b_gio(path: str, task: Optional[str] = None, results_dir: Optional[st
     "Làm, nhánh nhỏ + Codex (Recommended)"): task, the run's task, must be the 'task' of the file; with results_dir, the
     file's 'sha256' {esp32, frames} (64 lowercase hex each) must each be the sha256 of a file under the run folder, so
     the time file is the one scored on this run's own log and frames."""
-    try:
-        with open(path, encoding='utf-8') as f:
-            d = json.load(f)
-    except (OSError, ValueError) as exc:
-        raise LogError(f'--c8b-gio {path!r}: {exc}')
-    if not isinstance(d, dict) or d.get('format') != C8B_GIO_FORMAT or d.get('ok') is not False:
+    return _read_clock_evidence(path, task, results_dir, boot=False)[0]
+
+
+def _read_clock_evidence(path, task, results_dir, *, boot):
+    d, sha = read_json_sha(path, '--c8b-gio')
+    if not isinstance(d, dict) or d.get('format') != C8B_GIO_FORMAT:
+        raise LogError(f'--c8b-gio {path!r}: expected {C8B_GIO_FORMAT} (ok false for a counted slip)')
+    count = d.get('dem_truot_kiem_gio')
+    if not isinstance(count, bool):
+        raise LogError(f'--c8b-gio {path!r}: no dem_truot_kiem_gio (true / false; F11, M2)')
+    must_have_slipped = not boot or count
+    if must_have_slipped and d.get('ok') is not False:
         raise LogError(f'--c8b-gio {path!r}: not a {C8B_GIO_FORMAT} file with ok false (the run must have failed the '
                        'C8b time check, O1 3.5 v11.37)')
     # CODE_GATE 19/11 (bug of e66ecd1, CODE's order of 19/11): c8b_gio.py writes ok false for two verdicts
     # (c8b_gio.py 585, 659): ket_luan hong_he_do (lost to the measurement: run again, counted against
     # C8B_RERUNS_MAX) and ket_luan chua_ket_luan (no finite clock bound: G1-G5 not concluded, the run is
     # chua_ket_luan, not lost, not counted). Only the first is a kiem_gio_c8b run.
-    if d.get('ket_luan') != 'hong_he_do':
+    if must_have_slipped and d.get('ket_luan') != 'hong_he_do':
         raise LogError(f'--c8b-gio {path!r}: ket_luan {d.get("ket_luan")!r}, not hong_he_do: only a run lost to the C8b '
                        'time check is a kiem_gio_c8b run counted against the reruns (ket_luan chua_ket_luan: no finite '
                        'clock bound, log the run chua_ket_luan without --c8b-gio)')
@@ -2344,15 +2369,22 @@ def read_c8b_gio(path: str, task: Optional[str] = None, results_dir: Optional[st
     if not isinstance(k1, dict) or k1.get('trang_thai') not in D1_STATES:
         raise LogError(f'--c8b-gio {path!r}: no kiem_gio_d1 block {{trang_thai: {" | ".join(D1_STATES)}}} (F11): a time '
                        'file without it cannot tell a slip of the D1 time check from a pair-count or log-hole fault')
-    if k1['trang_thai'] != 'truot':
+    if must_have_slipped and k1['trang_thai'] != 'truot':
         raise LogError(f'--c8b-gio {path!r}: kiem_gio_d1 {k1["trang_thai"]!r}: only a slip of the D1 time check '
                        f'(truot) is a {C8B_GIO_FAIL} run counted against the reruns; a run lost by cap_dem / ho_log '
                        'alone is hong_he_do with another fail cause, not counted (F11)')
-    # M2 (J v6 5, approved; CODE_C8B design v7 7a): the time file says whether the slip counts (dem_truot_kiem_gio:
-    # not with a boot unless the locked check slipped on the whole window before it); counted by the field
-    if not isinstance(d.get('dem_truot_kiem_gio'), bool):
-        raise LogError(f'--c8b-gio {path!r}: no dem_truot_kiem_gio (true / false; F11, M2)')
-    if not d['dem_truot_kiem_gio']:
+    tb = k1.get('truoc_boot')
+    if boot and (count or isinstance(tb, dict) and tb.get('co_boot') is True):
+        if not isinstance(tb, dict):
+            raise LogError(f'--c8b-gio {path!r}: missing truoc_boot evidence (J5-9)')
+        try:
+            gate_c8._m2(d, ['boot'], f'--c8b-gio {path!r}')
+        except gate_c8.GateFileError as exc:
+            raise LogError(str(exc))
+        window = d.get('cua_so_ghep_log_s')
+        if count and (not all(math.isfinite(t) for t in (*window, tb['t_boot_log_s'])) or window[0] >= window[1]):
+            raise LogError(f'--c8b-gio {path!r}: expected a finite, positive-duration pre-boot window')
+    elif not boot and not count:
         raise LogError(f'--c8b-gio {path!r}: dem_truot_kiem_gio false: a slip on a run lost by operation (boot) '
                        f'without independent evidence is not a {C8B_GIO_FAIL} run (M2); log it hong_he_do with '
                        f'{BOOT_FAIL}')
@@ -2368,35 +2400,36 @@ def read_c8b_gio(path: str, task: Optional[str] = None, results_dir: Optional[st
         if miss:
             raise LogError(f'--c8b-gio {path!r}: the {" and ".join(miss)} input(s) it was made from are not files under '
                            f'the run folder {results_dir!r} (the time file of another run? GT1-8)')
-    return sha256_file(path)
+    return sha, count
 
 
 # ── C8b v3 §5: session premise and shifted-anchor bound of campaign car runs (CODE_GATE 18/11) ──────────────
 # Design CLAUDE_THESIS 03_CODE/docs/2026-11-18_Thiet_ke_rq3_u_moc_v4.md (Liam 18/11 at CODE_GATE, hop chon, nguyen van:
 # "Duyệt, code luôn (Recommended)"; Codex Sol 4 rounds RM1-1 ... RM4-1). Two append-only logs written after the
-# session: one row per (car run, scoring) with the U file of CODE_CAM (u_moc_luot_v1), one row per session with the
+# session: one row per (car run, scoring) with the U file of CODE_CAM (u_moc_luot_v2), one row per session with the
 # premise file of CODE_KIEMCHEO (tien_de_buoi_v1). apply_moc (after apply_so_h) turns a dat / khong_dat car run of a
 # campaign into chua_ket_luan unless every condition of design section 5 holds; a missing file never keeps it.
-# CODE_GATE 19/11 (design v6_C8 section 10; CODE's choice (a) of 19/11, local_e6d36dbe): the C8 gate is gate_c8_v2,
-# whose shifted-anchor lock has four numbers; the campaign side below (u-moc, apply_moc) still compares the two
-# numbers of the v1 lock. Until the campaign part (design v4 section 3.2, after the C8 lock) it refuses with this one
-# text, so every place to reopen is found by grep.
-CAMPAIGN_V2_TODO = ('CAMPAIGN_V2_TODO: the campaign side of rq3_log (u-moc, apply_moc) does not run with gate_c8_v2 '
-                    'yet (four-number shifted-anchor lock; design 03_CODE/docs/2026-11-19_Thiet_ke_rq3_tuong_doi_v4.md '
-                    'section 3.2, after the C8 lock)')
+# Campaign U values are before the C8 margin. Only the four endpoint bounds decide the verdict.
+U_COMPONENTS = gate_c8.MOC_KEYS
+U_TOTALS = ('U_moc_hieu_xy_m', 'U_moc_hieu_psi_rad')
+U_FIELDS = U_COMPONENTS + U_TOTALS
 U_MOC = 'm7_u_moc.csv'
+# Keep the two historical lock columns for migrate. V2 rows store the four locks in their native units.
 U_MOC_COLS = ['run_uid', 'lan', 'u_file', 'u_sha256', 'gate_file', 'gate_file_sha256', 'ok', 'U_moc_xy_m',
-              'U_moc_psi_deg', 'khoa_xy_m', 'khoa_psi_deg', 'khoa_sha256', 'ghi_luc']
+              'U_moc_psi_deg', 'khoa_xy_m', 'khoa_psi_deg', 'khoa_sha256', 'ghi_luc'] + list(U_FIELDS) + [
+                  'khoa_' + k for k in U_COMPONENTS] + ['u_moc_vuot']
 TIEN_DE = 'm7_tien_de_buoi.csv'
 TIEN_DE_COLS = ['session_id', 'ngay', 'ket_qua', 'file', 'sha256', 'ghi_luc']
-U_MOC_FORMAT, TIEN_DE_FORMAT = 'u_moc_luot_v1', 'tien_de_buoi_v1'
+# TODO(CẦN QUYẾT, CAM/GATE): identify the campaign v2 writer. c7_u_moc luot produces
+# the pre-scoring v1 file, while manifest produces the evidence of one scoring (v4 §3.2).
+U_MOC_FORMAT, TIEN_DE_FORMAT = 'u_moc_luot_v2', 'tien_de_buoi_v1'
 LANS = ('H0', 'H1')                       # the scoring of the run (H0) and, after so-h above eps_H, the clip H one (H1)
 U_ROLES = ('frames', 'lich', 'tap_moc', 'u_so', 'dets', 'session')    # design 3.1, + 'gio' for a luoi.json scoring
 TIEN_DE_KQ = ('dat', 'khong_dat', 'thieu_du_lieu')
 MOC_DK = ('dat', 'khong_dat')             # the outcomes the rule can turn into chua_ket_luan
 MOC_FLAGS = ('cho_so_h', 'khong_gan_duoc_lan_cham', 'cho_tien_de', 'tien_de_khong_dat', 'tien_de_thieu', 'tien_de_khac_ngay',
              'tien_de_pham_vi_thieu', 'tien_de_khong_phu_h1', 'tien_de_luot_thieu', 'cho_u_moc', 'u_moc_khong_tinh',
-             'u_moc_nguon_khac_khoa', 'u_moc_khac_buoi', 'u_moc_vuot')
+             'u_moc_nguon_khac_khoa', 'u_moc_khac_khung', 'u_moc_khac_buoi', 'u_moc_vuot')
 
 
 def _moc_run(r: dict) -> bool:
@@ -2459,21 +2492,36 @@ def h1_needed(so_row: Optional[dict], outcome: str) -> bool:
     return 'thieu_H1' not in (so_row.get('flags') or '').split(',')
 
 
-def scoring_of(r: dict, ds: str, lan: str) -> dict:
-    """The scorer output of scoring `lan` of run r: H0 the file under results_dir with the gate_json_sha256 of the row
-    (h0_file); H1 the h1_score kept in the score_final of the run's so-h row (that file unchanged since so-h)."""
+def _canonical_json(data: dict) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
+def _scoring(r: dict, ds: str, lan: str) -> tuple:
+    """Read the scoring and its identity from the same bytes bound to the log."""
+    uid = r.get('run_uid')
     if lan == 'H0':
-        return _json_file(h0_file(r, ds), f"run {r.get('run_uid')}: H0 scoring")
-    s = _so_h_row(ds, r.get('run_uid'))
-    if s is None or s.get('vuot') != 'true':
-        raise LogError(f"run {r.get('run_uid')}: no H1 scoring (no so-h row above eps_H)")
-    p = s.get('score_final_file', '')
-    if not os.path.isfile(p) or sha256_file(p) != s.get('score_final_sha256'):
-        raise LogError(f"run {r.get('run_uid')}: score_final {p!r} missing or changed since so-h")
-    h1 = (_json_file(p, f"run {r.get('run_uid')}: score_final").get('calib_drift') or {}).get('h1_score')
-    if not isinstance(h1, dict):
-        raise LogError(f"run {r.get('run_uid')}: score_final {p!r} has no calib_drift.h1_score")
-    return h1
+        p, expected = h0_file(r, ds), r.get('gate_json_sha256')
+    else:
+        s = _so_h_row(ds, uid)
+        if s is None or s.get('vuot') != 'true':
+            raise LogError(f'run {uid}: no H1 scoring (no so-h row above eps_H)')
+        p, expected = s['score_final_file'], s['score_final_sha256']
+    sc, got = read_json_sha(p, f'run {uid} {lan}')
+    if got != expected or not isinstance(sc, dict):
+        raise LogError(f'run {uid}: scoring {p!r} changed')
+    if lan == 'H0':
+        return sc, got, os.path.dirname(p)
+    cd = sc.get('calib_drift')
+    if not isinstance(cd, dict) or not isinstance(cd.get('h1_score'), dict):
+        raise LogError(f'run {uid}: score_final {p!r} has no calib_drift.h1_score')
+    h1, expected = cd['h1_score'], cd.get('h1_score_sha256')
+    if expected is not None and hashlib.sha256(_canonical_json(h1)).hexdigest() != expected:
+        raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
+    return h1, expected, os.path.dirname(p)
+
+
+def scoring_of(r: dict, ds: str, lan: str) -> dict:
+    return _scoring(r, ds, lan)[0]
 
 
 def frames_of(sc: dict, gio: Optional[tuple], what: str) -> str:
@@ -2484,7 +2532,9 @@ def frames_of(sc: dict, gio: Optional[tuple], what: str) -> str:
     if gio is not None and gs is not None:
         if gio[2] != gs:
             raise LogError(f'{what}: source gio {gio[1]!r} is not the time file of the scoring (gio_sha256 differs)')
-        via = (_json_file(gio[1], f'{what}: time file').get('sha256') or {}).get('frames')
+        clock, got = read_json_sha(gio[1], f'{what}: time file')
+        hashes = clock.get('sha256') if isinstance(clock, dict) else None
+        via = hashes.get('frames') if got == gs and isinstance(hashes, dict) else None
         if not _hex64(via):
             raise LogError(f'{what}: time file {gio[1]!r} has no sha256.frames')
     if _hex64(fs):
@@ -2497,17 +2547,48 @@ def frames_of(sc: dict, gio: Optional[tuple], what: str) -> str:
                    "the time file as source 'gio' of the U file; design 3.0)")
 
 
+def _domain_ids_match(domain):
+    if not isinstance(domain, dict) or not isinstance(domain.get('id_khung'), list) or not domain['id_khung']:
+        return False
+    try:
+        return gate_c8.sha256_ids(domain['id_khung']) == domain.get('id_khung_sha256')
+    except gate_c8.GateFileError:
+        return False
+
+
+def _scoring_id(block):
+    """v4 §8.4. Paths are local to the archive and are excluded from this identity."""
+    if not isinstance(block, dict):
+        return None
+    refs = block.get('nguon')
+    run = block.get('luot')
+    if (not isinstance(refs, list) or not isinstance(run, dict) or not _hex64(block.get('cau_hinh_cham_sha256'))
+            or not isinstance(run.get('task'), str) or run.get('lan_cham') not in LANS
+            or type(run.get('t0_log_us')) is not int or not isinstance(run.get('cung_buoi_12b'), bool)
+            or not all(_hex64(run.get(k)) for k in ('esp32_sha256', 'video_sha256', 'frames_sha256'))):
+        return None
+    if any(not isinstance(r, dict) or not isinstance(r.get('vai_tro'), str) or
+           (r.get('sha256') is not None and not _hex64(r['sha256'])) for r in refs):
+        return None
+    roles = {r['vai_tro']: r.get('sha256') for r in refs}
+    if len(roles) != len(refs):
+        return None
+    data = {k: block.get(k) for k in ('luot', 'cau_hinh_cham_sha256', 'mien_phai_phu')}
+    data['nguon'] = sorted(roles.items())
+    digest = hashlib.sha256(_canonical_json(data)).hexdigest()
+    return digest if block.get('lan_cham_id', digest) == digest else None
+
+
 def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
-    """A U file (u_moc_luot_v1, CODE_CAM) of scoring `lan` of run r, checked by design 3.0-3.1. Returns
-    {ok, xy, psi, bo_lay_mau, car_pose, tap_moc, u_so, session, frames, gio}."""
+    """Verify a campaign U file, its six values, scoring manifest and sources (v4 §3.2)."""
     uid = r.get('run_uid')
     w = f'run {uid} {lan}: U file {path!r}'
     rd = _results_dir(r, ds)
     if rd is None or not _inside(path, rd):
         raise LogError(f'{w}: not under the results_dir of the run ({r.get("results_dir")!r})')
-    d = _json_file(path, w)
-    if d.get('format') != U_MOC_FORMAT:
-        raise LogError(f'{w}: format {d.get("format")!r}, not {U_MOC_FORMAT}')
+    d, file_sha = read_json_sha(path, w)
+    if not isinstance(d, dict) or d.get('format') != U_MOC_FORMAT:
+        raise LogError(f'{w}: expected format {U_MOC_FORMAT}')
     if d.get('task') != r.get('trajectory'):
         raise LogError(f"{w}: task {d.get('task')!r}, the run is {r.get('trajectory')!r}")
     ok = d.get('ok')
@@ -2518,34 +2599,136 @@ def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
         raise LogError(f'{w}: sha256.frames (64 lowercase hex) is needed in both branches (RM1-6)')
     src = {role: (role, p, s) for role, p, s in _nguon(d, os.path.dirname(os.path.abspath(path)), w, unique=True)}
     gio = src.get('gio')
-    sc = scoring_of(r, ds, lan)
+    sc, score_sha, score_dir = _scoring(r, ds, lan)
     frames = frames_of(sc, gio, w)
     if sh['frames'] != frames or ('frames' in src and src['frames'][2] != frames):
         raise LogError(f'{w}: sha256.frames is not the frames of scoring {lan} of the run (the U file of another run '
                        'or scoring? RM1-2)')
-    out = dict(ok=ok, frames=frames, gio=gio, xy=None, psi=None, bo_lay_mau=None, car_pose=None, tap_moc=None,
-               u_so=None, session=None)
+    out = dict(ok=ok, frames=frames, lan_cham_id=_scoring_id(sc.get('khung_tuong_doi_v1')), sha256=file_sha)
     ly = d.get('ly_do')
     if not ok:                                         # RM2-3: identity, reason, sources present; nothing compared
         if not isinstance(ly, list) or not ly or any(not isinstance(x, str) for x in ly):
             raise LogError(f'{w}: ok false needs a non-empty ly_do list')
         return out
-    miss = [k for k in U_ROLES if k not in src]
+    miss = [k for k in (*U_ROLES, 'manifest') if k not in src]
     if miss:
-        raise LogError(f'{w}: ok true needs every source {list(U_ROLES)}; missing {miss}')
-    if sc_is_luoi(sc) and gio is None:
+        raise LogError(f'{w}: ok true missing sources {miss}')
+    if (sc_is_luoi(sc) or 'nguon_nut' in sc) and gio is None:
         raise LogError(f"{w}: a luoi.json scoring needs the source 'gio' (RM2-5)")
     blm = d.get('bo_lay_mau')
     if not isinstance(blm, str) or not blm:
         raise LogError(f'{w}: bo_lay_mau must be a version string')
     try:
-        cp = gate_c8.car_pose_of(d.get('car_pose'), w)
+        cp = gate_c8.car_pose_v2_of(d.get('car_pose'), w)
     except gate_c8.GateFileError as exc:
         raise LogError(str(exc))
-    out.update(xy=_nonneg(d.get('U_moc_xy_m'), f'{w}: U_moc_xy_m'),
-               psi=_nonneg(d.get('U_moc_psi_deg'), f'{w}: U_moc_psi_deg'), bo_lay_mau=blm, car_pose=cp,
-               tap_moc=src['tap_moc'][2], u_so=src['u_so'][2], session=src['session'][2])
+    if d.get('truoc_le', True) is not True:
+        raise LogError(f'{w}: U values must be before the C8 margin (truoc_le)')
+    values = {k: _nonneg(d.get(k), f'{w}: {k}') for k in U_FIELDS}
+    xy = values['U_moc_dong_xy_m'] + values['U_moc_tham_xy_m']
+    psi = min(math.pi, values['U_moc_dong_psi_rad'] + values['U_moc_tham_psi_rad'])
+    if not all(math.isclose(values[k], v, rel_tol=1e-9) for k, v in zip(U_TOTALS, (xy, psi))):
+        raise LogError(f'{w}: U_moc_hieu must agree with the two endpoint bounds (v4 section 3.2)')
+    evidence = _u_manifest(sc, score_sha, score_dir, out['lan_cham_id'], lan, r['trajectory'], rd, src,
+                           d.get('manifest_sha256'), values, cp, blm, w)
+    out.update(values=values, car_pose=cp, bo_lay_mau=blm, u_so=src['u_so'][2], session=src['session'][2], **evidence)
     return out
+
+
+def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manifest_sha, values, cp, blm, w):
+    """Bind the U file to the same scoring, node domains, sampler and camera sources (v4 §3.2)."""
+    manifest_path = src['manifest'][1]
+    gio = src.get('gio')
+    kt = sc.get('khung_tuong_doi_v1')
+    if not isinstance(kt, dict):
+        kt = {}
+    mf, mf_sha = read_json_sha(manifest_path, w)
+    if mf_sha != src['manifest'][2] or mf_sha != manifest_sha:
+        raise LogError(f'{w}: manifest_sha256 differs from the manifest source')
+    if not isinstance(mf, dict) or mf.get('format') != gate_c8.MANIFEST_FORMAT or mf.get('ok') is not True:
+        raise LogError(f'{w}: expected a successful {gate_c8.MANIFEST_FORMAT}')
+    if any(values[k] != _nonneg(mf.get(k), f'{w}: manifest {k}') for k in U_COMPONENTS):
+        raise LogError(f'{w}: U numbers differ from the manifest')
+    if lan == 'H1' and mf.get('file_cham') is not None:
+        ref = mf['file_cham']
+        if not isinstance(ref, dict) or not isinstance(ref.get('duong_dan'), str):
+            raise LogError(f'{w}: invalid manifest file_cham reference')
+        path = os.path.join(os.path.dirname(manifest_path), ref['duong_dan'])
+        h1, sha = read_json_sha(path, w)
+        if sha != ref.get('sha256') or sha != mf.get('file_cham_sha256') or h1 != sc:
+            raise LogError(f'{w}: manifest file_cham differs from the H1 scoring')
+    if 'nguon_nut' in sc:
+        if not sc.get('nguon_nut') or not isinstance(sc.get('nodes_ok'), list):
+            raise LogError(f'{w}: missing scored nodes of the grid')
+        if not _hex64(sc.get('gio_sha256')) or sc['gio_sha256'] != gio[2]:
+            raise LogError(f'{w}: grid and U refer to different time files')
+        clock, clock_sha = read_json_sha(gio[1], w)
+        hashes = clock.get('sha256') if isinstance(clock, dict) else None
+        if clock_sha != gio[2] or not isinstance(hashes, dict) or any(not _hex64(hashes.get(k)) for k in C8B_GIO_INPUTS):
+            raise LogError(f'{w}: the grid needs the verified clock with its ESP32 and frame hashes')
+        try:
+            _, domains, nodes = gate_c8._node_scores(rd, sc, w, {'muc': task}, clock)
+        except gate_c8.GateFileError as exc:
+            raise LogError(str(exc))
+        if any(keep and not isinstance(n, dict) for n, keep in zip(nodes, sc['nodes_ok'])):
+            raise LogError(f'{w}: grid lacks a score file for a kept node')
+        node_dirs = {ref['nut']: os.path.dirname(os.path.join(rd, ref['duong_dan'])) for ref in sc['nguon_nut']}
+        blocks = [(nodes[i]['khung_tuong_doi_v1'], node_dirs[i]) for i, keep in enumerate(sc['nodes_ok']) if keep]
+    else:
+        domains = [kt.get('mien_phai_phu')]
+        blocks = [(kt, score_dir)]
+
+    mn, inputs = mf.get('nguon'), mf.get('dau_vao')
+    if not isinstance(mn, dict) or not isinstance(mn.get('lich'), dict) or not isinstance(inputs, dict):
+        raise LogError(f'{w}: manifest needs nguon.lich and dau_vao')
+
+    def input_sha(role):
+        ref = inputs.get(role)
+        return ref.get('sha256') if isinstance(ref, dict) else None
+
+    lich, lich_sha = read_json_sha(src['lich'][1], w)
+    if not isinstance(lich, dict) or lich_sha != src['lich'][2]:
+        raise LogError(f'{w}: source lich changed')
+    sources = dict(tham_chieu=input_sha('tham_chieu_v1'), a6=mf.get('a6_sha256'),
+                   xoay_q=input_sha('xoay_v1'), tap_moc=mn.get('tap_moc'),
+                   lich_moc=mn['lich'].get('sha256'), u_so=input_sha('u_so'), session=input_sha('session'))
+    same_frame = (_hex64(score_sha) and mf.get('file_cham_sha256') == score_sha and mf.get('lan_cham') == lan
+                  and scoring_id is not None and mf.get('lan_cham_id') == scoring_id
+                  and kt['luot'].get('task') == task and kt['luot'].get('lan_cham') == lan and kt['luot'].get('frames_sha256') == src['frames'][2]
+                  and bool(domains) and all(_domain_ids_match(m) for m in domains)
+                  and mf.get('mien_da_tinh') == domains and all(_hex64(s) for s in sources.values()))
+    checked = {(os.path.realpath(p), sha) for _, p, sha in src.values()}
+    for block, base in blocks:
+        refs = block.get('nguon')
+        # Campaign design v4 section 3.1 names a list of roles on the scoring.
+        if not isinstance(refs, list):
+            same_frame = False
+            continue
+        by_role = {v['vai_tro']: v for v in refs if isinstance(v, dict) and isinstance(v.get('vai_tro'), str)}
+        if len(by_role) != len(refs):
+            same_frame = False
+        for role, digest in sources.items():
+            ref = by_role.get(role, {})
+            if ref.get('sha256') != digest or not isinstance(ref.get('duong_dan'), str) or not _hex64(digest):
+                same_frame = False
+                continue
+            path = os.path.realpath(os.path.join(base, ref['duong_dan']))
+            if (path, digest) not in checked:
+                if not _same_file(path, digest):
+                    raise LogError(f'{w}: scoring source {role} {path!r} missing or changed')
+                checked.add((path, digest))
+    try:
+        pose_matches = bool(blocks) and all(gate_c8.car_pose_v2_of(b.get('car_pose'), w) == cp for b, _ in blocks)
+        pose_matches = pose_matches and gate_c8.car_pose_v2_of(mn.get('car_pose'), w) == cp
+    except gate_c8.GateFileError:
+        pose_matches = False
+    # TODO(CẦN QUYẾT, G-1/G-6): publish the v4 §8.4 inputs on the merged grid and
+    # h1_score_sha256 with the embedded H1, or specify an equivalent binding for these producers.
+    return dict(same_frame=same_frame and sources['u_so'] == src['u_so'][2] and sources['session'] == src['session'][2],
+               same_setup=(pose_matches and blm == mn.get('bo_lay_mau') and sources['tap_moc'] == src['tap_moc'][2]
+                           and sources['lich_moc'] == src['lich'][2] and lich.get('hoi_tu') is True
+                           and lich.get('tap_moc_file_sha256') == src['tap_moc'][2]),
+               luat_lich=dict(version=lich.get('version'), luat=lich.get('luat')))
 
 
 def sc_is_luoi(sc: dict) -> bool:
@@ -2554,7 +2737,7 @@ def sc_is_luoi(sc: dict) -> bool:
 
 def read_tien_de(path: str, session: str) -> dict:
     """A session premise file (tien_de_buoi_v1, CODE_KIEMCHEO) checked by design 3.2. Returns {ket_qua, ngay, u_so,
-    sessions (set of sha256), frames {sha256: id}, thieu (set of ids)}; for ket_qua other than dat only the first two."""
+    sessions (set of sha256), frames {(frames sha, scoring id): record}, thieu (set of ids)}; for ket_qua other than dat only the first two."""
     w = f'session {session}: premise file {path!r}'
     d = _json_file(path, w)
     if d.get('format') != TIEN_DE_FORMAT:
@@ -2595,10 +2778,14 @@ def read_tien_de(path: str, session: str) -> dict:
         f, lan = luot[k]['frames'], luot[k].get('lan_cham', 'H0')
         if lan not in LANS:
             raise LogError(f'{w}: sha256.luot[{k!r}].lan_cham {lan!r}: H0 or H1')
-        if f in seen:
-            raise LogError(f'{w}: frames {f[:12]} on two records ({k})')
-        seen.add(f)
-        (fr if lan == 'H0' else fr1)[f] = k
+        sid = luot[k].get('lan_cham_id')
+        if sid is not None and not _hex64(sid):
+            raise LogError(f'{w}: invalid lan_cham_id for {k}')
+        identity = ('scoring', sid) if sid else ('legacy_frames', f)
+        if identity in seen:
+            raise LogError(f'{w}: duplicate scoring on two records ({k})')
+        seen.add(identity)
+        (fr if lan == 'H0' else fr1)[(f, sid)] = k
     if not isinstance(thieu, list) or any(x not in ids for x in thieu):
         raise LogError(f'{w}: luot_thieu_kiem must list ids of luot')
     if not isinstance(h1, bool):
@@ -2618,12 +2805,23 @@ def _live_run(ds: str, uid: str) -> dict:
 
 
 def _gate_lock(path: str, r: dict) -> tuple:
-    """(gate file, its moc_dich lock) for run r: the gate file the run was scored with (RM1-5). A gate_c8_v2 lock
-    (four numbers) is not compared yet: CAMPAIGN_V2_TODO."""
-    gf = read_gate_file(path, allow_fake=True)          # refused below for any v2 gate (CAMPAIGN_V2_TODO)
+    """The verified gate of this scoring and its four locked bounds before the margin."""
+    gf = read_gate_file(path, allow_fake=True)
     if gf.sha256 != r.get('gate_file_sha256'):
         raise LogError(f"run {r.get('run_uid')}: gate file {path!r} is not the one of the run (gate_file_sha256)")
-    raise LogError(f'gate file {path!r} ({gate_c8.FORMAT}): {CAMPAIGN_V2_TODO}')
+    return gf, gate_c8.moc_dich_of(gf)
+
+
+def _u_cells(info, lock):
+    values = info.get('values', {})
+    cells = {k: _num(values.get(k)) for k in U_FIELDS}
+    cells.update({'khoa_' + k: _num(lock[k]) for k in U_COMPONENTS})
+    exceeds = any(values[k] > lock[k] for k in U_COMPONENTS) if values else None
+    cells.update(ok='true' if info['ok'] else 'false', khoa_sha256=lock['khoa_sha256'],
+                 u_moc_vuot='' if exceeds is None else str(exceeds).lower(),
+                 U_moc_xy_m=cells['U_moc_hieu_xy_m'],
+                 U_moc_psi_deg=_num(math.degrees(values['U_moc_hieu_psi_rad'])) if values else '')
+    return cells
 
 
 def u_moc(ds: str, run_uid: str, lan: str, path: str, gate_file: str) -> dict:
@@ -2639,11 +2837,9 @@ def u_moc(ds: str, run_uid: str, lan: str, path: str, gate_file: str) -> dict:
             raise LogError(f'run {run_uid}: --lan H1 only after so-h above eps_H with the clip H at the end (RM2-1)')
     gf, lock = _gate_lock(gate_file, r)
     info = read_u_moc(path, r, ds, lan)
-    row = dict(run_uid=run_uid, lan=lan, u_file=os.path.abspath(path), u_sha256=sha256_file(path),
-               gate_file=os.path.abspath(gate_file), gate_file_sha256=gf.sha256, ok='true' if info['ok'] else 'false',
-               U_moc_xy_m=_num(info['xy']) if info['ok'] else '', U_moc_psi_deg=_num(info['psi']) if info['ok'] else '',
-               khoa_xy_m=_num(lock['U_moc_xy_m']), khoa_psi_deg=_num(lock['U_moc_psi_deg']),
-               khoa_sha256=lock['khoa_sha256'], ghi_luc=_iso(now()))
+    row = dict(run_uid=run_uid, lan=lan, u_file=os.path.abspath(path), u_sha256=info['sha256'],
+               gate_file=os.path.abspath(gate_file), gate_file_sha256=gf.sha256, ghi_luc=_iso(now()),
+               **_u_cells(info, lock))
     append_row(os.path.join(ds, U_MOC), U_MOC_COLS, row)
     return row
 
@@ -2699,15 +2895,13 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             raise LogError(f'{w}: gate_file_sha256 of the row is not that of {gp!r}')
         if gf.sha256 != r.get('gate_file_sha256'):
             raise LogError(f"{w}: gate file {gp!r} is not the one of the run (gate_file_sha256)")
-        if (x.get('khoa_xy_m'), x.get('khoa_psi_deg'), x.get('khoa_sha256')) != \
-                (_num(lock['U_moc_xy_m']), _num(lock['U_moc_psi_deg']), lock['khoa_sha256']):
-            raise LogError(f'{w}: lock numbers differ from the gate file')
         info = read_u_moc(x['u_file'], r, ds, key[1])
-        want = ('true' if info['ok'] else 'false', _num(info['xy']) if info['ok'] else '',
-                _num(info['psi']) if info['ok'] else '')
-        if (x.get('ok'), x.get('U_moc_xy_m'), x.get('U_moc_psi_deg')) != want:
-            raise LogError(f'{w}: ok / U numbers differ from the U file')
-        uinfo[key] = (info, lock)
+        cells = _u_cells(info, lock)
+        if x.get('khoa_xy_m') or x.get('khoa_psi_deg'):
+            raise LogError(f'{w}: legacy lock numbers on a gate_c8_v2 row')
+        if info['sha256'] != x['u_sha256'] or any(x.get(k) != v for k, v in cells.items()):
+            raise LogError(f'{w}: ok / U / lock numbers or comparison differ from their files')
+        uinfo[key] = (info, lock, gf.data['camera']['c8b']['mien_car_pose'], cells['u_moc_vuot'])
     tinfo = {}
     for x in trows:
         s = x.get('session_id')
@@ -2723,13 +2917,14 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             raise LogError(f'{w}: ngay / ket_qua differ from the premise file')
         tinfo[s] = info
 
-    def frames_l(r: dict, lan: str) -> Optional[str]:
-        """frames_L of run r, None when it cannot be resolved (the source gio from the U row of that scoring)."""
+    def scoring_key(r: dict, lan: str):
         u = uinfo.get((r.get('run_uid'), lan))
         if u is not None:
-            return u[0]['frames']
+            return u[0]['frames'], u[0]['lan_cham_id']
         try:
-            return frames_of(scoring_of(r, ds, lan), None, f"run {r.get('run_uid')} {lan}")
+            sc = scoring_of(r, ds, lan)
+            frames = frames_of(sc, None, f"run {r.get('run_uid')} {lan}")
+            return frames, _scoring_id(sc.get('khung_tuong_doi_v1'))
         except LogError:
             return None
 
@@ -2737,7 +2932,7 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
     for s, info in tinfo.items():
         if info['ket_qua'] == 'dat':
             runs = [r for r in tun if _moc_run(r) and r.get('session_id') == s and r.get('gate_json_sha256')]
-            scope_ok[s] = all(frames_l(r, 'H0') in info['frames'] for r in runs)
+            scope_ok[s] = all(scoring_key(r, 'H0') in info['frames'] for r in runs)
     out = []
     for r in tun:
         if not _moc_run(r) or r.get('run_outcome') not in MOC_DK:
@@ -2749,7 +2944,7 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
         fl = set()
         if so_row is None:                            # RC1-2: the scorings needed are not known before so-h
             fl.add('cho_so_h')
-        fr = {lan: frames_l(r, lan) for lan in lans}
+        fr = {lan: scoring_key(r, lan) for lan in lans}
         if any(v is None for v in fr.values()):
             fl.add('khong_gan_duoc_lan_cham')
         td = tinfo.get(r.get('session_id'))
@@ -2774,23 +2969,25 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             if u is None:
                 fl.add('cho_u_moc')
                 continue
-            info, lock = u
+            info, lock, domain, exceeds = u
             if not info['ok']:
                 fl.add('u_moc_khong_tinh')
                 continue
-            if (info['bo_lay_mau'], info['car_pose'], info['tap_moc']) != \
-                    (lock['bo_lay_mau'], lock['car_pose'], lock['tap_moc']):
+            if (not info['same_setup'] or info['bo_lay_mau'] != lock['bo_lay_mau']
+                    or info['luat_lich'] != lock['luat_lich'] or not gate_c8.car_pose_trong_mien(info['car_pose'], domain)):
                 fl.add('u_moc_nguon_khac_khoa')
+            if not info['same_frame']:
+                fl.add('u_moc_khac_khung')
+            if exceeds == 'true':
+                fl.add('u_moc_vuot')
             if td is not None and td['ket_qua'] == 'dat' and \
                     (info['u_so'] != td['u_so'] or info['session'] not in td['sessions']):
                 fl.add('u_moc_khac_buoi')
-            xs.append((info['xy'], lock['U_moc_xy_m']))
-            ps.append((info['psi'], lock['U_moc_psi_deg']))
-        if any(v > k for v, k in xs) or any(v > k for v, k in ps):
-            fl.add('u_moc_vuot')
+            xs.append(info['values']['U_moc_hieu_xy_m'])
+            ps.append(math.degrees(info['values']['U_moc_hieu_psi_rad']))
         flags = [f for f in MOC_FLAGS if f in fl]
-        um = dict(moc_flags=','.join(flags), U_moc_xy_m=_num(max(v for v, _ in xs)) if xs else '',
-                  U_moc_psi_deg=_num(max(v for v, _ in ps)) if ps else '')       # maxima over the scorings (design 6)
+        um = dict(moc_flags=','.join(flags), U_moc_xy_m=_num(max(xs)) if xs else '',
+                  U_moc_psi_deg=_num(max(ps)) if ps else '')       # maxima over the scorings (design 6)
         r = dict(r, run_outcome='chua_ket_luan', **um) if flags else dict(r, **um)
         out.append(r)
     return out
@@ -2933,7 +3130,7 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
                        '(S05 4.7 (iv), R3V-9)')
     if fail_cause == BOOT_FAIL and not bbad:
         raise LogError(f'fail cause {BOOT_FAIL} needs the two boot answers showing it (missing or different)')
-    if (fail_cause == C8B_GIO_FAIL) != bool(c8b_gio) and not gate_khong_nut:      # O1 v11.37 D1, S05 v3.43 D3
+    if not gate_khong_nut and fail_cause != BOOT_FAIL and (fail_cause == C8B_GIO_FAIL) != bool(c8b_gio):      # O1 v11.37 D1, S05 v3.43 D3
         raise LogError(f'fail cause {C8B_GIO_FAIL} and --c8b-gio go together (the C8b time file of the run, ok false)')
     c8b_sha = ''
     if c8b_gio and not gate_khong_nut:
@@ -2943,7 +3140,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         if not results_dir or not os.path.isdir(results_dir) or not _inside(c8b_gio, results_dir):   # GT1-8
             raise LogError(f'--c8b-gio {c8b_gio!r}: the C8b time file of this run, under its --results-dir folder '
                            f'({results_dir!r}; GT1-8)')
-        c8b_sha = read_c8b_gio(c8b_gio, task=run['row'].get('trajectory'), results_dir=results_dir)
+        c8b_sha, clock_slip = _read_clock_evidence(c8b_gio, run['row'].get('trajectory'), results_dir,
+                                                   boot=fail_cause == BOOT_FAIL)
     if gate_khong_nut:                                                                       # F11 (KG-2)
         if gate is not None or not gate_sha256 or plat != 'HW':
             raise LogError('a c8b_luoi file without a scored node is the scorer file (gate_v3 null) of a floor run')
@@ -3034,6 +3232,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         row['notes'] = (row.get('notes', '') + ' ' + notes).strip()
     if c8b_sha:
         row['c8b_gio_sha256'] = c8b_sha
+        if fail_cause == BOOT_FAIL:
+            row['dem_truot_kiem_gio'] = str(clock_slip).lower()
     if gain_file:
         try:
             row.update(trial_gain_file=os.path.abspath(gain_file), trial_gain_sha256=sha256_file(gain_file))
@@ -3050,14 +3250,9 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         check_final_limits(apply_so_h(after[:-1], ds) + [row])
         check_final_ack_files(after, ds)
     check_map_rows([row])
-    check_c8b_rows(after)                              # GT1-8: the time file of no other run
+    check_c8b_rows(after, ds)                              # GT1-8: the time file of no other run
     if any(r.get('fail_cause') == KHONG_NUT for r in after):
         check_khong_nut_rows(after, ds)                # GC9-10: the rule of the summary on the log as it will be
-    if _c8b_counted(row):
-        try:
-            c8b_refusals(after)
-        except LogError as exc:
-            raise LogError(f'the run is not logged: {exc}')
     if _map_counted(row):
         try:
             map_refusals(after)
@@ -3072,11 +3267,11 @@ def refusal_note(ds: str, row: dict) -> str:
     """What the operator does next after a refused-mapping run (printed by the CLI after the row is written;
     the row was checked before it was written, so a failed recount here is only reported, Codex S315-5).
     final_hil follows S05 4.6 (lost runs in a row), the other HIL stages 4.5 step 2 (Codex S315-6)."""
-    if row.get('fail_cause') == C8B_GIO_FAIL:
+    if row.get('fail_cause') == C8B_GIO_FAIL or row.get('dem_truot_kiem_gio') == 'true':
         if not _c8b_counted(row):
             return 'kiem gio C8b truot o kiem cuoi: luot hong do he do theo S05 4.6 (thay luot, 3 hong lien thi dung)'
         try:
-            n = c8b_refusals(live_rows(read_rows(os.path.join(ds, TUNING)))).get(map_key(row), 0)
+            n = c8b_refusals(live_rows(read_rows(os.path.join(ds, TUNING))), ds).get(map_key(row), 0)
         except LogError as exc:
             return f'canh bao: dong da ghi, nhung khong dem lai duoc ({exc})'
         return f'kiem gio C8b truot lan {n}: ' + (
@@ -3821,10 +4016,10 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
                 why, _ = final_boot_problem(r, ds, queries[r['run_uid']], gain_ack_name, esp32_name)
                 if why:
                     raise LogError(f"{r.get('run_uid')}: {why}")
-    check_c8b_rows(tun)                             # O1 v11.37 D1, S05 v3.43 D3
+    clock_counts = check_c8b_rows(tun, ds)                             # O1 v11.37 D1, S05 v3.43 D3
     check_khong_nut_rows(tun, ds)                   # GC6-12, GC7-4
     c8b_rep = defaultdict(lambda: {'n': 0, 'stopped': []})
-    for k, n in c8b_refusals(tun).items():
+    for k, n in clock_counts.items():
         if n:
             c8b_rep[k[0]]['n'] += n
             if n > C8B_RERUNS_MAX:
@@ -4171,25 +4366,25 @@ def fake_score_final(folder: str, d_h_mm: Optional[float], h1: Optional[dict] = 
               eps_H_mm=eps_h_mm, D_H_mm=d_h_mm, vuot=vuot, thieu_H1=thieu, outcome_h0=o0, outcome_h1=o1, flags=flags)
     if o1 is not None:
         cd['h1_score'] = h1
+        h1_path = os.path.join(folder, 'score_H1.json')
+        with open(h1_path, 'wb') as f:
+            f.write(_canonical_json(h1))
+        cd['h1_score_sha256'] = sha256_file(h1_path)
     p = os.path.join(folder, name)
     with open(p, 'w', encoding='utf-8', newline='\n') as f:
         json.dump(dict(h0, outcome=final, calib_drift=cd), f)
     return p
 
 
-def fake_moc_lock(folder: str) -> tuple:
-    """FAKE (demo and tests only): the camera.c8b block of a C8 gate file with a moc_dich lock (C8b v3 §4, CODE_C8B
-    field names, FAKE numbers) and the common FAKE files of a session it names (tap_moc, u_so, camera session)."""
+def fake_moc_sources(folder: str) -> dict:
+    """Common files of the FAKE camera session used by the demo."""
     os.makedirs(folder, exist_ok=True)
     common = {}
-    for k, text in (('tap_moc', 'FAKE tap_moc'), ('u_so', 'FAKE u_so'), ('session', 'FAKE session H_a')):
-        common[k] = os.path.join(folder, f'FAKE_{k}.json')
-        with open(common[k], 'w', encoding='utf-8', newline='\n') as f:
-            f.write(text)
-    md = dict(U_moc_xy_m=0.010, U_moc_psi_deg=0.50, phuong_phap_duyet='FAKE', tien_de_buoi='dat',
-              nguon=dict(bo_lay_mau='FAKE_blm_v1', car_pose=dict(tag_offset=None, side_m=0.1445, h_m=0.20),
-                         tap_moc=sha256_file(common['tap_moc'])))
-    return {'c8b': {'moc_dich': md, 'khoa_sha256': 'f' * 64}}, common
+    for role in ('tap_moc', 'u_so', 'session'):
+        common[role] = os.path.join(folder, f'FAKE_{role}.json')
+        with open(common[role], 'w', encoding='utf-8') as f:
+            f.write(f'FAKE {role}')
+    return common
 
 
 def fake_frames(run_dir: str, label: str, name: str = 'frames.csv') -> str:
@@ -4201,23 +4396,56 @@ def fake_frames(run_dir: str, label: str, name: str = 'frames.csv') -> str:
     return p
 
 
-def fake_u_moc(run_dir: str, task: str, common: dict, lan: str = 'H0', frames: str = '', xy: float = 0.004,
-               psi: float = 0.20, name: str = '') -> str:
-    """FAKE (demo and tests only): a U file (u_moc_luot_v1, design 3.1) of scoring `lan` in the run folder, every
-    source with its absolute path (FAKE lich and dets written beside it)."""
+def fake_moc_block(run_dir, frames, common, lan='H0', task='O1-F05'):
+    """A FAKE scoring's shifted-anchor sources and domain, also used to construct its manifest."""
+    src = dict(common, frames=frames)
+    for role, name in (('lich_moc', 'lich.json'), ('dets', 'dets.npz'), ('tham_chieu', 'tham_chieu.json'),
+                       ('a6', 'a6.json'), ('xoay_q', 'xoay.json')):
+        src[role] = os.path.join(run_dir, name)
+        if not os.path.exists(src[role]):
+            with open(src[role], 'w', encoding='utf-8') as f:
+                json.dump(dict(version=gate_c8.LICH_VERSION, luat=dict(FAKE=0), hoi_tu=True,
+                               tap_moc_file_sha256=sha256_file(common['tap_moc'])) if role == 'lich_moc'
+                          else f'FAKE {role}', f)
+    refs = [dict(vai_tro=k, duong_dan=os.path.abspath(p), sha256=sha256_file(p)) for k, p in sorted(src.items())]
+    domain = dict(nut=0, D_s=0, id_khung=[1], id_khung_sha256=gate_c8.sha256_ids([1]))
+    luot = dict(task=task, lan_cham=lan, t0_log_us=1000000, cung_buoi_12b=True, frames_sha256=sha256_file(frames),
+                esp32_sha256=hashlib.sha256(b'FAKE ESP32').hexdigest(), video_sha256=hashlib.sha256(b'FAKE clip').hexdigest())
+    block = dict(luot=luot, nguon=refs,
+                cau_hinh_cham_sha256=hashlib.sha256(b'FAKE configuration').hexdigest(),
+                car_pose=dict(tag_offset=None, side_m=0.1445, h_m=0.20, kappa=0.0, phien_ban='FAKE'),
+                mien_phai_phu=domain)
+    block['lan_cham_id'] = _scoring_id(block)
+    return block
+
+
+def fake_u_moc(run_dir, task, common, lan='H0', frames='', xy=0.004, psi=0.20, name='', score_sha=None,
+               tham_xy=0.0, tham_psi=0.0):
+    """FAKE U and manifest of one scoring. xy and tham_xy are metres, psi and tham_psi are degrees."""
     frames = frames or os.path.join(run_dir, 'frames.csv')
-    src = dict(frames=frames, tap_moc=common['tap_moc'], u_so=common['u_so'], session=common['session'])
-    for k in ('lich', 'dets'):
-        src[k] = os.path.join(run_dir, f'FAKE_{k}_{lan}.txt')
-        with open(src[k], 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'FAKE {k} {lan}')
-    d = dict(format=U_MOC_FORMAT, task=task, ok=True, ly_do=[], thieu=[], sha256=dict(frames=sha256_file(frames)),
-             nguon=[dict(vai_tro=k, duong_dan=os.path.abspath(v), sha256=sha256_file(v)) for k, v in src.items()],
-             U_moc_xy_m=xy, U_moc_psi_deg=psi, bo_lay_mau='FAKE_blm_v1',
-             car_pose=dict(tag_offset=None, side_m=0.1445, h_m=0.20), n_khung=0, n_to_hop=200, FAKE=True)
+    kt = fake_moc_block(run_dir, frames, common, lan, task)
+    refs = {r['vai_tro']: dict(duong_dan=r['duong_dan'], sha256=r['sha256']) for r in kt['nguon']}
+    if score_sha is None:
+        score_sha = sha256_file(os.path.join(run_dir, 'score.json' if lan == 'H0' else 'score_H1.json'))
+    values = dict(U_moc_dong_xy_m=xy, U_moc_tham_xy_m=tham_xy, U_moc_hieu_xy_m=xy + tham_xy,
+                  U_moc_dong_psi_rad=math.radians(psi), U_moc_tham_psi_rad=math.radians(tham_psi),
+                  U_moc_hieu_psi_rad=min(math.pi, math.radians(psi + tham_psi)))
+    mf = dict(format=gate_c8.MANIFEST_FORMAT, ok=True, file_cham_sha256=score_sha, lan_cham=lan,
+              lan_cham_id=kt['lan_cham_id'], mien_da_tinh=[kt['mien_phai_phu']], **values,
+              nguon=dict(bo_lay_mau='FAKE_blm_v1', car_pose=kt['car_pose'], tap_moc=refs['tap_moc']['sha256'],
+                         lich=refs['lich_moc']), a6_sha256=refs['a6']['sha256'],
+              dau_vao=dict(tham_chieu_v1=refs['tham_chieu'], xoay_v1=refs['xoay_q'], u_so=refs['u_so'],
+                           session=refs['session']))
     p = os.path.join(run_dir, name or f'FAKE_u_moc_{lan}.json')
-    with open(p, 'w', encoding='utf-8', newline='\n') as f:
-        json.dump(d, f)
+    manifest = p + '.manifest.json'
+    with open(manifest, 'w', encoding='utf-8') as f:
+        json.dump(mf, f)
+    src = [dict(vai_tro='lich' if role == 'lich_moc' else role, **ref) for role, ref in refs.items()]
+    ms = sha256_file(manifest)
+    src.append(dict(vai_tro='manifest', duong_dan=os.path.abspath(manifest), sha256=ms))
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump(dict(format=U_MOC_FORMAT, task=task, ok=True, ly_do=[], sha256=dict(frames=sha256_file(frames)),
+                       nguon=src, manifest_sha256=ms, **values, bo_lay_mau='FAKE_blm_v1', car_pose=kt['car_pose']), f)
     return p
 
 
@@ -4227,7 +4455,11 @@ def fake_tien_de(path: str, session: str, ngay: str, records: list, common: dict
     records: [(id, frames path[, lan_cham])]."""
     luot = {}
     for rec in records:
-        luot[rec[0]] = dict(frames=sha256_file(rec[1]), **({'lan_cham': rec[2]} if len(rec) > 2 else {}))
+        lan = rec[2] if len(rec) > 2 else 'H0'
+        score_name = 'score.json' if lan == 'H0' else 'score_H1.json'
+        score = _json_file(os.path.join(os.path.dirname(rec[1]), score_name), 'FAKE premise scoring')
+        block = score['khung_tuong_doi_v1']
+        luot[rec[0]] = dict(frames=sha256_file(rec[1]), lan_cham=lan, lan_cham_id=block['lan_cham_id'])
     d = dict(format=TIEN_DE_FORMAT, session_id=session, buoi=session, ngay=ngay, ket_qua=ket_qua, ly_do=[],
              nguon=[dict(vai_tro=k, duong_dan=os.path.abspath(common[k]), sha256=sha256_file(common[k]))
                     for k in ('u_so', 'session')],
@@ -4257,8 +4489,8 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         # O1 v11.33: the C8 gate file (FAKE numbers) the scorers and end use; the summary reads it at the end
         gate_path = os.path.join(out_dir, 'FAKE_gate_c8.json')        # stands for the gate locked at C8
         gate_d = gate_c8.fake_gate(tuple(levels))
-        _, moc_common = fake_moc_lock(os.path.join(out_dir, 'FAKE_moc'))   # C8b v3 §5: the common FAKE files
-        # (the gate keeps the v2 camera block of fake_gate; CAMPAIGN_V2_TODO: no u-moc step until the campaign part)
+        moc_common = fake_moc_sources(os.path.join(out_dir, 'FAKE_moc'))
+        gate_d['camera']['c8b']['moc_dich']['nguon']['luat_lich']['version'] = gate_c8.LICH_VERSION
         gate_c8.write_gate(gate_path, gate_d)
         gf = read_gate_file(gate_path, allow_fake=True)        # the demo gate is FAKE
         gain = dict(ctrl='PID', id=1, gains=dict(kp_xy=1.0, ki_xy=0.5, kp_wz=1.0, ki_wz=0.2, pos_kp=6.0, pos_ki=3.0,
@@ -4273,7 +4505,9 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
             extra = dict(outcome=outcome, gate_v3=g)
             if platform == 'HW':                       # C8b v3 §5: the frames of the car scoring (design 3.0)
                 extra['task'] = _require_open(out_dir)['row']['trajectory']
-                extra['frames_sha256'] = sha256_file(fake_frames(d, name))
+                frames = fake_frames(d, name)
+                extra['frames_sha256'] = sha256_file(frames)
+                extra['khung_tuong_doi_v1'] = fake_moc_block(d, frames, moc_common, task=extra['task'])
             qp = fr.write_final_run(d, platform, gain, score_extra=extra)
             sp = os.path.join(d, 'score.json')
             kw = dict(results_dir=d, gate=read_gate_json(sp), gate_sha256=sha256_file(sp), gate_file=gf,
@@ -4313,8 +4547,8 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         so_h(out_dir, a1[0]['run_uid'], fake_score_final(run_dir('a1_1'), 1.2))
         so_h(out_dir, a1[1]['run_uid'], fake_score_final(run_dir('a1_2'), 3.1, h1=dict(
             FAKE=True, outcome='dat', gate_v3=floor_gate(fake_gate(gate_file=gf, level='O1-F08', stage='screen')))))
-        # C8b v3 §5 (CODE_GATE 18/11): the premise file of the session; the U file of each run (u-moc) is not
-        # logged with a gate_c8_v2 (CAMPAIGN_V2_TODO), so the rule lowers the judged car runs (cho_u_moc)
+        r = a1[0]
+        u_moc(out_dir, r['run_uid'], 'H0', fake_u_moc(r['results_dir'], r['trajectory'], moc_common), gate_path)
         tien_de(out_dir, 'FAKE-A1', fake_tien_de(
             os.path.join(out_dir, 'FAKE_moc', 'tien_de_FAKE-A1.json'), 'FAKE-A1', a1[0]['date'],
             [(f'a1_{k + 1}', os.path.join(run_dir(f'a1_{k + 1}'), 'frames.csv')) for k in range(len(a1))], moc_common))
@@ -4375,7 +4609,9 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
             else:                                       # R134: judged with its gate, boot asked
                 fin.append(end(out_dir, o, completed=1, e_perp_max=0.10, **judged(f'f1_{o}', 'HW', o, car_gate[o])))
         for r in fin:                                   # C9D-2: clip H of the final session below eps_H
-            so_h(out_dir, r['run_uid'], fake_score_final(r['results_dir'], 0.8))   # u-moc: CAMPAIGN_V2_TODO
+            so_h(out_dir, r['run_uid'], fake_score_final(r['results_dir'], 0.8))
+            if r['run_outcome'] in MOC_DK:
+                u_moc(out_dir, r['run_uid'], 'H0', fake_u_moc(r['results_dir'], r['trajectory'], moc_common), gate_path)
         tien_de(out_dir, 'FAKE-F1', fake_tien_de(
             os.path.join(out_dir, 'FAKE_moc', 'tien_de_FAKE-F1.json'), 'FAKE-F1', fin[0]['date'],
             [(os.path.basename(r['results_dir']), os.path.join(r['results_dir'], 'frames.csv')) for r in fin],
@@ -4409,8 +4645,8 @@ def main(argv=None) -> int:
     e.add_argument('--completed', type=int, choices=(0, 1))
     e.add_argument('--e-perp-max', type=float)
     e.add_argument('--gate-json', default='', help='scorer output with a gate_v3 block (hil_o1_score.py --out)')
-    e.add_argument('--c8b-gio', default='', help=f'C8b time file of the run ({C8B_GIO_FORMAT}, ok false) with '
-                   f'--fail-cause {C8B_GIO_FAIL} (O1 v11.37)')
+    e.add_argument('--c8b-gio', default='', help=f'C8b time file of the run ({C8B_GIO_FORMAT}) with '
+                   f'--fail-cause {C8B_GIO_FAIL}, or clock evidence on a {BOOT_FAIL} floor run (M2)')
     e.add_argument('--gate-file-fake', action='store_true', help='accept a FAKE gate file (tests, demo only; GC6-14)')
     e.add_argument('--gate-file', default='', help='the locked C8 gate file (gate_c8_v2): so_do conditions of '
                    'the level (O1 v11.33); needed when the scorer used it')
@@ -4480,7 +4716,7 @@ def main(argv=None) -> int:
     um = sub.add_parser('u-moc', help='U file of one scoring of a car run (C8b v3 §5, design section 4)')
     um.add_argument('--run-uid', required=True)
     um.add_argument('--lan', default='H0', choices=LANS)
-    um.add_argument('--file', required=True, help='u_moc_luot_v1 file of CODE_CAM, under the results_dir of the run')
+    um.add_argument('--file', required=True, help='u_moc_luot_v2 file of CODE_CAM, under the results_dir of the run')
     um.add_argument('--gate-file', required=True, help='the C8 gate file the run was scored with')
     td = sub.add_parser('tien-de', help='premise file of a session (C8b v3 §5, design section 4)')
     td.add_argument('--session', required=True)
@@ -4590,7 +4826,7 @@ def main(argv=None) -> int:
         elif a.cmd == 'u-moc':
             r = u_moc(ds, a.run_uid, a.lan, a.file, a.gate_file)
             print('u-moc', r['run_uid'], r['lan'], 'ok', r['ok'], r['U_moc_xy_m'] or '-', r['U_moc_psi_deg'] or '-',
-                  'khoa', r['khoa_xy_m'], r['khoa_psi_deg'])
+                  'khoa', {k: r['khoa_' + k] for k in U_COMPONENTS}, 'vuot', r['u_moc_vuot'] or '-')
         elif a.cmd == 'tien-de':
             r = tien_de(ds, a.session, a.file)
             print('tien-de', r['session_id'], r['ngay'], r['ket_qua'])

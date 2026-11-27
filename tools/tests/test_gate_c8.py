@@ -2659,13 +2659,13 @@ def test_gc6_16_write_gate_on_a_boundary_case_with_its_sources(tmp_path, monkeyp
     assert 'g3' in GC.read_gate_c8(str(tmp_path / 'b.json')).so_do(lv)
 
 
-# ── campaign side with a v2 gate (CODE's choice (a), 19/11) ───────────────────────────────────────────────────
-
-def test_campaign_u_moc_refuses_a_v2_gate(tmp_path):
+def test_x3_3_cd_reads_four_locks_from_the_gate_of_the_run(tmp_path):
     p = _write(tmp_path, _good())
     r = dict(run_uid='X', gate_file_sha256=GC.sha256_file(p))
-    with pytest.raises(rl.LogError, match='CAMPAIGN_V2_TODO'):
-        rl._gate_lock(p, r)
+    gate, lock = rl._gate_lock(p, r)
+    assert all(lock[k] == gate.data['camera']['c8b']['moc_dich'][k] for k in GC.MOC_KEYS)
+    with pytest.raises(rl.LogError, match='gate_file_sha256'):
+        rl._gate_lock(p, dict(r, gate_file_sha256='0' * 64))
 
 
 def test_rt4_1_worst_case_slope_needs_the_window_ends(monkeypatch):
