@@ -66,7 +66,7 @@ third centres; the bound used is the largest over the C8 runs x 1.25, c8b_u.py).
 
   python tools/c8b_gio.py --frames <run>/frames.csv --esp32 <run>.csv --task O1-F08 --out gio.json \
       [--startup-s 0.5]
-The campaign command omits --khoa (S05 C15). An explicit lock can supply the drift rate, pose errors and report ranges.
+The campaign command omits --khoa (S05 C15). An explicit lock can supply the drift rate and pose errors, and applies the diagnostic range checks.
 Last line: #ket_qua,ma=0,ok=1|0 written (ok = 0: written, the run has no finite clock bound) / 2 refused or error.
 """
 from __future__ import annotations
@@ -844,14 +844,23 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
             hong.append('start-up estimate does not meet the scoring interval')
             loai['khac'].append(hong[-1])
     out['khoi_dong'] = st
-    # S05 C15: the ranges describe this run. D1 is decided by the channel fits and L <= U.
-    rg = (lock.get('dai') or {}).get(task) or {}
-    for k in ('width_s', 'gyro_minus_rv_s'):
-        if k in rg and out[k] is not None:
-            lo, hi = rg[k]
-            kiem[f'{k}_in_c8_range'] = bool(lo - 1e-12 <= out[k] <= hi + 1e-12)
-    if not rg:
-        kiem['c8_range'] = 'khong kiem (khong co dai cho muc nay)'
+    # The diagnostic lock checks the two ranges of this level.
+    if khoa is not None:
+        rg = (khoa.get('dai') or {}).get(task)
+        if rg is None:
+            fails.append(f'khoa file: no C8 range for {task}')
+        else:
+            for k_, v_ in (('width_s', out['width_s']), ('gyro_minus_rv_s', out['gyro_minus_rv_s'])):
+                if v_ is None:
+                    continue                       # K: no IMU channel judged (Liam 22/11); the c8b_u range: later (c)
+                lo_, hi_ = rg[k_]
+                inr = lo_ - 1e-12 <= v_ <= hi_ + 1e-12
+                kiem[f'{k_}_in_c8_range'] = inr
+                if not inr:
+                    hong.append(f'{k_} {v_ * 1e3:.1f} ms outside the C8 range [{lo_ * 1e3:.1f}, {hi_ * 1e3:.1f}] ms')
+                    loai['kiem_gio_d1'].append(hong[-1])
+    else:
+        kiem['c8_range'] = 'khong kiem (luot C8 hay chua khoa)'
     out.update(ok=not (fails or hong), ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails,
                ket_luan='hong_he_do' if hong else ('chua_ket_luan' if fails else 'ok'))
     out.update(f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac))
@@ -879,7 +888,7 @@ def score_thao_tac(score_path, log_path):
 
 def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
     """c8b_gio_v1 F11 blocks (design C8B v7 section 7a; O1 v11.37 D1 line 342: the per-run clock check is only
-    L <= U~ and every judged channel matched). ket_luan is kept for compatibility.
+    L <= U~ and every judged channel matched, plus the level ranges with an explicit diagnostic lock). ket_luan is kept for compatibility.
     M2 (J v6 section 5, item 12(e) approved, J5-9): a run with a firmware restart (boot) does not count as a failed
     clock check unless the check failed on log rows before the boot and its whole window lies before the boot."""
     xet = out.get('kenh_xet') or CHANNELS                 # the channels judged for the task (Liam 22/11)
@@ -889,10 +898,10 @@ def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
     ghep_ok = all(bool(kenh[c].get('ok')) for c in xet)
     keys = [k for k in ('width_s_in_c8_range', 'gyro_minus_rv_s_in_c8_range') if k in kiem]
     dai = None if khoa is None or len(keys) < 2 else all(kiem[k] for k in keys)
-    if l_le_u is False or (have_d and not ghep_ok):
+    if l_le_u is False or (have_d and not ghep_ok) or dai is False:
         st = 'truot'                    # the check ran and failed (a failure found is kept even if a part is missing)
-    elif not have_d:
-        st = 'khong_kiem'               # no data to check
+    elif not have_d or (khoa is not None and dai is None):
+        st = 'khong_kiem'               # no data to check, or a lock file without the C8 range of the level
     else:
         st = 'dat'
     # CODE 19/11 (J v6 section 5 'do thao tac' + M2, J5-9; CT3-6): the operator kinds of the run come from the

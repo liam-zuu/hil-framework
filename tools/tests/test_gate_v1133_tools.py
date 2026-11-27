@@ -475,17 +475,57 @@ def test_f11_only_a_d1_slip_is_a_kiem_gio_c8b_run(ds):
     assert rl.c8b_refusals(rl.live_rows(rl.read_rows(os.path.join(d, rl.TUNING))))[rl.map_key(row)] == 1
 
 
+def _boot_gio(tmp, name, times=range(1000000, 2000001, 50000), l_le_u=False):
+    tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot', thao_tac=['boot'])
+    gio = _gio(tmp, name, kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb, L_le_U=l_le_u, ghep_ok=True),
+               cua_so_ghep_log_s=[1.0, 2.0])
+    log = tmp / f'{name}_esp32.csv'
+    log.write_text('timestamp_us\n' + ''.join(f'{t}\n' for t in times), encoding='utf-8')
+    data = json.load(open(gio))
+    data['sha256']['esp32'] = rl.sha256_file(log)
+    with open(gio, 'w', encoding='utf-8') as f:
+        json.dump(data, f)
+    return gio, log
+
+
+@pytest.mark.parametrize('defect', ['review', 'components', 'empty', 'hole', 'short', 'another_log', 'bounds', 'channels', 'channel_window', 'boot_time'])
+def test_x3cd_5_refuses_unproven_preboot_slip(ds, defect):
+    d, _, tmp = ds
+    rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
+    times = {'review': [], 'empty': [], 'hole': [1000000, 2000000], 'short': [1500000, 1550000]}.get(
+        defect, range(1000000, 2000001, 50000))
+    gio, log = _boot_gio(tmp, 'bad', times, l_le_u=defect in ('review', 'components'))
+    if defect in ('bounds', 'channels', 'channel_window', 'boot_time'):
+        data = json.load(open(gio))
+        if defect == 'bounds':
+            data.update(L_s=0.0, U_s=0.01)
+        elif defect == 'boot_time':
+            data['kiem'] = dict(t_boot_log_s=None)
+        else:
+            from c8b_gio import kenh_theo_bai
+            data['kenh'] = {k: dict(ok=defect != 'channels', D_s=0, window_log_s=[1, 4])
+                            for k in kenh_theo_bai(data['task'])}
+        with open(gio, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+    if defect == 'another_log':
+        log = tmp / 'run.csv'
+        log.write_text('timestamp_us\n0\n', encoding='utf-8')
+    before, _ = rl.fake_queries()
+    _, after = rl.fake_queries(boot='12345678')
+    with pytest.raises(rl.LogError):
+        rl.end(d, 'hong_he_do', completed=1, results_dir=str(tmp), queries=(before, after),
+               fail_cause=rl.BOOT_FAIL, c8b_gio=gio, esp32_log=log.name)
+
+
 def test_x3_16_cd_boot_with_independent_clock_slip(ds):
     d, _, tmp = ds
     rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
     rl.step(d, 'run')
     before, _ = rl.fake_queries()
     _, after = rl.fake_queries(boot='12345678')
-    tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot', thao_tac=['boot'])
-    gio = _gio(tmp, 'boot_slip', kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb),
-               cua_so_ghep_log_s=[1.0, 2.0])
+    gio, log = _boot_gio(tmp, 'boot_slip')
     row = rl.end(d, 'hong_he_do', completed=1, results_dir=str(tmp), queries=(before, after),
-                 fail_cause=rl.BOOT_FAIL, c8b_gio=gio)
+                 fail_cause=rl.BOOT_FAIL, c8b_gio=gio, esp32_log=log.name)
     assert row['fail_cause'] == rl.BOOT_FAIL and row['c8b_gio_sha256'] == rl.sha256_file(gio)
     assert row['dem_truot_kiem_gio'] == 'true'
     rows = rl.read_rows(os.path.join(d, rl.TUNING))
@@ -531,10 +571,9 @@ def test_x3_16_cd_final_counts_three_boot_losses(ds):
         rl.begin(d, *begin, gain_set='A-PID/G00')
         before, _ = rl.fake_queries()
         _, after = rl.fake_queries(boot='12345678')
-        tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot')
-        path = _gio(tmp, f'final_{i}', kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb), cua_so_ghep_log_s=[1, 2])
+        path, log = _boot_gio(tmp, f'final_{i}')
         row = rl.end(d, 'hong_he_do', completed=1, results_dir=str(tmp), queries=(before, after),
-                     fail_cause=rl.BOOT_FAIL, c8b_gio=path)
+                     fail_cause=rl.BOOT_FAIL, c8b_gio=path, esp32_log=log.name)
         rows = rl.read_rows(os.path.join(d, rl.TUNING))
         assert rl.final_lost_streak(rows, rl.final_key(row)) == i + 1 and not rl.c8b_refusals(rows, d)
     with pytest.raises(rl.LogError, match='3 lost runs'):

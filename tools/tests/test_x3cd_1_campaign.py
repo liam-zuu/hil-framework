@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -278,7 +279,7 @@ def test_x3cd_1_h1_manifest_and_gop(campaign, h0, td):
     assert read(u)['manifest_sha256'] == sha(man)
     assert not read(td)['h1_ho_tro']
     assert ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td) == (
-        'chua_ket_luan', 'tien_de_khong_phu_h1')
+        'chua_ket_luan', 'tien_de_khong_phu_h1,h1_khac_doan_buoi')
 
 
 def test_x3cd_1_gop_hashes_the_embedded_score(tmp_path):
@@ -292,3 +293,17 @@ def test_x3cd_1_gop_hashes_the_embedded_score(tmp_path):
     cd = read(final)['calib_drift']
     raw = json.dumps(cd['h1_score'], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
     assert cd['h1_score_sha256'] == hashlib.sha256(raw).hexdigest()
+
+def test_x3cd_3_campaign_grid_includes_reference_only_frame(tmp_path):
+    tc = put(tmp_path / 'reference.json', dict(ids=[99], ids_sha256=gate_c8.sha256_ids([99])))
+    run = dict(task=TASK, lan_cham='H0', t0_log_us=1, cung_buoi_12b=True,
+               frames_sha256='a' * 64, esp32_sha256='b' * 64, video_sha256='c' * 64)
+    node = dict(luot=run, gio_sha256='e' * 64, cau_hinh_cham_sha256='d' * 64, car_pose={},
+                nguon_chien_dich=[dict(vai_tro='tham_chieu', **ref(tc))],
+                mien_phai_phu=dict(nut=0, D_s=0, id_khung=[1], id_khung_sha256=gate_c8.sha256_ids([1])))
+    res = dict(task=TASK, nodes_ok=[True], nodes_s=[0], gio_sha256=node['gio_sha256'])
+    grid = c8b_luoi.campaign_grid([dict(khung_tuong_doi_v1=node)], res, tmp_path, None, None)
+    ids = next(r for r in grid['nguon'] if r['vai_tro'] == 'id_khung')
+    path = Path(ids['duong_dan'])
+    assert sha(path) == grid['mien_phai_phu']['id_khung']
+    assert read(path) == [1, 99]
