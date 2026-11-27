@@ -528,6 +528,16 @@ def mien_nhieu(kept, nhieu, goc):
     return ids, n
 
 
+def write_new_bytes(path, data):
+    f = open(path, 'xb')
+    try:
+        with f:
+            f.write(data)
+    except OSError:
+        os.remove(path)
+        raise
+
+
 def campaign_u(man, manifest_path, manifest_bytes):
     inputs, src = man['dau_vao'], man['nguon']
     refs = {k: inputs[k] for k in ('frames', 'dets', 'session', 'u_so', 'tap_moc', 'gio')}
@@ -730,10 +740,13 @@ def run_manifest(a):
         if not sid or block['luot']['lan_cham'] != a.lan_cham or block['luot']['task'] != task:
             raise ValueError('manifest needs the written identity of this grid and --lan-cham')
         man['lan_cham_id'] = sid
-        if a.u_out and a.lan_cham == 'H1':
+        if a.lan_cham == 'H1':
             man['file_cham_sha256'] = canonical_sha256(luoi)
-    if a.u_out:
         refs = {r['vai_tro']: r for r in block['nguon']}
+        for role, key in (('frames', 'frames'), ('session', 'session'), ('u_so', 'u_so'), ('lich_moc', 'lich')):
+            if refs[role]['sha256'] != ng[key]['sha256']:
+                raise ValueError(f'grid {role} differs from the frame file')
+    if a.u_out:
         for role, want in (('gio', luoi['gio_sha256']), ('tap_moc', lich['tap_moc_file_sha256'])):
             ref = refs[role]
             if ref['sha256'] != want:
@@ -747,12 +760,10 @@ def run_manifest(a):
     if a.u_out:
         u = campaign_u(man, a.out, data)
         u_data = (json.dumps(u, ensure_ascii=False, indent=1, allow_nan=False) + '\n').encode('utf-8')
-    with open(a.out, 'xb') as f:
-        f.write(data)
+    write_new_bytes(a.out, data)
     if a.u_out:
         try:
-            with open(a.u_out, 'xb') as f:
-                f.write(u_data)
+            write_new_bytes(a.u_out, u_data)
         except OSError:
             os.remove(a.out)
             raise

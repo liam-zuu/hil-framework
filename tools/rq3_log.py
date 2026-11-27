@@ -1559,6 +1559,8 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
         if not isinstance(h1, dict) or h1.get('outcome') != o1:
             raise LogError(f'run {uid}: vuot requires an H1 score, and outcome_h1 {o1!r} must match that score '
                            f'(h1_score; C9D-5)')
+        if 'h1_score_sha256' in cd and canonical_sha256(h1) != cd['h1_score_sha256']:
+            raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
         g1 = h1.get('gate_v3')                         # C9D2-1: a lost H1 may carry no gate, or null
         h1_kn = 'trang_thai_luot' in h1 and check_luoi_dict(h1, f'run {uid}: h1_score') == KHONG_NUT    # GC6-13
         if h1_kn and o1 != 'chua_ket_luan':

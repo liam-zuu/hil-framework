@@ -47,8 +47,8 @@ Last line: #ket_qua,ma=0,outcome=... / 2 refused or error.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import csv
+import hashlib
 import json
 import math
 import os
@@ -535,9 +535,10 @@ def node_sources(gio, out_dir):
     return src, kinds
 
 
-def campaign_grid(nodes, res, out_dir, masked):
+def campaign_grid(nodes, res, out_dir, masked, gate_file):
     """Combine the identity inputs and F13 domains of exactly the retained campaign nodes."""
     import rq3_log
+    from gate_c8 import sha256_ids
     kept = [(k, nodes[k].get('khung_tuong_doi_v1') or {}) for k, ok in enumerate(res['nodes_ok']) if ok]
     if not any('nguon_chien_dich' in b for _, b in kept):
         return None
@@ -549,23 +550,30 @@ def campaign_grid(nodes, res, out_dir, masked):
         if any(key not in b or b[key] != first.get(key) for key in keys) or b.get('gio_sha256') != res['gio_sha256']:
             raise LuoiError(f'node {k}: campaign identity inputs disagree')
         dom = b['mien_phai_phu']
-        if dom['nut'] != k or dom['D_s'] != res['nodes_s'][k] or not dom['id_khung']:
+        if (dom['nut'] != k or dom['D_s'] != res['nodes_s'][k] or not dom['id_khung']
+                or sha256_ids(dom['id_khung']) != dom['id_khung_sha256']):
             raise LuoiError(f'node {k}: wrong campaign grid domain')
         indices.append(k)
         ids.update(dom['id_khung'])
     refs = list(first['nguon_chien_dich'])
-    tc = next(r for r in refs if r['vai_tro'] == 'tham_chieu')
+    tc = {r['vai_tro']: r for r in refs}['tham_chieu']
     with open(tc['duong_dan'], 'rb') as f:
         raw = f.read()
     if hashlib.sha256(raw).hexdigest() != tc['sha256']:
         raise LuoiError('campaign reference changed since node scoring')
-    ids.update(json.loads(raw)['ids'])
+    reference = json.loads(raw)
+    if sha256_ids(reference['ids']) != reference['ids_sha256']:
+        raise LuoiError('campaign reference frame IDs disagree with ids_sha256')
+    ids.update(reference['ids'])
     data = rq3_log._canonical_json(sorted(ids))
     digest = hashlib.sha256(data).hexdigest()
     path = os.path.abspath(os.path.join(out_dir, f'id_khung_{digest}.json'))
     refs.append(dict(vai_tro='id_khung', pham_vi='luot', duong_dan=path, sha256=digest))
     if masked:
         refs.append(dict(vai_tro='mat_na_d2', pham_vi='luot', **_file_ref(masked)))
+    if gate_file:
+        refs.append(dict(vai_tro='cong', pham_vi='hieu_chuan', duong_dan=os.path.abspath(gate_file),
+                         sha256=res['gate_file_sha256']))
     domain = dict(nut=indices, o_luoi=[[a, b] for a, b in zip(indices, indices[1:]) if b == a + 1], id_khung=digest)
     block = dict(schema='khung_tuong_doi_v1', luot=first['luot'], nguon=refs, car_pose=first['car_pose'],
                  cau_hinh_cham_sha256=first['cau_hinh_cham_sha256'], mien_phai_phu=domain)
@@ -754,7 +762,7 @@ def main(argv=None):
         res.update(version=VERSION, task=task, nodes_s=gio.get('nodes_s', []), gio_sha256=cu.sha256(a.gio),
                    gate_file_sha256=gsha, script=c8b_gio.repo_state(), scorer=prov_scorer)
         if res.get('n_nut_cham'):
-            block = campaign_grid(nodes, res, a.out_dir, a.mat_na_d2)
+            block = campaign_grid(nodes, res, a.out_dir, a.mat_na_d2, a.gate_file)
             if block is not None:
                 res['khung_tuong_doi_v1'] = block
         if a.mat_na_d2:
@@ -765,8 +773,15 @@ def main(argv=None):
             res['luoi_goc'] = goc
         os.makedirs(a.out_dir, exist_ok=True)
         out = os.path.join(a.out_dir, 'luoi_d2.json' if a.mat_na_d2 else 'luoi.json')
-        with open(out, 'x', encoding='utf-8') as f:
-            f.write(json.dumps(_clean(res), indent=1, ensure_ascii=False, allow_nan=False))
+        result = _clean(res)
+        if (res.get('khung_tuong_doi_v1') or {}).get('luot', {}).get('lan_cham') == 'H1':
+            # The C8 manifest also identifies its standalone scoring by file bytes.
+            from rq3_log import _canonical_json
+            with open(out, 'xb') as f:
+                f.write(_canonical_json(result))
+        else:
+            with open(out, 'x', encoding='utf-8') as f:
+                f.write(json.dumps(result, indent=1, ensure_ascii=False, allow_nan=False))
     except (LuoiError, cu.InputError, OSError, ValueError, KeyError) as exc:     # MatNaError is a ValueError
         print(f'c8b_luoi: {exc}', file=sys.stderr)
         print('#ket_qua,ma=2')

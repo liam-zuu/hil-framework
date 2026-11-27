@@ -492,10 +492,39 @@ def check_score(sc, tr, frames_sha, session_sha, drift, name):
         raise ValueError(f'{name} score is not of the frames.csv of its track.json')
 
 
-def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None):
+def checked_scoring(sc, tr, frames_sha, drift, name, base):
+    """Check the scored inputs of gop, retaining the grid verdict and the grid's own middle-node offset."""
+    session = drift['s0_session_sha256' if name == 'H0' else 's1_session_sha256']
+    if 'nguon_nut' not in sc:
+        check_score(sc, tr, frames_sha, session, drift, name)
+        return sc
+    import gate_c8
+    from rq3_log import written_scoring_id
+    block = sc.get('khung_tuong_doi_v1')
+    if not written_scoring_id(block) or block['luot']['lan_cham'] != name:
+        raise ValueError(f'{name}: grid needs the written identity of this scoring')
+    run = block['luot']
+    if (run['task'] != sc['task'] or run['frames_sha256'] != frames_sha
+            or run['video_sha256'] != tr['video_sha256'] or sc.get('outcome') not in OUTCOMES):
+        raise ValueError(f'{name}: grid differs from the tracked run')
+    _, _, nodes = gate_c8._node_scores(base, sc, name, {'muc': run['task']}, None)
+    mid = sc.get('nut_tam')
+    if type(mid) is not int or not 0 <= mid < len(nodes) or not sc['nodes_ok'][mid]:
+        raise ValueError(f'{name}: grid has no retained middle node')
+    for k, keep in enumerate(sc['nodes_ok']):
+        if keep:
+            node = nodes[k]
+            check_score(node, tr, frames_sha, session, drift, f'{name} node {k}')
+            if (node['khung_tuong_doi_v1'].get('luot') != run or node['esp32_sha256'] != run['esp32_sha256']
+                    or node['t0_log_us'] != run['t0_log_us'] or any(node[s] != nodes[mid][s] for s in SCORE_SAME)):
+                raise ValueError(f'{name}: grid nodes disagree on the scoring inputs')
+    return nodes[mid]
+
+
+def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None, *, base0='.', base1='.'):
     """score_final dict of design section 3."""
     version = check_drift(drift)
-    check_score(sc0, tr0, fr0_sha, drift['s0_session_sha256'], drift, 'H0')
+    inputs0 = checked_scoring(sc0, tr0, fr0_sha, drift, 'H0', base0)
     o0 = sc0['outcome']
     out = dict(sc0)
     info = dict(version=version, eps_H_mm=drift['eps_H_mm'], D_H_mm=drift.get('D_H_mm'), vuot=drift['vuot'],
@@ -511,7 +540,7 @@ def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None):
         return out
     if sc1 is None or tr1 is None or fr1_sha is None:
         raise ValueError('drift above eps_H: give --s1-score and --s1-track (the run scored with the clip H at the end)')
-    check_score(sc1, tr1, fr1_sha, drift['s1_session_sha256'], drift, 'H1')
+    inputs1 = checked_scoring(sc1, tr1, fr1_sha, drift, 'H1', base1)
     for k in TRACK_SAME:
         if tr0[k] != tr1[k]:
             raise ValueError(f'the two track.json differ in {k}: {tr0[k]!r} / {tr1[k]!r} (same video, same options)')
@@ -519,13 +548,13 @@ def combine(drift, sc0, tr0, fr0_sha, sc1=None, tr1=None, fr1_sha=None):
     if g0 != g1:
         raise ValueError(f'the two track.json applied other frame gates: {g0!r} / {g1!r} (CC1-4)')
     for k in SCORE_SAME:
-        if sc0[k] != sc1[k]:
-            raise ValueError(f'the two scores differ in {k}: {sc0[k]!r} / {sc1[k]!r}')
+        if inputs0[k] != inputs1[k]:
+            raise ValueError(f'the two scores differ in {k}: {inputs0[k]!r} / {inputs1[k]!r}')
     o1 = sc1['outcome']
     info['outcome_h1'] = o1
     # Liam 17/11 "Moi lan tu ghep gio": each score matched the clocks on its own frames; both kept, not averaged
-    info.update(offset_s_h0=sc0['offset_s'], offset_s_h1=sc1['offset_s'],          # null: that scoring lost it
-                offset_src_h0=sc0.get('offset_src'), offset_src_h1=sc1.get('offset_src'))
+    info.update(offset_s_h0=inputs0['offset_s'], offset_s_h1=inputs1['offset_s'],
+                offset_src_h0=inputs0.get('offset_src'), offset_src_h1=inputs1.get('offset_src'))
     out['outcome'], info['flags'] = evidence.outcome(o0, o1, drift['vuot'], drift['thieu_H1'])
     info['h1_score'] = sc1                                            # CD1-6: kept whole
     from rq3_log import canonical_sha256
@@ -614,7 +643,9 @@ def main(argv=None):
                 raise ValueError('give both --s1-score and --s1-track, or neither')
             r = combine(_read(a.drift), _read(a.s0_score), _read(a.s0_track), _frames_sha(a.s0_track),
                         _read(a.s1_score) if two[0] else None, _read(a.s1_track) if two[0] else None,
-                        _frames_sha(a.s1_track) if two[0] else None)
+                        _frames_sha(a.s1_track) if two[0] else None,
+                        base0=os.path.dirname(os.path.abspath(a.s0_score)),
+                        base1=os.path.dirname(os.path.abspath(a.s1_score)) if two[0] else '.')
             _write(a.out, r)
             print(f"outcome {r['outcome']} (H0 {r['calib_drift']['outcome_h0']}, H1 {r['calib_drift']['outcome_h1']}), "
                   f"co {r['calib_drift']['flags']}")

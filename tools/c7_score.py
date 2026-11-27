@@ -148,6 +148,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -2844,7 +2845,7 @@ def load_rel(a, frames, track, fsha, esha, task, hs, nhieu=False):
     return rel
 
 
-def campaign_node(a, score, track, events):
+def campaign_node(a, score, track, events, track_sha):
     """Record the scoring inputs needed by the campaign grid while the scorer has them."""
     block = score['khung_tuong_doi_v1']
     if not track or track.get('frames_sha256') != score['frames_sha256']:
@@ -2857,6 +2858,9 @@ def campaign_node(a, score, track, events):
     session = os.path.join(base, track['session'])
     lich = os.path.join(base, track['lich_file'])
     tap = a.tap_moc or os.path.join(os.path.dirname(lich), 'tap_moc.json')
+    refs['track'] = dict(duong_dan=os.path.join(base, 'track.json'), sha256=track_sha)
+    if a.sender:
+        refs['sender'] = dict(duong_dan=os.path.abspath(a.sender), sha256=score['sender_sha256'])
     for role, path, expected in (
             ('session', session, track['session_sha256']), ('lich_moc', lich, track['lich_file_sha256']),
             ('u_so', a.u_so, track['u_so_sha256']), ('tap_moc', tap, ctd.read_json(lich)['tap_moc_file_sha256']),
@@ -2934,10 +2938,13 @@ def main(argv=None):
             x0, y0, h = cm._pair(a.k_start, 3, '--k-start')
             ks = (x0, y0, math.radians(h))
         tj = os.path.join(os.path.dirname(os.path.abspath(a.frames)), 'track.json')
-        track_info = None
+        track_info = track_sha = None
         if os.path.isfile(tj):
-            with open(tj, encoding='utf-8') as f:
-                track_info = json.load(f)
+            with open(tj, 'rb') as f:
+                track_bytes = f.read()
+            track_info = json.loads(track_bytes)
+            if a.lan_cham:
+                track_sha = hashlib.sha256(track_bytes).hexdigest()
         fsha = cm.sha256(a.frames)
         if (a.gio_c8b is None) != (a.nut is None):
             raise ValueError('--gio-c8b and --nut go together')
@@ -2990,8 +2997,8 @@ def main(argv=None):
                    events_file=os.path.basename(evp) if evp else None, events_sha256=cm.sha256(evp) if evp else None)
         if nhieu is not None:
             out['khung_nhieu'] = nhieu
-        if a.lan_cham and (out.get('khung_tuong_doi_v1') or {}).get('mien_phai_phu'):
-            campaign_node(a, out, track_info, evp)
+        if a.lan_cham and not nhieu and (out.get('khung_tuong_doi_v1') or {}).get('mien_phai_phu'):
+            campaign_node(a, out, track_info, evp, track_sha)
     except Exception as exc:            # CS1-6: any error ends with exit 2, never a traceback without a verdict
         print(f'c7_score: {type(exc).__name__}: {exc}', file=sys.stderr)
         print('#ket_qua,ma=2')

@@ -2855,13 +2855,16 @@ def bind_manifests(paths, out, nguon):
         block = sc.get('khung_tuong_doi_v1')
         sid = written_scoring_id(block)
         lan = man.get('lan_cham')
-        if not sid or sid != man.get('lan_cham_id') or lan != block['luot']['lan_cham']:
+        if not sid or sid != man.get('lan_cham_id') or lan != block['luot']['lan_cham'] or man.get('task') != sc['task']:
             raise KCError(f'{path}: manifest and scoring disagree on lan_cham_id or lan_cham')
         inputs = man['dau_vao']
+        sources = {r['vai_tro']: r['sha256'] for r in block['nguon']}
+        # tung_khung checks the track from H_a. A manifest alone cannot certify a second track from H1.
         if (ref['sha256'] != raw_sha or man['file_cham_sha256'] != (canonical_sha256(sc) if lan == 'H1' else raw_sha)
                 or inputs['frames']['sha256'] != record['frames'] or block['luot']['frames_sha256'] != record['frames']
-                or inputs['u_so']['sha256'] != out['sha256']['u_so']
-                or inputs['session']['sha256'] not in out['sha256']['sessions'].values()):
+                or sources.get('track') != record['track']
+                or not inputs['u_so']['sha256'] == sources.get('u_so') == out['sha256']['u_so']
+                or not inputs['session']['sha256'] == sources.get('session') == out['sha256']['sessions']['H_a']):
             raise KCError(f'{path}: manifest is not of the checked scoring, frames or session ({rid})')
         record.update(lan_cham_id=sid, lan_cham=lan)
         nguon.append(dict(vai_tro=f'manifest_{rid}', duong_dan=os.path.abspath(path), sha256=digest))
