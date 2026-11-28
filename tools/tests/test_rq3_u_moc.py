@@ -502,24 +502,51 @@ def test_x3cd_4_receipt_hashes_the_premise_whose_sources_were_verified(w, monkey
         w.moc()
 
 
-@pytest.mark.parametrize('grid, frame_ids, cells, valid', [
-    (False, '1,2,3', [], True), (True, '[99]', [], False),
-    (True, '[1,99]', [[0, 1]], False), (True, '[1,99]', [], True),
-    (True, '[1]', [], False)])
-def test_x3cd_3_v4_domain_rechecks_nodes_cells_and_reference(w, grid, frame_ids, cells, valid):
-    uid = w.run(1, luoi=grid)
+def _v4_grid_nodes(run, score, kept):
+    clock = json.load(open(run['gio']))
+    indices = range(kept[-1] + 1)
+    clock['nodes_s'] = list(indices)
+    clock_sha = sha(wj(run['gio'], clock))
+    refs = score['khung_tuong_doi_v1']['nguon']
+    tc = next(r for r in refs if r['vai_tro'] == 'tham_chieu')
+    tc['sha256'] = sha(wj(tc['duong_dan'], dict(ids=[99], ids_sha256=gate_c8.sha256_ids([99]))))
+    template = json.load(open(score['nguon_nut'][0]['duong_dan']))
+    node_block = template['khung_tuong_doi_v1']
+    del node_block['lan_cham_id']
+    score.update(gio_sha256=clock_sha, nodes_s=clock['nodes_s'], nodes_ok=[k in kept for k in indices],
+                 hong_nut=[False] * len(clock['nodes_s']), nguon_nut=[])
+    domains = []
+    for k in kept:
+        domain = dict(nut=k, D_s=clock['nodes_s'][k], id_khung=[k + 1], id_khung_sha256=gate_c8.sha256_ids([k + 1]))
+        block = dict(node_block, nguon_chien_dich=refs, gio_sha256=clock_sha, mien_phai_phu=domain)
+        path = wj(run['rd'] / 'luoi' / f'nut_{k:03d}.json', dict(template, khung_tuong_doi_v1=block))
+        score['nguon_nut'].append(dict(nut=k, duong_dan=path, sha256=sha(path)))
+        domains.append(domain)
+    return domains
+
+
+@pytest.mark.parametrize('kept, frame_ids, declared, per_node, valid', [
+    pytest.param(None, '1,2,3', {}, False, True, id='standalone'),
+    pytest.param([0], '[99]', {}, False, False, id='missing-node-frame'),
+    pytest.param([0], '[1,99]', dict(nut=[False]), False, False, id='boolean-node-index'),
+    pytest.param([0], '[1,99]', dict(o_luoi=[[0, 1]]), False, False, id='extra-cell'),
+    pytest.param([0], '[1,99]', {}, False, True, id='single-node-and-W'),
+    pytest.param([0], '[1]', {}, False, False, id='missing-W'),
+    pytest.param([0, 1, 3], '[1,2,4,99]', dict(o_luoi=[[0, 1]]), False, True, id='adjacent-cell-and-gap'),
+    pytest.param([0, 1, 3], '[1,2,4,99]', {}, False, False, id='missing-adjacent-cell'),
+    pytest.param([0, 1, 3], '[1,2,4,99]', dict(o_luoi=[[0, 1], [1, 3]]), False, False, id='cell-across-gap'),
+    pytest.param([0], '[1,99]', {}, True, True, id='v6-with-v4-grid'),
+    pytest.param([0], '[99]', {}, True, False, id='v6-with-incomplete-v4-grid'),
+])
+def test_x3cd_3_v4_domain_rechecks_nodes_cells_and_reference(w, kept, frame_ids, declared, per_node, valid):
+    uid = w.run(1, luoi=kept is not None)
     run = w.runs[uid]
     ids = wt(run['rd'] / 'frame_ids.txt', frame_ids)
     score = json.loads(open(run['score']).read())
     block = score['khung_tuong_doi_v1']
-    if grid:
-        tc = next(r for r in block['nguon'] if r['vai_tro'] == 'tham_chieu')
-        tc['sha256'] = sha(wj(tc['duong_dan'], dict(ids=[99], ids_sha256=gate_c8.sha256_ids([99]))))
-        node_ref = score['nguon_nut'][0]
-        node = json.load(open(node_ref['duong_dan']))
-        node['khung_tuong_doi_v1']['nguon'] = list(block['nguon'])
-        node_ref['sha256'] = sha(wj(node_ref['duong_dan'], node))
-    domain = dict(nut=[0], o_luoi=cells, id_khung=sha(ids))
+    domains = _v4_grid_nodes(run, score, kept) if kept is not None else []
+    domain = dict(nut=kept if kept is not None else [0], o_luoi=[], id_khung=sha(ids))
+    domain.update(declared)
     block['mien_phai_phu'] = domain
     block['nguon'].append(dict(vai_tro='id_khung', duong_dan=ids, pham_vi='luot', sha256=sha(ids)))
     identity = dict(luot=block['luot'], cau_hinh_cham_sha256=block['cau_hinh_cham_sha256'], mien_phai_phu=domain,
@@ -532,7 +559,7 @@ def test_x3cd_3_v4_domain_rechecks_nodes_cells_and_reference(w, grid, frame_ids,
     u = json.loads(open(path).read())
     ref = next(s for s in u['nguon'] if s['vai_tro'] == 'manifest')
     manifest = json.loads(open(ref['duong_dan']).read())
-    manifest.update(mien_da_tinh=domain, lan_cham_id=sid)
+    manifest.update(mien_da_tinh=domains if per_node else domain, lan_cham_id=sid)
     u['manifest_sha256'] = ref['sha256'] = sha(wj(ref['duong_dan'], manifest))
     rl.u_moc(w.ds, uid, 'H0', wj(path, u), w.gate)
     td_path = w.td()
@@ -544,7 +571,7 @@ def test_x3cd_3_v4_domain_rechecks_nodes_cells_and_reference(w, grid, frame_ids,
         assert (row['run_outcome'], row['moc_flags']) == ('chua_ket_luan', 'u_moc_khac_khung')
         return
     assert w.after()[uid]['run_outcome'] == 'dat'
-    wt(ids, '1,2')
+    wt(ids, ' ' + frame_ids)  # Same frame IDs, different file bytes (§8.4).
     row = w.after()[uid]
     assert (row['run_outcome'], row['moc_flags']) == ('chua_ket_luan', 'u_moc_khac_khung')
 

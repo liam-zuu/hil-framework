@@ -536,7 +536,7 @@ def node_sources(gio, out_dir):
 
 
 def campaign_grid(nodes, res, out_dir, masked, gate_file):
-    """Combine the identity inputs and F13 domains of exactly the retained campaign nodes."""
+    """Build the grid domain from retained F13 nodes, their adjacent cells and the reference window W."""
     import rq3_log
     from gate_c8 import sha256_ids
     kept = [(k, nodes[k].get('khung_tuong_doi_v1') or {}) for k, ok in enumerate(res['nodes_ok']) if ok]
@@ -550,7 +550,8 @@ def campaign_grid(nodes, res, out_dir, masked, gate_file):
         if any(key not in b or b[key] != first.get(key) for key in keys) or b.get('gio_sha256') != res['gio_sha256']:
             raise LuoiError(f'node {k}: campaign identity inputs disagree')
         dom = b['mien_phai_phu']
-        if (dom['nut'] != k or dom['D_s'] != res['nodes_s'][k] or not dom['id_khung']
+        if (type(dom['nut']) is not int or dom['nut'] != k or dom['D_s'] != res['nodes_s'][k]
+                or not isinstance(dom['id_khung'], list) or not dom['id_khung']
                 or sha256_ids(dom['id_khung']) != dom['id_khung_sha256']):
             raise LuoiError(f'node {k}: wrong campaign grid domain')
         indices.append(k)
@@ -562,8 +563,9 @@ def campaign_grid(nodes, res, out_dir, masked, gate_file):
     if hashlib.sha256(raw).hexdigest() != tc['sha256']:
         raise LuoiError('campaign reference changed since node scoring')
     reference = json.loads(raw)
-    if sha256_ids(reference['ids']) != reference['ids_sha256']:
-        raise LuoiError('campaign reference frame IDs disagree with ids_sha256')
+    if (not isinstance(reference, dict) or not isinstance(reference.get('ids'), list) or not reference['ids']
+            or sha256_ids(reference['ids']) != reference.get('ids_sha256')):
+        raise LuoiError('campaign reference needs a nonempty frame ID list matching ids_sha256')
     ids.update(reference['ids'])
     data = rq3_log._canonical_json(sorted(ids))
     digest = hashlib.sha256(data).hexdigest()

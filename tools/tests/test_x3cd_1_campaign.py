@@ -295,16 +295,22 @@ def test_x3cd_1_gop_hashes_the_embedded_score(tmp_path):
     assert cd['h1_score_sha256'] == hashlib.sha256(raw).hexdigest()
 
 
-def test_x3cd_3_campaign_grid_includes_reference_only_frame(tmp_path):
-    tc = put(tmp_path / 'reference.json', dict(ids=[99], ids_sha256=gate_c8.sha256_ids([99])))
+@pytest.mark.parametrize('window', [[99], []], ids=['reference-only-frame', 'empty-window'])
+def test_x3cd_3_campaign_grid_includes_reference_only_frame(tmp_path, window):
+    tc = put(tmp_path / 'reference.json', dict(ids=window, ids_sha256=gate_c8.sha256_ids(window)))
     run = dict(task=TASK, lan_cham='H0', t0_log_us=1, cung_buoi_12b=True,
                frames_sha256='a' * 64, esp32_sha256='b' * 64, video_sha256='c' * 64)
     node = dict(luot=run, gio_sha256='e' * 64, cau_hinh_cham_sha256='d' * 64, car_pose={},
                 nguon_chien_dich=[dict(vai_tro='tham_chieu', **ref(tc))],
                 mien_phai_phu=dict(nut=0, D_s=0, id_khung=[1], id_khung_sha256=gate_c8.sha256_ids([1])))
     res = dict(task=TASK, nodes_ok=[True], nodes_s=[0], gio_sha256=node['gio_sha256'])
-    grid = c8b_luoi.campaign_grid([dict(khung_tuong_doi_v1=node)], res, tmp_path, None, None)
+    nodes = [dict(khung_tuong_doi_v1=node)]
+    if not window:
+        with pytest.raises(c8b_luoi.LuoiError, match='reference'):
+            c8b_luoi.campaign_grid(nodes, res, tmp_path, None, None)
+        return
+    grid = c8b_luoi.campaign_grid(nodes, res, tmp_path, None, None)
     ids = next(r for r in grid['nguon'] if r['vai_tro'] == 'id_khung')
     path = Path(ids['duong_dan'])
-    assert sha(path) == grid['mien_phai_phu']['id_khung']
+    assert sha(path) == ids['sha256'] == grid['mien_phai_phu']['id_khung']
     assert read(path) == [1, 99]

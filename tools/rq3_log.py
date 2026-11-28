@@ -2761,22 +2761,24 @@ def _aggregate_domain_ok(block, domains, score_dir, run_dir, is_grid):
 def _u_covers_domains(calculated, block, domains, score_dir, run_dir, is_grid):
     """Match the aggregate v4 domain or the ordered F13 node domains (v6_C8 §10)."""
     required = block['mien_phai_phu']
-    if is_grid and any(type(d['nut']) is not int for d in domains):
+    if is_grid and any(type(d['nut']) is not int or not gate_c8._fin(d['D_s']) for d in domains):
         return False
-    aggregate_grid = is_grid and ('o_luoi' in required or isinstance(required.get('nut'), list)
-                                  or isinstance(required.get('id_khung'), str))
-    if isinstance(calculated, dict) or aggregate_grid:
+    if isinstance(calculated, dict):
+        # JSON booleans compare equal to 0 and 1 in Python.
+        return (_canonical_json(calculated) == _canonical_json(required)
+                and _aggregate_domain_ok(block, domains, score_dir, run_dir, is_grid))
+    if not isinstance(calculated, list) or calculated != domains:
+        return False
+    # A v6 manifest lists the node domains. Its v4 grid still binds the cells and W via the ID file.
+    if is_grid and ('o_luoi' in required or isinstance(required.get('nut'), list)
+                    or isinstance(required.get('id_khung'), str)):
         if not _aggregate_domain_ok(block, domains, score_dir, run_dir, is_grid):
             return False
-        if isinstance(calculated, dict):
-            # JSON booleans compare equal to 0 and 1 in Python.
-            return _canonical_json(calculated) == _canonical_json(required)
-    if calculated != domains:
-        return False
-    for domain in calculated:
+    # _node_scores already checked the ID hashes on a grid. A standalone score supplies its own F13 domain.
+    for domain in (calculated if is_grid else [required, *calculated]):
         if (not isinstance(domain, dict) or not isinstance(domain.get('id_khung'), list) or not domain['id_khung']
                 or 'nut' not in domain or domain['nut'] is not None and type(domain['nut']) is not int
-                or type(domain.get('D_s')) not in (int, float) or not math.isfinite(domain['D_s'])):
+                or not gate_c8._fin(domain.get('D_s'))):
             return False
         try:
             if gate_c8.sha256_ids(domain['id_khung']) != domain.get('id_khung_sha256'):
@@ -2898,7 +2900,8 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
             raise LogError(f'{w}: manifest file_cham differs from the H1 scoring')
     blocks = [(kt, score_dir)]
     clock_log_sha = None
-    if sc_is_luoi(sc):
+    is_grid = sc_is_luoi(sc)
+    if is_grid:
         if not sc.get('nguon_nut') or not isinstance(sc.get('nodes_ok'), list):
             raise LogError(f'{w}: missing scored nodes of the grid')
         if not _hex64(sc.get('gio_sha256')) or sc['gio_sha256'] != gio[2]:
@@ -2936,7 +2939,7 @@ def _u_manifest(sc, score_sha, score_dir, scoring_id, lan, task, rd, src, manife
                   and kt['luot']['task'] == task and kt['luot']['lan_cham'] == lan
                   and kt['luot']['frames_sha256'] == src['frames'][2]
                   and (clock_log_sha is None or kt['luot']['esp32_sha256'] == clock_log_sha)
-                  and bool(domains) and _u_covers_domains(mf.get('mien_da_tinh'), kt, domains, score_dir, rd, sc_is_luoi(sc))
+                  and bool(domains) and _u_covers_domains(mf.get('mien_da_tinh'), kt, domains, score_dir, rd, is_grid)
                   and all(_hex64(s) for s in sources.values()))
     checked = {(os.path.realpath(p), sha) for _, p, sha in src.values()}
     for block, base in blocks:
