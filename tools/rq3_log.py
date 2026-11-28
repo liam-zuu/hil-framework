@@ -2975,11 +2975,15 @@ def sc_is_luoi(sc: dict) -> bool:
             or not _hex64(sc.get('frames_sha256')) and sc.get('gio_sha256') is not None)
 
 
-def read_tien_de(path: str, session: str) -> dict:
-    """A session premise file (tien_de_buoi_v1, CODE_KIEMCHEO) checked by design 3.2. Returns {ket_qua, ngay, u_so,
-    sessions (set of sha256), frames {(frames sha, scoring id): record}, thieu (set of ids)}; for ket_qua other than dat only the first two."""
+def read_tien_de(path: str, session: str, *, expected_sha: Optional[str] = None) -> dict:
+    """Read the premise and its SHA from the same bytes. A passing premise supplies the verified session SHAs
+    and the H0/H1 records used by apply_moc."""
     w = f'session {session}: premise file {path!r}'
-    d = _json_file(path, w)
+    d, file_sha = read_json_sha(path, w)
+    if expected_sha is not None and file_sha != expected_sha:
+        raise LogError(f'{w}: changed since tien-de')
+    if not isinstance(d, dict):
+        raise LogError(f'{w}: not a JSON object')
     if d.get('format') != TIEN_DE_FORMAT:
         raise LogError(f'{w}: format {d.get("format")!r}, not {TIEN_DE_FORMAT}')
     if d.get('session_id') != session:
@@ -2994,7 +2998,7 @@ def read_tien_de(path: str, session: str) -> dict:
     if kq not in TIEN_DE_KQ or not isinstance(ly, list) or any(not isinstance(x, str) for x in ly):
         raise LogError(f'{w}: ket_qua one of {TIEN_DE_KQ}, ly_do a list of text')
     src = _nguon(d, os.path.dirname(os.path.abspath(path)), w, unique=False)
-    out = dict(ket_qua=kq, ngay=ngay)
+    out = dict(ket_qua=kq, ngay=ngay, sha256=file_sha)
     if kq != 'dat':                                    # RM2-3: the missing-data schema of S6; the session is lowered
         return out
     sh = d.get('sha256')
@@ -3007,12 +3011,15 @@ def read_tien_de(path: str, session: str) -> dict:
         raise LogError(f'{w}: sha256.sessions must be a mapping {{name: sha256}}')
     session_sources = defaultdict(list)
     for role, _, digest in src:
-        session_sources[role].append(digest)
+        if role.startswith('session_'):
+            session_sources[role].append(digest)
     verified = set()
     for name, digest in ses.items():
-        if session_sources[f'session_{name}'] != [digest]:
-            raise LogError(f'{w}: sha256.sessions[{name!r}] differs from its session source')
-        verified.add(digest)
+        role = f'session_{name}'
+        matches = session_sources[role]
+        if matches != [digest]:
+            raise LogError(f'{w}: sha256.sessions[{name!r}] needs one matching source with role {role!r}')
+        verified.add(matches[0])
     # S6-10 of CODE_KIEMCHEO (approved 18/11 at KIEMCHEO): 'luot' is the list of run ids (lost runs with a scoring
     # included), their frames at sha256.luot[id].frames; h1_ho_tro false: the file covers no H1 scoring
     ids, luot, thieu, h1 = d.get('luot'), sh.get('luot'), d.get('luot_thieu_kiem'), d.get('h1_ho_tro', False)
@@ -3100,7 +3107,7 @@ def tien_de(ds: str, session: str, path: str) -> dict:
         raise LogError(f'session {session}: already in {TIEN_DE} (one row per session, append only)')
     info = read_tien_de(path, session)
     row = dict(session_id=session, ngay=info['ngay'], ket_qua=info['ket_qua'], file=os.path.abspath(path),
-               sha256=sha256_file(path), ghi_luc=_iso(now()))
+               sha256=info['sha256'], ghi_luc=_iso(now()))
     append_row(os.path.join(ds, TIEN_DE), TIEN_DE_COLS, row)
     return row
 
@@ -3158,9 +3165,7 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             raise LogError(f'{w}: two rows')
         if not any(_moc_run(r) and r.get('session_id') == s for r in tun):
             raise LogError(f'{w}: no car run of a campaign in the tuning log')
-        if not _same_file(x.get('file', ''), x.get('sha256')):
-            raise LogError(f"{w}: premise file {x.get('file')!r} missing or changed since tien-de")
-        info = read_tien_de(x['file'], s)
+        info = read_tien_de(x.get('file', ''), s, expected_sha=x.get('sha256') or '')
         if (x.get('ngay'), x.get('ket_qua')) != (info['ngay'], info['ket_qua']):
             raise LogError(f'{w}: ngay / ket_qua differ from the premise file')
         tinfo[s] = info
@@ -3190,22 +3195,35 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             runs = [r for r in tun if _moc_run(r) and r.get('session_id') == s and r.get('gate_json_sha256')]
             scope_ok[s] = all(key_and_session(r, 'H0')[0] in info['frames'] for r in runs)
     out = []
+    loss_removed = False
     for r in tun:
-        missing_segment = 'h1_khac_doan_buoi' in (r.get('so_h_flags') or '').split(',')
-        if not _moc_run(r) or (r.get('run_outcome') not in MOC_DK and not missing_segment):
+        if not _moc_run(r):
             out.append(r)
             continue
         uid = r.get('run_uid')
+        td = tinfo.get(r.get('session_id'))
+        sessions = td['sessions'] if td and td['ket_qua'] == 'dat' else None
+        so_flags = (r.get('so_h_flags') or '').split(',')
+        missing_segment = 'h1_khac_doan_buoi' in so_flags
+        if r.get('run_outcome') not in MOC_DK and not missing_segment:
+            # A split or a loss attributed to H1 still depends on its session, even without a U comparison.
+            used_h1 = 'calib_drift' in so_flags and (r.get('run_outcome') != 'hong_he_do' or r.get(SO_H_LOST))
+            if sessions is not None and used_h1 and key_and_session(r, 'H1')[1] not in sessions:
+                r = dict(r, run_outcome='chua_ket_luan', moc_flags='h1_khac_doan_buoi')
+                if r.pop(SO_H_LOST, None):
+                    r['fail_cause'] = ''
+                    loss_removed = True
+            out.append(r)
+            continue
         so_row = _so_h_row(ds, uid)
         lans = ('H0', 'H1') if missing_segment or h1_needed(so_row, r.get('run_outcome')) else ('H0',)
         fl = {'h1_khac_doan_buoi'} if missing_segment else set()
         if so_row is None:                            # RC1-2: the scorings needed are not known before so-h
             fl.add('cho_so_h')
-        td = tinfo.get(r.get('session_id'))
         fr = {'H0': key_and_session(r, 'H0')[0]}
         if 'H1' in lans:
             fr['H1'], session = key_and_session(r, 'H1')
-            if not session or (td and td['ket_qua'] == 'dat' and session not in td['sessions']):
+            if not session or (sessions is not None and session not in sessions):
                 fl.add('h1_khac_doan_buoi')
         if any(v is None for v in fr.values()):
             fl.add('khong_gan_duoc_lan_cham')
@@ -3241,8 +3259,7 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
                 fl.add('u_moc_khac_khung')
             if exceeds == 'true':
                 fl.add('u_moc_vuot')
-            if td is not None and td['ket_qua'] == 'dat' and \
-                    (info['u_so'] != td['u_so'] or info['session'] not in td['sessions']):
+            if sessions is not None and (info['u_so'] != td['u_so'] or info['session'] not in sessions):
                 fl.add('u_moc_khac_buoi')
             xs.append(info['values']['U_moc_hieu_xy_m'])
             ps.append(math.degrees(info['values']['U_moc_hieu_psi_rad']))
@@ -3251,6 +3268,9 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
                   U_moc_psi_deg=_num(max(ps)) if ps else '')       # maxima over the scorings (design 6)
         r = dict(r, run_outcome='chua_ket_luan', **um) if flags else dict(r, **um)
         out.append(r)
+    if loss_removed:
+        # apply_so_h marked subsequent runs using the provisional streak of losses.
+        return mark_retro_stops([{k: v for k, v in r.items() if k != RETRO_FLAG} for r in out])
     return out
 
 
@@ -4721,7 +4741,7 @@ def fake_u_moc(run_dir, task, common, lan='H0', frames='', xy=0.004, psi=0.20, n
 
 
 def fake_tien_de(path: str, session: str, ngay: str, records: list, common: dict, ket_qua: str = 'dat',
-                 h1: bool = False, thieu=()) -> str:
+                 h1: bool = False, thieu=(), closing_session=None) -> str:
     """FAKE (demo and tests only): a session premise file (tien_de_buoi_v1, S6 / S6-10 of CODE_KIEMCHEO field names);
     records: [(id, frames path[, lan_cham])]."""
     luot = {}
@@ -4731,11 +4751,13 @@ def fake_tien_de(path: str, session: str, ngay: str, records: list, common: dict
         score = _json_file(os.path.join(os.path.dirname(rec[1]), score_name), 'FAKE premise scoring')
         block = score['khung_tuong_doi_v1']
         luot[rec[0]] = dict(frames=sha256_file(rec[1]), lan_cham=lan, lan_cham_id=block['lan_cham_id'])
+    sessions = {'H_a': common['session']}
+    if closing_session is not None:
+        sessions['H_z'] = closing_session
+    sources = {'u_so': common['u_so'], **{f'session_{k}': p for k, p in sessions.items()}}
     d = dict(format=TIEN_DE_FORMAT, session_id=session, buoi=session, ngay=ngay, ket_qua=ket_qua, ly_do=[],
-             nguon=[dict(vai_tro='session_H_a' if k == 'session' else k, duong_dan=os.path.abspath(common[k]), sha256=sha256_file(common[k]))
-                    for k in ('u_so', 'session')],
-             sha256=dict(u_so=sha256_file(common['u_so']), sessions={'H_a': sha256_file(common['session'])},
-                         luot=luot),
+             nguon=[dict(vai_tro=k, duong_dan=os.path.abspath(p), sha256=sha256_file(p)) for k, p in sources.items()],
+             sha256=dict(u_so=sha256_file(common['u_so']), sessions={k: sha256_file(p) for k, p in sessions.items()}, luot=luot),
              luot=list(luot), luot_thieu_kiem=list(thieu), mau_thuan=[], tap_neo={}, h1_ho_tro=h1, FAKE=True)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
@@ -4823,7 +4845,8 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         u_moc(out_dir, r['run_uid'], 'H0', fake_u_moc(r['results_dir'], r['trajectory'], moc_common), gate_path)
         tien_de(out_dir, 'FAKE-A1', fake_tien_de(
             os.path.join(out_dir, 'FAKE_moc', 'tien_de_FAKE-A1.json'), 'FAKE-A1', a1[0]['date'],
-            [(f'a1_{k + 1}', os.path.join(run_dir(f'a1_{k + 1}'), 'frames.csv')) for k in range(len(a1))], moc_common))
+            [(f'a1_{k + 1}', os.path.join(run_dir(f'a1_{k + 1}'), 'frames.csv')) for k in range(len(a1))], moc_common,
+            closing_session=os.path.join(run_dir('a1_2'), 'H1', 'FAKE_session.json')))
         freeze(out_dir, 'A-PID', 'khong_du_luot_xac_nhan', 'A-PID/G00', gfile, at=_iso(clock[0]),
                notes='FAKE')
 
@@ -4884,10 +4907,13 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
             so_h(out_dir, r['run_uid'], fake_score_final(r['results_dir'], 0.8))
             if r['run_outcome'] in MOC_DK:
                 u_moc(out_dir, r['run_uid'], 'H0', fake_u_moc(r['results_dir'], r['trajectory'], moc_common), gate_path)
+        closing_session = os.path.join(out_dir, 'FAKE_moc', 'FAKE-F1_H_z.json')
+        with open(closing_session, 'w', encoding='utf-8') as f:
+            json.dump(dict(video_sha256='b' * 64), f)
         tien_de(out_dir, 'FAKE-F1', fake_tien_de(
             os.path.join(out_dir, 'FAKE_moc', 'tien_de_FAKE-F1.json'), 'FAKE-F1', fin[0]['date'],
             [(os.path.basename(r['results_dir']), os.path.join(r['results_dir'], 'frames.csv')) for r in fin],
-            moc_common))
+            moc_common, closing_session=closing_session))
         return write_summary(out_dir, os.path.join(out_dir, SUMMARY), gate_file=gf)
     finally:
         now = real_now

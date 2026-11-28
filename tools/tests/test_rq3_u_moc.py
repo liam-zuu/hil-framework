@@ -449,20 +449,57 @@ def test_x3cd_umf_endpoint_differs_with_valid_total(w, field):
         rl.u_moc(w.ds, uid, 'H0', wj(path, data), w.gate)
 
 
-@pytest.mark.parametrize('wrong_role', [None, 'session_H_b'])
-def test_x3cd_4_session_must_match_its_rehashed_role(w, wrong_role):
+@pytest.mark.parametrize('reader', ['tien_de', 'apply_moc'])
+@pytest.mark.parametrize('fault', ['other_session', 'wrong_role', 'ambiguous_role', 'missing_second_role'])
+def test_x3cd_4_session_must_match_its_rehashed_role(w, reader, fault):
     uid = w.run(1)
     rl.u_moc(w.ds, uid, 'H0', w.u(uid), w.gate)
     path = w.td()
     premise = json.load(open(path))
-    other = wt(w.tmp / 'other.json', 'session B')
+    if reader == 'apply_moc':
+        receipt = rl.tien_de(w.ds, 'S1', path)
+        assert w.moc()[uid]['run_outcome'] == 'dat'
     premise['sha256']['sessions'] = {'H_a': sha(w.ses)}
     premise['nguon'] = [r for r in premise['nguon'] if r['vai_tro'] != 'session_H_z']
-    premise['nguon'][1].update(duong_dan=other, sha256=sha(other))
-    if wrong_role:
-        premise['nguon'].append(dict(vai_tro=wrong_role, duong_dan=w.ses, sha256=sha(w.ses)))
-    with pytest.raises(rl.LogError, match='sessions'):
-        rl.tien_de(w.ds, 'S1', wj(path, premise))
+    if fault == 'missing_second_role':
+        premise['sha256']['sessions']['H_z'] = sha(w.ses1)
+    else:
+        ref = next(r for r in premise['nguon'] if r['vai_tro'] == 'session_H_a')
+        if fault in ('wrong_role', 'ambiguous_role'):
+            premise['nguon'].append(dict(ref, vai_tro='session_H_b' if fault == 'wrong_role' else 'session_H_a'))
+        ref.update(duong_dan=w.ses1, sha256=sha(w.ses1))
+    wj(path, premise)
+    ledger = os.path.join(w.ds, rl.TIEN_DE)
+    if reader == 'apply_moc':
+        # A historical receipt can have the correct hash of the inconsistent premise.
+        rl._write_all(ledger, rl.TIEN_DE_COLS, [dict(receipt, sha256=sha(path))])
+        with pytest.raises(rl.LogError, match='sha256.sessions'):
+            w.moc()
+    else:
+        with pytest.raises(rl.LogError, match='sha256.sessions'):
+            rl.tien_de(w.ds, 'S1', path)
+        assert not rl.read_rows(ledger)
+
+
+def test_x3cd_4_receipt_hashes_the_premise_whose_sources_were_verified(w, monkeypatch):
+    w.run(1)
+    path = w.td()
+    checked_sha = sha(path)
+    replacement = json.load(open(path))
+    del replacement['sha256']['sessions']['H_z']
+    verify_sources = rl._nguon
+
+    def replace_after_verification(premise, *args, **kwargs):
+        sources = verify_sources(premise, *args, **kwargs)
+        wj(path, replacement)
+        return sources
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rl, '_nguon', replace_after_verification)
+        receipt = rl.tien_de(w.ds, 'S1', path)
+    assert receipt['sha256'] == checked_sha != sha(path)
+    with pytest.raises(rl.LogError, match='changed since tien-de'):
+        w.moc()
 
 
 @pytest.mark.parametrize('grid, frame_ids, cells, valid', [
@@ -796,21 +833,63 @@ def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, m
             pytest.fail(f"{reader} accepted the other run: {row['run_outcome']=}, {row['moc_flags']=}")
 
 
-@pytest.mark.parametrize('have_u', [False, True])
-def test_x3cd_4_h1_session_absent_from_verified_premise(w, have_u):
+@pytest.mark.parametrize('u_session, u_flag', [('missing', 'cho_u_moc'), ('H_z', 'u_moc_khac_buoi'),
+                                              ('H_a', 'u_moc_khac_khung')])
+def test_x3cd_4_h1_session_absent_from_verified_premise(w, u_session, u_flag):
     uid = w.run(1, so_h=False)
     h1_setup(w, uid)
     path = rl.read_rows(os.path.join(w.ds, rl.TIEN_DE))[0]['file']
     td = json.load(open(path))
     del td['sha256']['sessions']['H_z']
-    td['nguon'] = [r for r in td['nguon'] if r['vai_tro'] != 'session_H_z']
+    # H_z still has a genuine source in nguon. Its SHA is outside the declared segment.
     w.drop_row(rl.TIEN_DE, lambda _: False)
     rl.tien_de(w.ds, 'S1', wj(path, td))
-    if not have_u:
+    if u_session != 'H_z':
         w.drop_row(rl.U_MOC, lambda r: r['lan'] != 'H1')
+    if u_session == 'H_a':
+        path = w.u(uid, 'H1', frames=w.runs[uid]['f1'])
+        u = json.load(open(path))
+        ref = next(r for r in u['nguon'] if r['vai_tro'] == 'session')
+        ref.update(duong_dan=w.ses, sha256=sha(w.ses))
+        rl.u_moc(w.ds, uid, 'H1', wj(path, u), w.gate)
     row = w.moc()[uid]
     assert row['run_outcome'] == 'chua_ket_luan'
-    assert set(row['moc_flags'].split(',')) == {'u_moc_khac_buoi' if have_u else 'cho_u_moc', 'h1_khac_doan_buoi'}
+    assert set(row['moc_flags'].split(',')) == {u_flag, 'h1_khac_doan_buoi'}
+
+
+@pytest.mark.parametrize('h1_outcome', ['khong_dat', 'hong_he_do'])
+def test_x3cd_4_apply_after_checks_session_of_split_or_lost_h1(w, h1_outcome):
+    first = w.run(1, stage='final', so_h=False, outcome='hong_he_do')
+    w.run(2, stage='final', so_h=False, outcome='hong_he_do')
+    uid = w.run(3, stage='final', so_h=False)
+    late = w.run(4, stage='final', so_h=False)
+    run = w.runs[uid]
+    gf = rl.read_gate_file(w.gate, allow_fake=True)
+    gate = rl.floor_gate(rl.fake_gate(gate_file=gf, stage='final'))
+    score = json.load(open(run['score']))
+    w.rows[2].update(rl.gate_columns(gate, sha(wj(run['score'], dict(score, gate_v3=gate)))))
+    w.save()
+    frames = wt(run['rd'] / 'frames1.csv', 'H1 frames')
+    h1 = dict(outcome=h1_outcome, frames_sha256=sha(frames),
+              khung_tuong_doi_v1=rl.fake_moc_block(run['rd'], frames, w.sources('H1'), 'H1'))
+    if h1_outcome == 'khong_dat':
+        h1['gate_v3'] = rl.floor_gate(rl.fake_gate(gate_file=gf, e_trk=0.5, stage='final'))
+    rl.so_h(w.ds, uid, rl.fake_score_final(run['rd'], 3.0, h1))
+    path = w.td()
+    rl.tien_de(w.ds, 'S1', path)
+    before = _after(w.ds)
+    assert before[uid]['run_outcome'] == ('hong_he_do' if h1_outcome == 'hong_he_do' else 'chua_ket_luan')
+    assert bool(before[late].get(rl.RETRO_FLAG)) == (h1_outcome == 'hong_he_do')
+
+    premise = json.load(open(path))
+    del premise['sha256']['sessions']['H_z']
+    w.drop_row(rl.TIEN_DE, lambda _: False)
+    rl.tien_de(w.ds, 'S1', wj(path, premise))
+    after = _after(w.ds)
+    assert (after[uid]['run_outcome'], after[uid].get('moc_flags')) == ('chua_ket_luan', 'h1_khac_doan_buoi')
+    assert not after[uid].get(rl.SO_H_LOST) and after[uid].get('fail_cause') != rl.FAIL_SO_H
+    assert not after[late].get(rl.RETRO_FLAG)
+    assert after[first]['run_outcome'] == 'hong_he_do'
 
 
 def test_8b_h1_covered_and_below_the_lock_keeps_dat(w):
@@ -1094,13 +1173,9 @@ def test_demo_real_so_h_above_eps_needs_and_checks_h1(demo):
     gf = rl.read_gate_file(os.path.join(demo, 'FAKE_gate_c8.json'), allow_fake=True)
     f1 = rl.fake_frames(os.path.join(d, 'h1'), 'H1 ' + uid)
     common = {k: os.path.join(demo, 'FAKE_moc', f'FAKE_{k}.json') for k in ('tap_moc', 'u_so', 'session')}
-    common['session'] = wj(os.path.join(d, 'h1', 'session.json'), dict(video_sha256='b' * 64))
     premise_row, = [x for x in rl.read_rows(os.path.join(demo, rl.TIEN_DE)) if x['session_id'] == r['session_id']]
     premise = json.load(open(premise_row['file']))
-    premise['sha256']['sessions']['H_z'] = sha(common['session'])
-    premise['nguon'].append(dict(vai_tro='session_H_z', duong_dan=common['session'], sha256=sha(common['session'])))
-    _drop(demo, rl.TIEN_DE, rl.TIEN_DE_COLS, lambda x: x['session_id'] != r['session_id'])
-    rl.tien_de(demo, r['session_id'], wj(os.path.join(d, 'premise.json'), premise))
+    common['session'] = next(e['duong_dan'] for e in premise['nguon'] if e['vai_tro'] == 'session_H_z')
     h1 = dict(khung_tuong_doi_v1=rl.fake_moc_block(d, f1, common, 'H1'), FAKE=True, outcome='khong_dat', frames_sha256=sha(f1), gate_v3=rl.floor_gate(rl.fake_gate(
         e_trk=0.5, gate_file=gf, level=r['trajectory'], stage='screen')))
     _drop(demo, rl.SO_H, rl.SO_H_COLS, lambda x: x['run_uid'] != uid)
