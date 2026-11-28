@@ -285,7 +285,8 @@ def do_task(task):
         def run(key, anchor, **kwargs):
             with audit.journal.open('a', encoding='utf-8') as f:
                 print(json.dumps(dict(search=key, seed=job['seeds'][key])), file=f)
-            return search(job['nodes'], anchor, job['seeds'][key], audit, **kwargs)
+            return search(job['nodes'], anchor, job['seeds'][key], audit,
+                          population=job['population'], generations=job['generations'], **kwargs)
 
         if name:
             return find_end(job, name, side, run, audit.confirm, previous=previous)
@@ -320,18 +321,21 @@ def expand_equal(axis, ns):
 
 
 # TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 5 (stop before the 28 E searches when T_W is below their expected time)): v4 definition, may change; do not build more on it
-def build(folder, grids, defaults, witnesses, seeds, hours, dll, speeds, mu, n_jobs):
+def build(folder, grids, defaults, witnesses, seeds, hours, dll, speeds, mu, n_jobs, *,
+          population=POPULATION, generations=GENERATIONS):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     doc = {c: table_box(ns, defaults[c]) for c, ns in grids.items()}
     todo = []
+    # TODO(S03 v8.8 v6 §1m): allocate N_W in queue order if the proposal is approved.
     deadline = time.monotonic() + hours * 3600 if hours is not None else None
     for ctrl, anchor in witnesses.items():
         if anchor is not None:
             if deadline is None or set(anchor) != set(grids[ctrl]):
                 raise ValueError('invalid W search configuration')
             todo.append(dict(ctrl=ctrl, anchor=anchor, dll=os.path.abspath(dll), folder=str(folder.resolve()),
-                             speeds=list(speeds), mu=mu, nodes=grids[ctrl], seeds=seeds, deadline=deadline))
+                             speeds=list(speeds), mu=mu, nodes=grids[ctrl], seeds=seeds, deadline=deadline,
+                             population=population, generations=generations))
     if todo:
         with jobs.pool(n_jobs, jobs.redirect_worker, (str(folder),)) as ordered:
             starts = ordered(do_task, [(job, None, None, None) for job in todo])

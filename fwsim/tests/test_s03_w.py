@@ -1,4 +1,4 @@
-"""V4 §1i–1n. Small analytical gates replace the campaign search."""
+"""V4 §1i–1n. Endpoint searches with analytical gates and small real-DLL runs."""
 import hashlib
 import json
 from pathlib import Path
@@ -117,14 +117,56 @@ def test_real_runs_have_identical_per_run_and_combined_digests(tmp_path):
     assert digests(1) == digests(2)
 
 
+def test_real_w_build_has_identical_journals_and_digests_across_job_counts(tmp_path):
+    dll = str(Path(s3.HERE) / 'build' / 'fwsim.dll')
+    defaults = s3.defaults(s3.fwsim.FirmwareSim(dll), 'PID')
+    nodes = {name: [gain * .99, gain * 1.01] for name, gain in defaults.items()}
+    # Leave adjacent nodes for F after E rounds outward on this axis.
+    nodes['kp_xy'] = [defaults['kp_xy'] * x for x in (.99, .9901, 1., 1.0099, 1.01)]
+    grids = {'PID': nodes}
+    schedule = tmp_path / 'seeds.json'
+    schedule.write_text(json.dumps({k: i for i, k in enumerate(w.seed_keys('PID', nodes))}), encoding='utf-8')
+    seeds = w.seed_plan(schedule, grids)
+    population, generations = 4, 1
+    endpoints = {f'PID-{name}-{side}-E' for name in nodes for side in ('L', 'H')}
+
+    def run(n_jobs):
+        folder = tmp_path / f'jobs-{n_jobs}'
+        digest = w.build(folder, grids, {'PID': defaults}, {'PID': defaults}, seeds, hours=24,
+                         dll=dll, speeds=[.5], mu=.436, n_jobs=n_jobs,
+                         population=population, generations=generations)
+        data = (folder / 'W.json').read_bytes()
+        assert digest == hashlib.sha256(data).hexdigest()
+        box = json.loads(data)['PID']
+        assert box['nguon_W'] == 'phep_tim' and b'dung_T_W' not in data
+        assert any(box['gains']['kp_xy'][side]['checks'] for side in ('L', 'H'))
+
+        journals = {}
+        combined = hashlib.sha256()
+        for path in sorted(folder.glob('*.jsonl')):
+            journals[path.stem] = path.read_bytes()
+            rows = [json.loads(line) for line in journals[path.stem].splitlines()]
+            if path.stem in endpoints:
+                assert sum(r.get('repeat') is False for r in rows) == population * generations, path.stem
+            for row in rows:
+                if 'search' in row:
+                    assert row['seed'] == seeds[row['search']]
+                    continue
+                run_digest, = row['digests']  # one gate speed per evaluation or replay
+                assert len(run_digest) == 64
+                combined.update(bytes.fromhex(run_digest))
+        assert endpoints <= journals.keys()
+        return data, journals, combined.hexdigest()
+
+    assert run(1) == run(2)
+
+
 def test_build_search_repairs_one_start_falls_back_for_other(tmp_path, monkeypatch):
     from contextlib import contextmanager
     defaults = {c: dict(zip(s3.FACTORS[c], v)) for c, v in
                 [('PID', (1.5,.05,1.,.05,6.,3.,1.)), ('ADRC', (8.,30.,8.,30.,6.,3.,1.))]}
     grids = {c: w.grid(c, d) for c, d in defaults.items()}
     schedule = {k: i for i, k in enumerate(k for c, ns in grids.items() for k in w.seed_keys(c, ns))}
-    search = w.search
-    monkeypatch.setattr(w, 'search', lambda *args, **kw: search(*args, population=4, generations=2, **kw))
 
     @contextmanager
     def serial(*args):
@@ -143,7 +185,7 @@ def test_build_search_repairs_one_start_falls_back_for_other(tmp_path, monkeypat
             confirmed.append(hit[0])
     monkeypatch.setattr(w, 'Audit', ToyAudit)
     dest = tmp_path / 'W'
-    w.build(dest, grids, defaults, defaults.copy(), schedule, 1., '', [.2], .5, 2)
+    w.build(dest, grids, defaults, defaults.copy(), schedule, 1., '', [.2], .5, 2, population=4, generations=2)
     doc = json.loads((dest / 'W.json').read_bytes())
     assert doc['PID']['x_f'] != defaults['PID'] and doc['PID']['x_f'] in confirmed
     assert doc['ADRC']['nguon_W'] == 'bang' and doc['ADRC']['x_f'] is None
