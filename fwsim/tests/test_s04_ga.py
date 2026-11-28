@@ -226,7 +226,7 @@ def _s03_dir(tmp_path, runs=None, trial=False, mu=(0.4, 0.5, 0.6), levels=None, 
         for ctrl in s3.CONTROLLERS:
             kq[ctrl]['che_do'] = {'giua': {'tap': {}}}
             for sample, box in zip(s4.SCREEN_SETS, ('centre', 'outer', 'inner')):
-                group = [r for r in runs or [] if r['box'] == box and r['controller'] == ctrl]
+                group = [r for r in runs or [] if r.get('box') == box and r['controller'] == ctrl]
                 ids = sorted({r['point_id'] for r in group if r['point_id'] in (0, 1, 129)})
                 kq[ctrl]['che_do']['giua']['tap'][sample] = dict(n_bo_gain=len(ids), n_kha_thi=len(ids))
                 if ids:
@@ -2851,14 +2851,19 @@ def test_c3_41_manifest_catches_a_tampered_runs_csv(tmp_path, monkeypatch, mode)
 
 
 def test_c3_41_main_requires_runs_missing_from_disk_and_manifest(tmp_path, monkeypatch):
+    """S04 v6.10 §3 (B3): the mu rule of a main run reads the screening files, not sealed/runs.csv (the
+    v6.9 form of this test required runs.csv). A screening set with feasible rows whose evaluation file is
+    missing (gone from the disk and from the manifest) is refused; runs.csv alone missing is not."""
     d, _ = _s03_for_mode(tmp_path, 'mm_main')
     (d / 'sealed' / 'runs.csv').unlink()
     _reseal(d)
-    with pytest.raises(SystemExit, match=r'missing S03 sealed inputs .*sealed/runs\.csv'):
+    with pytest.raises(_Reached):
         _go(monkeypatch, tmp_path, d, 'mm_main')
-    common = json.loads((tmp_path / 'out' / 'lock.yaml').read_text(encoding='utf-8'))['common']
-    with pytest.raises(SystemExit, match=r'post: missing S03 sealed input sealed/runs\.csv'):
-        s4.check_fingerprint(common, common['fingerprint'], 'post')
+    d2, _ = _s03_for_mode(tmp_path / 'b', 'mm_main')
+    (d2 / 'sealed' / 'sangloc' / f'evals_{s4.SCREEN_SETS[0]}.csv').unlink()
+    _reseal(d2)
+    with pytest.raises(SystemExit, match=r'missing screening scores or evaluations'):
+        _go(monkeypatch, tmp_path / 'b', d2, 'mm_main')
 
 
 @pytest.mark.parametrize('closed, mode', (('sealed_test', 'mm_trial'), ('sealed', 'tc_trial')))

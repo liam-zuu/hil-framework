@@ -1587,6 +1587,7 @@ files:
                                                                           x == ginfo['T']))
                             sweep_rows.append(dict(controller=ctrl, factor=name, value=x,
                                                    is_default=x == d_node,
+                                                   ngoai_tam_giac=outside_triangle(ctrl, g),   # v8.8 §2.1 (1)
                                                    tran=(x == ginfo['T']), v=v, mu=mu_mid, **row))
                             if x == d_node:
                                 y3_ref[(ctrl, v)] = row['tv_duty']
@@ -1695,6 +1696,11 @@ files:
             try:
                 # 4a: the public meta.yaml with the PLAN of section 3.1b on disk before S0
                 # (item 10 last item, 8.10)
+                # v8.8 §3.1a (proposal v4 §1k, §1m): T_W and the seed of every W search are in the public
+                # meta.yaml BEFORE the W search runs; W_sha256 follows once W.json is locked, before S0
+                running = ('running: the sweep is done; the sealed phases (W search, screening, main design) '
+                           'and the test set are not finished')
+                write_meta(final=False, running=running)
                 # 4b 'sang_loc': the screening step of section 3.1b (fwsim/s03_sangloc.py)
                 pha_name = 'W'
                 table_nodes = {c: s03_w.grid(c, dflts[c]) for c in a.controllers}
@@ -1713,7 +1719,7 @@ files:
                         except (Exception, SystemExit):
                             traceback.print_exc(file=w_diag)
                             raise S03Stop('W stopped; see sealed/W/diag.txt') from None
-                    write_meta(final=False, running='running: sealed phases')
+                    write_meta(final=False, running=running + '; W is locked (W_sha256)')
                     box = s03_w.read_locked(a.out)
                     W = {c: s03_w.selected_nodes(c, box[c]) for c in a.controllers}
                     w_state = 'xong'

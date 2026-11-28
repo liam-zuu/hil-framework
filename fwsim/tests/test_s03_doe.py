@@ -1717,7 +1717,9 @@ def test_v82_main_writes_the_gate_columns_and_meta(tmp_path, monkeypatch, capsys
             V8_COLS + V82_COLS + G1C_COLS + ['ngoai_tam_giac'] + s3.KEP_FRAC_COLS, f
     assert next(_csv.reader(open(out / 'sweep.csv'))) == list(s3.SWEEP_ID_COLS) + s3.RUN_COLS[5:] + [s3.TRIANGLE_COL]   # S3G2-3
     sweep_head = next(_csv.reader(open(out / 'sweep.csv')))
-    assert 'ngoai_tam_giac' not in sweep_head and not set(s3.KEP_FRAC_COLS) & set(sweep_head)
+    # S03 v8.8 §2.1 (1): a sweep point outside the LADRC triangle runs and carries ngoai_tam_giac in sweep.csv
+    # (v8.6 kept the column out of sweep.csv); the kep_frac columns stay in the sealed run files only
+    assert 'ngoai_tam_giac' in sweep_head and not set(s3.KEP_FRAC_COLS) & set(sweep_head)
     for f in ('sealed/runs.csv', 'sealed_test/runs_test.csv'):
         # S03 v8.6: the standard fake defaults never break the LADRC triangle
         assert {r['ngoai_tam_giac'] for r in _csv.DictReader(open(out / f)) if r['controller'] == 'PID'} == {'false'}

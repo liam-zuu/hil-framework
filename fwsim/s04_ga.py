@@ -2497,8 +2497,8 @@ def check_fingerprint(common, fp, phase):
     if diff:
         sys.exit(f'{phase}: {diff} differ from lock.yaml (S04 7: a change of DLL, S03, plant, O1 or scripts needs '
                  f'a new S04 folder; S4C-2)')
-    if common.get('unsealed') and fp['s03_files'].get(S03_RUNS) is None:
-        sys.exit(f'{phase}: missing S03 sealed input {S03_RUNS} (C3-41)')
+    # S04 v6.10 §3 (B3): the mu rule reads the screening files (MU_FILES, locked above when unsealed), not
+    # sealed/runs.csv; mu_rule refuses a set with feasible rows whose score or evaluation file is missing.
 
 
 def check_eval_keys(evals):

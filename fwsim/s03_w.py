@@ -246,10 +246,16 @@ def find_end(job, name, side, run, confirm, *, previous=None, clock=time.monoton
             end['checks'].append(dict(node=values[nxt], result='dung_T_W'))
             end['source'] = 'dung_T_W'
             break
-        end['checks'].append(dict(node=values[nxt], result=hit is not None))
         if hit is None:
+            end['checks'].append(dict(node=values[nxt], result=False))
             break
         confirm(hit)
+        if clock() >= job['deadline']:
+            # §1m: T_W ran out before the move was confirmed (identical replay); the end stays where it is
+            end['checks'].append(dict(node=values[nxt], result='dung_T_W'))
+            end['source'] = 'dung_T_W'
+            break
+        end['checks'].append(dict(node=values[nxt], result=True))
         index = nxt
         end.update(value=values[index], witness=hit[0])
     else:
