@@ -894,7 +894,7 @@ def _fake_run_step(sealed, dll, controllers, gate, mu_levels, W, quet, screen, n
 
 
 def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run_step=None,
-              load_screen=None, patch_screen=True, **kw):
+              load_screen=None, patch_screen=True, sweep_clock=None, **kw):
     """error_in_test: True -> run_error row; 'warn' -> a warning and a print in every test run;
     'raise' -> an OSError (not S03Stop) in the first test run.
     Non-trial runs (S03 3.1b wired in): s03_sangloc.load_screen_u and run_step are faked so the
@@ -902,8 +902,12 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
     other fakes; patch_screen=False keeps the real functions, e.g. the --sangloc-thu check)."""
     fsr, fnp, calls, works = _fake(**kw)
     argv = argv or ['--mu', '0.5', '--trial']
+    if '--w-budget-meta' not in argv and '--t-w-hours' not in argv:
+        argv = argv + ['--t-w-hours', '1']
+    monkeypatch.setattr(s3, '_sweep_clock', sweep_clock or itertools.count(step=1/64).__next__,
+                        raising=False)
     if '--trial' not in argv and '--sangloc-thu' not in argv:
-        argv = argv + ['--t-w-hours', '1', '--no-c12-witness']
+        argv = argv + ['--no-c12-witness']
         monkeypatch.setattr(s3, 'git_state', lambda repo: dict(commit='fixture', dirty=False, modified=[]))
     if '--trial' not in argv and patch_screen:
         monkeypatch.setattr(sl, 'load_screen_u', load_screen or _fake_load_screen_u)
@@ -975,6 +979,62 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
     cap = capsys.readouterr()
     seen['stderr'] = cap.err
     return code, out, cap.out, calls, works
+
+
+@needs_dll
+def test_w_budget_published_before_search_and_reused_on_rerun(tmp_path, monkeypatch, capsys):
+    import json
+    from pathlib import Path
+    import yaml
+    import s03_w
+
+    budgets = []
+    original = s03_w.build
+    def watch(folder, grids, defaults, witnesses, n_w, *args, **kw):
+        meta = yaml.safe_load((Path(folder).parents[1] / 'meta.yaml').read_text(encoding='utf-8'))
+        assert meta['W_sha256'] is None
+        budgets.append((meta['T_W_hours'], meta['s_c'], meta['N_W'], n_w))
+        return original(folder, grids, defaults, witnesses, n_w, *args, **kw)
+    monkeypatch.setattr(s03_w, 'build', watch)
+
+    args = ['--mu', '0.5', '--trial', '--gate-speeds', '0.2', '0.8']
+    code, out, _, calls, _ = _run_main(tmp_path/'first', monkeypatch, capsys,
+        argv=args + ['--jobs', '2', '--t-w-hours', '1.0001'],
+        sweep_clock=itertools.count(step=.125).__next__)
+    assert code == 0
+    first = yaml.safe_load(calls.seen['meta_at_first_run'])
+    assert first['T_W_hours'] == 1.0001 and first['T_W'] == 3600.36 and first['N_W'] is None
+    # 0.125 s/run x two gate speeds / two jobs. The fractional candidate is discarded.
+    assert budgets == [(1.0001, .125, 28802, 28802)]
+    code, rerun, _, calls, _ = _run_main(tmp_path/'again', monkeypatch, capsys,
+        argv=args + ['--jobs', '1', '--w-budget-meta', str(out/'meta.yaml')],
+        sweep_clock=lambda: pytest.fail('recalibrated a locked budget'))
+    assert code == 0 and budgets[1] == budgets[0]
+    assert yaml.safe_load(calls.seen['meta_at_first_run'])['N_W'] == 28802
+    for root in (out, rerun):
+        notes = json.loads((root/'sealed'/'notes.json').read_bytes())
+        phase = next(p for p in notes['pha'] if p['pha'] == 'W')
+        assert phase['moc_bat_dau'] <= phase['moc_ket_thuc'] and phase['giay_may'] >= 0
+        assert phase['n_luot_theo_controller'] == {'PID': 0, 'ADRC': 0}
+        assert [r['search'] for r in phase['phep_tim']] == [s03_w.search_id('XF', c) for c in s3.CONTROLLERS]
+        assert all(r['moc_bat_dau'] <= r['moc_ket_thuc'] for r in phase['phep_tim'])
+
+
+@needs_dll
+def test_w_budget_shortfall_is_a_sealed_stop_before_search(tmp_path, monkeypatch, capsys):
+    import json
+    # 3599.75 s / (0.125 s/run x two gate speeds) = 14399. Two missing witnesses need 14400.
+    code, out, console, _, _ = _run_main(
+        tmp_path, monkeypatch, capsys, sweep_clock=itertools.count(step=.125).__next__,
+        argv=['--mu', '0.5', '--trial', '--gate-speeds', '0.2', '0.8',
+              '--t-w-hours', str(3599.75 / 3600)])
+    assert code == 2
+    stop = json.loads((out / 'sealed' / 'stop.json').read_bytes())
+    assert stop['pha'] == 'W' and 'N_W=14399 below required 14400' in stop['stop']
+    assert 'below required' not in console and not (out / 'sealed' / 'W' / 'W.json').exists()
+    notes = json.loads((out / 'sealed' / 'notes.json').read_bytes())
+    phase = next(p for p in notes['pha'] if p['pha'] == 'W')
+    assert phase['phep_tim'] == [] and phase['n_luot_tong'] == 0
 
 
 @needs_dll

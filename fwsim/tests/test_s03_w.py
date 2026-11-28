@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -35,35 +36,15 @@ def test_small_pymoo_search_runs_E_budget_and_stops_F_at_first_hit():
     assert len(seen) == 18
 
 
-@pytest.mark.parametrize('side,end,expected,reason', [('H', 3., 8., 'phep_tim'), ('L', 1.8, 1., 'can_bang')])
-def test_round_out_adjacent_restart_zero_and_replay(side, end, expected, reason):
-    ns = [1., 2., 4., 8., 16.]
-    job = dict(ctrl='PID', nodes={'ki_xy': ns}, anchor={'ki_xy': 2.}, deadline=10)
-    calls, confirmed = [], []
-    def run(key, anchor, name, side=None, fixed=None, deadline=None):
-        calls.append((key, anchor.copy()))
-        if fixed == 16.:
-            return None
-        return ({name: end if fixed is None else fixed}, {})
-    e = w.find_end(job, 'ki_xy', side, run, confirmed.append)
-    assert e['value'] == (4. if side == 'H' else 1.)
-    f = w.find_end(job, 'ki_xy', side, run, confirmed.append, previous=e, clock=lambda: 1.)
-    assert (f['value'], f['source']) == (expected, reason)
-    if side == 'H':
-        assert [x['result'] for x in f['checks']] == [True, False]
-        assert calls[-1][1] == {'ki_xy': 8.}
-    else:
-        assert f['zero'] is True and calls[-1][0] == 'S03v8.8|W|F0|pid|ki_xy|duoi|0|1'
-    assert len(confirmed) == 2
+@pytest.mark.parametrize('side,value,expected', [('H', 3., 4.), ('L', 1.8, 1.)])
+def test_round_out_to_adjacent_node(side, value, expected):
+    end = w.rounded_end([1., 2., 4., 8., 16.], 'ki_xy', side, {'ki_xy': value})
+    assert end['value'] == expected and end['witness'] == {'ki_xy': value}
 
 
-def test_time_limit_and_equal_end_expansion():
-    job = dict(ctrl='PID', nodes={'kp_xy': [1., 2., 4.]}, deadline=10)
-    end = dict(value=2., source='phep_tim', witness={'kp_xy': 2.}, checks=[])
-    w.find_end(job, 'kp_xy', 'H', pytest.fail, pytest.fail, previous=end, clock=lambda: 10.)
-    assert end['source'] == 'dung_T_W' and end['value'] == 2.
-    axis = dict(L=end.copy(), H=end.copy())
-    w.expand_equal(axis, job['nodes']['kp_xy'])
+def test_equal_end_expansion():
+    axis = dict(L=dict(value=2.), H=dict(value=2.))
+    w.expand_equal(axis, [1., 2., 4.])
     assert (axis['L']['value'], axis['H']['value']) == (1., 4.)
 
 
@@ -80,13 +61,13 @@ def test_search_id_and_seed(args, expected):
 
 
 def test_repeated_adjacent_node_uses_next_attempt():
-    job = dict(ctrl='PID', nodes={'kp_xy': [1., 2., 4.]}, deadline=10)
-    end = dict(value=2., source='phep_tim', witness={'kp_xy': 2.}, checks=[])
-    searches = []
-    for _ in range(2):
-        w.find_end(job, 'kp_xy', 'H', lambda key, *a, **kw: searches.append(key),
-                   pytest.fail, previous=end, clock=lambda: 1.)
-    assert searches == ['S03v8.8|W|F|pid|kp_xy|tren|2|1', 'S03v8.8|W|F|pid|kp_xy|tren|2|2']
+    job = dict(ctrl='PID', nodes={'kp_xy': [1., 2., 4.]})
+    end = dict(value=2., witness={'kp_xy': 2.}, checks=[])
+    first = w.adjacent_task(job, 'kp_xy', 'H', end)
+    end['checks'].append(dict(node=4., result=False))
+    second = w.adjacent_task(job, 'kp_xy', 'H', end)
+    assert [first.identity, second.identity] == ['S03v8.8|W|F|pid|kp_xy|tren|2|1',
+                                                 'S03v8.8|W|F|pid|kp_xy|tren|2|2']
 
 
 def test_domain_commitment_and_no_population_reuse(tmp_path, toy_gate):
@@ -95,7 +76,7 @@ def test_domain_commitment_and_no_population_reuse(tmp_path, toy_gate):
     folder = tmp_path / 'sealed' / 'W'
     toy_gate(lambda ctrl, g: False)
     sha = w.build(folder, {'PID': nodes}, {'PID': defaults}, {},
-                  hours=1, dll='', speeds=[.2], mu=.5, n_jobs=1, population=4, generations=1)
+                  n_w=15 * 480, dll='', speeds=[.2], mu=.5, n_jobs=1, population=4, generations=1)
     path = folder / 'W.json'
     assert sha == hashlib.sha256(path.read_bytes()).hexdigest()
     doc = json.loads(path.read_bytes())
@@ -142,7 +123,7 @@ def test_real_w_build_has_identical_journals_and_digests_across_job_counts(tmp_p
 
     def run(n_jobs):
         folder = tmp_path / f'jobs-{n_jobs}'
-        digest = w.build(folder, grids, {'PID': defaults}, {'PID': None}, hours=24,
+        digest = w.build(folder, grids, {'PID': defaults}, {'PID': None}, n_w=40 * 480,
                          dll=dll, speeds=[.5], mu=.436, n_jobs=n_jobs,
                          population=population, generations=generations)
         data = (folder / 'W.json').read_bytes()
@@ -204,7 +185,7 @@ def toy_gate(monkeypatch):
             result = w.evaluate(None, None, job['ctrl'], job['gains'], job['speeds'], job['mu'])
             Path(cmd[-1]).write_text(json.dumps(result), encoding='utf-8')
         monkeypatch.setattr(s4, 'safe_run_gate', gate)
-        monkeypatch.setattr(w.subprocess, 'run', replay)
+        monkeypatch.setattr(w, 'subprocess', SimpleNamespace(run=replay))
     return install
 
 
@@ -212,9 +193,120 @@ DEFAULTS = {c: dict(zip(s3.FACTORS[c], v)) for c, v in
             [('PID', (1.5,.05,1.,.05,6.,3.,1.)), ('ADRC', (8.,30.,8.,30.,6.,3.,1.))]}
 
 
-def build_toy(folder, witnesses, **sizes):
+@pytest.fixture
+def budget_search(toy_gate, monkeypatch):
+    bad_start = dict(DEFAULTS['ADRC'], k_psi=1.01)
+    toy_gate(lambda ctrl, g: g != bad_start)
+    seen = []
+
+    def search(nodes, anchor, seed, evaluate_one, *, name=None, side=None, fixed=None, **kw):
+        ctrl = evaluate_one.job['ctrl']
+        gains = dict(anchor or DEFAULTS[ctrl])
+        if name is None:
+            gains = DEFAULTS[ctrl].copy()
+        elif side is not None:
+            # Only kp_xy needs two rounds of neighbours. The other ends hit their bounds in E.
+            index = (2 if side == 'L' else -3) if name == 'kp_xy' else (0 if side == 'L' else -1)
+            gains[name] = nodes[name][index]
+        else:
+            gains[name] = fixed
+        result = evaluate_one(gains)
+        assert w.feasible(result)
+        seen.append(seed)
+        return gains, result
+
+    monkeypatch.setattr(w, 'search', search)
+
+    def build(folder, n_w, witnesses, n_jobs=1):
+        # Supply both mappings backwards. The search key order comes from §2.1.
+        grids = {c: {n: [v * k for k in (.7, .8, .9, 1., 1.1, 1.2, 1.3)]
+                     for n, v in reversed(DEFAULTS[c].items())} for c in reversed(witnesses)}
+        w.build(folder, grids, DEFAULTS, witnesses, n_w, '', [.2], .5, n_jobs)
+        return json.loads((folder / 'W.json').read_bytes())
+
+    return build, seen, bad_start
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_worst_case_stops_before_xf_or_e(tmp_path, budget_search, missing):
+    build, seen, bad_start = budget_search
+    starts = {'PID': DEFAULTS['PID'], 'ADRC': None if missing else bad_start}
+    required = 480 * (1 + 28)
+    with pytest.raises(s3.S03Stop, match=rf'N_W.*{required}'):
+        build(tmp_path / 'short', required - 1, starts)
+    assert not seen and not (tmp_path / 'short' / 'W.json').exists()
+    doc = build(tmp_path / 'exact', required, starts)
+    assert all(b['x_f'] for b in doc.values())
+    keys = [w.search_id('XF', 'ADRC')] + [w.search_id('E', c, n, s) for c in s3.CONTROLLERS
+                                          for n in s3.FACTORS[c] for s in ('L', 'H')]
+    assert seen == list(map(w.search_seed, keys))
+
+
+@pytest.mark.parametrize('extra,low,high,n_f0', [
+    (479, 2, -3, 0), (480, 1, -3, 0), (3 * 480 + 479, 0, -2, 0),
+    (4 * 480 + 479, 0, -1, 0), (5 * 480, 0, -1, 1),
+])
+def test_round_prefix_charges_480_per_early_hit(tmp_path, budget_search, extra, low, high, n_f0):
+    build, seen, _ = budget_search
+    pid = DEFAULTS['PID']
+    box = build(tmp_path, (1 + 14) * 480 + extra, {'PID': None})['PID']
+    axis = box['gains']['kp_xy']
+    ns = [pid['kp_xy'] * k for k in (.7, .8, .9, 1., 1.1, 1.2, 1.3)]
+    for end, index, moved in [(axis['L'], low, 2 - low), (axis['H'], high, high + 3)]:
+        assert end['value'] == ns[index] and end['n_checks'] == moved
+        assert end['source'] == ('can_bang' if index in (0, -1) else 'dung_T_W')
+    zero_ends = [box['gains'][n]['L'] for n in s3.FACTORS['PID'] if s3.gain_table.lower('PID', n) == 0]
+    assert [e['zero'] for e in zero_ends] == [True] * n_f0 + [w.NOT_RUN] * (len(zero_ends) - n_f0)
+    assert all(e['source'] == 'can_bang' for e in zero_ends)
+    assert len(seen) == 15 + extra // 480
+    assert w.phase_count(tmp_path, 'PID') == 2 * len(seen)  # one gate run and one replay per hit
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_queue_barriers_and_journals_with_reversed_completion(tmp_path, budget_search, monkeypatch, partial):
+    build, seen, _ = budget_search
+    batches = []
+
+    @contextmanager
+    def pool(n_jobs, *args):
+        def ordered(fn, tasks):
+            tasks = list(tasks)
+            before = len(seen)
+            reverse = n_jobs == 2
+            results = list(map(fn, reversed(tasks) if reverse else tasks))
+            if len(seen) > before:
+                batches.append(seen[before:])
+            return reversed(results) if reverse else results
+        yield ordered
+
+    monkeypatch.setattr(jobs, 'pool', pool)
+    starts = {'PID': None}
+    rounds = [[w.search_id('XF', 'PID')],
+              [w.search_id('E', 'PID', n, s) for n in s3.FACTORS['PID'] for s in ('L', 'H')],
+              [w.search_id('F', 'PID', 'kp_xy', s, i) for s, i in [('L', 1), ('H', 5)]],
+              [w.search_id('F', 'PID', 'kp_xy', s, i) for s, i in [('L', 0), ('H', 6)]],
+              [w.search_id('F0', 'PID', n, 'L', 0) for n in s3.FACTORS['PID'] if s3.gain_table.lower('PID', n) == 0]]
+    if partial:
+        rounds = rounds[:3] + [rounds[3][:1]]
+    n_w = 480 * sum(map(len, rounds)) + 479
+    artifacts = []
+    for jobs_count in (1, 2):
+        folder = tmp_path / str(jobs_count)
+        batches.clear()
+        box = build(folder, n_w, starts, jobs_count)['PID']
+        if partial:
+            assert box['gains']['kp_xy']['H']['source'] == 'dung_T_W'
+        assert batches == [list(map(w.search_seed, r if jobs_count == 1 else reversed(r))) for r in rounds]
+        queue = [json.loads(line) for line in (folder / 'queue.jsonl').read_bytes().splitlines()]
+        assert [(r['round'], r['search']) for r in queue] == [
+            (i, key) for i, keys in zip((0, 0, 1, 2, 3), rounds) for key in keys]
+        artifacts.append({p.name: p.read_bytes() for p in [folder / 'W.json', *folder.glob('*.jsonl')]})
+    assert artifacts[0] == artifacts[1]
+
+
+def build_toy(folder, witnesses, n_w=100 * 480, **sizes):
     grids = {c: w.grid(c, DEFAULTS[c]) for c in witnesses}
-    w.build(folder, grids, DEFAULTS, witnesses, hours=1., dll='', speeds=[.2], mu=.5, n_jobs=1, **sizes)
+    w.build(folder, grids, DEFAULTS, witnesses, n_w, dll='', speeds=[.2], mu=.5, n_jobs=1, **sizes)
     return json.loads((folder / 'W.json').read_bytes())
 
 
@@ -327,16 +419,16 @@ def test_middle_mu_gate_uses_active_speeds_and_s04_constraints(monkeypatch):
     assert not w.feasible(check(gains))
 
 
-def test_neighbor_deadline_includes_witness_replay():
-    job = dict(ctrl='PID', nodes={'kp_xy': [1., 2., 4.]}, deadline=10)
-    end = dict(value=2., source='phep_tim', witness={'kp_xy': 2.}, checks=[])
-    now = [9.]
-    def verify(hit):
-        now[0] = 11.
-    w.find_end(job, 'kp_xy', 'H', lambda *a, **k: ({'kp_xy': 4.}, {}), verify,
-               previous=end, clock=lambda: now[0])
-    assert end['source'] == 'dung_T_W' and end['value'] == 2.
-    assert end['checks'] == [dict(node=4., result='dung_T_W')]
+def test_granted_search_finishes_regardless_of_elapsed_time(tmp_path, toy_gate, monkeypatch):
+    import itertools
+    # Only the reporting clock exists here. Each read advances by a full day.
+    monkeypatch.setattr(w, 'time', SimpleNamespace(time=itertools.count(step=86400).__next__))
+    toy_gate(lambda ctrl, g: True)
+    box = build_toy(tmp_path, {'PID': None}, n_w=17 * 480, population=4, generations=1)['PID']
+    assert box['XF'] == 'tìm thấy' and box['x_f']
+    assert len(list(tmp_path.glob('PID-*-?-E.jsonl'))) == 14
+    checks = [check for axis in box['gains'].values() for side in ('L', 'H') for check in axis[side]['checks']]
+    assert len(checks) == 2 and all(check['result'] for check in checks)
 
 
 def test_machine_record_contains_simd_and_declared_parallelism(monkeypatch):

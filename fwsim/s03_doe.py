@@ -91,8 +91,8 @@ sealed phase notes exist from each phase start and the elapsed fields are split
 (elapsed_s_sang_loc, elapsed_s_main_design; C3-39, D2A-2); a PID run on a DLL without the kep
 channel, or a failed clamp-indicator self-check, stops S03 (C3-48).
 
-  python fwsim/s03_doe.py --out 05_DATA/results/S03/<date>_runNN --mu 0.5 --trial
-  python fwsim/s03_doe.py --out ... --mu LOW MID HIGH --mu-source "MU_FLOOR/<run>: min, mean, max"
+  python fwsim/s03_doe.py --out 05_DATA/results/S03/<date>_runNN --mu 0.5 --trial --t-w-hours HOURS
+  python fwsim/s03_doe.py --out ... --mu LOW MID HIGH --mu-source "MU_FLOOR/<run>: min, mean, max" --t-w-hours HOURS --c12-recheck RUN
 
 --trial (S03 v6 section 2.2, 11.3): mu 0.5, the fwsim assumption, to check the tool and its
 running time; never main numbers. Interpretations of this script, not written in the spec,
@@ -151,6 +151,7 @@ SEED = 1                                      # plant seed (no random plant inpu
 IMU = dict(rate_hz=20.0, boot_reset=-1.0, noise='replay', noise_seed=SEED)
 DET_SEED = 20261106                           # S03 section 3.4: seed that draws the 3 corners, fixed before running
 _mono = time.monotonic   # monotonic clock of the phase seconds of sealed/notes.json, replaceable by the tests
+_sweep_clock = time.perf_counter
 Y3_ABS = 0.4            # s^-1, S03 v8.6 section 5.2: four wheels one PWM step (1/1000) per 10 ms tick,
                         # 4 x 0.001 x 100; every speed, every mu, worst, range
 THRESH = {'e_perp_max': 0.01, 'e_perp_max_cens': 0.01, 'sat_frac': 0.01, 'tv_duty': Y3_ABS}   # S03 5.2
@@ -1159,6 +1160,22 @@ def sweep_counts(rows):
     return list(out.values())
 
 
+def read_w_budget(path):
+    """Carry the original W calibration and integer grant limit into a fresh output folder."""
+    from s04_ga import meta_value
+    try:
+        with open(path, encoding='utf-8') as f:
+            meta = f.read()
+        hours, s_c, n_w = (meta_value(meta, key) for key in ('T_W_hours', 's_c', 'N_W'))
+        if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (hours, s_c)):
+            raise ValueError('T_W_hours and s_c must be finite and positive')
+        if type(n_w) is not int or n_w < 0:
+            raise ValueError('N_W must be a nonnegative integer')
+        return hours, s_c, n_w
+    except (KeyError, OSError, ValueError, OverflowError) as exc:
+        raise S03Stop(f'invalid --w-budget-meta: {exc}') from exc
+
+
 def main():
     import s03_w
     import s03_sangloc as sl              # lazy: s03_sangloc imports this module (circular at top level)
@@ -1180,7 +1197,10 @@ def main():
     ap.add_argument('--screen-r', type=int, default=0,
                     help='rerun index r of the numbers file (S03 3.1b item 3): checked, the file '
                     'must be the numbers of seed 2026112100 + 10 r + t')
-    ap.add_argument('--t-w-hours', type=float, default=T_W_HOURS, help='§1m scheduled wall-clock hours')
+    budget = ap.add_mutually_exclusive_group()
+    budget.add_argument('--t-w-hours', type=float, default=T_W_HOURS, help='scheduled hours for a new W budget')
+    budget.add_argument('--w-budget-meta', metavar='META.YAML',
+                        help='rerun with the W budget locked in the previous public meta.yaml')
     source = ap.add_mutually_exclusive_group()
     source.add_argument('--c12-recheck', help='complete C12 recheck run for the current DLL and gate speeds')
     source.add_argument('--no-c12-witness', action='store_true', help='§2 S20: explicitly record no C12 witness')
@@ -1296,6 +1316,8 @@ def main():
 
     machine = s03_jobs.machine_info(a.jobs)
     w_sha = None
+    s_c = n_w = None
+    sweep_run_seconds = []
 
     def checked(ctrl, g, v, mu, ids=None, sink=None, work=None, notes_to=None, sweep=None, result=None):
         """One run; a run_error is recorded (S3C-12), rerun once in a new process for diagnosis
@@ -1333,10 +1355,7 @@ def main():
                 if stop_test else 'ran to the end')
 
     def write_meta(final, running=None):
-        """meta.yaml (S03 section 7, 8.9, 8.10): written three times — at the start, before the
-        first run (final=False, running 'started': the SHA-256 of the numbers file is public from
-        the start), with the PLAN of section 3.1b before S0 runs (final=False, running 'the sweep
-        is done'), and again when S03 ends (final=True: status, source check, every count)."""
+        """Publish the plan before the sweep, the budget before W, its digest before S0 and the final status."""
         b = fw.build_info
         dll_sha = sha256_file(a.dll)
         sweep_s = round((t_sweep_end or time.time()) - t0)
@@ -1422,6 +1441,10 @@ controllers: {json.dumps(a.controllers)}
 factors: {json.dumps(FACTORS)}
 machine: {json.dumps(machine)}
 T_W_hours: {json.dumps(a.t_w_hours)}
+T_W: {json.dumps(a.t_w_hours * 3600 if a.t_w_hours is not None else None)}  # seconds
+s_c: {json.dumps(s_c)}  # mean seconds per serial default-check run at active sweep speeds x gate speed count / jobs (original calibration on rerun)
+N_W: {json.dumps(n_w)}  # floor(T_W / s_c) candidates on the first run, copied on rerun
+W_budget_meta: {json.dumps(a.w_budget_meta)}
 W_seeds: {json.dumps(s03_w.SEED_META)}
 {W_SHA_KEY}: {json.dumps(w_sha)}
 gain_table: {json.dumps(gain_table.TABLE_VERSION)}
@@ -1464,7 +1487,7 @@ interpretations:   # of this script, not written in S03 v8 / O1 v7; Liam or THES
   - "v8.5/v8.6 section 3.1b: the screening step is fwsim/s03_sangloc.py (run_step); it runs after the sweep of every controller: S0, then S1, S2, S2b with their lock files, its determinism check, then sealed/levels_sangloc.csv and sealed/design.csv, then the main design of every controller, sealed/ is closed, then the test set"
   - "v8.5 3.1b item 13: from the end of the sweep until sealed/ is closed every stop reason goes to sealed/stop.json (with the phase), every print, warning and traceback of those phases to sealed/diag.txt; the console prints one line when S03 ends; status says only 'stopped after the sweep'; exit code 0 or 2 as before"
   - "the test-points file and the screening numbers file are read once at the start, before any run; a failed check of these committed input files is a public stop before the sweep (no result exists yet); S03 v8 read the test file after the sweep"
-  - "meta.yaml is written three times: at the start, before the first run (the plan of section 3.1b - m_min, T_max, the formula of N, the SHA-256 of the numbers file, 8.9 - is public from the start), again before S0 runs, and when S03 ends; the public sweep files are written when the sweep ends"
+  - "The plan of section 3.1b and T_W_hours are public before the first run. The W budget is locked before W and W_sha256 before S0. The public sweep files are written when the sweep ends."
   - "--trial (mu 0.5, one level): section 3.1b needs three mu levels and does not run; sealed/levels_sangloc.csv holds the sweep levels with nguon_mien du_phong and sealed/sangloc/ket_qua.json says khong_chay_sang_loc with that reason"
   - "--sangloc-thu (S03 section 8 condition 11): tool check of section 3.1b with the three measured mu levels, its own numbers file (another name and content than fwsim/s03_screen_u.csv, seeds 2026112105..09 when made by make_s03_screen_u.py --thu), S0 on the first n0 rows and N given by --sangloc-thu-n; the formula of N is computed and kept in sealed/sangloc_thu/so_dem.json but does not set N; trial: true"
   - "the main design decodes its points from sealed/levels_sangloc.csv read back from disk (S03 3.2 'Nguon muc'); levels.csv keeps the sweep levels"
@@ -1512,9 +1535,11 @@ files:
         if screening is not None:
             screen, screen_info = sl.load_screen_u(a.screen_u or sl.SCREEN_U, trial=False,
                                                    r=a.screen_r, che_do=screening)   # 8.9, C3-36
+        if a.w_budget_meta:
+            a.t_w_hours, s_c, n_w = read_w_budget(a.w_budget_meta)
+        elif not math.isfinite(a.t_w_hours or 0) or (a.t_w_hours or 0) <= 0:
+            raise S03Stop('declare finite positive --t-w-hours or reuse --w-budget-meta')
         if not is_trial:
-            if not math.isfinite(a.t_w_hours or 0) or (a.t_w_hours or 0) <= 0:
-                raise S03Stop('§1m: --t-w-hours must be finite and positive')
             if not (a.c12_recheck or a.no_c12_witness):
                 raise S03Stop('S20: declare --c12-recheck or --no-c12-witness')
             if src_start['script']['dirty'] or fw.build_info.get('esp32', {}).get('dirty', True):
@@ -1540,8 +1565,13 @@ files:
             for ctrl in a.controllers:
                 dflts[ctrl] = defaults(fw, ctrl)
                 for v in SPEEDS:
+                    calibrate = n_w is None and v in gate
+                    if calibrate:
+                        before = _sweep_clock()
                     row, log = checked(ctrl, dflts[ctrl], v, mu_mid,
                                        sweep=('(default check)', '', True, False))
+                    if calibrate:
+                        sweep_run_seconds.append(_sweep_clock() - before)
                     # recorded and logged before the stop test (S3D-4); public like the sweep
                     sweep_rows.append(dict(controller=ctrl, factor='(default check)', value='',
                                            is_default=True, ngoai_tam_giac=False, tran=False, v=v,
@@ -1692,6 +1722,11 @@ files:
                 # §3.1a: publish the W seed formula before searching. Seal W.json before S0.
                 running = ('running: the sweep is done; the sealed phases (W search, screening, main design) '
                            'and the test set are not finished')
+                if n_w is None:
+                    s_c = (sum(sweep_run_seconds) / len(sweep_run_seconds)) * len(gate) / a.jobs
+                    if not math.isfinite(s_c) or s_c <= 0:
+                        raise S03Stop('W calibration needs a positive measured sweep duration')
+                    n_w = math.floor(a.t_w_hours * 3600 / s_c)
                 write_meta(final=False, running=running)
                 # 4b 'sang_loc': the screening step of section 3.1b (fwsim/s03_sangloc.py)
                 pha_name = 'W'
@@ -1699,6 +1734,7 @@ files:
                 folder = os.path.join(sealed, 'W')
                 os.makedirs(folder)
                 started = time.time()
+                w_timings = []
                 w_state = 'dung_giua_pha'
                 try:
                     with open(os.path.join(folder, 'diag.txt'), 'w', encoding='utf-8') as w_diag, \
@@ -1706,8 +1742,10 @@ files:
                         try:
                             witnesses = (s03_w.c12_starts(a.c12_recheck, gate, a.dll, a.controllers)
                                          if a.c12_recheck else dict.fromkeys(a.controllers))
-                            w_sha = s03_w.build(folder, table_nodes, dflts, witnesses, a.t_w_hours,
-                                                a.dll, gate, mu_mid, a.jobs)
+                            w_sha = s03_w.build(folder, table_nodes, dflts, witnesses, n_w,
+                                                a.dll, gate, mu_mid, a.jobs, timings=w_timings)
+                        except s03_w.BudgetShortfall as exc:
+                            raise S03Stop(str(exc)) from exc
                         except (Exception, SystemExit):
                             traceback.print_exc(file=w_diag)
                             raise S03Stop('W stopped; see sealed/W/diag.txt') from None
@@ -1722,7 +1760,7 @@ files:
                     counts = {c: s03_w.phase_count(folder, c) for c in a.controllers}
                     pha_notes.append(dict(pha='W', controller='all', n_luot_ke_hoach=None,
                                           n_luot_thuc=sum(counts.values()), n_luot_tong=sum(counts.values()),
-                                          n_luot_theo_controller=counts, n_chay_lai_chan_doan=0,
+                                          n_luot_theo_controller=counts, n_chay_lai_chan_doan=0, phep_tim=w_timings,
                                           giay_may=ended-started, so_tien_trinh=a.jobs, trang_thai=w_state,
                                           moc_bat_dau=sl._stamp(started), moc_ket_thuc=sl._stamp(ended)))
                 pha_name = 'sang_loc'

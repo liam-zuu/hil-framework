@@ -2,14 +2,17 @@
 import bisect
 import contextlib
 import csv
+from dataclasses import dataclass
 import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -133,12 +136,8 @@ class Found(Exception):
     """Return the first feasible F, F0 or XF candidate for immediate replay."""
 
 
-class TimeLimit(Exception):
-    """The neighbouring-node search exceeded the declared wall-clock deadline."""
-
-
 def search(nodes, anchor, seed, evaluate_one, *, name=None, side=None, fixed=None,
-           population=POPULATION, generations=GENERATIONS, deadline=None, anchor_result=None):
+           population=POPULATION, generations=GENERATIONS, anchor_result=None):
     """Search in log coordinates. XF can reuse the recorded x_p score as its first candidate."""
     if pymoo.__version__ != s4.PYMOO_CHECKED:
         raise s3.S03Stop('W requires the S04-checked pymoo version')
@@ -160,8 +159,6 @@ def search(nodes, anchor, seed, evaluate_one, *, name=None, side=None, fixed=Non
             nonlocal best, count
             objectives, violations = [], []
             for vector in X:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeLimit
                 first_anchor = count == 0 and anchor is not None
                 g = dict(anchor) if first_anchor else dict(zip(axes, map(float, np.exp(vector))))
                 if fixed is not None:
@@ -176,8 +173,6 @@ def search(nodes, anchor, seed, evaluate_one, *, name=None, side=None, fixed=Non
                 positive_box = all(n == name and fixed == 0 or s3.gain_table._f32(ns[0]) <=
                                    s3.gain_table._f32(g[n]) <= s3.gain_table._f32(ns[-1])
                                    for n, ns in nodes.items())
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeLimit
                 if positive_box and feasible(result) and (best is None or objective < best[0]):
                     best = (objective, g, result)
                     if not endpoint:
@@ -225,111 +220,159 @@ class Audit:
             raise s3.S03Stop('W witness failed bit-for-bit replay')
 
 
-# TODO(S03 v8.8 §3.1a, part 3): reconcile the witness hull and report each endpoint's evidence.
-def find_end(job, name, side, run, confirm, *, previous=None, clock=time.monotonic):
-    """E, outward rounding in firmware precision, then the sequence of adjacent F searches."""
-    nodes = job['nodes']
-    values = nodes[name]
-    ctrl = job['ctrl']
-    step = -1 if side == 'L' else 1
-    if previous is None:
-        hit = run(search_id('E', ctrl, name, side), job['anchor'], name=name, side=side)
-        if hit is None:
-            raise s3.S03Stop('endpoint search lost its feasible initial candidate')
-        confirm(hit)
-        e = s3.gain_table._f32(hit[0][name])
-        f32_nodes = list(map(s3.gain_table._f32, values))
-        index = bisect.bisect_right(f32_nodes, e) - 1 if side == 'L' else bisect.bisect_left(f32_nodes, e)
-        if not 0 <= index < len(values):
-            raise s3.S03Stop('endpoint outside the positive grid')
-        return dict(value=values[index], source='phep_tim', witness=hit[0], checks=[], zero=None)
-    end = previous
-    index = values.index(end['value'])
-    while 0 <= index + step < len(values):
-        if job['deadline'] is not None and clock() >= job['deadline']:
-            end['source'] = 'dung_T_W'
-            break
-        nxt = index + step
-        try:
-            attempt = 1 + sum(check['node'] == values[nxt] for check in end['checks'])
-            key = search_id('F', ctrl, name, side, nxt, attempt)
-            hit = run(key, end['witness'], name=name, fixed=values[nxt], deadline=job['deadline'])
-        except TimeLimit:
-            end['checks'].append(dict(node=values[nxt], result='dung_T_W'))
-            end['source'] = 'dung_T_W'
-            break
-        if hit is None:
-            end['checks'].append(dict(node=values[nxt], result=False))
-            break
-        confirm(hit)
-        if job['deadline'] is not None and clock() >= job['deadline']:
-            # §1m: T_W ran out before the move was confirmed (identical replay); the end stays where it is
-            end['checks'].append(dict(node=values[nxt], result='dung_T_W'))
-            end['source'] = 'dung_T_W'
-            break
-        end['checks'].append(dict(node=values[nxt], result=True))
-        index = nxt
-        end.update(value=values[index], witness=hit[0])
-    else:
-        end['source'] = 'can_bang'
-    if side == 'L' and index == 0 and s3.gain_table.lower(job['ctrl'], name) == 0:
-        try:
-            key = search_id('F0', ctrl, name, side, 0)
-            hit = run(key, end['witness'], name=name, fixed=0., deadline=job['deadline'])
-            if hit:
-                confirm(hit)
-            end['zero'] = hit is not None
-        except TimeLimit:
-            end['zero'] = 'dung_T_W'
-    return end
-
-
 NOT_RUN = 'không chạy'
+SEARCH_COST = POPULATION * GENERATIONS
 
 
-def find_start(job, audit, run):
-    ctrl, candidate = job['ctrl'], job['anchor']
+class BudgetShortfall(s3.S03Stop):
+    """The locked candidate budget cannot cover round zero in the worst case."""
+
+
+def rounded_end(values, name, side, witness):
+    e = s3.gain_table._f32(witness[name])
+    f32_nodes = list(map(s3.gain_table._f32, values))
+    index = bisect.bisect_right(f32_nodes, e) - 1 if side == 'L' else bisect.bisect_left(f32_nodes, e)
+    if not 0 <= index < len(values):
+        raise s3.S03Stop('endpoint outside the positive grid')
+    return dict(value=values[index], source='phep_tim', witness=witness, checks=[], zero=None)
+
+
+def prepare_start(item):
+    job, candidate = item
+    ctrl = job['ctrl']
     projected, changes = project_start(ctrl, candidate) if candidate is not None else (None, {})
     start = dict(x_p=projected, projection=changes, XF=NOT_RUN, x_f=None)
-    anchor, first = None, None
-    if projected is not None:
-        result = audit(projected)
-        if s3.gain_table.classify(ctrl, projected).trong_tam_giac:
-            if feasible(result):
-                audit.confirm((projected, result))
-                start['x_f'] = projected
-                return start
-            anchor, first = projected, result
-    hit = run(search_id('XF', ctrl), anchor, anchor_result=first)
-    if hit is None:
-        start['XF'] = 'không tìm thấy'
-    else:
-        audit.confirm(hit)
-        start.update(XF='tìm thấy', x_f=hit[0])
-    return start
+    if projected is None:
+        return start, None
+    audit = Audit(job, ctrl + '-start')
+    result = audit(projected)
+    if s3.gain_table.classify(ctrl, projected).trong_tam_giac:
+        if feasible(result):
+            audit.confirm((projected, result))
+            start['x_f'] = projected
+        return start, result
+    return start, None
+
+
+@dataclass
+class SearchTask:
+    kind: str
+    job: dict
+    anchor: dict | None
+    name: str | None = None
+    side: str | None = None
+    node: int | None = None
+    attempt: int = 1
+    anchor_result: dict | None = None
+
+    @property
+    def identity(self):
+        return search_id(self.kind, self.job['ctrl'], self.name, self.side, self.node, self.attempt)
+
+    @property
+    def tag(self):
+        ctrl = self.job['ctrl']
+        if self.kind == 'XF':
+            return ctrl + '-start'
+        return f'{ctrl}-{self.name}-{self.side}-{"E" if self.kind == "E" else "F"}'
+
+    @property
+    def staged(self):
+        return Path(self.job['stage']) / (self.identity.replace('|', '_') + '.jsonl')
 
 
 def do_task(task):
-    job, name, side, previous = task
-    phase = 'E' if previous is None else 'F'
-    tag = f'{job["ctrl"]}-start' if name is None else f'{job["ctrl"]}-{name}-{side}-{phase}'
-    with (Path(job['folder']) / (tag + '.log')).open('a', encoding='utf-8') as diag, \
-            contextlib.redirect_stdout(diag), contextlib.redirect_stderr(diag):
-        audit = Audit(job, tag)
-
-        def run(key, anchor, **kwargs):
-            seed = search_seed(key)
-            header = dict(search=key, seed=seed)
-            if kwargs.get('anchor_result') is not None:
+    """Run one granted search through witness replay and spool its evidence for ordered publication."""
+    job = task.job
+    started = time.time()
+    try:
+        with (Path(job['folder']) / (task.tag + '.log')).open('a', encoding='utf-8') as diag, \
+                contextlib.redirect_stdout(diag), contextlib.redirect_stderr(diag):
+            audit = Audit(job, task.tag)
+            audit.journal = task.staged
+            seed = search_seed(task.identity)
+            header = dict(search=task.identity, seed=seed)
+            if task.anchor_result is not None:
                 header['reuse_first'] = 'x_p'
-            with audit.journal.open('a', encoding='utf-8') as f:
+            with audit.journal.open('w', encoding='utf-8') as f:
                 print(json.dumps(header), file=f)
-            return search(job['nodes'], anchor, seed, audit,
-                          population=job['population'], generations=job['generations'], **kwargs)
+            fixed = job['nodes'][task.name][task.node] if task.kind == 'F' else None
+            if task.kind == 'F0':
+                fixed = 0.
+            hit = search(job['nodes'], task.anchor, seed, audit, name=task.name,
+                         side=task.side if task.kind == 'E' else None, fixed=fixed,
+                         population=job['population'], generations=job['generations'],
+                         anchor_result=task.anchor_result)
+            if hit is not None:
+                audit.confirm(hit)
+                return hit[0]
+            if task.kind == 'E':
+                raise s3.S03Stop('endpoint search lost its feasible initial candidate')
+    finally:
+        task.staged.with_suffix('.time').write_text(json.dumps([started, time.time()]), encoding='utf-8')
 
-        if name:
-            return find_end(job, name, side, run, audit.confirm, previous=previous)
-        return find_start(job, audit, run)
+
+class SearchQueue:
+    def __init__(self, n_w, ordered):
+        self.remaining = n_w
+        self.ordered = ordered
+        self.issued = []
+
+    def run_round(self, tasks, number):
+        """Commit the affordable prefix before dispatch and join every result before returning."""
+        granted = tasks[:self.remaining // SEARCH_COST]
+        self.remaining -= SEARCH_COST * len(granted)
+        self.issued.extend((number, task) for task in granted)
+        return list(self.ordered(do_task, granted))
+
+    def publish(self, folder, timings):
+        from s03_sangloc import _stamp
+        with (folder / 'queue.jsonl').open('w', encoding='utf-8') as queue_log:
+            for number, task in self.issued:
+                entry = dict(round=number, search=task.identity, seed=search_seed(task.identity))
+                print(json.dumps(entry), file=queue_log)
+                if task.staged.exists():
+                    with task.staged.open('rb') as src, (folder / (task.tag + '.jsonl')).open('ab') as dst:
+                        shutil.copyfileobj(src, dst)
+                    task.staged.unlink()
+                clock_file = task.staged.with_suffix('.time')
+                if clock_file.exists():
+                    started, ended = json.loads(clock_file.read_bytes())
+                    timings.append(dict(**entry, moc_bat_dau=_stamp(started), moc_ket_thuc=_stamp(ended),
+                                        giay_may=ended - started))
+
+
+def adjacent_task(job, name, side, end):
+    values = job['nodes'][name]
+    index = values.index(end['value']) + (-1 if side == 'L' else 1)
+    if not 0 <= index < len(values):
+        end['source'] = 'can_bang'
+        return None
+    attempt = 1 + sum(check['node'] == values[index] for check in end['checks'])
+    return SearchTask('F', job, end['witness'], name, side, index, attempt)
+
+
+def run_neighbors(queue, pending, doc, number):
+    while pending:
+        hits = queue.run_round(pending, number)
+        following = []
+        for i, task in enumerate(pending):
+            job, name, side = task.job, task.name, task.side
+            end = doc[job['ctrl']]['gains'][name][side]
+            if i >= len(hits):
+                end['source'] = 'dung_T_W'
+                continue
+            node = job['nodes'][name][task.node]
+            hit = hits[i]
+            end['checks'].append(dict(node=node, result=hit is not None))
+            if hit is not None:
+                end.update(value=node, witness=hit)
+                nxt = adjacent_task(job, name, side, end)
+                if nxt is not None:
+                    following.append(nxt)
+        pending = following
+        number += 1
+    return number
 
 
 def table_box(nodes, defaults, ctrl=None):
@@ -353,50 +396,91 @@ def expand_equal(axis, ns):
         axis['expanded_equal_ends'] = True
 
 
-def build(folder, grids, defaults, witnesses, hours, dll, speeds, mu, n_jobs, *,
-          population=POPULATION, generations=GENERATIONS):
+def search_box(queue, jobs_by_ctrl, witnesses, defaults):
+    starts, xf_tasks = {}, []
+    probes = [(job, witnesses.get(ctrl)) for ctrl, job in jobs_by_ctrl.items()]
+    for (job, _), (start, first) in zip(probes, queue.ordered(prepare_start, probes)):
+        starts[job['ctrl']] = start
+        if start['x_f'] is None:
+            xf_tasks.append(SearchTask('XF', job, start['x_p'] if first is not None else None,
+                                       anchor_result=first))
+    n_e = 14 * len(jobs_by_ctrl)
+    required = SEARCH_COST * (len(xf_tasks) + n_e)
+    if queue.remaining < required:
+        raise BudgetShortfall(f'N_W={queue.remaining} below required {required} candidates '
+                              f'({len(xf_tasks)} XF + {n_e} E at {SEARCH_COST} each); report to THESIS and Liam')
+    for task, hit in zip(xf_tasks, queue.run_round(xf_tasks, 0)):
+        starts[task.job['ctrl']].update(XF='tìm thấy' if hit is not None else 'không tìm thấy', x_f=hit)
+
+    doc, endpoints = {}, []
+    for ctrl, job in jobs_by_ctrl.items():
+        start = starts[ctrl]
+        if start['x_f'] is None:
+            box = table_box(job['nodes'], defaults[ctrl], ctrl)
+        else:
+            box = dict(nguon_W='phep_tim', gains={n: dict(default=defaults[ctrl][n]) for n in job['nodes']})
+            endpoints.extend(SearchTask('E', job, start['x_f'], n, s) for n in job['nodes'] for s in ('L', 'H'))
+        doc[ctrl] = {**box, **start}
+
+    pending = []
+    for task, hit in zip(endpoints, queue.run_round(endpoints, 0)):
+        job, name, side = task.job, task.name, task.side
+        end = rounded_end(job['nodes'][name], name, side, hit)
+        doc[job['ctrl']]['gains'][name][side] = end
+        nxt = adjacent_task(job, name, side, end)
+        if nxt is not None:
+            pending.append(nxt)
+    number = run_neighbors(queue, pending, doc, 1)
+    # TODO(S03 v8.8 §3.1a, part 3): reconcile the witness hull here, before expansion and F0.
+
+    zeros = []
+    for ctrl, job in jobs_by_ctrl.items():
+        anchor = starts[ctrl]['x_f']
+        if anchor is None:
+            continue
+        for n, ns in job['nodes'].items():
+            axis = doc[ctrl]['gains'][n]
+            lo, hi = axis['L'], axis['H']
+            old_lo = lo['value']
+            expand_equal(axis, ns)
+            f32 = s3.gain_table._f32
+            if not f32(lo['value']) <= f32(anchor[n]) <= f32(hi['value']):
+                raise s3.S03Stop('W does not contain x_f')
+            if lo['value'] == ns[0] and s3.gain_table.lower(ctrl, n) == 0:
+                lo['zero'] = NOT_RUN
+                zeros.append(SearchTask('F0', job, lo['witness'] if old_lo == lo['value'] else anchor,
+                                        n, 'L', 0))
+    for task, hit in zip(zeros, queue.run_round(zeros, number)):
+        doc[task.job['ctrl']]['gains'][task.name]['L']['zero'] = hit is not None
+    return doc
+
+
+def build(folder, grids, defaults, witnesses, n_w, dll, speeds, mu, n_jobs, *,
+          population=POPULATION, generations=GENERATIONS, timings=None):
+    if type(n_w) is not int or n_w < 0:
+        raise ValueError('N_W must be a nonnegative integer candidate count')
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    doc = {}
-    todo = []
-    # TODO(S03 v8.8 §3.1a, part 2): allocate N_W in queue order across search rounds.
-    deadline = time.monotonic() + hours * 3600 if hours is not None else None
-    for ctrl, nodes in grids.items():
-        anchor = witnesses.get(ctrl)
-        if anchor is not None and set(anchor) != set(nodes):
-            raise ValueError('invalid W search configuration')
-        todo.append(dict(ctrl=ctrl, anchor=anchor, dll=os.path.abspath(dll), folder=str(folder.resolve()),
-                         speeds=list(speeds), mu=mu, nodes=nodes, deadline=deadline,
-                         population=population, generations=generations))
-    if todo:
-        with jobs.pool(n_jobs, jobs.redirect_worker, (str(folder),)) as ordered:
-            starts = ordered(do_task, [(job, None, None, None) for job in todo])
-            tasks = []
-            for job, start in zip(todo, starts):
-                ctrl = job['ctrl']
-                if start['x_f'] is None:
-                    doc[ctrl] = table_box(job['nodes'], defaults[ctrl], ctrl)
-                else:
-                    job['anchor'] = start['x_f']
-                    axes = {n: dict(default=defaults[ctrl][n]) for n in job['nodes']}
-                    doc[ctrl] = dict(nguon_W='phep_tim', gains=axes)
-                    tasks.extend((job, n, s, None) for n in job['nodes'] for s in ('L', 'H'))
-                doc[ctrl].update(start)
-            # All E jobs finish before the finite-time neighbouring-node phase starts.
-            endpoints = list(ordered(do_task, tasks))
-            checks = [(j, n, s, end) for (j, n, s, _), end in zip(tasks, endpoints)]
-            for (job, n, side, _), end in zip(checks, ordered(do_task, checks)):
-                doc[job['ctrl']]['gains'][n][side] = end
-            for job in todo:
-                if doc[job['ctrl']]['x_f'] is None:
-                    continue
-                for n, ns in job['nodes'].items():
-                    axis = doc[job['ctrl']]['gains'][n]
-                    lo, hi = axis['L'], axis['H']
-                    expand_equal(axis, ns)
-                    f32 = s3.gain_table._f32
-                    if not f32(lo['value']) <= f32(job['anchor'][n]) <= f32(hi['value']):
-                        raise s3.S03Stop('W does not contain x_f')
+    jobs_by_ctrl = {}
+    with tempfile.TemporaryDirectory(dir=folder) as stage:
+        for ctrl in s3.CONTROLLERS:
+            if ctrl not in grids:
+                continue
+            nodes = {n: grids[ctrl][n] for n in s3.FACTORS[ctrl]}
+            candidate = witnesses.get(ctrl)
+            if candidate is not None and set(candidate) != set(nodes):
+                raise ValueError('invalid W search configuration')
+            jobs_by_ctrl[ctrl] = dict(ctrl=ctrl, nodes=nodes, dll=os.path.abspath(dll), folder=str(folder.resolve()),
+                                      stage=stage, speeds=list(speeds), mu=mu,
+                                      population=population, generations=generations)
+        queue = None
+        try:
+            with jobs.pool(n_jobs, jobs.redirect_worker, (str(folder),)) as ordered:
+                queue = SearchQueue(n_w, ordered)
+                doc = search_box(queue, jobs_by_ctrl, witnesses, defaults)
+        finally:
+            if queue is not None:
+                queue.publish(folder, timings if timings is not None else [])
     for ctrl in doc.values():
         for axis in ctrl['gains'].values():
             for side in ('L', 'H'):
