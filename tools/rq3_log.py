@@ -91,7 +91,6 @@ import argparse
 import csv
 import datetime as dt
 import hashlib
-import io
 import json
 import math
 import os
@@ -2428,31 +2427,22 @@ def read_c8b_gio(path: str, task: Optional[str] = None, results_dir: Optional[st
     return _read_clock_evidence(path, task, results_dir, boot=False)[0]
 
 
-def _check_preboot_log(path, digest, window, boot_time):
-    """Require consecutive timestamps of the bound log spanning the matching window in one boot."""
-    from c8b_gio import LOG_HOLE_S
-    start, end = (v * 1e6 for v in window)
-    previous = None
+def _check_preboot_log(path, hashes, window, boot_time, results_dir):
+    """Replay the same CSV and receive-order evidence that bounded the generator's pre-boot window."""
+    from c8_u_imu import InputError
+    from c8b_gio import GioError, covered_boot_time, read_log_evidence
+    if not _inside(path + '.raw.jsonl', results_dir) or not _inside(path + '.segments.csv', results_dir):
+        raise LogError('M2: the raw and segments files must resolve under the run folder')
     try:
-        raw = Path(path).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != digest:
-            raise LogError(f'M2: the time file does not name the ESP32 log of the run: {path}')
-        with io.TextIOWrapper(io.BytesIO(raw), encoding='utf-8-sig', newline='') as f:
-            for row in csv.DictReader(line for line in f if not line.startswith('#')):
-                stamp = int(row['timestamp_us'])
-                if stamp >= boot_time * 1e6 or (previous is not None and stamp <= previous):
-                    break
-                if previous is None and stamp > start:
-                    break
-                if previous is not None and stamp > start:
-                    if stamp - previous > LOG_HOLE_S * 1e6:
-                        break
-                    if stamp >= end:
-                        return
-                previous = stamp
-    except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
-        raise LogError(f'M2: invalid ESP32 timeline {path!r}: {exc}') from exc
-    raise LogError(f'M2: log {path!r} does not cover the pre-boot clock window')
+        rows, _, boundary = read_log_evidence(path, scored_boot=True, expected_sha=hashes['esp32'])
+        measured = covered_boot_time(rows, window) if boundary is not None else None
+    except (GioError, InputError, OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
+        raise LogError(f'M2: log {path!r} does not cover the pre-boot clock window: {exc}') from exc
+    declared = {k: hashes[k] for k in ('esp32', 'boot_raw', 'boot_events') if k in hashes}
+    if boundary is None or boundary.hashes != declared:
+        raise LogError('M2: missing or changed boot ID evidence for the ESP32 log of the run')
+    if not gate_c8._same(measured, boot_time):
+        raise LogError(f'M2: log {path!r} does not cover the declared pre-boot window and boot time')
 
 
 def _campaign_d1(clock, k1, require_components):
@@ -2540,7 +2530,7 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
     if boot and (count or isinstance(tb, dict) and tb.get('co_boot') is True):
         if not isinstance(tb, dict):
             raise LogError(f'--c8b-gio {path!r}: missing truoc_boot evidence (J5-9)')
-        if 'thao_tac' in tb and (not isinstance(tb['thao_tac'], list) or 'boot' not in tb['thao_tac']):
+        if (count or 'thao_tac' in tb) and (not isinstance(tb.get('thao_tac'), list) or 'boot' not in tb['thao_tac']):
             raise LogError(f'--c8b-gio {path!r}: truoc_boot.thao_tac does not report a boot (M2)')
         try:
             gate_c8._m2(d, ['boot'], f'--c8b-gio {path!r}')
@@ -2563,11 +2553,22 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
         if not isinstance(sh, dict) or any(not _hex64(sh.get(k)) for k in C8B_GIO_INPUTS):
             raise LogError(f'--c8b-gio {path!r}: no sha256 {{{", ".join(C8B_GIO_INPUTS)}}} of 64 lowercase hex digits '
                            f'({C8B_GIO_FORMAT}, the inputs of the run; GT1-8)')
-        if boot and count:
+        if boot and (count or 'boot_raw' in sh or 'boot_events' in sh):
             checks = d.get('kiem')
-            if not isinstance(checks, dict) or not gate_c8._same(checks.get('t_boot_log_s'), tb['t_boot_log_s']):
+            if (not isinstance(checks, dict) or not isinstance(tb, dict) or 't_boot_log_s' not in tb
+                    or not gate_c8._same(checks.get('t_boot_log_s'), tb['t_boot_log_s'])):
                 raise LogError('M2: pre-boot evidence disagrees with the boot time of the clock check')
-            _check_preboot_log(esp32_path(row, results_dir), sh['esp32'], window, tb['t_boot_log_s'])
+            _check_preboot_log(esp32_path(row, results_dir), sh, d.get('cua_so_ghep_log_s'), tb['t_boot_log_s'], results_dir)
+            if count:
+                source = d.get('thao_tac_nguon')
+                score_sha = source.get('sha256') if isinstance(source, dict) else None
+                score_path = _file_by_sha(results_dir, score_sha) if _hex64(score_sha) else None
+                if score_path is None:
+                    raise LogError('M2: missing or changed source score for the reported boot')
+                score, digest = read_json_sha(score_path, 'M2 source score')
+                if (digest != score_sha or not isinstance(score, dict) or score.get('esp32_sha256') != sh['esp32']
+                        or not isinstance(score.get('thao_tac'), list) or 'boot' not in score['thao_tac']):
+                    raise LogError('M2: the source score does not report a boot for this ESP32 log')
         have = _hashes_under(results_dir, skip=path)
         miss = [k for k in C8B_GIO_INPUTS if sh[k] not in have]
         if miss:

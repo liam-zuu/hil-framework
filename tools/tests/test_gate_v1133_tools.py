@@ -2,6 +2,7 @@
 sections 2, 4, 6; Liam 17/11 at CODE_GATE "Duyệt, gửi CODE luôn (Recommended)", K1/K2 "Không áp, cả năm quyết
 (Recommended)"): the C8 gate file (tools/gate_c8.py), the required set per run, rq3_log end / summary against the gate
 file (OG2-7), hil_o1_score --gate-file. Every number is invented (FAKE)."""
+import base64
 import json
 import math
 import os
@@ -476,6 +477,7 @@ def test_f11_only_a_d1_slip_is_a_kiem_gio_c8b_run(ds):
 
 
 def _boot_gio(tmp, name, times=range(1000000, 2000001, 50000), l_le_u=False, fit=True):
+    from agv_logger import COLUMNS
     from c8b_gio import LOWER, kenh_theo_bai
     tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=3.0, trang_thai='truot', thao_tac=['boot'])
     lower, upper = (0.02 if l_le_u else 0.04), 0.03
@@ -485,10 +487,23 @@ def _boot_gio(tmp, name, times=range(1000000, 2000001, 50000), l_le_u=False, fit
     gio = _gio(tmp, name, kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb, L_le_U=l_le_u, ghep_ok=fit),
                L_s=lower, U_s=upper, kenh=channels, cua_so_ghep_log_s=[1.0, 2.0], kiem=dict(t_boot_log_s=3.0))
     log = tmp / f'{name}_esp32.csv'
-    log.write_text('timestamp_us\n' + ''.join(f'{t}\n' for t in times), encoding='utf-8')
+    lines = []
+    for i, stamp in enumerate([*times, 3000000]):
+        values = dict.fromkeys(COLUMNS, '0')
+        values.update(timestamp_us=str(stamp), log_seq=str(i))
+        lines.append(','.join(values.values()))
+    log.write_text('\n'.join([','.join(COLUMNS), *lines]) + '\n', encoding='utf-8')
+    raw = tmp / (log.name + '.raw.jsonl')
+    packets = ['#gain,boot=4753dc47', *lines, '#gain,boot=12345678']
+    raw.write_text(''.join(json.dumps(dict(b64=base64.b64encode(p.encode()).decode())) + '\n' for p in packets),
+                   encoding='utf-8')
     with open(gio, encoding='utf-8') as f:
         data = json.load(f)
     data['sha256']['esp32'] = rl.sha256_file(log)
+    data['sha256']['boot_raw'] = rl.sha256_file(raw)
+    score = tmp / f'{name}_score.json'
+    score.write_text(json.dumps(dict(esp32_sha256=data['sha256']['esp32'], thao_tac=['boot'])), encoding='utf-8')
+    data['thao_tac_nguon'] = dict(file=score.name, sha256=rl.sha256_file(score))
     with open(gio, 'w', encoding='utf-8') as f:
         json.dump(data, f)
     return gio, log
