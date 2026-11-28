@@ -72,7 +72,15 @@ def make_log(d):
 
 def camera_inputs(d, root, session):
     d.mkdir()
-    rows, poses = relative.to_floor(TASK, camera.make_frames(TASK, lat_fn=lambda t: 0.25 * min(1.0, max(t, 0))))
+    origin = relative.P_TC if d.name == 'H0' else (0.301, -0.2)
+    rows, poses = relative.to_floor(TASK, camera.make_frames(TASK), p_tc=origin)
+    kcr = read(root / 'kiem_cheo.json')
+    marks = ';'.join(map(str, kc.ID_KHOA))
+    anchors = {f'moc_neo_{c}': marks for c in kc.comparators(kcr['nhom'])}
+    for row in rows:
+        row.update(moc_thay=marks, **anchors)
+    checks = d / 'kiem_cheo_khung.csv'
+    checks.write_text('khung,moc,nhom,ex,ey\n' + ''.join(f'{r["idx"]},1,0,0.0001,0\n' for r in rows))
     frames = d / 'frames.csv'
     camera.cm.write_frames(frames, rows)
     gates = dict(camera.cm.DEFAULT_GATES)
@@ -89,6 +97,10 @@ def camera_inputs(d, root, session):
     put(d / 'track.json', dict(frames_sha256=sha(frames), frames=len(rows), gates=gates, decoded_shapes=[[1080, 1920]],
                                session=str(session), session_sha256=sha(session), video_sha256=sha(root / 'clip'),
                                tag_offset=[0., 0., 0.], lich_file=str(lich), lich_file_sha256=sha(lich),
+                               thu=False, cham_lai=2, ket_luan='ket_luan', model_khoa=kcr['model'], nhom=kcr['nhom'],
+                               hang_so_sha256=kcr['hang_so_sha256'], kiem_cheo_khung_sha256=sha(checks),
+                               nguong_dung={c: {k: v[k] for k in ('nguong_m', 'nguong_tho_m')}
+                                            for c, v in read(root / 'u_so.json')['chuoi'].items()},
                                u_so_sha256=sha(root / 'u_so.json')))
     clock = dict(format='c8b_gio_v1', task=TASK, moc_mau=True, ok=True, nodes_s=[camera.OFFSET], cua_so_ghep_log_s=[19., 21.],
                  sha256=dict(esp32=sha(root / 'esp32.csv'), frames=sha(frames)), session_sha256=sha(session))
@@ -137,30 +149,16 @@ def grid(d, root, scorer_args, name, extra):
     return out / 'luoi.json'
 
 
-def premise(d, kcr, tk, man):
-    _doan(kcr, None, tk)
-    sessions = {k: d / f'{k}.json' for k in kc.vai_tro(kcr)}
-    for k, path in sessions.items():
-        video = put(d / f'{k}.mov', k)
-        kcr['sessions'][k] = dict(file=str(path), sha256=sha(path), video=str(video), video_sha256=sha(video))
-    groups = kc.make_groups(kc.ID_KHOA)
-    kcr.update(id_khoa=list(kc.ID_KHOA), nhom=groups, u_so_sha256=sha(d / 'u_so.json'),
-               theo_thoi_gian={k: dict(rieng_m={str(i): 0.0002 for i in kc.ID_KHOA}) for k in sessions})
-    kc_path = put(d / 'kiem_cheo.json', kcr)
-    plan = ['H_a', 'H_b', 'R1', 'H_z']
-    plan_path = d / 'plan.txt'
-    plan_path.write_text('\n'.join(plan), encoding='utf-8')
-    tk.update(nhom=groups, u_so_sha256=kcr['u_so_sha256'], session_sha256=sha(sessions['H_a']),
-              kiem_cheo_sha256=sha(kc_path), ke_hoach=dict(file=str(plan_path), sha256=sha(plan_path), luot=['R1'], su_kien=plan))
-    tk['luot'].pop('R2')
-    r = tk['luot']['R1']
-    for role, path in dict(track=d / 'H0/track.json', frames=d / 'H0/frames.csv', kiem_cheo_khung=put(d / 'kc_khung.json', {})).items():
-        r.setdefault('duong_dan', {})[role] = str(path)
-        r['nguon'][role + '_sha256'] = sha(path)
-    tk_path = put(d / 'tung_khung.json', tk)
-    td = d / 'tien_de.json'
-    assert cli(kc, 'tien_de', '--session-id', 'S1', '--ngay', log.now().date().isoformat(), '--kiem-cheo', kc_path,
-               '--u-so', d / 'u_so.json', '--tung-khung', tk_path, '--manifest', man, '--out', td) == 0
+def premise_cli(d, td, *manifests):
+    args = [a for path in manifests for a in ('--manifest', path)]
+    return cli(kc, 'tien_de', '--session-id', 'S1', '--ngay', log.now().date().isoformat(),
+               '--kiem-cheo', d / 'kiem_cheo.json', '--u-so', d / 'u_so.json',
+               '--tung-khung', d / 'tung_khung.json', *args, '--out', td)
+
+
+def premise(d, name, *manifests):
+    td = d / name
+    assert premise_cli(d, td, *manifests) == 0
     assert read(td)['ket_qua'] == 'dat', read(td)['ly_do']
     return td
 
@@ -176,22 +174,33 @@ def campaign(tmp_path_factory):
     pose = read(d / 'gate.json')['camera']['c8b']['moc_dich']['nguon']['car_pose']
     make_log(d)
     put(d / 'clip', 'synthetic run video')
-    for k in kc.CLIPS_REQUIRED:
-        put(d / f'{k}.json', dict(name=k, car_side_m=pose['side_m'], kappa=pose['kappa'],
-                                  tag_h_m=pose['h_m'], car_pose_version=pose['phien_ban']))
     kcr, us, tk = _td_inputs()
+    _doan(kcr, us, tk)
+    for k in kc.vai_tro(kcr):
+        video = put(d / f'{k}.mov', k)
+        session = put(d / f'{k}.json', dict(video_sha256=sha(video), car_side_m=pose['side_m'], kappa=pose['kappa'],
+                                            tag_h_m=pose['h_m'], car_pose_version=pose['phien_ban']))
+        kcr['sessions'][k] = dict(file=str(session), sha256=sha(session), video=str(video), video_sha256=sha(video))
     groups = kc.make_groups(kc.ID_KHOA)
     for c, comparators in kc.comparators(groups).items():
         us['chuoi'][c]['tap_tinh'] = [dict(nhom_dich=t, tap=sorted(i for i in kc.ID_KHOA if
              not any(i in groups[e] for e in excluded))) for t, excluded in comparators.items()]
     put(d / 'u_so.json', us)
-    return d, kcr, tk
+    kcr.update(id_khoa=list(kc.ID_KHOA), nhom=groups, u_so_sha256=sha(d / 'u_so.json'),
+               theo_thoi_gian={k: dict(rieng_m={str(i): 0.0002 for i in kc.ID_KHOA}) for k in kcr['sessions']})
+    put(d / 'kiem_cheo.json', kcr)
+    (d / 'plan.txt').write_text('H_a\nH_b\nR1\nH_z\n')
+    return d
 
 
 def scoring(root, lan):
     d = root / lan
     args = camera_inputs(d, root, root / ('H_a.json' if lan == 'H0' else 'H_z.json'))
-    luoi = grid(d, root, args, 'grid', ['--lan-cham', lan, '--cung-buoi-12b', 'true', '--u-so', root / 'u_so.json'])
+    if lan == 'H0':
+        assert cli(kc, 'tung_khung', '--buoi', 'S1', '--kiem-cheo', root / 'kiem_cheo.json', '--u-so', root / 'u_so.json',
+                   '--ke-hoach', root / 'plan.txt', '--luot', f'R1={d}', '--out', root / 'tung_khung.json') == 0
+    luoi = grid(d, root, args, 'grid', ['--lan-cham', lan, '--cung-buoi-12b', 'true', '--u-so', root / 'u_so.json',
+                                        '--doan-buoi', root / 'kiem_cheo.json', root / 'tung_khung.json'])
     moved = []
     for kind in ('xy', 'psi'):
         p = grid(d, root, args, kind, ['--khung-nhieu', d / 'khung.jsonl', '--khung-nhieu-loai', kind])
@@ -204,12 +213,17 @@ def scoring(root, lan):
 
 @pytest.fixture(scope='module')
 def h0(campaign):
-    return scoring(campaign[0], 'H0')
+    return scoring(campaign, 'H0')
+
+
+@pytest.fixture(scope='module')
+def h1(campaign, h0):
+    return scoring(campaign, 'H1')
 
 
 @pytest.fixture(scope='module')
 def td(campaign, h0):
-    return premise(*campaign, h0[1])
+    return premise(campaign, 'tien_de.json', h0[1])
 
 
 def ledger_result(ds, luoi, u_files, final, so, td):
@@ -237,7 +251,7 @@ def ledger_result(ds, luoi, u_files, final, so, td):
 
 
 def test_x3cd_1_cli_chain(campaign, h0, td):
-    d, _, _ = campaign
+    d = campaign
     luoi, man, u, args, _ = h0
     block = read(luoi)['khung_tuong_doi_v1']
     sid = block['lan_cham_id']
@@ -258,28 +272,72 @@ def test_x3cd_1_cli_chain(campaign, h0, td):
     assert read(bad_u)['manifest_sha256'] == sha(bad)
 
 
-def test_x3cd_1_h1_manifest_and_gop(campaign, h0, td):
-    d, _, _ = campaign
+def test_x3v2_1_cli_h0_h1_dat(campaign, h0, h1, td):
+    d = campaign
     grid0, _, u0, _, _ = h0
-    h1, man, u, args, moved = scoring(d, 'H1')
+    grid1, man, u, args, moved = h1
     only = d / 'H1/manifest_only.json'
     assert cli(um, *args, '--out', only, *moved) == 0
     so = put(d / 'over.json', dict(DRIFT_OVER, s0_session_sha256=sha(d / 'H_a.json'), s1_session_sha256=sha(d / 'H_z.json')))
     final = d / 'over_final.json'
     assert cli(drift, 'gop', '--drift', so, '--s0-score', grid0, '--s0-track', d / 'H0/track.json',
-               '--s1-score', h1, '--s1-track', d / 'H1/track.json', '--out', final) == 0
+               '--s1-score', grid1, '--s1-track', d / 'H1/track.json', '--out', final) == 0
     cd = read(final)['calib_drift']
-    canonical = json.dumps(read(h1), ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
-    assert cd['h1_score'] == read(h1)
+    canonical = json.dumps(read(grid1), ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    assert cd['h1_score'] == read(grid1)
     assert cd['h1_score_sha256'] == hashlib.sha256(canonical).hexdigest() == read(man)['file_cham_sha256']
     assert read(only)['file_cham_sha256'] == read(man)['file_cham_sha256']
-    assert read(man)['file_cham']['sha256'] == sha(h1)
-    assert read(man)['lan_cham_id'] == read(h1)['khung_tuong_doi_v1']['lan_cham_id']
+    assert read(man)['file_cham']['sha256'] == sha(grid1)
+    assert read(man)['lan_cham_id'] == read(grid1)['khung_tuong_doi_v1']['lan_cham_id']
     assert read(man)['lan_cham_id'] != read(grid0)['khung_tuong_doi_v1']['lan_cham_id']
     assert read(u)['manifest_sha256'] == sha(man)
+    assert read(grid1)['outcome'] == read(grid0)['outcome'] == 'dat'
+    segment = dict(h_mo_sha256=sha(d / 'H_a.mov'), h_dong_sha256=sha(d / 'H_z.mov'))
+    for score in (grid0, grid1):
+        assert read(score)['khung_tuong_doi_v1']['luot']['doan_buoi'] == segment
     assert not read(td)['h1_ho_tro']
     assert ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td) == (
-        'chua_ket_luan', 'tien_de_khong_phu_h1,h1_khac_doan_buoi')
+        'chua_ket_luan', 'tien_de_khong_phu_h1')
+    both = premise(d, 'tien_de_h1.json', man, h0[1])
+    data = read(both)
+    assert data['h1_ho_tro'] is True
+    assert data['sha256']['luot']['R1@H1'] == dict(lan_cham='H1', lan_cham_id=read(man)['lan_cham_id'],
+            track=sha(d / 'H1/track.json'), frames=sha(d / 'H1/frames.csv'), kiem_cheo_khung=sha(d / 'H1/kiem_cheo_khung.csv'))
+    assert data['sha256']['luot']['R1@H1']['frames'] != data['sha256']['luot']['R1']['frames']
+    assert ledger_result(d / 'ledger_both', grid0, {'H0': u0, 'H1': u}, final, so, both) == ('dat', '')
+
+
+@pytest.mark.parametrize('fault', ['segment', 'missing-segment', 'session-path', 'frames-path', 'opening-track',
+                                   'canonical-hash', 'duplicate', 'short-coverage'])
+def test_x3v2_1_premise_checks_h1_evidence(campaign, h0, h1, tmp_path, fault):
+    grid, man = map(read, h1[:2])
+    block = grid['khung_tuong_doi_v1']
+    if fault == 'segment':
+        block['luot']['doan_buoi']['h_dong_sha256'] = sha(campaign / 'H_b.mov')
+    elif fault == 'missing-segment':
+        del block['luot']['doan_buoi']
+    elif fault in ('session-path', 'frames-path'):
+        role, path = ('session', 'H_b.json') if fault == 'session-path' else ('frames', 'H0/frames.csv')
+        next(r for r in block['nguon'] if r['vai_tro'] == role)['duong_dan'] = str(campaign / path)
+    elif fault in ('opening-track', 'short-coverage'):
+        track = campaign / 'H0/track.json'
+        if fault == 'short-coverage':
+            (tmp_path / 'frames.csv').write_bytes((campaign / 'H1/frames.csv').read_bytes())
+            checks = tmp_path / 'kiem_cheo_khung.csv'
+            checks.write_text('khung,moc,nhom,ex,ey\n')
+            track = put(tmp_path / 'track.json', dict(read(campaign / 'H1/track.json'), kiem_cheo_khung_sha256=sha(checks)))
+        next(r for r in block['nguon'] if r['vai_tro'] == 'track').update(ref(track))
+    del block['lan_cham_id']
+    block['lan_cham_id'] = man['lan_cham_id'] = log._scoring_id(block)
+    p = put(tmp_path / 'grid.json', grid)
+    man.update(file_cham=ref(p), file_cham_sha256=sha(p) if fault == 'canonical-hash' else log.canonical_sha256(grid))
+    manifest = put(tmp_path / 'manifest.json', man)
+    out = tmp_path / 'premise.json'
+    code = premise_cli(campaign, out, h0[1], manifest, *([manifest] if fault == 'duplicate' else []))
+    if fault == 'short-coverage':
+        assert code == 0 and read(out)['luot_thieu_kiem'] == ['R1@H1']
+    else:
+        assert code == 2 and not out.exists()
 
 
 def test_x3cd_1_gop_hashes_the_embedded_score(tmp_path):

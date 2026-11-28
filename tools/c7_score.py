@@ -2875,9 +2875,33 @@ def campaign_node(a, score, track, events, track_sha):
     if not float(t0).is_integer() or not _hex64(track.get('video_sha256')):
         raise ValueError('campaign scoring needs an integral t0_log_us and the tracked video SHA')
     calibration = {'a6', 'xoay_q', 'truc_xe', 'khoa', 'session', 'cau_hinh_cham'}
-    block.update(luot=dict(task=a.task, lan_cham=a.lan_cham, cung_buoi_12b=a.cung_buoi_12b == 'true',
-                           t0_log_us=int(t0), frames_sha256=score['frames_sha256'], esp32_sha256=score['esp32_sha256'],
-                           video_sha256=track['video_sha256']),
+    run = dict(task=a.task, lan_cham=a.lan_cham, cung_buoi_12b=a.cung_buoi_12b == 'true',
+               t0_log_us=int(t0), frames_sha256=score['frames_sha256'], esp32_sha256=score['esp32_sha256'],
+               video_sha256=track['video_sha256'])
+    if a.doan_buoi:
+        import c7_kiem_cheo as kc
+        kc_file, tk_file = a.doan_buoi
+        result, kc_sha = kc.load_json_sha(kc_file)
+        tk, tk_sha = kc.load_json_sha(tk_file)
+        if result.get('version') != kc.VERSION or result.get('thu') or tk.get('kiem_cheo_sha256') != kc_sha:
+            raise ValueError('--doan-buoi needs matching kiem_cheo and tung_khung results')
+        kc.check_ident(result, tk)
+        segment, opening, closing = kc.campaign_segment(result, kc.checked_plan(tk), a.luot_id)
+        checked = tk['luot'][a.luot_id]
+        base_track, base_sha = kc.load_json_sha(checked['duong_dan']['track'])
+        if (base_sha != checked['nguon']['track_sha256'] or base_track['video_sha256'] != run['video_sha256']
+                or track['u_so_sha256'] != tk['u_so_sha256'] or (a.lan_cham == 'H0' and base_sha != track_sha)):
+            raise ValueError('campaign track differs from the planned run')
+        session_sha, clip_sha = ((opening, segment['h_mo_sha256']) if a.lan_cham == 'H0'
+                                 else (closing, segment['h_dong_sha256']))
+        if track['session_sha256'] != session_sha or ses.get('video_sha256') != clip_sha:
+            raise ValueError('campaign session differs from the planned calibration clip')
+        run['doan_buoi'] = segment
+        for role, path, digest in (('kiem_cheo', kc_file, kc_sha), ('tung_khung', tk_file, tk_sha),
+                                   ('ke_hoach', tk['ke_hoach']['file'], tk['ke_hoach']['sha256'])):
+            refs[role] = dict(duong_dan=os.path.abspath(path), sha256=digest)
+            calibration.add(role)
+    block.update(luot=run,
                  cau_hinh_cham_sha256=score['hang_so']['sha256'],
                  nguon_chien_dich=[dict(vai_tro=r, pham_vi='hieu_chuan' if r in calibration else 'luot', **ref)
                                    for r, ref in sorted(refs.items())],
@@ -2919,12 +2943,16 @@ def main(argv=None):
                          'dependence check; never a scoring of the run: write it outside the C8 folder)')
     ap.add_argument('--khung-nhieu-loai', default=None, choices=('xy', 'psi'))
     ap.add_argument('--lan-cham', choices=('H0', 'H1'), help='record the identity inputs of a campaign grid node')
+    ap.add_argument('--doan-buoi', nargs=2, metavar=('KIEM_CHEO', 'TUNG_KHUNG'),
+                    help='identify the calibration clips of --luot-id from the checked session plan (H0 and H1)')
     ap.add_argument('--cung-buoi-12b', choices=('true', 'false'), help='whether 12b was in the session of the run')
     ap.add_argument('--u-so', help='u_so.json used to track the campaign frames')
     ap.add_argument('--tap-moc', help='defaults to tap_moc.json beside the final schedule')
     a = ap.parse_args(argv)
     try:
-        if any((a.lan_cham, a.cung_buoi_12b, a.u_so, a.tap_moc)) and not all(
+        if a.doan_buoi and not a.luot_id:
+            raise ValueError('--doan-buoi needs --luot-id')
+        if any((a.lan_cham, a.cung_buoi_12b, a.u_so, a.tap_moc, a.doan_buoi)) and not all(
                 (a.lan_cham, a.cung_buoi_12b, a.u_so, a.gio_c8b, a.tuong_doi)):
             raise ValueError('campaign nodes need --lan-cham, --cung-buoi-12b, --u-so, --gio-c8b and --tuong-doi')
         if (a.khung_nhieu or a.khung_nhieu_loai) and not (a.khung_nhieu and a.khung_nhieu_loai and a.tuong_doi):

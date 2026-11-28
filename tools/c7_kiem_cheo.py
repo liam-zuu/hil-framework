@@ -1573,20 +1573,66 @@ def plan_order_problems(ev, roles=CLIPS_REQUIRED):
     return p
 
 
+def checked_plan(tk):
+    plan = tk['ke_hoach']
+    events, runs, digest = read_plan_sha(plan['file'])
+    if (digest, events, runs) != (plan['sha256'], plan.get('su_kien'), plan.get('luot')):
+        raise KCError('ke_hoach: the file is not the plan tung_khung read (sha256 / events, KCJ1-2)')
+    return events
+
+
+def campaign_segment(kc, events, rid):
+    problems = plan_order_problems(events, vai_tro(kc))
+    if problems or rid not in events or rid in CLIPS_REQUIRED:
+        raise KCError(f'ke_hoach: no checked segment for {rid!r}: {problems}')
+    i = events.index(rid)
+    # H_b repeats the opening calibration for u_so. H_m closes the first interval and opens the next.
+    opening = 'H_m' if 'H_m' in events[:i] else 'H_a'
+    closing = next((n for n in events[i + 1:] if n in ('H_m', 'H_z')), None)
+    if closing is None:
+        raise KCError(f'ke_hoach: no closing clip for {rid!r}')
+    start, end = (kc['sessions'][n] for n in (opening, closing))
+    segment = dict(h_mo_sha256=_hex(start['video_sha256'], opening), h_dong_sha256=_hex(end['video_sha256'], closing))
+    if segment['h_mo_sha256'] == segment['h_dong_sha256'] or start['sha256'] == end['sha256']:
+        raise KCError(f'{rid}: segment needs distinct opening and closing clips and sessions')
+    return segment, start['sha256'], end['sha256']
+
+
+def checked_track(tp, rid, kc, sha_u, sessions, chains, frames_path=None):
+    d = os.path.dirname(tp)
+    tr, track_sha = load_json_sha(tp)
+    fp = frames_path or os.path.join(d, 'frames.csv')
+    kp = os.path.join(d, 'kiem_cheo_khung.csv')
+    want_ng = {c: dict(nguong_m=v['nguong_m'], nguong_tho_m=v['nguong_tho_m']) for c, v in chains.items()}
+    if tr.get('session_sha256') not in sessions:
+        raise KCError(f'{rid}: track session_sha256 differs from the planned session')
+    for k, want in (('u_so_sha256', sha_u), ('model_khoa', kc['model']),
+                    ('nhom', kc['nhom']), ('hang_so_sha256', kc.get('hang_so_sha256')), ('nguong_dung', want_ng),
+                    ('frames_sha256', sha256_file(fp)), ('kiem_cheo_khung_sha256', sha256_file(kp))):
+        if tr.get(k) != want:
+            raise KCError(f'{rid}: track {k} {tr.get(k)!r} is not {want!r} (KC1-10, KCC1-8, KCC1-9)')
+    problems = track_final_problems(tr)
+    if problems:
+        raise KCError(f'{rid}: not a final track: {problems}')
+    frames = _read_csv(fp)
+    run = run_frame_check(frames, _read_csv(kp), tr, kc['nhom'], chains)
+    run['nguon'] = dict(track_sha256=track_sha, frames_sha256=tr['frames_sha256'],
+                        kiem_cheo_khung_sha256=tr['kiem_cheo_khung_sha256'])
+    run['duong_dan'] = dict(track=os.path.abspath(tp), frames=os.path.abspath(fp), kiem_cheo_khung=os.path.abspath(kp))
+    return run, frames, tr
+
+
 def tung_khung(a):
-    kc = _load_json(a.kiem_cheo)
+    kc, sha_kc = load_json_sha(a.kiem_cheo)
     if kc.get('version') != VERSION or kc.get('buoi') != a.buoi:
         raise KCError(f'{a.kiem_cheo}: not a {VERSION} result of buoi {a.buoi}')
     if kc.get('thu'):
         raise KCError('kiem_cheo result made with --thu or --max-frames')
-    us = _load_json(a.u_so)
-    sha_u = sha256_file(a.u_so)
+    us, sha_u = load_json_sha(a.u_so)
     if sha_u != kc.get('u_so_sha256'):
         raise KCError('u_so.json is not the one of the kiem_cheo result (sha256)')
-    groups = kc['nhom']
     chains = us['chuoi']
     sha_ha = kc['sessions']['H_a']['sha256']
-    want_ng = {c: dict(nguong_m=v['nguong_m'], nguong_tho_m=v['nguong_tho_m']) for c, v in chains.items()}
     ev, plan, plan_sha = read_plan_sha(a.ke_hoach)
     # TD1-2 (KCC1-12 per run): marks whose own shift at H_m / H_z is above the chain-xe threshold (KCC2-1: H_b not)
     ng = chains['xe']['nguong_m']
@@ -1607,27 +1653,15 @@ def tung_khung(a):
         if dn in dirs:
             raise KCError(f'--luot {rid}: directory {d} given for two runs (TD1-6)')
         dirs.add(dn)
-        tr = _load_json(os.path.join(d, 'track.json'))
-        fp, kp = os.path.join(d, 'frames.csv'), os.path.join(d, 'kiem_cheo_khung.csv')
-        fs = sha256_file(fp)
+        sessions = [sha_ha]
+        if 'H_m' in kc['sessions'] and 'H_m' in ev[:ev.index(rid)] and not plan_order_problems(ev, vai_tro(kc)):
+            # Older H0 tracks use H_a throughout. Also accept the opening calibration after H_m.
+            sessions.append(kc['sessions']['H_m']['sha256'])
+        r, frows, tr = checked_track(os.path.join(d, 'track.json'), rid, kc, sha_u, sessions, chains)
+        fs = r['nguon']['frames_sha256']
         if fs in frames_sha:
             raise KCError(f'--luot {rid}: same frames.csv as {frames_sha[fs]} (TD1-6)')
         frames_sha[fs] = rid
-        for k, want in (('u_so_sha256', sha_u), ('session_sha256', sha_ha), ('model_khoa', kc['model']),
-                        ('nhom', groups), ('hang_so_sha256', kc.get('hang_so_sha256')), ('nguong_dung', want_ng),
-                        ('frames_sha256', sha256_file(fp)), ('kiem_cheo_khung_sha256', sha256_file(kp))):
-            if tr.get(k) != want:
-                raise KCError(f'{rid}: track {k} {tr.get(k)!r} is not {want!r} (KC1-10, KCC1-8, KCC1-9)')
-        tp_ = track_final_problems(tr)               # KCP4-4 (C33-12): every track, not only with marks excluded
-        if tp_:
-            raise KCError(f'{rid}: not a final track: {tp_}')
-        frows = _read_csv(fp)
-        r = run_frame_check(frows, _read_csv(kp), tr, groups, chains)
-        tp = os.path.join(d, 'track.json')
-        r['nguon'] = dict(track_sha256=sha256_file(tp), frames_sha256=tr['frames_sha256'],
-                          kiem_cheo_khung_sha256=tr['kiem_cheo_khung_sha256'])
-        r['duong_dan'] = dict(track=os.path.abspath(tp), frames=os.path.abspath(fp),       # TD3-2
-                              kiem_cheo_khung=os.path.abspath(kp))
         if frows and 'moc_neo_xe' in frows[0]:      # KCJ1-5: known contradictions kept even when other anchors lack
             for i in run_contradictions(frows, tr, set(over)):
                 mau += [dict(luot=rid, clip=n, moc=i) for n in over[i]]
@@ -1637,8 +1671,8 @@ def tung_khung(a):
     thieu_luot = sorted(set(plan) - set(luot))
     mau.sort(key=lambda x: (x['luot'], x['clip'], x['moc']))
     thieu_neo = sorted(k for k, v in luot.items() if v['thieu_du_lieu_neo'])
-    out = dict(version=TUNG_KHUNG_VERSION, buoi=a.buoi, model=kc['model'], nhom=groups, moc=kc.get('moc'),
-               hang_so_sha256=kc.get('hang_so_sha256'), kiem_cheo_sha256=sha256_file(a.kiem_cheo), u_so_sha256=sha_u,
+    out = dict(version=TUNG_KHUNG_VERSION, buoi=a.buoi, model=kc['model'], nhom=kc['nhom'], moc=kc.get('moc'),
+               hang_so_sha256=kc.get('hang_so_sha256'), kiem_cheo_sha256=sha_kc, u_so_sha256=sha_u,
                session_sha256=sha_ha, cham_lai=True,
                ke_hoach=dict(file=os.path.abspath(a.ke_hoach), sha256=plan_sha, luot=plan, su_kien=ev),
                tung_khung_max_m=e_all, luot=luot, luot_thieu=sorted(r for r, v in luot.items() if v['thieu']),
@@ -2840,38 +2874,82 @@ def tien_de_eval(kc, us, tk, sha_kc, sha_us, sha_tk, thay=None):
                 **({} if duoi_l170 is None else dict(kiem_h_duoi_nguong_L170=duoi_l170)))
 
 
-def bind_manifests(paths, out, nguon):
-    """Attach the identity published by each scoring to its checked run in tung_khung."""
-    from rq3_log import written_scoring_id
+def check_h1_record(block, grid_path, rid, kc, tk, us, closing, clip):
+    refs = {r['vai_tro']: r for r in block['nguon']}
+    base = os.path.dirname(grid_path)
+    paths = {}
+    for role in ('session', 'track', 'frames'):
+        p = refs[role].get('duong_dan')
+        if not isinstance(p, str) or not p:
+            raise KCError(f'{rid}: missing H1 {role} path')
+        paths[role] = os.path.join(base, p)
+    session, session_sha = load_json_sha(paths['session'])
+    if session_sha != closing or not isinstance(session, dict) or session.get('video_sha256') != clip:
+        raise KCError(f'{rid}: H1 session is not of the closing clip')
+    h0 = tk['luot'][rid]
+    h0_track, h0_sha = load_json_sha(h0['duong_dan']['track'])
+    checked, frames, track = checked_track(paths['track'], rid, kc, tk['u_so_sha256'], [closing], us['chuoi'], paths['frames'])
+    run = block['luot']
+    if (h0_sha != h0['nguon']['track_sha256'] or not h0_track['video_sha256'] == track['video_sha256'] == run['video_sha256']
+            or checked['nguon']['track_sha256'] != refs['track']['sha256']
+            or not track['frames_sha256'] == refs['frames']['sha256'] == run['frames_sha256']):
+        raise KCError(f'{rid}: H1 track or frames differ from the scored run')
+    if checked['thieu_du_lieu_neo'] or checked['tap_chua_tinh'] or run_contradictions(
+            frames, track, {m['moc'] for m in tk['moc_vuot_sau']}):
+        raise KCError(f'{rid}: H1 track lacks checked anchors or contradicts the session')
+    return checked
+
+
+def bind_manifests(paths, out, nguon, kc, tk, us, events):
+    """Bind H0 to tung_khung and check the closing calibration's own track before recording H1."""
+    from rq3_log import canonical_sha256, written_scoring_id
     records = out['sha256']['luot'] or {}
     for path in paths:
         man, digest = load_json_sha(path)
         rid = man.get('luot_id') if isinstance(man, dict) else None
-        record = records.get(rid) if isinstance(rid, str) else None
-        if record is None or man.get('format') != 'u_moc_manifest_v1' or 'lan_cham_id' in record:
+        if not isinstance(rid, str) or tk is None or rid not in tk['luot'] or man.get('format') != 'u_moc_manifest_v1':
             raise KCError(f'{path}: expected one scoring manifest of a checked run (luot_id {rid!r})')
-        # tung_khung checks the track from H_a. This premise has h1_ho_tro=false.
-        if man.get('lan_cham') != 'H0':
-            raise KCError(f'{path}: the session premise covers only the H0 scoring of {rid}')
+        lan = man.get('lan_cham')
+        key = rid if lan == 'H0' else f'{rid}@H1'
+        if lan not in ('H0', 'H1') or (key in records and (lan == 'H1' or 'lan_cham_id' in records[key])):
+            raise KCError(f'{path}: invalid or repeated scoring record {key!r}')
         ref = man['file_cham']
         if not isinstance(ref, dict) or not isinstance(ref.get('duong_dan'), str):
             raise KCError(f'{path}: expected file_cham of {rid}')
-        sc, raw_sha = load_json_sha(os.path.join(os.path.dirname(os.path.abspath(path)), ref['duong_dan']))
+        grid_path = os.path.join(os.path.dirname(os.path.abspath(path)), ref['duong_dan'])
+        sc, raw_sha = load_json_sha(grid_path)
         block = sc.get('khung_tuong_doi_v1') if isinstance(sc, dict) else None
         sid = written_scoring_id(block)
-        if (not sid or sid != man.get('lan_cham_id') or block['luot']['lan_cham'] != 'H0'
+        if (not sid or sid != man.get('lan_cham_id') or block['luot']['lan_cham'] != lan
                 or man.get('task') != block['luot']['task'] or sc['task'] != man['task']):
             raise KCError(f'{path}: manifest and scoring disagree on lan_cham_id or lan_cham')
         inputs = man['dau_vao']
+        run = block['luot']
         sources = {r['vai_tro']: r['sha256'] for r in block['nguon']}
-        if (ref['sha256'] != raw_sha or man['file_cham_sha256'] != raw_sha
-                or inputs['frames']['sha256'] != record['frames'] or block['luot']['frames_sha256'] != record['frames']
-                or sources.get('track') != record['track']
+        session_sha = kc['sessions']['H_a']['sha256']
+        if lan == 'H1' or 'doan_buoi' in run:
+            segment, opening, closing = campaign_segment(kc, events, rid)
+            if run.get('doan_buoi') != segment:
+                raise KCError(f'{key}: doan_buoi differs from the checked plan')
+            session_sha = opening if lan == 'H0' else closing
+        if (ref['sha256'] != raw_sha or man['file_cham_sha256'] != (raw_sha if lan == 'H0' else canonical_sha256(sc))
+                or inputs['frames']['sha256'] != run['frames_sha256']
                 or not inputs['u_so']['sha256'] == sources.get('u_so') == out['sha256']['u_so']
-                or not inputs['session']['sha256'] == sources.get('session') == out['sha256']['sessions']['H_a']):
+                or not inputs['session']['sha256'] == sources.get('session') == session_sha):
             raise KCError(f'{path}: manifest is not of the checked scoring, frames or session ({rid})')
-        record.update(lan_cham_id=sid, lan_cham='H0')
-        nguon.append(dict(vai_tro=f'manifest_{rid}', duong_dan=os.path.abspath(path), sha256=digest))
+        if lan == 'H1':
+            checked = check_h1_record(block, grid_path, rid, kc, tk, us, session_sha, segment['h_dong_sha256'])
+            if checked['thieu']:
+                out['luot_thieu_kiem'].append(key)
+            records[key] = {role: checked['nguon'][role + '_sha256'] for role in checked['duong_dan']}
+            for role, p in checked['duong_dan'].items():
+                nguon.append(_rehash(p, records[key][role], f'{role}_{key}'))
+            out['luot'].append(key)
+            out['h1_ho_tro'] = True
+        elif run['frames_sha256'] != records[rid]['frames'] or sources.get('track') != records[rid]['track']:
+            raise KCError(f'{path}: H0 frames or track differ from tung_khung')
+        records[key].update(lan_cham_id=sid, lan_cham=lan)
+        nguon.append(dict(vai_tro=f'manifest_{key}', duong_dan=os.path.abspath(path), sha256=digest))
 
 
 def tien_de(a):
@@ -2892,12 +2970,12 @@ def tien_de(a):
     for n, s in sorted((kc.get('sessions') or {}).items()):
         nguon.append(_rehash(s['file'], s['sha256'], f'session_{n}'))
         nguon.append(_rehash(s.get('video'), s.get('video_sha256'), f'clip_{n}'))
+    ev = []
     if tk is not None:
         nguon.append(dict(vai_tro='tung_khung', duong_dan=os.path.abspath(a.tung_khung), sha256=sha_tk))
-        ev, runs, sh = read_plan_sha(tk['ke_hoach']['file'])                     # KCJ1-2: the verified content
-        if sh != tk['ke_hoach']['sha256'] or ev != tk['ke_hoach'].get('su_kien') or runs != tk['ke_hoach'].get('luot'):
-            raise KCError('ke_hoach: the file is not the plan tung_khung read (sha256 / events, KCJ1-2)')
-        nguon.append(dict(vai_tro='ke_hoach', duong_dan=os.path.abspath(tk['ke_hoach']['file']), sha256=sh))
+        ev = checked_plan(tk)
+        nguon.append(dict(vai_tro='ke_hoach', duong_dan=os.path.abspath(tk['ke_hoach']['file']),
+                          sha256=tk['ke_hoach']['sha256']))
         for rid, v in sorted(tk['luot'].items()):
             dd = v.get('duong_dan') or {}
             nguon.append(_rehash(dd.get('track'), v['nguon']['track_sha256'], f'track_{rid}'))
@@ -2906,7 +2984,7 @@ def tien_de(a):
     if thay is not None:                            # L170: the declaration read, whether it applied or not
         nguon.append(dict(vai_tro='h_cuoi_thay_the', **thay['file']))
     if getattr(a, 'manifest', None):
-        bind_manifests(a.manifest, out, nguon)
+        bind_manifests(a.manifest, out, nguon, kc, tk, us, ev)
     out.update(ngay=a.ngay, buoi=a.session_id, nguon=nguon)
     write_new(a.out, out)
     _say(f"tien_de_buoi {a.session_id}: {out['ket_qua']} ({', '.join(out['ly_do']) or 'khong ly do'}); "
@@ -3732,7 +3810,7 @@ def main(argv=None):
     d.add_argument('--kiem-cheo', dest='kiem_cheo', required=True)
     d.add_argument('--u-so', dest='u_so', required=True)
     d.add_argument('--tung-khung', dest='tung_khung')
-    d.add_argument('--manifest', action='append', help='H0 campaign scoring manifest for one checked luot_id (repeatable)')
+    d.add_argument('--manifest', action='append', help='H0 or H1 campaign scoring manifest for a checked run (repeatable)')
     d.add_argument('--out', required=True)
     d.add_argument('--h-cuoi-thay-the', dest='h_cuoi_thay_the', default=None,
                    help='L170: c8_h_cuoi_thay_the_v1 declaration of the session (GATE); the declared clip H_z of a '
