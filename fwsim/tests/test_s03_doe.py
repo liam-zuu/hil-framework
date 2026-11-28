@@ -2705,7 +2705,9 @@ def test_v86_main_run_order_and_plan_meta(tmp_path, monkeypatch, capsys):
         import s03_w
         locked = s03_w.read_locked(root)
         assert W == {c: s03_w.selected_nodes(c, locked[c]) for c in controllers}
-        seen['meta_running'] = 'status: "running: sealed phases' in meta
+        # v8.8 3.1a (proposal v4 1m): the sweep is done and W is locked (W_sha256) before the screening step
+        seen['meta_running'] = ('status: "running: the sweep is done' in meta
+                                and '; W is locked (W_sha256)' in meta)
         seen['plan'] = next((l for l in meta.splitlines() if l.startswith('sang_loc: ')), '')
         seen['public'] = {n: os.path.isfile(os.path.join(root, n))
                           for n in ('sweep.csv', 'sweep_counts.csv', 'levels.csv',

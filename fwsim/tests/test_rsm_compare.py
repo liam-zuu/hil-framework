@@ -1875,7 +1875,8 @@ def test_end_to_end_with_a_real_s04_tool_check(tmp_path, monkeypatch, capsys):
     s03 = make_s03(tmp_path, dll=_DLL, levels=lv, gate=(0.2,), trial=True)   # v6.7 8: --tool-check needs an S03 --trial
     out = repo / '05_DATA' / 'results' / 'S04' / 'run01'
     common = ['--tool-check', '--controller', 'PID', '--s03', str(s03), '--pop', '4', '--gen-base', '1',
-              '--gen-max', '1', '--dll', _DLL, '--out', str(out)]
+              '--gen-max', '1', '--dll', _DLL, '--out', str(out),
+              '--t-ga-hours', '2', '--t-s3-hours', '1']           # S04 v6.10 4.3 (B4): T_GA before level 0
     monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial'] + common)
     assert s4.main() in (0, 2)
     monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--seeds', '1'] + common)
