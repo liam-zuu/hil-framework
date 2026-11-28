@@ -1449,13 +1449,14 @@ def test_gc6_2_lost_kinds_from_the_sources(tmp_path):
                               kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
         with pytest.raises(GC.GateFileError, match=msg):
             GC.check_nguon(d, goc)
-    # M2 with the independent evidence: counted, accepted
+    # The declared window and boot time agree, but the capture has no raw boot evidence.
     d, goc = build_c8(tmp_path / 'g')
     tb = dict(co_boot=True, t_boot_log_s=5.0, du_cua_so=True, trang_thai='truot', thao_tac=['boot'])
     _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=True, ops=('boot',), luoi_kw=lk,
               gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=True,
                           kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
-    GC.check_nguon(d, goc)
+    with pytest.raises(GC.GateFileError, match='M2 needs the SHA of the raw boot evidence'):
+        GC.check_nguon(d, goc)
 
 
 def _ops(goc, d, x, ops):

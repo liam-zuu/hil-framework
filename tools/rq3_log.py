@@ -1373,6 +1373,10 @@ def check_query_rows(tun: List[dict], ds: str, query_before_name=None, query_aft
                     raise LogError(f'{uid}: --query-{when}-name {name!r} differs from the logged query file {p!r}')
             qs.append(glc.parse_query(raw, f))
         if not need:
+            if r.get('fail_cause') == BOOT_FAIL and r.get('c8b_gio_sha256'):
+                for field, reply in zip(('boot_before', 'boot_after'), qs):
+                    if reply and (r.get(field) or '').lower() != reply['boot'].lower():
+                        raise LogError(f'M2: {field} differs from the saved query reply')
             continue
         why = glc.query_problem(qs[0], qs[1], check_run_boot=False)
         if why:
@@ -2474,6 +2478,8 @@ def _clock_slip(r: dict, ds: str) -> bool:
     path = rd and _file_by_sha(rd, sha)
     if not path:
         raise LogError(f"{r.get('run_uid')}: time file {sha} missing or changed")
+    if cause == BOOT_FAIL:
+        check_query_rows([r], ds)
     got, count, _ = _read_clock_evidence(path, r.get('trajectory'), rd, boot=cause == BOOT_FAIL, row=r)
     if got != sha or flag != str(count).lower():
         raise LogError(f"{r.get('run_uid')}: dem_truot_kiem_gio or SHA differs from its time file")
@@ -2537,14 +2543,15 @@ def read_c8b_gio(path: str, task: Optional[str] = None, results_dir: Optional[st
     return _read_clock_evidence(path, task, results_dir, boot=False)[0]
 
 
-def _check_preboot_log(path, hashes, window, boot_time, results_dir):
+def _check_preboot_log(path, hashes, window, boot_time, results_dir, boot_queries):
     """Replay the same CSV and receive-order evidence that bounded the generator's pre-boot window."""
     from c8_u_imu import InputError
     from c8b_gio import GioError, covered_boot_time, read_log_evidence
     if not _inside(path + '.raw.jsonl', results_dir) or not _inside(path + '.segments.csv', results_dir):
         raise LogError('M2: the raw and segments files must resolve under the run folder')
     try:
-        rows, _, boundary = read_log_evidence(path, scored_boot=True, expected_sha=hashes['esp32'])
+        rows, _, boundary = read_log_evidence(path, scored_boot=True, expected_sha=hashes['esp32'],
+                                              boot_queries=boot_queries)
         measured = covered_boot_time(rows, window) if boundary is not None else None
     except (GioError, InputError, OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
         raise LogError(f'M2: log {path!r} does not cover the pre-boot clock window: {exc}') from exc
@@ -2675,7 +2682,8 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
                     or not gate_c8._same(checks.get('t_boot_log_s'), tb['t_boot_log_s'])):
                 raise LogError('M2: pre-boot evidence disagrees with the boot time of the clock check')
             if not count:
-                _check_preboot_log(esp32_path(row, results_dir), sh, d.get('cua_so_ghep_log_s'), tb['t_boot_log_s'], results_dir)
+                _check_preboot_log(esp32_path(row, results_dir), sh, d.get('cua_so_ghep_log_s'), tb['t_boot_log_s'],
+                                   results_dir, (row.get('boot_before'), row.get('boot_after')))
         if count:
             capture = _check_counted_clock(d, row or {}, results_dir, have, boot)
     return sha, count, capture
@@ -2711,7 +2719,8 @@ def _check_counted_clock(clock, row, results_dir, inputs, boot):
                     return source_file  # u_tu_luot_f checks the bytes against this SHA
                 raise LogError(f'M2: missing clock input with SHA {sha!r}')
 
-            gio.verify_preboot_slip(clock, path, results_dir, find_input)
+            gio.verify_preboot_slip(clock, path, results_dir, find_input,
+                                    boot_queries=(row.get('boot_before'), row.get('boot_after')))
         else:
             # A spare copy of the CSV without its sidecars cannot hide a transition in the capture.
             for p in captures:
@@ -3547,6 +3556,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         bbad = ('the two query answers (gain_send --query outputs read by gain_line_check.read_query) not given: '
                 'two boot strings do not show two questions (R134C4-1)')
     evidence_row = dict(run['row'], results_dir=results_dir, esp32_log=esp32_log, gain_ack_file=gain_ack)
+    if asked:
+        evidence_row.update(boot_before=boot_before or '', boot_after=boot_after or '')
     if esp32_log:
         esp32_path(evidence_row, _results_dir(evidence_row, ds, existing=False))
     if gain_ack:
@@ -3645,8 +3656,6 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
     elif gate_sha256:
         row['gate_json_sha256'] = gate_sha256           # CC1-2
         row.update(lost_gate_file_cols(run['row'], gate_file))                  # GT1-6
-    if asked:
-        row.update(boot_before=boot_before or '', boot_after=boot_after or '')
     if queries is not None:                            # R134 (1): the files the two answers came from
         for (cf, cs), q in zip((QUERY_FILE_COLS[:2], QUERY_FILE_COLS[2:]), queries):
             p = (q or {}).get('_path')

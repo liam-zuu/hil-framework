@@ -49,9 +49,10 @@ are recorded only). F11 (design C8B v7 section 7a): kiem_gio_d1 / cap_dem / ho_l
 M2 (J v6 J5-9): kiem_gio_d1.truoc_boot and dem_truot_kiem_gio say whether a failed clock check counts; the operator
 kinds (boot, khoa_sieu_am, loi_nap_gain) come from ONE source, the scorer's score.json of the run (--score, field
 thao_tac; CODE 19/11, CT3-6). For a scored boot the first changed firmware boot ID in receive order bounds the
-old log. A covered window ending strictly before its last data timestamp can establish a pre-boot slip. Refused
+old log. A covered window ending strictly before its last data timestamp can establish a pre-boot slip. A scored
+boot with a clock reset and no receive-order boundary produces an unknown boot time and a false count. Refused
 (exit 2): duplicate log lines not marked by the logger segments file (a repeated log_seq, L92), a log_seq jump in the
-run window (o1_time_sync.log_window), times not increasing.
+run window (o1_time_sync.log_window), non-increasing times within a single clock.
 Start-up check (F5; C8B4R2-3; a consistency check only, never narrows the interval): from standstill, over the
 first STARTUP_S after the car leaves its place, a lower estimate from the wheel path (D >= t_enc(s_k) - t_cam,k:
 the tag does not go farther than the wheels rolled) and an upper estimate from the RV yaw (D <= t_rv - t_cam(dpsi):
@@ -184,6 +185,8 @@ class BootBoundary(NamedTuple):
     row_count: int
     pi_upper_s: float | None
     hashes: dict
+    old_id: int
+    new_id: int
 
 
 class EventTransition(NamedTuple):
@@ -219,18 +222,7 @@ def _event_transition(path):
     return None
 
 
-def _boot_boundary(path, rows):
-    """Bind the old CSV prefix, before deduplication, to the first changed DUT boot ID in raw receive order."""
-    raw_path = Path(path + '.raw.jsonl')
-    if not raw_path.is_file():
-        return None  # events.txt alone has no interleaved data rows
-    raw = raw_path.read_bytes()
-    transcript = _event_transition(Path(path + '.events.txt'))
-    count = 0
-    mismatched_ips = set()
-    data_ips = set()
-    first_ids = {}
-    offset_ns = None
+def _raw_packets(raw_path, raw):
     for index, record in enumerate(raw.splitlines(), 1):
         try:
             packet = json.loads(record)
@@ -243,6 +235,30 @@ def _boot_boundary(path, rows):
             continue  # agv_logger saved the rejected datagram only in raw
         if '\n' in line or '\r' in line:
             continue  # multi-line datagram rejected by agv_logger
+        yield packet, line
+
+
+def _check_query_boot(field, reply, proven):
+    if reply is None or reply == '':
+        return
+    if not isinstance(reply, str) or not re.fullmatch(r'[0-9a-fA-F]{1,8}', reply) or int(reply, 16) != proven:
+        raise GioError(f'{field} {reply!r} disagrees with capture boot ID {proven:08x}')
+
+
+def _boot_boundary(path, rows, boot_queries=(None, None)):
+    """Bind the old CSV prefix to the first changed DUT boot ID in raw receive order."""
+    raw_path = Path(path + '.raw.jsonl')
+    if not raw_path.is_file():
+        return None  # events.txt alone has no interleaved data rows
+    raw = raw_path.read_bytes()
+    transcript = _event_transition(Path(path + '.events.txt'))
+    count = 0
+    mismatched_ips = set()
+    data_ips = set()
+    first_ids = {}
+    offset_ns = None
+    packets = _raw_packets(raw_path, raw)
+    for packet, line in packets:
         ns = packet.get('t_mono_ns')
         ip = packet.get('ip')
         boot_id = _boot_id(line)
@@ -257,6 +273,7 @@ def _boot_boundary(path, rows):
                 if transcript.new_event != line:
                     raise GioError(f'{raw_path}: first changed event disagrees with the event transcript')
                 hashes['boot_events'] = transcript.digest
+                first = transcript.old_id
             elif boot_id == first:
                 continue
             elif transcript and _boot_id(transcript.new_event) != boot_id:
@@ -265,7 +282,18 @@ def _boot_boundary(path, rows):
                 raise GioError(f'{raw_path}: pre-boot data packets do not match the ESP32 CSV in receive order')
             pi = (ns - offset_ns) / 1e9 if type(ns) is int and offset_ns is not None else None
             hashes['boot_raw'] = hashlib.sha256(raw).hexdigest()
-            return BootBoundary(count, pi, hashes)
+            boundary = BootBoundary(count, pi, hashes, first, boot_id)
+            before, after = boot_queries
+            _check_query_boot('boot_before', before, boundary.old_id)
+            if after is not None and after != '':
+                final_id = boundary.new_id
+                for later, payload in packets:
+                    if later.get('ip') == ip:
+                        later_id = _boot_id(payload)
+                        if later_id is not None:
+                            final_id = later_id
+                _check_query_boot('boot_after', after, final_id)
+            return boundary
         if line.split(',', 1)[0].isdigit():
             if count >= len(rows) or line.split(',') != list(rows[count].values()):
                 mismatched_ips.add(ip)
@@ -279,8 +307,10 @@ def _boot_boundary(path, rows):
     return None
 
 
-def read_log_evidence(path, *, scored_boot=False, expected_sha=None):
-    """Return the validated rows, duplicate count and, for a scored boot, its receive-order evidence."""
+def read_log_evidence(path, *, scored_boot=False, expected_sha=None, allow_unlocated_reset=False,
+                      boot_queries=(None, None)):
+    """Return validated rows, the duplicate count and the boot boundary. A scored, unlocated clock reset
+    can return an empty window to the generator when allow_unlocated_reset is set."""
     path = os.fspath(path)
     cu.check_path(path)
     data = Path(path).read_bytes()
@@ -298,7 +328,7 @@ def read_log_evidence(path, *, scored_boot=False, expected_sha=None):
     miss = [c for c in need if c not in rows[0]]
     if miss:
         raise GioError(f'{path}: no column {miss}')
-    boundary = _boot_boundary(path, rows) if scored_boot else None
+    boundary = _boot_boundary(path, rows, boot_queries) if scored_boot else None
     try:
         kept, n_dup = cu._drop_duplicates(path, rows)
     except cu.InputError as exc:
@@ -313,11 +343,15 @@ def read_log_evidence(path, *, scored_boot=False, expected_sha=None):
         if old and old[-1]['timestamp_us'] != kept[-1]['timestamp_us']:
             raise GioError(f'{path}: timestamp_us does not increase up to the last old-boot packet')
     rows = kept
+    t = np.array([float(r['timestamp_us']) for r in rows])
+    dt = np.diff(t)
+    if scored_boot and boundary is None and allow_unlocated_reset and np.all(np.isfinite(t)) and np.any(dt < 0):
+        # Mixing two clocks cannot establish a D1 window. A timestamp reset alone cannot locate the boot.
+        return [], int(n_dup or 0), None
     seq = [int(float(r['log_seq'])) for r in rows]
     if len(set(seq)) != len(seq):
         raise GioError(f'{path}: repeated log_seq without the logger segments file marking it (L92): run lost')
-    t = np.array([float(r['timestamp_us']) for r in rows])
-    if not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0):
+    if not np.all(np.isfinite(t)) or np.any(dt <= 0):
         raise GioError(f'{path}: timestamp_us does not increase')
     return rows, int(n_dup or 0), boundary
 
@@ -829,10 +863,13 @@ def u_tu_luot_f(files, controller, *, expected_shas=None):
     return max(x['U_tru_D_speed_s'] for x in src), src
 
 
-def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_tac=(), u_tu_f=None, *, expected_sha=None):
+def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_tac=(), u_tu_f=None, *,
+            expected_sha=None, boot_queries=(None, None)):
     """u_tu_f: (delta_s, sources) of u_tu_luot_f, for a task without an IMU channel judged (K)."""
     F = read_frames(frames_path, expected_sha['frames'] if expected_sha is not None else None)
-    rows, n_dup, boundary = read_log_evidence(log_path, scored_boot='boot' in thao_tac,
+    scored_boot = 'boot' in thao_tac
+    rows, n_dup, boundary = read_log_evidence(log_path, scored_boot=scored_boot,
+                                             allow_unlocated_reset=True, boot_queries=boot_queries,
                                              expected_sha=expected_sha['esp32'] if expected_sha is not None else None)
     kiem = dict(n_dup_dropped=n_dup, t_boot_log_s=None)
     out = dict(format=FORMAT, task=task, kiem=kiem)
@@ -853,13 +890,15 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
         return out, F, None
 
     if not rows:
+        if boundary is None:
+            return missing_preboot_window('log clock restarted without a boot transition tied to the CSV rows')
         return missing_preboot_window('no data before the changed boot ID')
     tl = np.array([float(r['timestamp_us']) for r in rows]) * 1e-6
     try:
         win = ts.log_window(rows)
     except ValueError as exc:
-        if boundary is not None and not any(a['run_active'] != '1' and b['run_active'] == '1'
-                                            for a, b in zip(rows, rows[1:])):
+        if scored_boot and (boundary is None or not any(a['run_active'] != '1' and b['run_active'] == '1'
+                                                        for a, b in zip(rows, rows[1:]))):
             return missing_preboot_window(f'pre-boot log window: {exc}')
         raise GioError(f'log window: {exc}')
     if win is None:
@@ -920,7 +959,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     try:
         start_log = _onset(tm, np.hypot(vel[:, 0], vel[:, 1]))
     except GioError as exc:
-        if boundary is not None:
+        if scored_boot:
             return missing_preboot_window(f'pre-boot log onset: {exc}')
         raise GioError(f'coarse guess: {exc}')
     try:
@@ -1063,7 +1102,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
 THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lost to an operation
 
 
-def verify_preboot_slip(clock, log_path, root, find_input, khoa=None):
+def verify_preboot_slip(clock, log_path, root, find_input, khoa=None, *, boot_queries=(None, None)):
     """Replay the generator on the SHA-bound inputs and the old-boot prefix of the run."""
     check_capture_paths(log_path, root)
     sh = clock['sha256']
@@ -1078,7 +1117,7 @@ def verify_preboot_slip(clock, log_path, root, find_input, khoa=None):
         controller, _ = controller_of(log_path)
         u_tu_f = u_tu_luot_f(files, controller, expected_shas=shas)
     measured, _, _ = analyse(find_input(sh['frames']), log_path, task, khoa=khoa, thao_tac=['boot'],
-                             u_tu_f=u_tu_f, expected_sha=sh)
+                             u_tu_f=u_tu_f, expected_sha=sh, boot_queries=boot_queries)
     if measured.get('sha256') != {k: sh[k] for k in ('esp32', 'boot_raw', 'boot_events') if k in sh}:
         raise GioError('missing or changed boot ID evidence for the ESP32 log of the run')
     if measured['dem_truot_kiem_gio'] is not True:
