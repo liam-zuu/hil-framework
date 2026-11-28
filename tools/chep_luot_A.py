@@ -4,11 +4,8 @@
 Design: 03_CODE/docs/2026-11-15_Thiet_ke_CODE_C13_v1.md (sections 1-4, 10; approved by Liam 15/11, CODE_C13 local_8feba1cc:
 "Ghim high", "Mỗi file một dòng", "Duyệt, code sau C8", "Duyệt, sửa luôn STRA_A"; code now: Liam 16/11, CODE_C13
 local_0fc6525a "giờ làm cái này trước đi"). S05 §2.1, §2.5, §2.6 rule 5. Codex Sol round 1 (01a1e3b7) SA-1..SA-23,
-Liam 16/11 "sửa hết + vòng 2". S03 v8.4 / S05 v3.41 (CODE_FEAS 17/11, Liam "Code + Codex 2 vòng"; design
-03_CODE/docs/2026-11-17_Thiet_ke_S03_v84_kiem_ngoai_mien_v1.md section 3): mien needs kiem_ngoai_mien.csv
-'đã kiểm đủ' for both controllers. S03 v8.6 §11 item 5 (c2) / S05 v3.48 §2.5: the A domain of a gain is the
-whole sweep grid after the cut at the gain-table ceiling, original and extension points, up to b_n
-(omega_o: up to b); a point 'cờ' no longer refuses the domain (S03 v8.5 K6).
+Liam 16/11 "sửa hết + vòng 2". Under S03 v8.8 §11 item 7(d) and S05 v3.51 §2.5, mien writes the campaign's
+firmware send bounds to mien_A.csv and reports the public out-of-range check in mien_A.json.
 
   python tools/chep_luot_A.py luot   --run-uid S:I --tuning-log F --freeze F --esp32 F --score F --rows F
                                      --frames F --track F [--segments F] [--ghi-chu-file F | --ghi-chu TEXT] [--thay]
@@ -86,8 +83,8 @@ GAINS_S03 = {'PID': {'kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_
 DEFAULT_ROWS = ('(default check)', '(default)')
 LEVEL_COLS = ('a', 'T', 'L_nguon', 'H_nguon')
 KIEM_FILE = 'kiem_ngoai_mien.csv'
-KIEM_NEED = ('dong', 'controller', 'factor', 'value', 'can', 'can_value', 'ket_qua', 'n_diem_ngoai', 'n_da_kiem',
-             'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co')
+KIEM_COUNTS = ('n_diem_ngoai', 'n_da_kiem', 'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co')
+KIEM_NEED = ('dong', 'controller', 'factor', 'value', 'can', 'can_value', 'ket_qua') + KIEM_COUNTS
 KIEM_POINT = ('không cờ', 'chưa kết luận', 'cờ')
 KIEM_TOTAL = ('đã kiểm đủ', 'kiểm dở', 'không kiểm')
 S03_PUBLIC = ('sweep.csv', 'levels.csv', KIEM_FILE, 'meta.yaml')     # opened by mien, hashed in mien_A.json
@@ -418,6 +415,7 @@ def run_folder(row):
 
 
 def mien_check(row, hop):
+    """Compare the gain and both send bounds in the campaign's mien_A.csv at firmware precision."""
     p = os.path.join(hop, 'mien_A.csv')
     if not os.path.isfile(p):
         return None, 'chưa có HOP_THU\\mien_A.csv'
@@ -656,8 +654,9 @@ def them(a):
         run = os.path.join(THESIS, js['s03_run'])
         with open(src, 'rb') as f:
             got = f.read().replace(b'\r\n', b'\n')                          # git autocrlf may give CRLF
-        if _mien_csv_bytes(mien_rows(run)) != got:
-            raise Refused('mien_A.csv differs from the domain computed again from sweep.csv (hand edit?)')
+        rows, _ = mien_rows(run)
+        if _mien_csv_bytes(rows) != got:
+            raise Refused('mien_A.csv differs from the recomputed campaign domain (hand edit?)')
         _put(hop, [(src, 'mien_A.csv', f'miền A tính từ S03 {js["s03_run"]} ({a.ly_do})', thesis_commit(src), h)],
              a.thay)
     else:                                                                  # tai_lieu
@@ -730,10 +729,7 @@ def _f(x, what):
 
 
 def kiem_check(run):
-    """S03 v8.4 §3.1, S05 v3.48 §2.5: kiem_ngoai_mien.csv at the root of the run (by name) has one total row per
-    controller, each 'đã kiểm đủ', and every result a valid one; anything else refuses the domain. A flagged point
-    no longer refuses (S03 v8.5 K6, S05 v3.47). Returns (point rows, total rows by controller) for kiem_points
-    (S84-5: the rows must match the points outside [L, H] of the sweep)."""
+    """Read the point results and one summary per controller from the public check file."""
     rows, cols = read_csv(s03_file(run, KIEM_FILE))
     miss = [c for c in KIEM_NEED if c not in cols]
     if miss:
@@ -745,10 +741,20 @@ def kiem_check(run):
                 raise Refused(f'{KIEM_FILE}: two total rows for {r["controller"]}')
             if r['ket_qua'] not in KIEM_TOTAL:
                 raise Refused(f'{KIEM_FILE}: total {r["ket_qua"]!r} not in {KIEM_TOTAL}')
-            tot[r['controller']] = r
+            summary = dict(ket_qua=r['ket_qua'])
+            for col in KIEM_COUNTS:
+                try:
+                    summary[col] = int(r[col])
+                except (TypeError, ValueError):
+                    raise Refused(f'{KIEM_FILE}: {r["controller"]} {col} {r[col]!r} is not an integer')
+            tot[r['controller']] = summary
         elif r['dong'] == 'diem':
+            if r['controller'] not in GAINS_S03:
+                raise Refused(f'{KIEM_FILE}: unknown point controller {r["controller"]!r}')
             if r['ket_qua'] not in KIEM_POINT:
                 raise Refused(f'{KIEM_FILE}: result {r["ket_qua"]!r} not in {KIEM_POINT}')
+            for col in ('value', 'can_value'):
+                r[col] = _f(r[col], f'{KIEM_FILE} {col}')
             pts.append(r)
         else:
             raise Refused(f'{KIEM_FILE}: dong {r["dong"]!r} is not diem or tong')
@@ -758,41 +764,47 @@ def kiem_check(run):
 
 
 def kiem_points(pts, tot, want):
-    """S84-5: the point rows of kiem_ngoai_mien.csv are exactly the points outside [L, H] found from the public
-    sweep.csv and levels.csv (want: {(controller, factor, value): ('L', L) | ('H', H)}), one row each, on the right
-    side against the right level (S84V2-2: can_value finite and equal to L or H of levels.csv), and the counts of
-    each total row agree with them (nothing checked twice, nothing left out)."""
-    got = {}
+    """Report the checker's results and their agreement with the public sweep and levels (S03 §11 7d)."""
+    got = set()
+    duplicates, wrong_side, wrong_level, flagged = [], [], [], []
     for r in pts:
-        key = (r['controller'], r['factor'], _f(r['value'], f'{KIEM_FILE} value'))
+        key = (r['controller'], r['factor'], r['value'])
+        if r['ket_qua'] == 'cờ':
+            flagged.append(dict(controller=r['controller'], factor=r['factor'], value=r['value']))
         if key in got:
-            raise Refused(f'{KIEM_FILE}: point {key} twice')
-        got[key] = r
-    want = {k: bound for k, bound in want.items()
-            if k in got or tot[k[0]]['ket_qua'] == 'đã kiểm đủ'}
-    if set(got) != set(want):
-        raise Refused(f'{KIEM_FILE}: points do not match the sweep outside [L, H]: missing '
-                      f'{sorted(set(want) - set(got))[:5]}, extra {sorted(set(got) - set(want))[:5]}')
-    side = [k for k, (s, _) in want.items() if got[k]['can'] != s]
-    if side:
-        raise Refused(f'{KIEM_FILE}: level compared on the wrong side for {side[:5]}')
-    lvl = [k for k, (_, x) in want.items() if _f(got[k]['can_value'], f'{KIEM_FILE} can_value {k}') != x]
-    if lvl:
-        raise Refused(f'{KIEM_FILE}: can_value is not the L or H of levels.csv for {lvl[:5]}')
+            duplicates.append(key)
+        got.add(key)
+        if key in want:
+            side, level = want[key]
+            if r['can'] != side:
+                wrong_side.append(key)
+            if r['can_value'] != level:
+                wrong_level.append(key)
+    issues = []
+    if duplicates:
+        issues.append(f'point listed twice: {duplicates[:5]}')
+    if got != want.keys():
+        issues.append(f'points outside [L, H]: missing {sorted(want.keys() - got)[:5]}, '
+                      f'extra {sorted(got - want.keys())[:5]}')
+    if wrong_side:
+        issues.append(f'level compared on the wrong side for {wrong_side[:5]}')
+    if wrong_level:
+        issues.append(f'can_value differs from levels.csv for {wrong_level[:5]}')
     for c, t in tot.items():
-        res = [got[k]['ket_qua'] for k in got if k[0] == c]
+        res = [r['ket_qua'] for r in pts if r['controller'] == c]
         need = dict(n_diem_ngoai=len(res), n_da_kiem=len(res), n_co=res.count('cờ'),
                     n_chua_ket_luan=res.count('chưa kết luận'), n_khong_co=res.count('không cờ'))
         if t['ket_qua'] == 'đã kiểm đủ':
             need['n_chua_kiem'] = 0
-        bad = {k: t.get(k) for k, v in need.items() if t.get(k) != str(v)}
-        if bad:
-            raise Refused(f'{KIEM_FILE}: {c} total {bad} do not agree with its {len(res)} point rows')
+        for col, expected in need.items():
+            if t[col] != expected:
+                issues.append(f'{c} {col}: reported {t[col]}, expected {expected}')
+    return dict(tong=tot, diem_co=flagged, sai_khac=issues)
 
 
 def mien_rows(run):
-    """S05 v3.51 §2.5. Table bounds fixed before A. Audit the public sweep by name."""
-    s03_run_ok(run)
+    """Return the table-based domain rows and the public out-of-range check report (S05 v3.51 §2.5)."""
+    meta = s03_run_ok(run)
     k_pts, k_tot = kiem_check(run)
     sw, scol = read_csv(s03_file(run, 'sweep.csv'))
     lv, lcol = read_csv(s03_file(run, 'levels.csv'))
@@ -801,12 +813,21 @@ def mien_rows(run):
         raise Refused(f'S03 v8.8 columns missing {miss}')
     speeds = sorted(S03_SPEEDS)                                             # SA-15: fixed by the spec
     got = sorted({_f(r['v'], 'v') for r in sw})
-    complete = {c for c, t in k_tot.items() if t['ket_qua'] == 'đã kiểm đủ'}
+    # S03 publishes a levels row after finishing each factor. A finished run also requires all levels rows.
+    status = str(meta.get('status', ''))
+    sweep_done = status.startswith(('ran to the end', 'running: the sweep is done',
+                                    'stopped after the sweep', 'stopped in the test set'))
+    complete = {c for c, factors in GAINS_S03.items()
+                if sweep_done or factors <= {r['factor'] for r in lv if r['controller'] == c}}
     if not set(got) <= set(speeds) or (complete and got != speeds):
         raise Refused(f'sweep.csv speeds {got}, need {speeds} (S03 v8)')
     ctrls = {r['controller'] for r in sw}
     if not complete <= ctrls <= set(GAINS_S03):
         raise Refused(f'controllers {sorted(ctrls)}: need {sorted(GAINS_S03)}')
+    # The extra default runs follow the last factor's levels. The final mu group can be interrupted.
+    partial_default = None
+    if sw and status.startswith('stopped in the sweep:') and sw[-1]['factor'] == '(default)':
+        partial_default = (sw[-1]['controller'], '(default)', sw[-1].get('mu', ''))
     for c in GAINS_S03:
         for alias in DEFAULT_ROWS:                                         # SA2-2: either name, each complete
             by_mu = {}                   # S84-4: S03 writes the default gains at the middle mu AND at the low, high mu
@@ -814,7 +835,8 @@ def mien_rows(run):
                 if r['controller'] == c and r['factor'] == alias:
                     by_mu.setdefault(r.get('mu', ''), []).append(_f(r['v'], 'v'))
             for mu, dv in by_mu.items():
-                if (c in complete and sorted(dv) != speeds) or len(set(dv)) != len(dv):
+                check_all_speeds = c in complete and (c, alias, mu) != partial_default
+                if (check_all_speeds and sorted(dv) != speeds) or len(set(dv)) != len(dv):
                     raise Refused(f'{c}: {alias} rows at mu {mu!r}: speeds {sorted(dv)}, need {speeds} once each')
         if c in complete and not any(r['controller'] == c and r['factor'] in DEFAULT_ROWS for r in sw):
             raise Refused(f'{c}: no default check rows')
@@ -864,11 +886,14 @@ def mien_rows(run):
                 raise Refused(f'{c} {fac}: default {d} outside [{lo}, {hi}]')
             if not (gain_table._f32(lo) <= gain_table._f32(Lo) <= gain_table._f32(Hi) <= gain_table._f32(hi)):                             # levels sit on the original grid only
                 raise Refused(f'{c} {fac}: [L, H] = [{Lo}, {Hi}] not inside [{lo}, {hi}]')
-            for x in pts:                                      # S84-5: every point (original or extension) outside
-                if x < Lo or x > Hi:                           # [L, H] must have its row in kiem_ngoai_mien.csv
+            for x in pts:
+                if x < Lo or x > Hi:
                     want[(c, fac, x)] = ('L', Lo) if x < Lo else ('H', Hi)    # S84V2-2: side and level value
-    kiem_points(k_pts, k_tot, want)
-    return out
+    report = kiem_points(k_pts, k_tot, want)
+    for c, total in k_tot.items():
+        if total['ket_qua'] == 'đã kiểm đủ' and c not in complete:
+            report['sai_khac'].append(f'{c}: đã kiểm đủ with missing levels.csv rows')
+    return out, report
 
 
 def _mien_csv_bytes(rows):
@@ -883,13 +908,13 @@ def mien(a):
     if a_runs(a.tuning_log):
         raise Refused('a campaign A run is in the tuning log: the A domain is locked before the first run')
     run = a.s03_run
-    out_rows = mien_rows(run)
+    out_rows, check = mien_rows(run)
     m = s03_run_ok(run)
     body = _mien_csv_bytes(out_rows)
     info = dict(s03_run=rel_thesis(run), s03_commit=(m.get('script') or {}).get('commit', ''),
                 s03_date=str(m.get('date', '')),
                 sha256={n: sha256(os.path.join(run, n)) for n in S03_PUBLIC},
-                mien_A_csv_sha256=sha256_bytes(body), script=script_commit(),
+                mien_A_csv_sha256=sha256_bytes(body), kiem_ngoai_mien=check, script=script_commit(),
                 luc_tinh=now().isoformat(timespec='seconds'), gain_table=gain_table.TABLE_VERSION, spec='S05 v3.51 §2.5, S03 v8.8 §3.1')
     js_body = json.dumps(info, ensure_ascii=False, indent=1).encode('utf-8')
     os.makedirs(a.out, exist_ok=True)
@@ -1231,7 +1256,7 @@ def kiem_c13(a):
     try:
         js = read_json(os.path.join(os.path.dirname(a.mien_a), 'mien_A.json'))
         run = os.path.join(THESIS, js['s03_run'])                         # SA-20: from the S03 run, not the JSON
-        rows_again = mien_rows(run)                                        # SA4-2: files checked before any hash
+        rows_again, _ = mien_rows(run)                                     # SA4-2: files checked before any hash
         m = s03_run_ok(run)
         src = all(sha256(os.path.join(run, n)) == js['sha256'][n] for n in S03_PUBLIC)    # v8.4: the check file too
         with open(a.mien_a, 'rb') as f:

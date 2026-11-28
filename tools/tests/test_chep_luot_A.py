@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 
 import pytest
@@ -413,8 +414,7 @@ def sweep_points(ctrl, gain, omega_hi):
 
 
 def kiem_ok_rows(omega_hi=48.0):
-    """S03 v8.4 kiem_ngoai_mien.csv of the fixture: every grid point outside [L, H] = [0.5, 2] (0 against L; 4, 8 or
-    the omega_o top against H), 'không cờ'; one total per controller, 'đã kiểm đủ', with its counts (S84-5)."""
+    """One unflagged row per fixture point outside [0.5, 2], plus a matching summary per controller."""
     rows, tot = [], []
     for c, gs in (('PID', PID_G), ('ADRC', ADRC_G)):
         n = 0
@@ -553,32 +553,22 @@ def rename_gain(sw):
     (dict(lev_edit=lambda lv: lv[0].update(H='50')), '[L, H]'),
     (dict(lev_edit=lambda lv: lv[0].update(T='40.0')), 'differ from the campaign table'),
     (dict(lev_edit=lambda lv: lv[0].update(a='0.0')), 'differ from the campaign table'),
+    (dict(meta=dict(status='ran to the end'), lev_edit=lambda lv: lv.pop()), 'no row in levels.csv'),
     (dict(lcols=[c for c in LCOLS if c != 'T']), 'columns missing'),
     (dict(sw_edit=lambda sw: next(r for r in sw if r['tran'] == 'true').update(tran='false')), 'tran'),
     # S03 v8.4 out-of-range check
     (dict(kiem_edit=lambda kr: None), 'kiem_ngoai_mien.csv: no file'),
-    # S05 v3.47 / S03 v8.5 K6: 'cờ' itself no longer refuses — only the totals disagreeing with the rows does
-    (dict(kiem_edit=lambda kr: [dict(kr[0], ket_qua='cờ')] + kr[1:]), 'do not agree'),
     (dict(kiem_edit=lambda kr: [r for r in kr if not (r['dong'] == 'tong' and r['controller'] == 'ADRC')]),
      'total rows for'),
     (dict(kiem_edit=lambda kr: kr + [dict(dong='tong', controller='PID', ket_qua='đã kiểm đủ')]), 'two total rows'),
     (dict(kiem_edit=lambda kr: [dict(kr[0], ket_qua='co')] + kr[1:]), 'not in'),
+    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], ket_qua='?')]), 'not in'),
+    (dict(kiem_edit=lambda kr: [dict(kr[0], controller='')] + kr[1:]), 'controller'),
     (dict(kiem_edit=lambda kr: [dict(kr[0], dong='x')] + kr[1:]), 'is not diem or tong'),
-    # S84-5: the point rows must be exactly the points outside [L, H] of the sweep, the totals must agree
-    (dict(kiem_edit=lambda kr: [r for r in kr if r['dong'] == 'tong']), 'do not match'),
-    (dict(kiem_edit=lambda kr: [r for r in kr if not (r['dong'] == 'diem' and r['controller'] == 'PID'
-                                                     and r['factor'] == 'ki_xy' and r['can'] == 'L')]), 'do not match'),
-    (dict(kiem_edit=lambda kr: [kr[0]] + kr), 'twice'),
-    (dict(kiem_edit=lambda kr: [dict(kr[0], can='H')] + kr[1:]), 'wrong side'),
-    # S84V2-2: can_value is the L or H of levels.csv, finite, present
-    (dict(kiem_edit=lambda kr: [dict(r, can_value='1.0') if r.get('can') == 'L' else r for r in kr]),
-     'can_value is not'),                                                                            # L side
-    (dict(kiem_edit=lambda kr: [dict(r, can_value='4.0') if r['dong'] == 'diem' and r['can'] == 'H' else r
-                                for r in kr]), 'can_value is not'),                                  # H side: b, not H
     (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='nan')] + kr[1:]), 'not finite'),
     (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='')] + kr[1:]), 'not a number'),
-    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_khong_co=int(kr[-1]['n_khong_co']) - 1)]), 'do not agree'),
-    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_chua_kiem=1)]), 'do not agree'),
+    (dict(kiem_edit=lambda kr: [dict(kr[0], value='?')] + kr[1:]), 'not a number'),
+    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_da_kiem='?')]), 'n_da_kiem'),
     # S84-4: the default rows are complete per mu
     (dict(sw_edit=lambda sw: sw.remove(next(r for r in sw if r['factor'] == '(default)' and r['mu'] == '0.4'))),
      "at mu '0.4'"),
@@ -592,11 +582,33 @@ def test_mien_refuses(w0, capsys, kw, msg):
     assert not (w0['tmp'] / 'A' / 'mien_A.csv').exists()
 
 
+@pytest.mark.parametrize('edit, diagnostic', [
+    (lambda kr: kr[1:], "missing [('PID', 'kp_xy'"),
+    (lambda kr: [dict(kr[0], value='1.0')] + kr, "extra [('PID', 'kp_xy', 1.0)"),
+    (lambda kr: [kr[0]] + kr, 'twice'),
+    (lambda kr: [dict(kr[0], can='H')] + kr[1:], 'wrong side'),
+    (lambda kr: [dict(r, can_value='1.0') if r.get('can') == 'L' else r for r in kr], 'can_value'),
+    (lambda kr: [dict(r, can_value='4.0') if r.get('can') == 'H' else r for r in kr], 'can_value'),
+    (lambda kr: kr[:-1] + [dict(kr[-1], n_khong_co=0)], 'n_khong_co'),
+    (lambda kr: kr[:-1] + [dict(kr[-1], n_chua_kiem=1)], 'n_chua_kiem'),
+], ids=['missing', 'extra', 'duplicate', 'side', 'L', 'H', 'count', 'unchecked'])
+def test_mien_reports_check_disagreement(w0, edit, diagnostic):
+    run = s03_run(w0['tmp'])
+    assert C.main(mien_args(w0, run)) == 0
+    domain = w0['tmp'] / 'A' / 'mien_A.csv'
+    original = domain.read_bytes()
+    wcsv(run / C.KIEM_FILE, KCOLS, edit(kiem_ok_rows()))
+    assert C.main(mien_args(w0, run, None, '--thay')) == 0
+    assert domain.read_bytes() == original
+    report = json.loads(domain.with_suffix('.json').read_text(encoding='utf-8'))['kiem_ngoai_mien']
+    assert any(diagnostic in message for message in report['sai_khac'])
+
+
 def test_kiem_c13_item8_sees_a_changed_check_file(w0, capsys, monkeypatch):
     """S84-6: the check file is hashed in mien_A.json, so kiem-c13 item 8 fails when kiem_ngoai_mien.csv changes
     after the domain was made (here one blank line: the domain computed again is the same). S84V2-3: the mailbox
     holds mien_A.csv, sweep.csv, levels.csv of that run, so item 8 passes first and only the check file fails it."""
-    run = s03_run(w0['tmp'])
+    run = s03_run(w0['tmp'], kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_chua_kiem=1)])
     assert C.main(mien_args(w0, run)) == 0
     hop = w0['sa'] / 'HOP_THU'
     shutil.copy(w0['tmp'] / 'A' / 'mien_A.csv', hop / 'mien_A.csv')
@@ -672,22 +684,25 @@ def test_mien_refuses_after_first_A_run(w0, capsys):
     assert C.main(mien_args(w0, run)) == 2 and 'no column' in capsys.readouterr().out
 
 
-def test_mien_flag_does_not_refuse(w0, capsys):
-    """S03 v8.5 K6 / S05 v3.47: a flagged point no longer refuses the domain, as long as the controller's
-    total row agrees with its point rows (one 'cờ', one less 'không cờ')."""
+@pytest.mark.parametrize('total, unchecked', [('đã kiểm đủ', 0), ('kiểm dở', 3)])
+def test_mien_reports_flag_and_check_status(w0, total, unchecked):
     def flag(kr):
         out = [dict(kr[0], ket_qua='cờ')] + kr[1:]
         for r in out:
             if r['dong'] == 'tong' and r['controller'] == kr[0]['controller']:
-                r['n_co'] = '1'
-                r['n_khong_co'] = str(int(r['n_khong_co']) - 1)
+                r.update(ket_qua=total, n_chua_kiem=unchecked, n_co=1, n_khong_co=int(r['n_khong_co']) - 1)
         return out
     run = s03_run(w0['tmp'], kiem_edit=flag)
     assert C.main(mien_args(w0, run)) == 0
     assert (w0['tmp'] / 'A' / 'mien_A.csv').is_file()
+    report = json.loads((w0['tmp'] / 'A' / 'mien_A.json').read_text(encoding='utf-8'))['kiem_ngoai_mien']
+    pid = report['tong']['PID']
+    assert (pid['ket_qua'], pid['n_chua_kiem'], pid['n_co']) == (total, unchecked, 1)
+    assert report['diem_co'] == [dict(controller='PID', factor='kp_xy', value=gain_table.lower('PID', 'kp_xy'))]
+    assert report['sai_khac'] == []
 
 
-@pytest.mark.parametrize('total', ['kiểm dở', 'không kiểm'])
+@pytest.mark.parametrize('total', ['kiểm dở', 'không kiểm', 'đã kiểm đủ'])
 def test_v351_domain_before_sweep_finishes(w0, total):
     def incomplete(rows):
         return [dict(r, ket_qua=total, n_diem_ngoai=0, n_da_kiem=0, n_khong_co=0)
@@ -701,6 +716,17 @@ def test_v351_domain_before_sweep_finishes(w0, total):
     for r in domain:
         assert (float(r['lo']), float(r['hi'])) == (gain_table.lower(r['controller_s03'], r['gain']),
                                                    gain_table.upper(r['controller_s03'], r['gain']))
+    report = json.loads((w0['tmp'] / 'A' / 'mien_A.json').read_text(encoding='utf-8'))['kiem_ngoai_mien']
+    assert {c: r['ket_qua'] for c, r in report['tong'].items()} == dict(PID=total, ADRC=total)
+    assert bool(report['sai_khac']) == (total == 'đã kiểm đủ')
+
+
+def test_mien_check_status_after_last_level_before_last_default(w0):
+    def stop_in_defaults(rows):
+        rows[:] = [r for r in rows if not (r['controller'] == 'ADRC' and r['factor'] == '(default)'
+                                           and r['mu'] == '0.6' and r['v'] == '0.8')]
+    run = s03_run(w0['tmp'], meta=dict(status='stopped in the sweep: run_error'), sw_edit=stop_in_defaults)
+    assert C.main(mien_args(w0, run)) == 0
 
 
 def test_them_mien_A(w0, capsys):
@@ -711,7 +737,9 @@ def test_them_mien_A(w0, capsys):
     assert C.main(base) == 2 and '--tuning-log' in capsys.readouterr().out
     base += ['--tuning-log', str(w0['tl0'])]
     t = p.read_bytes()
-    p.write_bytes(t.replace(b'8.0', b'5.0', 1))   # S05 v3.48: hi is now b_n (8.0), not b (4.0)
+    rows, cols = C.read_csv(p)
+    rows[0]['hi'] = rows[0]['lo']
+    wcsv(p, cols, rows)
     assert C.main(base) == 2 and 'differs' in capsys.readouterr().out
     p.write_bytes(t)
     assert C.main(base) == 0
@@ -930,3 +958,28 @@ def test_v351_mien_check_uses_firmware_precision(tmp_path):
             for x in (nextafter(lo, -inf), nextafter(hi, inf)):
                 out, error = C.mien_check(dict(campaign="A-" + campaign, **{col: str(x)}), tmp_path)
                 assert (out, error) == ([], None), (ctrl, gain, x)
+
+
+def test_mien_check_send_bounds_from_generated_csv(w0):
+    def neighbor(x, step):
+        bits, = struct.unpack('<I', struct.pack('<f', x))
+        return struct.unpack('<f', struct.pack('<I', bits + step))[0]
+
+    run = s03_run(w0['tmp'])
+    assert C.main(mien_args(w0, run)) == 0
+    folder = w0['tmp'] / 'A'
+    for ctrl, campaign in [('PID', 'A-PID'), ('ADRC', 'A-LADRC')]:
+        for gain in gain_table.NAMES[ctrl]:
+            lo, hi = gain_table.lower(ctrl, gain), gain_table.upper(ctrl, gain)
+            accepted = [gain_table._f32(lo), gain_table._f32(hi)]
+            outside = [neighbor(hi, 1)]
+            if gain in ('ki_xy', 'ki_wz', 'pos_ki'):
+                assert lo == 0
+                accepted.append(gain_table.positive_lower(ctrl, gain) / 2)
+            else:
+                assert lo > 0
+                outside.append(neighbor(lo, -1))
+            for x in accepted + outside:
+                row = dict(campaign=campaign, **{C.GAIN_COL[gain]: str(x)})
+                expected = [dict(gain=gain, value=x, lo=lo, hi=hi)] if x in outside else []
+                assert C.mien_check(row, folder) == (expected, None), (ctrl, gain, x)
