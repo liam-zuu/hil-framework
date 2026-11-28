@@ -40,6 +40,10 @@ def wj(p, d) -> str:
     return wt(p, json.dumps(d))
 
 
+def scoring_inputs(block):
+    return {key: block['luot'][key] for key in ('task', 't0_log_us', 'esp32_sha256', 'video_sha256', 'frames_sha256')}
+
+
 class World:
     """A FAKE dataset: car runs of A-PID written straight into the tuning log, their H0 scorings, a C8 gate file."""
 
@@ -87,7 +91,7 @@ class World:
                        trang_thai_luot='cham', nodes_s=[0.0], nodes_ok=[True], hong_nut=[False],
                        nguon_nut=[dict(nut=0, duong_dan=node, sha256=sha(node))]))
         else:
-            score = wj(rd / 'score.json', {'frames_sha256': sha(frames), 'outcome': outcome, 'khung_tuong_doi_v1': kt})
+            score = wj(rd / 'score.json', dict(scoring_inputs(kt), outcome=outcome, khung_tuong_doi_v1=kt))
         self.rows.append(dict(session_id=session, date=date, platform='HW', controller='PID', trajectory='O1-F05',
                               iter_no=str(it), run_uid=uid, campaign='A-PID', gain_set_id='A-PID/G1',
                               speed_mps='0.5', stage=stage, block_id=block, run_outcome=outcome, results_dir=str(rd),
@@ -712,9 +716,12 @@ def h1_setup(w, uid, h1_in_luot=True, thieu=(), xy_h1=0.005):
     """so-h above eps_H, H0 and H1 judged dat (so-h row written directly: apply_moc is tested alone here)."""
     rd = w.runs[uid]['rd']
     f1 = wt(rd / 'h1' / 'frames.csv', f'FAKE frames H1 {uid}')
-    h1 = dict(frames_sha256=sha(f1), khung_tuong_doi_v1=rl.fake_moc_block(rd, f1, w.sources('H1'), 'H1'))
+    block = rl.fake_moc_block(rd, f1, w.sources('H1'), 'H1')
+    h1 = dict(scoring_inputs(block), khung_tuong_doi_v1=block)
     h1_sha = sha(wt(rd / 'score_H1.json', json.dumps(h1, sort_keys=True, separators=(',', ':'), ensure_ascii=False)))
     sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': h1, 'h1_score_sha256': h1_sha,
+                                                                         's0_session_sha256': sha(w.ses),
+                                                                         's1_session_sha256': sha(w.ses1),
                                                                          'vuot': True, 'thieu_H1': False}})
     rl.append_row(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS,
                   dict(run_uid=uid, outcome_tam='dat', outcome_sau='dat', flags='calib_drift', vuot='true',
@@ -795,6 +802,148 @@ def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault):
         assert not rl.read_rows(os.path.join(w.ds, rl.SO_H))
 
 
+@pytest.fixture
+def so_h_pair(w):
+    uid = w.run(1, so_h=False)
+    run = w.runs[uid]
+    gate = rl.floor_gate(rl.fake_gate(gate_file=rl.read_gate_file(w.gate, allow_fake=True), stage='screen'))
+    h0 = json.load(open(run['score']))
+    w.rows[0].update(rl.gate_columns(gate, sha(wj(run['score'], dict(h0, gate_v3=gate)))))
+    w.save()
+    frames = wt(run['rd'] / 'h1' / 'frames.csv', 'H1 frames')
+    block = rl.fake_moc_block(run['rd'], frames, w.sources('H1'), 'H1')
+    return uid, run['rd'], gate, block
+
+
+def historical_h_row(w, uid, rd, h1):
+    final = rl.fake_score_final(rd, 3, h1)
+    data = json.load(open(final))
+    data['calib_drift'].update(s0_session_sha256=sha(w.ses), s1_session_sha256=sha(w.ses1))
+    row = rl.so_h(w.ds, uid, wj(final, data))
+    assert row['outcome_sau'] == h1['outcome'] == rl.apply_so_h(w.rows, w.ds)[0]['run_outcome']
+    return final, data, row
+
+
+def check_bad_h_row(w, reader, final, data, row, match):
+    cd = data['calib_drift']
+    cd['h1_score_sha256'] = rl.canonical_sha256(cd['h1_score'])
+    row['score_final_sha256'] = sha(wj(final, data))
+    ledger = os.path.join(w.ds, rl.SO_H)
+    if reader == 'so_h':
+        rl._write_all(ledger, rl.SO_H_COLS, [])
+        with pytest.raises(rl.LogError, match=match):
+            rl.so_h(w.ds, row['run_uid'], final)
+        assert rl.read_rows(ledger) == []
+    else:
+        rl._write_all(ledger, rl.SO_H_COLS, [row])
+        with pytest.raises(rl.LogError, match=match):
+            rl.apply_so_h(w.rows, w.ds)
+        with pytest.raises(rl.LogError, match=match):
+            rl.scoring_of(w.rows[0], w.ds, 'H1')
+
+
+@pytest.mark.parametrize('reader', ['so_h', 'apply_so_h'])
+@pytest.mark.parametrize('fault', ['copied_luot', 't0_log_us', 'esp32_sha256', 'video_sha256',
+                                   's0_session_sha256', 's1_session_sha256'])
+def test_x3v2_2_lost_h1_checks_own_score_and_sessions(w, so_h_pair, reader, fault):
+    uid, rd, _, block = so_h_pair
+    h1 = dict(scoring_inputs(block), khung_tuong_doi_v1=block, outcome='hong_he_do', gate_v3=None)
+    final, data, row = historical_h_row(w, uid, rd, h1)
+    cd = data['calib_drift']
+    if fault.endswith('session_sha256'):
+        cd[fault] = 'e' * 64
+        match = fault
+    else:
+        fields = dict(t0_log_us=9090000, esp32_sha256='e' * 64, video_sha256='f' * 64)
+        changes = {k: fields[k] for k in (('t0_log_us', 'esp32_sha256') if fault == 'copied_luot' else (fault,))}
+        cd['h1_score'].update(changes)
+        match = 'H1.*luot'
+    check_bad_h_row(w, reader, final, data, row, match)
+
+
+@pytest.mark.parametrize('reader', ['so_h', 'apply_so_h'])
+@pytest.mark.parametrize('fault', ['node_t0', 'node_luot', 'node_sha', 'clock_esp32', 'clock_sha', 'clip', 'track'])
+def test_x3v2_2_grid_h1_checks_hashed_inputs(w, so_h_pair, reader, fault):
+    uid, rd, gate, block = so_h_pair
+    run = block['luot']
+    clock = dict(format='c8b_gio_v1', task=run['task'], nodes_s=[0., 1.],
+                 sha256=dict(esp32=run['esp32_sha256'], frames=run['frames_sha256']))
+    track = dict(video_sha256=run['video_sha256'], frames_sha256=run['frames_sha256'], session_sha256=sha(w.ses1))
+    for role, obj in [('gio', clock), ('track', track)]:
+        path = wj(rd / 'h1' / f'{role}.json', obj)
+        block['nguon'].append(dict(vai_tro=role, duong_dan=path, sha256=sha(path)))
+    del block['lan_cham_id']
+    block['lan_cham_id'] = rl._scoring_id(block)
+    refs = {r['vai_tro']: r for r in block['nguon']}
+    h1 = dict(task=run['task'], outcome='dat', gate_v3=gate, trang_thai_luot='cham', n_nut_cham=2,
+              gio_sha256=refs['gio']['sha256'], nodes_s=clock['nodes_s'], nodes_ok=[True, True],
+              hong_nut=[False, False], nguon_nut=[], khung_tuong_doi_v1=block)
+    for i, d in enumerate(clock['nodes_s']):
+        domain = dict(block['mien_phai_phu'], nut=i, D_s=d)
+        node = dict(scoring_inputs(block), outcome='dat', khung_tuong_doi_v1=dict(luot=run, mien_phai_phu=domain,
+                    gio_sha256=h1['gio_sha256'], nguon_chien_dich=block['nguon']))
+        del node['video_sha256']  # c7_score records the run video in the referenced track.
+        path = wj(rd / 'h1' / f'nut_{i}.json', node)
+        h1['nguon_nut'].append(dict(nut=i, duong_dan=path, sha256=sha(path)))
+    final, data, row = historical_h_row(w, uid, rd, h1)
+    grid = data['calib_drift']['h1_score']
+    grid_refs = {r['vai_tro']: r for r in grid['khung_tuong_doi_v1']['nguon']}
+    if fault.startswith('node'):
+        ref = grid['nguon_nut'][1]
+        node = json.load(open(ref['duong_dan']))
+        if fault == 'node_luot':
+            node['khung_tuong_doi_v1']['luot']['video_sha256'] = 'e' * 64
+        elif fault == 'node_t0':
+            node['t0_log_us'] = 9090000
+        else:
+            node['note'] = 'changed after hashing'
+        digest = sha(wj(ref['duong_dan'], node))
+        if fault != 'node_sha':
+            ref['sha256'] = digest
+    elif fault.startswith('clock'):
+        ref = grid_refs['gio']
+        if fault == 'clock_esp32':
+            clock['sha256']['esp32'] = 'e' * 64
+        else:
+            clock['note'] = 'changed after hashing'
+        digest = sha(wj(ref['duong_dan'], clock))
+        if fault == 'clock_esp32':
+            grid['gio_sha256'] = ref['sha256'] = digest
+    elif fault == 'track':
+        ref = grid_refs['track']
+        ref['sha256'] = sha(wj(ref['duong_dan'], dict(track, video_sha256='e' * 64)))
+    else:
+        grid['clip'] = dict(clip_sha256='e' * 64)
+    grid_block = grid['khung_tuong_doi_v1']
+    if fault in ('clock_esp32', 'track'):
+        # Keep the nodes and their hashes consistent with the replacement source.
+        for ref in grid['nguon_nut']:
+            node = json.load(open(ref['duong_dan']))
+            node['khung_tuong_doi_v1'].update(nguon_chien_dich=grid_block['nguon'], gio_sha256=grid['gio_sha256'])
+            node['esp32_sha256'] = clock['sha256']['esp32']
+            ref['sha256'] = sha(wj(ref['duong_dan'], node))
+    del grid_block['lan_cham_id']
+    grid_block['lan_cham_id'] = rl._scoring_id(grid_block)
+    check_bad_h_row(w, reader, final, data, row, 'H1')
+
+
+def test_x3v2_2_unverified_h1_loss_is_inconclusive(w, so_h_pair):
+    uid, rd, _, block = so_h_pair
+    h1 = dict(scoring_inputs(block), khung_tuong_doi_v1=block, outcome='hong_he_do')
+    final, data, old_row = historical_h_row(w, uid, rd, h1)
+    cd = data['calib_drift']
+    del cd['h1_score']['t0_log_us']
+    cd['h1_score_sha256'] = rl.canonical_sha256(cd['h1_score'])
+    old_row['score_final_sha256'] = sha(wj(final, data))
+    ledger = os.path.join(w.ds, rl.SO_H)
+    rl._write_all(ledger, rl.SO_H_COLS, [])
+    row = rl.so_h(w.ds, uid, final)
+    assert row['outcome_sau'] == 'chua_ket_luan' and 'h1_khac_doan_buoi' in row['flags']
+    rl._write_all(ledger, rl.SO_H_COLS, [old_row])
+    replay, = rl.apply_so_h(w.rows, w.ds)
+    assert replay['run_outcome'] == 'chua_ket_luan' and not replay.get(rl.SO_H_LOST)
+
+
 @pytest.mark.parametrize('reader', ['apply_after', 'apply_moc', 'u_moc'])
 def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, monkeypatch, reader):
     original = rl.fake_moc_block
@@ -814,7 +963,7 @@ def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, m
     run = w.runs[uid]
     gate = rl.floor_gate(rl.fake_gate(gate_file=rl.read_gate_file(w.gate, allow_fake=True), stage='screen'))
     h0 = json.load(open(run['score']))
-    assert h0['khung_tuong_doi_v1']['luot']['t0_log_us'] == 1000000
+    assert h0['khung_tuong_doi_v1']['luot']['t0_log_us'] == h0['t0_log_us'] != 9090000
     session0 = next(r for r in h0['khung_tuong_doi_v1']['nguon'] if r['vai_tro'] == 'session')
     session0['duong_dan'] = os.path.relpath(w.ses, run['rd'])
     w.rows[0].update(rl.gate_columns(gate, sha(wj(run['score'], dict(h0, gate_v3=gate)))))
@@ -1077,9 +1226,12 @@ def test_s6_10_h1_frames_under_the_h0_id_do_not_cover_h1(w):
     """TD3-1: the H1 scoring with the same frames sha256 as H0 (one id in luot) is not an H1 coverage, h1_ho_tro or not."""
     a = w.run(1, so_h=False)
     rd, f0 = w.runs[a]['rd'], w.runs[a]['frames']
-    h1 = dict(frames_sha256=sha(f0), khung_tuong_doi_v1=rl.fake_moc_block(rd, f0, w.sources('H1'), 'H1'))
+    block = rl.fake_moc_block(rd, f0, w.sources('H1'), 'H1')
+    h1 = dict(scoring_inputs(block), khung_tuong_doi_v1=block)
     h1_sha = sha(wt(rd / 'score_H1.json', json.dumps(h1, sort_keys=True, separators=(',', ':'), ensure_ascii=False)))
-    sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': h1, 'h1_score_sha256': h1_sha}})
+    sf = wj(rd / 'score_final.json', {'outcome': 'dat', 'calib_drift': {'h1_score': h1, 'h1_score_sha256': h1_sha,
+                                                                        's0_session_sha256': sha(w.ses),
+                                                                        's1_session_sha256': sha(w.ses1)}})
     rl.append_row(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS,
                   dict(run_uid=a, outcome_tam='dat', outcome_sau='dat', flags='calib_drift', vuot='true',
                        D_H_mm='3', score_final_file=sf, score_final_sha256=sha(sf), ghi_luc='2026-11-20T10:00:00'))

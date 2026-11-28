@@ -1506,25 +1506,124 @@ def _read_h0(r, ds):
     return score, path
 
 
-def _scoring_session(block, base, lan):
+def _scoring_ref(block, role, lan):
     refs = block.get('nguon')
     if not isinstance(refs, list):  # A c7_score node keeps the campaign sources separately.
         refs = block.get('nguon_chien_dich')
+    elif isinstance(block.get('nguon_chien_dich'), list) and refs != block['nguon_chien_dich']:
+        raise LogError(f'{lan}: ambiguous campaign source lists')
     if not isinstance(refs, list):
-        return None, None
-    matches = [r for r in refs if isinstance(r, dict) and r.get('vai_tro') == 'session']
+        return None
+    matches = [r for r in refs if isinstance(r, dict) and r.get('vai_tro') == role]
     if not matches:
-        return None, None
+        return None
     ref = matches[0]
-    if len(matches) != 1 or not isinstance(ref.get('duong_dan'), str):
-        raise LogError(f'{lan}: invalid session reference')
-    session, digest = read_json_sha(os.path.join(base, ref['duong_dan']), f'{lan} session')
-    if digest != ref.get('sha256') or not isinstance(session, dict):
-        raise LogError(f'{lan}: invalid session or SHA')
-    return digest, session.get('video_sha256')
+    if len(matches) != 1 or not isinstance(ref.get('duong_dan'), str) or not _hex64(ref.get('sha256')):
+        raise LogError(f'{lan}: invalid {role} reference')
+    return ref
 
 
-def _h1_segment(h0, h1, h0_dir, h1_dir):
+def _scoring_json(ref, base, what):
+    data, digest = read_json_sha(os.path.join(base, ref['duong_dan']), what)
+    if digest != ref['sha256'] or not isinstance(data, dict):
+        raise LogError(f'{what}: invalid file or SHA')
+    return data
+
+
+def _check_run_fields(run, source, what, keys=('task', 't0_log_us', 'esp32_sha256', 'video_sha256', 'frames_sha256')):
+    checked = set()
+    for key in keys:
+        if key not in run or key not in source:
+            continue
+        value = source[key]
+        if (value != run[key] or key == 't0_log_us' and type(value) not in (int, float)
+                or key.endswith('_sha256') and not _hex64(value)):
+            raise LogError(f'{what}: luot.{key} differs from the scoring input')
+        checked.add(key)
+    return checked
+
+
+def _grid_run_fields(score, block, base, lan, rd):
+    run = block['luot']
+    refs = {role: _scoring_ref(block, role, lan) for role in ('gio', 'session', 'track')}
+    gio_sha = score.get('gio_sha256')
+    if refs['gio']:
+        if refs['gio']['sha256'] != gio_sha:
+            raise LogError(f'{lan}: grid and time file SHA differ')
+        clock = _scoring_json(refs['gio'], base, f'{lan} time file')
+    else:
+        clock = _time_file_of(rd, gio_sha, run.get('task'), f'{lan} grid')
+    hashes = clock.get('sha256')
+    if (clock.get('format') != 'c8b_gio_v1' or clock.get('task') != run.get('task')
+            or not isinstance(hashes, dict) or not all(_hex64(hashes.get(k)) for k in C8B_GIO_INPUTS)):
+        raise LogError(f'{lan}: grid needs the time file for its task with ESP32 and frame hashes')
+    if 'session_sha256' in clock and clock['session_sha256'] != (refs['session'] or {}).get('sha256'):
+        raise LogError(f'{lan}: time file and scoring session differ')
+    clock_fields = _check_run_fields(run, dict(esp32_sha256=hashes['esp32'], frames_sha256=hashes['frames']),
+                                     f'{lan} time file')
+    if not score.get('nguon_nut'):
+        return set()
+    if not isinstance(score['nguon_nut'], list):
+        raise LogError(f'{lan}: invalid grid node list')
+    # Relative paths start at the scoring file. Absolute paths may name nodes elsewhere under results_dir.
+    node_refs = []
+    for ref in score['nguon_nut']:
+        if not isinstance(ref, dict) or not isinstance(ref.get('duong_dan'), str):
+            raise LogError(f'{lan}: invalid grid node reference')
+        node_refs.append(dict(ref, duong_dan=os.path.abspath(os.path.join(base, ref['duong_dan']))))
+    try:
+        _, _, nodes = gate_c8._node_scores(rd, dict(score, nguon_nut=node_refs), lan, {'muc': run.get('task')}, clock)
+    except (gate_c8.GateFileError, OSError) as exc:
+        raise LogError(f'{lan} grid: {exc}') from exc
+    fields = []
+    for node, keep in zip(nodes, score['nodes_ok']):
+        if not keep:
+            continue
+        node_block = node['khung_tuong_doi_v1']
+        if _canonical_json(node_block.get('luot')) != _canonical_json(run):
+            raise LogError(f'{lan}: node luot differs from the grid')
+        for role, ref in refs.items():
+            node_ref = _scoring_ref(node_block, role, lan)
+            if (node_ref or {}).get('sha256') != (ref or {}).get('sha256'):
+                raise LogError(f'{lan}: node {role} differs from the grid')
+        fields.append(_check_run_fields(run, node, f'{lan} node'))
+    if not fields:
+        return set()
+    return clock_fields | set.intersection(*fields)
+
+
+def _check_scoring_run(score, block, base, lan, session_sha, rd):
+    """A scoring can identify the run only if its inputs corroborate the identity fields."""
+    run = block.get('luot')
+    if not run:
+        return False
+    checked = _check_run_fields(run, score, lan)
+    if score.get('clip') is not None:
+        clip = score['clip']
+        if not isinstance(clip, dict) or not _hex64(clip.get('clip_sha256')):
+            raise LogError(f'{lan}: invalid scoring clip')
+        checked.update(_check_run_fields(run, {'video_sha256': clip['clip_sha256']}, lan))
+    track_ref = _scoring_ref(block, 'track', lan)
+    if track_ref:
+        track = _scoring_json(track_ref, base, f'{lan} track')
+        if track.get('session_sha256') != session_sha:
+            raise LogError(f'{lan}: track and scoring session differ')
+        checked.update(_check_run_fields(run, track, f'{lan} track', ('video_sha256', 'frames_sha256')))
+    if sc_is_luoi(score):
+        grid_fields = _grid_run_fields(score, block, base, lan, rd)
+        if 't0_log_us' not in grid_fields:
+            return False
+        checked.update(grid_fields)
+    elif 'esp32_sha256' not in checked:
+        ref = _scoring_ref(block, 'esp32', lan)
+        if ref:
+            if not _same_file(os.path.join(base, ref['duong_dan']), ref['sha256']):
+                raise LogError(f'{lan}: scoring ESP32 source changed')
+            checked.update(_check_run_fields(run, {'esp32_sha256': ref['sha256']}, lan))
+    return {'t0_log_us', 'esp32_sha256', 'video_sha256', 'frames_sha256'} <= checked
+
+
+def _h1_segment(h0, h1, h0_dir, h1_dir, cd, rd):
     """Return the verified closing session SHA, or None when either scoring lacks evidence."""
     blocks = [score.get('khung_tuong_doi_v1', {}) for score in (h0, h1)]
     if any(not isinstance(block, dict) for block in blocks):
@@ -1548,8 +1647,17 @@ def _h1_segment(h0, h1, h0_dir, h1_dir):
             complete = False
         elif run['lan_cham'] != lan:
             raise LogError(f'{lan} luot.lan_cham differs from the scoring')
-    h0_session, _ = _scoring_session(blocks[0], h0_dir, 'H0')
-    h1_session, h1_clip = _scoring_session(blocks[1], h1_dir, 'H1')
+    sessions = []
+    for score, block, base, lan, field in zip((h0, h1), blocks, (h0_dir, h1_dir), LANS, drift_evidence.SESSIONS):
+        ref = _scoring_ref(block, 'session', lan)
+        session = _scoring_json(ref, base, f'{lan} session') if ref else {}
+        digest = ref['sha256'] if ref else None
+        if ref and digest != cd.get(field):
+            raise LogError(f'{lan}: scoring session differs from calib_drift.{field}')
+        if not _check_scoring_run(score, block, base, lan, digest, rd):
+            complete = False
+        sessions.append((digest, session.get('video_sha256')))
+    (h0_session, _), (h1_session, h1_clip) = sessions
     if h1_session and h1_session == h0_session:
         raise LogError('H1 session must differ from H0')
     segments = [run.get('doan_buoi') for run in runs]
@@ -1634,7 +1742,7 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
         h1_sha = cd.get('h1_score_sha256')
         if h1_sha is not None and canonical_sha256(h1) != h1_sha:
             raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
-        segment_missing = not _h1_segment(h0, h1, os.path.dirname(h0p), os.path.dirname(path))
+        segment_missing = not _h1_segment(h0, h1, os.path.dirname(h0p), os.path.dirname(path), cd, rd)
         g1 = h1.get('gate_v3')                         # C9D2-1: a lost H1 may carry no gate, or null
         h1_kn = 'trang_thai_luot' in h1 and check_luoi_dict(h1, f'run {uid}: h1_score') == KHONG_NUT    # GC6-13
         if h1_kn and o1 != 'chua_ket_luan':
@@ -2693,7 +2801,7 @@ def _scoring(r: dict, ds: str, lan: str) -> tuple:
     if expected is not None and canonical_sha256(h1) != expected:
         raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
     h1_dir = os.path.dirname(p)
-    return h1, expected, h1_dir, _h1_segment(h0, h1, h0_dir, h1_dir)
+    return h1, expected, h1_dir, _h1_segment(h0, h1, h0_dir, h1_dir, cd, _results_dir(r, ds))
 
 
 def scoring_of(r: dict, ds: str, lan: str) -> dict:
@@ -4648,7 +4756,13 @@ def fake_score_final(folder: str, d_h_mm: Optional[float], h1: Optional[dict] = 
     final, flags = so_h_outcome(o0, o1, vuot, thieu)
     cd = dict(version=drift_evidence.V1, s0_session_sha256='FAKE-H0', s1_session_sha256=None if thieu else 'FAKE-H1',
               eps_H_mm=eps_h_mm, D_H_mm=d_h_mm, vuot=vuot, thieu_H1=thieu, outcome_h0=o0, outcome_h1=o1, flags=flags)
+    for score, lan, key in zip((h0, h1), LANS, drift_evidence.SESSIONS):
+        ref = _scoring_ref((score or {}).get('khung_tuong_doi_v1', {}), 'session', lan)
+        if ref:
+            cd[key] = ref['sha256']
     if o1 is not None:
+        if h1.get('khung_tuong_doi_v1') and not sc_is_luoi(h1):
+            h1 = {**fake_run_inputs(), **h1}
         cd['h1_score'] = h1
         h1_path = os.path.join(folder, 'score_H1.json')
         with open(h1_path, 'wb') as f:
@@ -4683,6 +4797,12 @@ def fake_frames(run_dir: str, label: str, name: str = 'frames.csv') -> str:
     return p
 
 
+def fake_run_inputs():
+    # write_final_run starts at 1 s, waits 30 ticks of 10 ms, then records the first active tick.
+    return dict(t0_log_us=1310000, esp32_sha256=hashlib.sha256(b'FAKE ESP32').hexdigest(),
+                video_sha256=hashlib.sha256(b'FAKE clip').hexdigest())
+
+
 def fake_moc_block(run_dir, frames, common, lan='H0', task='O1-F05'):
     """A FAKE scoring's shifted-anchor sources and domain, also used to construct its manifest."""
     src = dict(common, frames=frames)
@@ -4696,9 +4816,8 @@ def fake_moc_block(run_dir, frames, common, lan='H0', task='O1-F05'):
                           else f'FAKE {role}', f)
     refs = [dict(vai_tro=k, duong_dan=os.path.abspath(p), sha256=sha256_file(p)) for k, p in sorted(src.items())]
     domain = dict(nut=0, D_s=0, id_khung=[1], id_khung_sha256=gate_c8.sha256_ids([1]))
-    luot = dict(task=task, lan_cham=lan, t0_log_us=1000000, cung_buoi_12b=True, frames_sha256=sha256_file(frames),
-                doan_buoi=dict(h_mo_sha256='a' * 64, h_dong_sha256='b' * 64),
-                esp32_sha256=hashlib.sha256(b'FAKE ESP32').hexdigest(), video_sha256=hashlib.sha256(b'FAKE clip').hexdigest())
+    luot = dict(task=task, lan_cham=lan, cung_buoi_12b=True, frames_sha256=sha256_file(frames),
+                doan_buoi=dict(h_mo_sha256='a' * 64, h_dong_sha256='b' * 64), **fake_run_inputs())
     block = dict(luot=luot, nguon=refs,
                 cau_hinh_cham_sha256=hashlib.sha256(b'FAKE configuration').hexdigest(),
                 car_pose=dict(tag_offset=None, side_m=0.1445, h_m=0.20, kappa=0.0, phien_ban='FAKE'),
@@ -4711,7 +4830,15 @@ def fake_h_score_block(folder, lan, task):
     """Synthetic identity and camera files for a comparison fixture."""
     base = os.path.join(folder, lan)
     common = fake_moc_sources(base, lan)
-    return fake_moc_block(base, fake_frames(base, lan), common, lan, task)
+    frames = fake_frames(base, lan)
+    common['track'] = os.path.join(base, 'track.json')
+    with open(common['track'], 'w', encoding='utf-8') as f:
+        json.dump(dict(video_sha256=fake_run_inputs()['video_sha256'], frames_sha256=sha256_file(frames),
+                       session_sha256=sha256_file(common['session'])), f)
+    common['esp32'] = os.path.join(base, 'FAKE_esp32.csv')
+    with open(common['esp32'], 'wb') as f:
+        f.write(b'FAKE ESP32')
+    return fake_moc_block(base, frames, common, lan, task)
 
 
 def fake_u_moc(run_dir, task, common, lan='H0', frames='', xy=0.004, psi=0.20, name='', score_sha=None,
@@ -4801,7 +4928,7 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
             d = run_dir(name)
             extra = dict(outcome=outcome, gate_v3=g)
             if platform == 'HW':                       # C8b v3 §5: the frames of the car scoring (design 3.0)
-                extra['task'] = _require_open(out_dir)['row']['trajectory']
+                extra.update(fake_run_inputs(), task=_require_open(out_dir)['row']['trajectory'])
                 frames = fake_frames(d, name)
                 extra['frames_sha256'] = sha256_file(frames)
                 extra['khung_tuong_doi_v1'] = fake_moc_block(d, frames, moc_common, task=extra['task'])
