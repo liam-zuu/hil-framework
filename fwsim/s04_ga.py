@@ -13,10 +13,10 @@ Section numbers below are those of S04 v5.
       (tools/gain_table.py, float32) before it runs; an ADRC candidate outside the triangle
       omega_c + 2 omega_o < 200 is not run (penalty, status ngoai_bang).
   3   one candidate = every gate speed (v) x mu level of the evaluation: middle mu only when
-      the mu rule holds on every S03 design point (centre, outer, inner box) and gate speed,
+      the mu rule holds on every middle-feasible S1, S2 and S2b set and gate speed,
       else the three mu levels, worst of. f1 = max e_perp_max (m); f2 = max over mu of the
       mean over v of tv_duty (1/s). g1 = number of runs not completed, inconclusive or with a
-      track error; g2 = (f1 - D) / D; pymoo G <= 0. A run_error is run once more in a new
+      track error or penalised tv_duty; g2 = (f1 - D) / D; pymoo G <= 0. A run_error is run once more in a new
       process for diagnosis (attempt 2, column 'cause' left for CODE); the candidate then
       gets g1 = number of runs, f1 = f2 = 1e6, status run_error; the GA goes on.
       S04 v6.2-v6.3 (gate G1-G5, CS-23, SC-8, RS2-8; SC3-3; Liam 14/11 CODE_R134 local_eb9f3b5c
@@ -24,9 +24,9 @@ Section numbers below are those of S04 v5.
       g4 = (max e_bao_max - D) / D, g5 = (max e_theta_cmd_max_deg - 7.5) / 7.5, max over every run of
       the evaluation; e_bao_max from fwsim/o1_gate_eval.evaluate_fig8 (it calls evaluate_v7
       unchanged, so every older field keeps its value). A run_error run, or a run whose e_perp_max,
-      e_trk_max, e_bao_max or e_theta_cmd_max_deg is missing or not finite, takes 1e6 for that
-      quantity, flagged per run in evals.csv (pen_<quantity> = 1); history.csv has pen_f1 and
-      n_pen_runs. G must be finite before pymoo sees it (else the run stops).
+      e_trk_max, e_bao_max, e_theta_cmd_max_deg or tv_duty is missing or not finite, takes 1e6 for that
+      quantity, flagged per run in evals.csv (pen_<quantity> = 1). A flagged tv_duty sets f2 to 1e6.
+      A flagged run counts once as a run error and retains its gate status (S04 v6.10 section 3).
   4.2 GA seeds 1-5, plant seed 1 (s03_doe.SEED). Hypervolume per generation on the feasible
       non-dominated set of that generation's population, reference (D; 800 1/s) (v6.8),
       points on or beyond the reference counted, HV 0 when none.
@@ -122,7 +122,7 @@ HV_EXT_REL = 0.01             # section 4.3
 from s03_v88 import GENERATIONS as GEN_BASE, POPULATION as POP
 GEN_MAX = 40  # compatibility with the tool-check CLI
 SEEDS = (1, 2, 3, 4, 5)
-PENALTY = 1e6                 # section 3: f1 = f2 = 1e6 for a run_error candidate
+PENALTY = 1e6                 # section 3: replacement for a missing quantity or a run error
 SEED_ERR_LIMIT = 0.10         # section 3
 EDGE_FRAC = 0.05              # section 2
 SPEC = 'S04 v6.10 (06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md)'   # S83-2: one version line for every meta.yaml
@@ -143,17 +143,17 @@ PYMOO_CV = ("core/individual.py:29 cv_ieq default func=np.sum, eps 0, no scale, 
             "tournament: if either is infeasible the smaller CV wins (random on a tie, 39-48), else dominance "
             "then crowding (50-75)")
 THETA_MAX_DEG = og.THETA_MAX_DEG    # deg, G5 (O1 v11.8 3.5; S04 v6.2 g5)
-# S04 v6.2 SC-8 / v6.3 RS2-8: the run quantities replaced by PENALTY when missing, not finite or run_error,
-# each with its own flag column pen_<quantity> in evals.csv (names fixed by CODE, S04 v6.3 section 3)
-PEN_KEYS = ('e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')
+GATE_QUANTITIES = ('e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')
+PEN_KEYS = GATE_QUANTITIES + ('tv_duty',)
 PEN_COLS = ['pen_' + k for k in PEN_KEYS]
 N_CONSTR = 5                  # g1 .. g5 (S04 v6.2)
 KEP_FRAC_COLS = ['kep_frac_vx', 'kep_frac_vy', 'kep_frac_wz']   # S03 v8.6 section 11 item 6: PID clamp, report only
+MU_RULE_GATE = ('g3', 'g4', 'g5')
 EVAL_COLS = ['controller', 'budget_level', 'ga_seed', 'gen', 'cand_id', 'v', 'mu', 'attempt', 'status', 'completed', 'e_perp_max',
              'tv_duty', 'sat_frac', 't_end', 'e_theta_lane_max_deg', 'e_theta_cmd_max_deg', 'ds_absmax', 'e_trk_max',
-             'e_bao_max'] + PEN_COLS + KEP_FRAC_COLS + ['kep_note'] + ['log_sha256', 'cause', 'error']
+             'e_bao_max'] + ['pen_' + k for k in GATE_QUANTITIES] + KEP_FRAC_COLS + [
+                 'kep_note', 'log_sha256', 'cause', 'error'] + [c + '_state' for c in MU_RULE_GATE] + ['pen_tv_duty']
 GATE_STATE_COLS = [f'{c}_state' for c in og.CONDS]   # g1_state .. g5_state of the gate scorer (o1_gate.gate)
-MU_RULE_GATE = ('g3', 'g4', 'g5')                    # S04 v6.2 section 3: states that must not change with mu
 GA_IO_DELAY_MS = 0            # S04 v6.8 section 6 / S03 v8.6 section 8 condition 12: the GA condition
 GA_SLIP_OMEGA_S = 0.1
 SENS_AFTER_DIR = 'sens_after'  # S04 v6.8 section 6: sensitivity check after selection, its own folder
@@ -630,14 +630,13 @@ def edge_report(dom, x):
 
 
 def gate_state_of(r, c, where):
-    """State of gate condition c ('g3' ...) of one S03 sealed/runs.csv row, read from the gate's state column
+    """State of gate condition c ('g3' ...) of one screening row, read from the gate's state column
     <c>_state (o1_gate.gate: undefined frames counted; S03 v8.2 section 7), never derived from a maximum against
-    its threshold (S04 v6.7 section 9 item 7). A row that is not a run_error must hold one of o1_gate.STATES:
-    else the mu rule cannot be applied and the script stops."""
+    its threshold (S04 v6.7 section 9 item 7). An error or flagged run already fails the mu rule."""
     x = r.get(c + '_state')
     if x in og.STATES:
         return x
-    if r.get('status') == 'run_error':
+    if run_error_or_missing(r):
         return x or ''
     sys.exit(f'{where}: {c}_state is {x!r}, not one of {og.STATES}: no gate state column of the S03 run '
              f'(S03 v8.2 section 7; S04 v6.7 section 9 item 7)')
@@ -695,8 +694,10 @@ def mu_rule(s03_dir, ctrl, gate, mu_levels):
         if set(rs) != {lo, mid, hi}:
             why.append('missing mu')
         else:
-            if any(r['status'] != 'ok' for r in rs.values()):
-                why.append('track_err or run_error')
+            if any(run_error_or_missing(r) for r in rs.values()):
+                why.append('run_error or penalised quantity')
+            if any(r['status'] not in ('ok', 'run_error') for r in rs.values()):
+                why.append('track_err or other non-ok status')
             if any(r['completed'] not in ('true', 'false') for r in rs.values()):
                 why.append('y1 inconclusive')
             if len({r['completed'] for r in rs.values()}) > 1:
@@ -709,7 +710,7 @@ def mu_rule(s03_dir, ctrl, gate, mu_levels):
                 elif not (mu_within(y[lo], y[mid], tol) and mu_within(y[hi], y[mid], tol)):
                     why.append(text)                # C3-6: the S03 convention, no tolerance of its own
             for c in MU_RULE_GATE:
-                st = {gate_state_of(r, c, f'{s03_dir}/sealed/runs.csv: {ctrl} point {pid} ({box}) v = {v} mu = {m}')
+                st = {gate_state_of(r, c, f'{s03_dir}/sealed/sangloc/evals_{box}.csv: {ctrl} row {pid} v = {v} mu = {m}')
                       for m, r in rs.items()}
                 if len(st) > 1:
                     why.append(f'{c} state differs over mu')
@@ -770,9 +771,9 @@ def check_attempt_clamp(ctrl, row, row_no=None, *, require_fractions=True):
 
 
 def validate_attempt_one(ctrl, row, row_no=None, *, require_fractions=True):
-    """A clamp failure stops the phase before TV can turn the row into a run error."""
+    """Check the clamp first, then prepare the gate row for scoring and recording."""
     check_attempt_clamp(ctrl, row, row_no, require_fractions=require_fractions)
-    return tv_duty_run_error(row)
+    return apply_run_penalties(row)
 
 
 def _gate_attempt(fw, path, key, gains):
@@ -795,11 +796,10 @@ class Evaluator:
         self.path = o1.Path8()
         self.evals = []
 
-    def _rec(self, key, row, sha, **extra):
+    def _rec(self, key, row, sha):
         ctrl, ga_seed, gen, cand, mu, v, attempt = key
         r = dict(controller=ctrl, ga_seed=ga_seed, gen=gen, cand_id=cand, v=v, mu=mu, attempt=attempt,
                  log_sha256=sha, cause='', **{k: row.get(k, '') for k in EVAL_COLS if k in row})
-        r.update(extra)
         self.evals.append(r)
         return r
 
@@ -816,25 +816,23 @@ class Evaluator:
     def _score_candidate(self, g, keys, results):
         if keys is None:
             return score_ngoai_bang(len(self.mus) * len(self.speeds))
-        rows, error = [], False
+        rows = []
         for key in keys:
             ctrl, ga_seed, gen, cand, mu, v, _ = key
             row, sha = _gate_attempt(self.fw, self.path, key, g) if results is None else results[key]
-            # TODO(S03 v8.8 v6 §3): revisit missing quantities and tv_duty when the proposal is approved.
             row = validate_attempt_one(ctrl, row, require_fractions=False)
-            self._rec(key, row, sha, **run_values(row)[1])
+            self._rec(key, row, sha)
             rows.append((mu, v, row))
             if row['status'] == 'run_error':
-                error = True
                 retry = (ctrl, ga_seed, gen, cand, mu, v, 2)
                 try:                     # section 3: once more in a new process, for diagnosis only
                     again = s3.run_in_new_process(self.dll, [(ctrl, g, v, mu)], self.work)[0]
                     sha = digest_sha(again['digest']) if again.get('digest') else ''
-                    self._rec(retry, again['row'], sha, **run_values(again['row'])[1])
+                    self._rec(retry, apply_run_penalties(again['row']), sha)
                 except Exception as exc:  # noqa: BLE001
-                    self._rec(retry, dict(status='diagnosis_failed'), '', error=f'{type(exc).__name__}: {exc}',
-                              **run_values(dict(status='run_error'))[1])
-        return score(rows, error)
+                    retry_row = dict(status='diagnosis_failed', error=f'{type(exc).__name__}: {exc}')
+                    self._rec(retry, apply_run_penalties(retry_row), '')
+        return score(rows, False)
 
     def candidate(self, g, ga_seed, gen, cand):
         return self._score_candidate(g, self._run_keys(g, ga_seed, gen, cand), None)
@@ -876,7 +874,7 @@ def run_gate(fw, path, ctrl, g, v, mu):
     if val['run_bad'] == 1:
         raise RuntimeError(f"pose reset mid-run in fwsim ({val['run_bad_reason']})")
     row = {k: res[k] for k in s3.RUN_COLS[5:] if k in res}
-    row.update(pos_reset_mid=val['pos_reset_mid'], e_bao_max=res['e_bao_max'],
+    row.update(pos_reset_mid=val['pos_reset_mid'],
                **gate_states(res, frames, sch),
                **kep_fields(ctrl, log, res['t_end']))
     return row, log
@@ -902,27 +900,34 @@ def _finite(x):
     return f if math.isfinite(f) else None
 
 
+def _flag_set(value):
+    """Read a penalty flag from an in-memory row or its CSV representation."""
+    return str(value).strip().lower() in ('1', '1.0', 'true')
+
+
+def apply_run_penalties(row):
+    """Return the safe_run_gate row with its S04 §3 replacement values and per-quantity flags.
+    Keep measured fields and status. Flags survive scoring a prepared row or reading it back from CSV.
+    """
+    prepared = row.copy()
+    error = row.get('status') == 'run_error'
+    for key, flag in zip(PEN_KEYS, PEN_COLS):
+        missing = error or _flag_set(row.get(flag)) or _finite(row.get(key)) is None
+        prepared[flag] = int(missing)
+        if missing:
+            prepared[key] = PENALTY
+    return prepared
+
+
 def run_values(row):
-    """({quantity: value}, {pen_<quantity>: 0 / 1}) of one run for PEN_KEYS (S04 v6.2 SC-8, v6.3 RS2-8):
-    a run_error run, or a value missing or not finite, gives PENALTY with its flag at 1. A flagged value
-    is never evidence of an observed violation (S04 12.3)."""
-    err = row.get('status') == 'run_error'
-    vals, flags = {}, {}
-    for k in PEN_KEYS:
-        x = None if err else _finite(row.get(k))
-        vals[k] = PENALTY if x is None else x
-        flags['pen_' + k] = int(x is None)
-    return vals, flags
+    """Numeric quantities and penalty flags of one run, including for RSM readers."""
+    r = apply_run_penalties(row)
+    return {k: float(r[k]) for k in PEN_KEYS}, {k: r[k] for k in PEN_COLS}
 
 
-def tv_duty_run_error(row):
-    """S04 v6.7 section 3 (section 9 item 7): a run that is not a run_error but whose tv_duty is missing or not
-    finite counts as a run_error, at the run level: the same row with status 'run_error' and the reason in
-    'error' (the other fields are kept as scored)."""
-    if row.get('status') == 'run_error' or _finite(row.get('tv_duty')) is not None:
-        return row
-    return dict(row, status='run_error', error=f'tv_duty {row.get("tv_duty")!r} missing or not finite: counted as '
-                                               f'a run_error (S04 v6.7 section 3)')
+def run_error_or_missing(row):
+    """Whether a recorded run counts once as an error under S03 §3.1a."""
+    return row.get('status') == 'run_error' or any(_flag_set(row.get(k)) for k in PEN_COLS)
 
 
 def score_ngoai_bang(n):
@@ -936,31 +941,31 @@ def score_ngoai_bang(n):
 
 
 def score(rows, error):
-    """f1, f2, g1 .. g5 and counts of one candidate from its [(mu, v, row)] (section 3, S04 v6.2)."""
-    # S04 v6.7 section 3 (C3-9): a run with tv_duty missing or not finite counts as a run_error also when the
-    # caller did not convert the row (Evaluator.candidate does): the SAME converted row gives the score, the
-    # penalty flags and the counts
-    rows = [(mu, v, tv_duty_run_error(r)) for mu, v, r in rows]
+    """Aggregate the objectives, constraints and run counts of one candidate (S04 v6.10 §3)."""
+    rows = [(mu, v, apply_run_penalties(r)) for mu, v, r in rows]
     error = bool(error) or any(r.get('status') == 'run_error' for _, _, r in rows)
     n = len(rows)
     counts = dict(n_runs=n, n_false=sum(r['completed'] == 'false' for _, _, r in rows),
                   n_inconclusive=sum(r['completed'] == 'inconclusive' for _, _, r in rows),
                   n_track_err=sum(r['status'] == 'track_err' for _, _, r in rows),
-                  n_run_error=sum(r['status'] == 'run_error' for _, _, r in rows))
-    vals, flags = zip(*(run_values(r) for _, _, r in rows)) if rows else ((), ())
-    counts.update(pen_f1=int(error or any(f['pen_e_perp_max'] for f in flags)),
-                  n_pen_runs=sum(any(f.values()) for f in flags))
+                  n_run_error=sum(run_error_or_missing(r) for _, _, r in rows))
+    # Every actual run_error has all five flags set.
+    counts.update(pen_f1=int(error or any(r['pen_e_perp_max'] for _, _, r in rows)),
+                  n_pen_runs=counts['n_run_error'])
     if error:
         f1 = f2 = PENALTY
         g1 = float(n)
         q = dict(e_trk_max=PENALTY, e_bao_max=PENALTY, e_theta_cmd_max_deg=PENALTY)
         status = 'run_error'
     else:
-        f1 = max(v['e_perp_max'] for v in vals)
-        mus = sorted({mu for mu, _, _ in rows})
-        f2 = max(float(np.mean([float(r['tv_duty']) for m, _, r in rows if m == mu])) for mu in mus)
-        g1 = float(sum(r['completed'] != 'true' or r['status'] == 'track_err' for _, _, r in rows))
-        q = {k: max(v[k] for v in vals) for k in ('e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')}
+        f1 = max(float(r['e_perp_max']) for _, _, r in rows)
+        if any(r['pen_tv_duty'] for _, _, r in rows):
+            f2 = PENALTY
+        else:
+            mus = sorted({mu for mu, _, _ in rows})
+            f2 = max(float(np.mean([float(r['tv_duty']) for m, _, r in rows if m == mu])) for mu in mus)
+        g1 = float(sum(r['completed'] != 'true' or r['status'] == 'track_err' or r['pen_tv_duty'] for _, _, r in rows))
+        q = {k: max(float(r[k]) for _, _, r in rows) for k in ('e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')}
         status = 'ok'
     s = dict(f1=f1, f2=f2, g1=g1, g2=(f1 - D) / D, g3=(q['e_trk_max'] - D) / D, g4=(q['e_bao_max'] - D) / D,
              g5=(q['e_theta_cmd_max_deg'] - THETA_MAX_DEG) / THETA_MAX_DEG, status=status, **counts)
@@ -1098,7 +1103,7 @@ def summarise(ctrl, dom, finals):
 
 
 def seed_error_rates(evals, ctrl, seeds=None):
-    """Section 3 (v4, B8b-7): per seed, first-attempt runs inconclusive or run_error / first-attempt runs.
+    """Section 3: per seed, first-attempt runs inconclusive, run_error or flagged / first-attempt runs.
     S04 v6.8 section 2 (CC1-3): a row with status 'ngoai_bang' (should a tool write one) is in neither the
     numerator nor the denominator. seeds = the seeds run (the locked list in a main run); a seed of that
     list with no first-attempt run (every candidate ngoai_bang, not run) is reported with n = 0 and rate
@@ -1109,7 +1114,7 @@ def seed_error_rates(evals, ctrl, seeds=None):
             continue
         c = out.setdefault(int(r['ga_seed']), [0, 0])
         c[1] += 1
-        c[0] += r['completed'] == 'inconclusive' or r['status'] == 'run_error'
+        c[0] += r['completed'] == 'inconclusive' or run_error_or_missing(r)
     return {s: dict(rate=a / n if n else None, n=n, over_10pct=n > 0 and a / n > SEED_ERR_LIMIT)
             for s, (a, n) in sorted(out.items())}
 
@@ -2006,7 +2011,7 @@ def main():
     print(f'[{ctrl}] main: {len(seeds)} seeds, {stats["n_feasible_seeds"]} feasible, {round(elapsed)} s; '
           f'send_to_HIL: {"f1 %.4f f2 %.3f" % (send["f1"], send["f2"]) if send["feasible"] else send["note"]}')
     if any(e['over_10pct'] for e in errs.values()):
-        print('NOTE: a seed has more than 10 % inconclusive / run_error runs: CODE looks for a tool error (S04 3)')
+        print('NOTE: a seed has more than 10 % inconclusive, run_error or flagged runs (S04 3)')
     print(f'[{ctrl}] ngoai_bang candidates (outside the LADRC triangle, not run) per seed: {n_ngoai}')
     return 0 if send['feasible'] else 2
 
@@ -2125,7 +2130,7 @@ def control_comparison(ev, nodes, U, pareto, selected, hill=()):
         g = sl.gains_of_row(ev.ctrl, u, nodes)
         s3.check_candidate(ev.ctrl, g, bounds)
         score_ = ev.candidate(g, seed, 0, j)
-        valid = score_['status'] != 'run_error' and _finite(score_['f2']) is not None
+        valid = score_['n_run_error'] == 0
         event = False
         if valid and all(score_[f'g{k}'] <= 0 for k in range(1, N_CONSTR + 1)):
             z = dict(x=list(g.values()), ga_seed=seed, f1=score_['f1'], f2=score_['f2'])
@@ -2650,8 +2655,8 @@ s03_run: {json.dumps(os.path.abspath(a.s03))}
 plant_by_mu: {json.dumps(plant)}
 imu: {json.dumps(s3.IMU)}
 plant_seed: {s3.SEED}
-objectives: "f1 = max e_perp_max over the evaluation runs (m); f2 = max over mu of the mean over the gate speeds of tv_duty (1/s); minimised"
-constraints: "g1 = runs not completed, inconclusive or with a track error (all runs when a run_error); g2 = (f1 - D) / D, D = {D} m; g3 = (max e_trk_max - D) / D; g4 = (max e_bao_max - D) / D; g5 = (max e_theta_cmd_max_deg - {THETA_MAX_DEG}) / {THETA_MAX_DEG} (S04 v6.2); a run_error run, or a quantity missing or not finite, takes {PENALTY:g} with pen_<quantity> = 1 in evals.csv (S04 v6.3 RS2-8); a candidate outside the LADRC triangle (tools/gain_table.py) is not run: the same penalty as a run_error candidate, status ngoai_bang (S04 v6.8 section 2); pymoo G <= 0"
+objectives: "f1 = max e_perp_max over the evaluation runs (m); f2 = max over mu of the mean over the gate speeds of tv_duty (1/s) or {PENALTY:g} when any tv_duty is penalised; minimised"
+constraints: "g1 = runs not completed, inconclusive or with a track error or penalised tv_duty (all runs when a run_error); g2 = (f1 - D) / D, D = {D} m; g3 = (max e_trk_max - D) / D; g4 = (max e_bao_max - D) / D; g5 = (max e_theta_cmd_max_deg - {THETA_MAX_DEG}) / {THETA_MAX_DEG} (S04 v6.2); a run_error run, or a quantity missing or not finite, takes {PENALTY:g} with pen_<quantity> = 1 in evals.csv (S04 v6.3 RS2-8); a candidate outside the LADRC triangle (tools/gain_table.py) is not run: the same penalty as a run_error candidate, status ngoai_bang (S04 v6.8 section 2); pymoo G <= 0"
 pymoo: {json.dumps(dict(version=pymoo.__version__, checked_version=PYMOO_CHECKED, constraint_handling=PYMOO_CV,
                        recheck=pymoo.__version__ != PYMOO_CHECKED))}
 libraries: {json.dumps(fwsim.lib_versions())}
@@ -2660,7 +2665,7 @@ interpretations:   # of this script, not written in S04 v5; Liam or THESIS corre
   - "S04 v6.4 (C14-2; Liam 15/11 CODE_FEAS 'Code ngay + Codex'): selected.csv keeps edge (the 5 % flag, formula unchanged) and adds edge_side (factor:L or :H), edge_src (factor:side:source of that bound from the S03 levels.csv L_nguon / H_nguon, ? when the S03 run has none) and edge_limit (the flagged factors whose bound is a grid end, 'het luoi noi' or 'het luoi duoi': the limit 'vung ngoai bien chua khao sat'); no flag, no limit; RSM candidates (section 12) are not in this script yet"
   - "S04 v6.6 (Liam 17/11 THESIS_SLIDE; script: Liam 17/11 CODE_FEAS 'Code + Codex 2 vong'): the GA domain is [L, H] of the original S03 grid (S03 v8.4: the extension only for the out-of-range check); levels of S03 v8.3 (H_nguon 'het luoi noi' or H above b) are refused; edge_limit names the grid ends 'het luoi', 'het luoi duoi' (limit 'vung ngoai bien chua khao sat bang GA') with the S03 kiem_ngoai_mien.csv result on that side (? without the file)"
   - "S04 v6.8 section 2 (C3-7): a flagged bound whose source is 'tran bang chan' (H = T, the range-table ceiling) adds to edge_limit the limit 'vung ngoai bang chan khong thuoc thi nghiem (DUT tu choi gain do)' with factor:side (written with its accents in the file); the two kinds of limit are joined by ' | '; no flag, no limit"
-  - "mu rule: every S03 design point that ran (centre, outer, inner box: the inner box always runs since L41), every gate speed; status other than ok (track_err, run_error) or y1 inconclusive at any mu is 'not satisfied'; the G3, G4, G5 states must be the same at the three mu, read from the gate state columns g3_state, g4_state, g5_state of the S03 sealed/runs.csv (a row without them stops the rule; S04 v6.2, v6.7 9.7); a state that is the same at the three mu satisfies the rule whatever it is (S04 3 asks for the same state only); S04 v6.8: |dY3| <= 0.4 1/s (absolute, S03 5.2), the y3_reference of the S03 meta.yaml is not read; C3-6: both bounds are compared as S03 compares (s03_doe.not_above_by: inclusive, exact on the decimal of each number as written in runs.csv, no tolerance of its own); a Y2 or Y3 that is not finite does not satisfy the rule"
+  - "mu rule (S04 v6.10 section 3): first attempts at every gate speed of middle-feasible sets in S1, S2 and S2b. A missing run, a non-ok status, a penalty flag or inconclusive Y1 fails the rule. Compare Y1 and the recorded g3_state, g4_state, g5_state at the three mu. Low and high mu must each be within 0.01 m of middle mu for Y2 and 0.4 1/s for Y3, using the inclusive S03 decimal comparison. An empty set of middle-feasible gains selects all three mu."
   - "HV: exact 2-D staircase on the feasible non-dominated points of the population after each generation's survival, strictly inside the reference (S04 v6.8 4.2: (D; 800 1/s), fixed; a point with f1 >= D or f2 >= 800 adds 0 and is counted in hv.csv n_nd_on_or_beyond_ref); the trial rule compares generation gen_base with gen_base - 5 (15 and 20); with --tool-check and gen_base < 6 with generation 1"
   - "pareto.csv: per seed's final population, the non-dominated points among the feasible points and, separately, among the infeasible points (column feasible; nondominated_feasible true only for the first group, nondominated_in_group true for both); always written with its header, also when empty; final_population.csv: every point of it with both flags (S04 8)"
   - "S04 v6.8 4.2: the HV reference no longer comes from the default gains; the trial does not run them (no evals.csv row with ga_seed 0, no default_f2 in lock.yaml)"
@@ -2671,7 +2676,7 @@ interpretations:   # of this script, not written in S04 v5; Liam or THESIS corre
   - "g3-g5 (S04 v6.2, R134 package): e_bao_max of o1_gate_eval.evaluate_fig8 (evaluate_v7 unchanged inside); the diagnosis attempt 2 of a run_error runs s03_doe's evaluator in a new process (diagnosis only; pen_e_bao_max = 1 when that s03_doe writes no e_bao_max); a candidate with a run_error takes 1e6 for every quantity as for f1"
   - "S04 v6.7 9.7: the post checks read G1-G5 from the gate state columns (o1_gate.gate called as s03_doe.run_one calls it: U = 0, every condition deciding): run_custom scores with o1_gate_eval.evaluate_fig8 and the gate; sensitive when a G3, G4 or G5 state changes; three_mu.csv and sensitivity.csv carry g1_state .. g5_state; a three-mu run passes only with status ok and the five states dat"
   - "S04 v6.8 2: every candidate is checked by tools/gain_table.py (gain_check) before it runs (float32 values): a gain outside the range table stops the run (tool error); an ADRC candidate outside the triangle is not run: penalty of a run_error candidate, status ngoai_bang in history.csv, no evals.csv row (so in neither part of the seed error rate), n_runs 0, pen_f1 1; the number per seed is n_ngoai_bang_per_seed of meta_<controller>.yaml; what counts as a table or a triangle violation is decided by tools/gain_table.py alone: its classify() Verdict (C3-11; C3-25: required, the check() text fallback is removed - a module without callable classify() is a tool error and nothing is simulated); C3-10: a seed whose candidates were all ngoai_bang has no evals.csv row and is reported in seed_error_rates with n 0 and rate null"
-  - "S04 v6.7 3: a run that is not a run_error but has tv_duty missing or not finite is recorded with status run_error and the reason in error (its other fields kept), then treated as any run_error (diagnosis rerun, candidate penalty, seed error rate)"
+  - "S04 v6.10 section 3 / S03 v8.8 section 3.1a: a missing or non-finite scored quantity takes 1e6 with its pen_<quantity> flag; penalised tv_duty sets f2 to 1e6 and that run violates g1. The recorded status is preserved. n_run_error counts first attempts with status run_error or any penalty flag, once per run. Only status run_error triggers a diagnosis rerun."
   - "S04 v6.8 6: before HIL (post) the selected gains are checked against the range table and the triangle (post_checks/notes.json '<controller> pre_hil', copied to meta.yaml pre_hil; a failure is reported with exit code 2, no reselection); the same entry holds the spectral radius of the linear sub-model of one translation axis (tools/mo_hinh_con.ban_kinh_pho_va_trang_thai, with the kept and dropped states and the model parameters and file hash): report only, NOT a GA constraint, but rho >= 1 (or not computable although the set is inside the table) is a cho_liam item 'spectral_radius'; C3-8: a run of the three-mu check that does not pass G1-G5 (three mu levels, check done) is a cho_liam item 'three_mu'; a sensitive b0_factor / r_factor result of judge() is a cho_liam item under its own check name; cho_liam not empty -> post returns 2 (no reselection)"
   - "S04 v6.8 6 / v6.1 6 (RB-1): --phase sens_after (sensitivity check after selection, report only) runs the loop-delay variant (io_delay_ms; --io-delay-ms is the measured bench delay: not whole -> rounding down and up, within 1e-9 ms of a whole number -> that number; not given -> 1 and 2 ms) and the four plant variants of PLANT_VARIANTS (apply_plant_variant, ONE update_physical call per variant, the changed keys checked against the declared ones); one baseline run (io_delay_ms 0, no variant) per (controller, mu, v) serves both delay.csv and plant.csv; plant_params.json holds the before/after dumps and slip_nsub; output in sens_after/ only (phases.json, meta.yaml, post_checks/ not written); the GA, the trial and the post checks run with io_delay_ms = 0 and slip_omega_s = 0.1 (run_gate stops on another slip_omega_s)"
   - "S04 v6.7 9.6: the GA domain and the S03 design come from the SEALED files of the S03 v8.5 screening (sealed/levels_sangloc.csv with nguon_mien, ly_do; sealed/design.csv), never the public levels.csv / design.csv; the v6.6 original-grid refusal applies only to nguon_mien 'du_phong' ('sang_loc' may reach b_n); inside it, the C3-7 / C3-26 exception accepts H = T = b_n when the sweep.csv rows at H are all tran 'true' (S03 v8.6 3.1 rule (2)); lock.yaml holds nguon_mien / ly_do and the main phase stops when they differ; --tool-check still takes an S03 --trial run but now reads the two sealed files it needs (checked before anything under sealed/ is opened)"

@@ -1089,7 +1089,7 @@ def test_c2b_cli_rejects_nonpositive_jobs(monkeypatch, capsys):
 
 def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch):
     def gate(fw, path, ctrl, g, v, mu):
-        return (R(tv=None) if v == .2 else dict(R(), kep_note='kep_lech')), None
+        return (R(status='run_error', completed='') if v == .2 else dict(R(), kep_note='kep_lech')), None
 
     def diagnose(dll, runs, work):
         assert runs == [('PID', G_PID, .2, .5)]
@@ -1193,9 +1193,9 @@ def test_default_gains_must_give_a_valid_reference(monkeypatch):
     monkeypatch.setattr(s3, 'defaults', lambda fw, c: dict(G_PID))   # v6.8 2: candidate() checks the gain set
     assert s4.default_f2(None, 'x.dll', 'PID', [0.2], 0.5, 'w')[3] is False
     for tv in (0.0, -3.0, float('nan'), float('inf')):                 # f2 not finite or not > 0
-        rows = iter([(dict(status='ok', completed='true', e_perp_max=0.02, tv_duty=tv), None)])
+        rows = iter([(R(tv=tv), None)])
         assert s4.default_f2(None, 'x.dll', 'PID', [0.2], 0.5, 'w')[3] is False, tv
-    rows = iter([(dict(status='ok', completed='true', e_perp_max=0.02, tv_duty=3.0), None)])
+    rows = iter([(R(tv=3.0), None)])
     assert s4.default_f2(None, 'x.dll', 'PID', [0.2], 0.5, 'w')[3] is True
 
 
@@ -1476,7 +1476,7 @@ def test_score_g3_g4_g5_are_maxima_over_runs():
     assert (s['pen_f1'], s['n_pen_runs']) == (0, 0)
 
 
-@pytest.mark.parametrize('key', s4.PEN_KEYS)
+@pytest.mark.parametrize('key', ['e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg'])
 @pytest.mark.parametrize('bad', [None, '', 'nan', float('nan'), float('inf'), 'x'])
 def test_missing_or_non_finite_quantity_is_penalised_and_flagged(key, bad):
     row = R()
@@ -1484,10 +1484,14 @@ def test_missing_or_non_finite_quantity_is_penalised_and_flagged(key, bad):
         del row[key]
     else:
         row[key] = bad
-    vals, flags = s4.run_values(row)
+    prepared = s4.validate_attempt_one('ADRC', row)
+    assert prepared[key] == 1e6 and prepared['pen_' + key] == 1 and prepared['status'] == 'ok'
+    vals, flags = s4.run_values(prepared)
     assert vals[key] == s4.PENALTY and flags['pen_' + key] == 1
     assert all(flags['pen_' + k] == 0 and vals[k] == float(R()[k]) for k in s4.PEN_KEYS if k != key)
     s = s4.score([(0.5, 0.2, row), (0.5, 0.5, R())], False)
+    assert s4.score([(0.5, 0.2, prepared), (0.5, 0.5, R())], False) == s
+    assert (s['n_run_error'], s['g1'], s['f2']) == (1, 0, 5.0)
     gi = {'e_perp_max': 'g2', 'e_trk_max': 'g3', 'e_bao_max': 'g4', 'e_theta_cmd_max_deg': 'g5'}[key]
     lim = s4.THETA_MAX_DEG if key == 'e_theta_cmd_max_deg' else s4.D
     assert s[gi] == pytest.approx((s4.PENALTY - lim) / lim) and s['n_pen_runs'] == 1
@@ -1506,9 +1510,9 @@ def test_run_error_flags_every_quantity_and_penalises_every_constraint():
 
 
 def test_score_refuses_a_constraint_that_is_not_finite(monkeypatch):
-    """S04 v6.2 section 3: G is checked finite before the optimiser (forced through run_values)."""
-    monkeypatch.setattr(s4, 'run_values', lambda row: ({k: float('inf') for k in s4.PEN_KEYS},
-                                                       {'pen_' + k: 0 for k in s4.PEN_KEYS}))
+    """G is checked before the optimiser even if preparation returns an infinite value."""
+    monkeypatch.setattr(s4, 'apply_run_penalties', lambda row: dict(row, e_perp_max=float('inf'),
+                                                                    **dict.fromkeys(s4.PEN_COLS, 0)))
     with pytest.raises(RuntimeError, match='not finite'):
         s4.score([(0.5, 0.2, R())], False)
 
@@ -1918,78 +1922,83 @@ def test_seed_with_only_ngoai_bang_candidates_is_reported(monkeypatch):
     assert s4.seed_error_rates(ev.evals, 'ADRC', [1]) == {1: dict(rate=None, n=0, over_10pct=False)}
 
 
-@pytest.mark.parametrize('bad', [None, '', float('nan'), float('inf'), 'x'])
-def test_tv_duty_missing_or_not_finite_is_a_run_error_row(monkeypatch, bad):
-    """S04 v6.7 section 3 (9.7): a run that is not a run_error but whose tv_duty is missing or not
-    finite is recorded with status run_error at the run level (the other fields kept), before the
-    diagnosis rerun decision, and then treated as any run_error."""
-    bad_row = R()
-    if bad is None:
-        del bad_row['tv_duty']
-    else:
-        bad_row['tv_duty'] = bad
-    calls = iter([(R(), None), (bad_row, None)])
-    monkeypatch.setattr(s4, 'safe_run_gate', lambda *a, **k: next(calls))
-    monkeypatch.setattr(s3, 'run_in_new_process', lambda dll, jobs, work: [dict(row=R(), digest=None)])
-    ev = s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w')
-    s = ev.candidate(G_PID, 1, 1, 0)
-    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(0.2, 1, 'ok'), (0.5, 1, 'run_error'),
-                                                                       (0.5, 2, 'ok')]   # diagnosis ran
-    conv = ev.evals[1]
-    assert 'tv_duty' in conv['error'] and conv['completed'] == 'true'
-    assert all(conv['pen_' + k] == 1 for k in s4.PEN_KEYS)
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-    r = s4.seed_error_rates(ev.evals, 'PID')[1]
-    assert r['n'] == 2 and r['rate'] == 0.5
-
-
-def test_score_counts_a_missing_tv_duty_as_run_error():
-    """S04 v6.7 section 3: score() counts a missing / not finite tv_duty as a run_error also when the
-    caller did not convert the row."""
-    row = R()
-    del row['tv_duty']
-    s = s4.score([(0.5, 0.2, R()), (0.5, 0.5, row)], False)
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-    s = s4.score([(0.5, 0.2, R()), (0.5, 0.5, R(tv=float('nan')))], False)
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-
-
 @pytest.mark.parametrize('bad', [None, '', float('nan'), float('inf'), float('-inf'), 'x'])
-def test_score_fallback_uses_the_converted_row(bad):
-    """C3-9: score() converts every row itself (tv_duty_run_error): the SAME converted row gives the
-    score, the penalty flags and the counts, also when the caller did not convert (the fallback path)."""
-    bad_row = R()
+def test_v76_tv_penalty_before_score(monkeypatch, bad):
+    clean = R()
+    missing = R(tv=bad)
     if bad is None:
-        del bad_row['tv_duty']
-    else:
-        bad_row['tv_duty'] = bad
-    raw = [(0.5, 0.2, R()), (0.5, 0.5, bad_row)]
-    s = s4.score(raw, False)
-    ref = s4.score([(mu, v, s4.tv_duty_run_error(r)) for mu, v, r in raw], True)
-    assert s == ref
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-    assert s['n_run_error'] == 1 and s['n_pen_runs'] == 1 and s['pen_f1'] == 1   # old code: 0, 0
-    assert s['g3'] == s['g4'] == (s4.PENALTY - s4.D) / s4.D
-    assert bad_row.get('status') == 'ok'                                       # the input row not mutated
+        del missing['tv_duty']
+    rows = iter([clean, missing])
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: (next(rows), None))
+    monkeypatch.setattr(s3, 'run_in_new_process', lambda *args: pytest.fail('unexpected diagnosis'))
+    score = s4.score
 
+    def check_score(runs, error):
+        first, second = [r for _, _, r in runs]
+        assert first['pen_tv_duty'] == 0
+        assert (second['status'], second['tv_duty'], second['pen_tv_duty']) == ('ok', 1e6, 1)
+        return score(runs, error)
 
-@pytest.mark.parametrize('bad', ['', float('nan'), float('inf'), float('-inf')])
-def test_tv_duty_error_then_successful_diagnosis_keeps_the_penalty(monkeypatch, bad):
-    """S04 v6.7 section 3 / C3-9: a run whose tv_duty is missing or not finite is a run_error at the
-    run level; the diagnosis rerun may succeed, but the candidate keeps the penalty, and the fallback
-    path of score (the row not converted) agrees with the converted main path."""
-    bad_row = R(tv=bad)
-    calls = iter([(R(), None), (bad_row, None)])
-    monkeypatch.setattr(s4, 'safe_run_gate', lambda *a, **k: next(calls))
-    monkeypatch.setattr(s3, 'run_in_new_process', lambda dll, jobs, work: [dict(row=R(), digest=None)])
-    ev = s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w')
+    monkeypatch.setattr(s4, 'score', check_score)
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2, .5], [.5], 'w')
     s = ev.candidate(G_PID, 1, 1, 0)
-    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(0.2, 1, 'ok'), (0.5, 1, 'run_error'),
-                                                                       (0.5, 2, 'ok')]
-    assert (s['status'], s['n_run_error'], s['n_pen_runs'], s['pen_f1'], s['g1']) == \
-        ('run_error', 1, 1, 1, 2.0)
-    # the main path (candidate converts the row) and the fallback path (score converts it) agree
-    assert s == s4.score([(0.5, 0.2, R()), (0.5, 0.5, bad_row)], False)
+    assert [r['attempt'] for r in ev.evals] == [1, 1]
+    assert s == score([(.5, .2, clean), (.5, .5, missing)], False)
+    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('ok', clean['e_perp_max'], 1e6, 1)
+    assert all(s[f'g{i}'] <= 0 for i in range(2, 6))
+    assert (s['n_run_error'], s['n_pen_runs'], s['pen_f1']) == (1, 1, 0)
+    assert (ev.evals[1]['tv_duty'], ev.evals[1]['pen_tv_duty']) == (1e6, 1)
+    assert all(ev.evals[1]['pen_' + k] == 0 for k in s4.PEN_KEYS if k != 'tv_duty')
+
+
+def test_v76_penalty_flags_count_once_per_first_attempt():
+    base = dict(R(), controller='PID', ga_seed='1', attempt='1', pen_tv_duty='0')
+    flagged = dict(base, pen_tv_duty='1', pen_e_bao_max='1', status='track_err')
+    rows = [base, flagged, dict(flagged, completed='inconclusive'), dict(base, status='run_error'),
+            dict(flagged, attempt='2')]
+    assert s4.seed_error_rates(rows, 'PID')[1] == dict(n=4, rate=.75, over_10pct=True)
+    s = s4.score([(.5, .2, base), (.5, .5, flagged)], False)
+    assert (s['g1'], s['f2'], s['n_pen_runs'], s['n_run_error']) == (1, 1e6, 1, 1)
+    assert s['g4'] == (1e6 - s4.D) / s4.D
+
+
+def test_v76_mu_rule_rejects_flagged_screening_run(tmp_path):
+    def mod(r):
+        r['pen_e_trk_max'] = int((r['point_id'], r['v'], r['mu']) == (1, .5, .6))
+    d = _s03_dir(tmp_path, _runs(mod))
+    decision, report = s4.mu_rule(str(d), 'PID', list(s3.SPEEDS), [.4, .5, .6])
+    assert decision == 'all' and report['points_failing'] == 1
+    assert (report['first'][0]['point_id'], report['first'][0]['v']) == ('1', .5)
+
+
+def test_v76_s3_counts_classifiable_sets(monkeypatch):
+    rows = iter([R(), R(bao=None)])
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: (next(rows), None))
+    ev = s4.Evaluator(None, 'x.dll', 'ADRC', [.2], [.5], 'w')
+    nodes = {k: [v, v] for k, v in G_ADRC.items()}
+    nodes['omega_c_xy'] = [G_ADRC['omega_c_xy'], 150.]
+    p = P(.02, 5., x=list(G_ADRC.values()))
+    points, report = s4.control_comparison(ev, nodes, np.array([[0.] * 7, [.1] * 7, [1.] * 7]), [p], p['x'])
+    assert [r['classifiable'] for r in points] == [True, False, True]
+    assert (report['n3'], report['n_unclassified'], report['n_outside_triangle']) == (2, 1, 1)
+
+
+def test_v76_clean_score_and_csv(tmp_path, monkeypatch):
+    states = dict(g3_state='dat', g4_state='chua_ket_luan', g5_state='khong_dat')
+    row = dict(R(), **states)
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: (row, None))
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2], [.5], 'w')
+    s = ev.candidate(G_PID, 1, 1, 0)
+    assert s == dict(f1=.02, f2=5., g1=0., g2=(.02-.1)/.1, g3=(.03-.1)/.1,
+                     g4=(.04-.1)/.1, g5=(2.-7.5)/7.5, status='ok', n_runs=1, n_false=0,
+                     n_inconclusive=0, n_track_err=0, n_run_error=0, pen_f1=0, n_pen_runs=0)
+    path = tmp_path / 'evals.csv'
+    s4.write_rows(path, ev.evals, s4.EVAL_COLS)
+    [saved] = s4.read_csv(path)
+    expected = dict(controller='PID', ga_seed='1', gen='1', cand_id='0', attempt='1', v='0.2', mu='0.5',
+                    **{k: str(v) for k, v in row.items()}, **dict.fromkeys(s4.PEN_COLS, '0'))
+    assert saved == {k: expected.get(k, '') for k in s4.EVAL_COLS}
+    assert {k: saved[k] for k in states} == states
 
 
 def test_hypervolume_reference_d_800():
@@ -3863,7 +3872,7 @@ class GridEvaluator:
         self.objective = objective
         self.evals = []
     def candidate(self, gains, seed, gen, cand):
-        return dict(f1=self.objective(gains), f2=1., status='ok', **dict.fromkeys(
+        return dict(f1=self.objective(gains), f2=1., status='ok', n_run_error=0, **dict.fromkeys(
                     ('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
 
 
