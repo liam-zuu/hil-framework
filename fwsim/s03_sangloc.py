@@ -859,10 +859,10 @@ def run_jobs(jobs, work, n_parallel, log_path):
         try:
             if os.name == 'nt':
                 job_object = _WindowsJob()
-                proc = subprocess.Popen(cmd + ['--wait-for-job'], stdout=logf,
+                proc = subprocess.Popen(cmd + ['--wait-for-job'], env={**os.environ, **s3.s03_jobs.THREAD_ENV}, stdout=logf,
                                         stderr=subprocess.STDOUT, stdin=subprocess.PIPE)
             else:
-                proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                proc = subprocess.Popen(cmd, env={**os.environ, **s3.s03_jobs.THREAD_ENV}, stdout=logf, stderr=subprocess.STDOUT,
                                         start_new_session=True)
         except BaseException:
             if job_object is not None:
@@ -1583,10 +1583,8 @@ def levels_rows(ctrl, mien, W, grid_info, defaults, public_rows, nhanh, ly_do, g
         sc, centre = s3.scale_of(L, H)
         info = grid_info[(ctrl, name)]
         nodes = W[ctrl][name]
-        l_src = 'sàng lọc'
-        if L == nodes[0]:
-            l_src = 'biên W' if s3.gain_table.lower(ctrl, name) == 0 else 'đáy bảng chặn'
-        h_src = 'trần bảng chặn' if H == nodes[-1] else 'sàng lọc'
+        l_src = 'biên W' if L == nodes[0] else 'sàng lọc'
+        h_src = 'biên W' if H == nodes[-1] else 'sàng lọc'
         rows.append(dict(controller=ctrl, factor=name, L=L, H=H, centre=centre, scale=sc,
                          default=defaults[name],
                          rule_note='screening box on the nodes of W (S03 3.1b), gate speeds '

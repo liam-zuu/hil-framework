@@ -1354,7 +1354,7 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
     def n_rerun(boxes):
         return sum(n.get('controller') == ctrl and n.get('point') and n['point'][1] in boxes for n in reruns)
     pa = sum(s3.PLANNED_RUNS[b] for b in ('centre', 'outer', 'inner'))
-    rows.append(dict(controller=ctrl, part='a', item='S03 design (centre, outer, inner)', n_runs_planned=pa,
+    rows.append(dict(controller=ctrl, part='b', item='S03 design (centre, outer, inner)', n_runs_planned=pa,
                      n_runs_actual=n_box(('centre', 'outer', 'inner')) + n_rerun(('centre', 'outer', 'inner')),
                      n_attempt2=n_rerun(('centre', 'outer', 'inner')),
                      row_type='measured_total', source_file='S03 sealed/runs.csv, sealed/notes.json'))
@@ -1383,7 +1383,7 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
     seeds = next((p.get('seeds') for p in phases if p.get('phase') == 'main' and p.get('controller') == ctrl), None)
     planned = len(seeds or L['seeds']) * int(L['pop']) * int(L['n_gen']) * len(L['eval_mu']) * len(L['speeds'])
     main = next(p for p in phases if p.get('phase') == 'main' and p.get('controller') == ctrl)
-    planned = planned * sum(4 ** k for k in range(main.get('budget_level', 0) + 1))
+    planned = planned * sum(2 ** k for k in range(main.get('budget_level', 0) + 1))
     planned += main.get('hill_candidates', 0) * len(L['eval_mu']) * len(L['speeds'])
     rows.append(dict(controller=ctrl, part='c', item='S04 main', n_runs_planned=planned, n_runs_actual=n,
                      n_attempt2=n2, machine_s=sum(int(p.get('elapsed_s', 0)) for p in phases
@@ -1400,7 +1400,11 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
 def shared_cost_rows(inp):
     notes = json.load(open(os.path.join(inp.s03, 'sealed', 'notes.json'), encoding='utf-8'))
     phases = json.load(open(os.path.join(inp.s04, 'phases.json'), encoding='utf-8'))
-    return [dict(controller='all', part='mixed', covers='a+b', item='S03 main design time (every box, every controller)',
+    shared = [dict(controller=p['controller'], part='a', item='S03 ' + p['pha'],
+                   n_runs_actual=p['n_luot_tong'], machine_s=p['giay_may'], machine_s_basis='measured',
+                   row_type='measured_total', source_file='S03 sealed/notes.json pha')
+              for p in notes.get('pha', []) if p['pha'] not in ('tam_va_hai_hop', 'truc', 'kiem_tat_dinh_3_4')]
+    return shared + [dict(controller='all', part='b', item='S03 main design time (every box, every controller)',
                  machine_s=notes.get('elapsed_s_main_design', ''), machine_s_basis='measured',
                  row_type='measured_total', source_file='S03 sealed/notes.json elapsed_s_main_design'),
             dict(controller='all', part='c', item='S04 post checks time',

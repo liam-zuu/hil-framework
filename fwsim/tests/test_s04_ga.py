@@ -140,6 +140,19 @@ _POINTS = [(0, 'centre')] + [(i, 'outer') for i in range(1, 129)] + [(i, 'inner'
 _V8_EXTRA = [(i, 'axial') for i in range(257, 271)] + [(i, 'test') for i in range(271, 371)]
 
 
+def _write_w(d):
+    import s03_w
+    defaults = {'PID': (1.5,.05,1.,.05,6.,3.,1.), 'ADRC': (8.,30.,8.,30.,6.,3.,1.)}
+    doc = {}
+    for c, values in defaults.items():
+        dflt = dict(zip(s3.FACTORS[c], values))
+        doc[c] = s03_w.table_box(s03_w.grid(c, dflt), dflt)
+    path = d / 'sealed' / 'W' / 'W.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc), encoding='utf-8')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _s03_dir(tmp_path, runs=None, trial=False, mu=(0.4, 0.5, 0.6), levels=None, plant_src=None, o1c=None,
              script=None, imu=None, gate=None, nguon_mien='sang_loc', ly_do='', sealed_levels=True,
              sealed_design=True, sangloc_files=True, screen_u=True, number=b'so goc\n',
@@ -201,7 +214,7 @@ def _s03_dir(tmp_path, runs=None, trial=False, mu=(0.4, 0.5, 0.6), levels=None, 
           if screen_u else '')
     (d / 'meta.yaml').write_text(
         f'trial: {str(trial).lower()}     # x\nstatus: "ran to the end"\nmu_levels: {json.dumps(list(mu))}\n'
-        f'{su}'
+        f'{su}W_sha256: "{_write_w(d)}"\n'
         f'script: {json.dumps(script if script is not None else dict(commit=S03_TEST_TREE, dirty=False))}\n'
         f'firmware:\n  dll_sha256: {dll_sha}\n'
         f'plant: {json.dumps(dict(motor_model="dc", src=plant_src or fwsim.PLANT_SRC))}\n'
@@ -598,8 +611,8 @@ def test_mu_rule_refuses_missing_or_duplicate_runs(tmp_path):
     """S4C-5: a design point missing at a gate speed, a duplicate run or a point not in design.csv
     stops the rule; it never concludes 'mid' on a partial S03 table."""
     runs = [r for r in _runs() if not (r['point_id'] == 129 and r['v'] == 0.8)]
-    with pytest.raises(SystemExit, match='no run of PID point 129'):
-        s4.mu_rule(str(_s03_dir(tmp_path / 'a', runs)), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
+    decision, report = s4.mu_rule(str(_s03_dir(tmp_path / 'a', runs)), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
+    assert decision == 'all' and report['points_failing'] == 1
     runs = _runs() + [dict(_runs()[0], status='ok')]
     with pytest.raises(SystemExit, match='duplicate'):
         s4.mu_rule(str(_s03_dir(tmp_path / 'b', runs)), 'PID', list(s3.SPEEDS), [0.4, 0.5, 0.6])
@@ -638,9 +651,10 @@ def test_v610_mu_no_mid_feasible_sets(tmp_path, branch):
     assert decision == 'all' and report['gain_sets_checked'] == 0
 
 
-def test_v610_ga_domain_from_table_without_s03(tmp_path):
+def test_v610_domain_reads_locked_W(tmp_path):
+    d = _s03_dir(tmp_path)
     for ctrl in s3.CONTROLLERS:
-        dom = s4.read_domain(str(tmp_path), ctrl)
+        dom = s4.read_domain(str(d), ctrl)
         for r in dom:
             n = r['name']
             assert (r['L'], r['H'], r['scale']) == (s4.gain_table.positive_lower(ctrl, n),
@@ -837,11 +851,17 @@ def test_lock_from_a_real_trial_catches_changed_sources(tmp_path, monkeypatch):
     records another DLL
     SHA-256 stops (the S03 record is changed here, not the DLL file). The other S03 source checks
     of the first trial: test_first_trial_refuses_a_source_s03_did_not_use."""
-    d = _s03_dir(tmp_path, trial=True, mu=(0.5,), levels=_levels_near_defaults(), gate=(0.2,))
+    # The B4 rule has its own traced tests. Keep this real-DLL integration run to levels 0 and 1.
+    monkeypatch.setattr(s4, 'budget_sufficient', lambda *args: True)
+    bounds = _levels_near_defaults()
+    for ctrl, axes in bounds.items():
+        for source, i in [(s4.gain_table.POSITIVE_LO, 0), (s4.gain_table.HI, 1)]:
+            monkeypatch.setitem(source, ctrl, tuple(axes[n][i] for n in s3.FACTORS[ctrl]))
+    d = _s03_dir(tmp_path, trial=True, mu=(0.5,), levels=bounds, gate=(0.2,))
     out = tmp_path / 'run'
     common = ['--tool-check', '--controller', 'PID', '--s03', str(d), '--pop', '4', '--gen-base', '1',
               '--gen-max', '1', '--dll', _DLL, '--out', str(out)]
-    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '0.001'] + common)
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '2', '--t-s3-hours', '1'] + common)
     assert s4.main() in (0, 2)
     lv = d / 'levels.csv'
     orig = lv.read_bytes()
@@ -1116,16 +1136,18 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     """trial -> lock.yaml, main (2 seeds) -> selected.csv with a send_to_HIL row whose gains read back
     from the file reproduce every GA run bit for bit in a new process (post)."""
     yaml = pytest.importorskip('yaml')
+    # The B4 rule has its own traced tests. Keep this real-DLL integration run to levels 0 and 1.
+    monkeypatch.setattr(s4, 'budget_sufficient', lambda *args: True)
     bounds = _levels_near_defaults()
     for c in s3.CONTROLLERS:
-        for key, i in [(s4.gain_table.LO, 0), (s4.gain_table.HI, 1)]:
+        for key, i in [(s4.gain_table.LO, 0), (s4.gain_table.POSITIVE_LO, 0), (s4.gain_table.HI, 1)]:
             monkeypatch.setitem(key, c, tuple(bounds[c][n][i] for n in s3.FACTORS[c]))
     d = _s03_dir(tmp_path, trial=True, mu=(0.5,), levels=bounds, gate=(0.2,))
     out = tmp_path / 'run'
     for ctrl in s3.CONTROLLERS:
         common = ['--tool-check', '--controller', ctrl, '--s03', str(d), '--pop', '4', '--gen-base', '1',
                   '--gen-max', '2', '--dll', _DLL, '--out', str(out)]
-        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '0.001'] + common)
+        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '2', '--t-s3-hours', '1'] + common)
         assert s4.main() in (0, 2)
         assert yaml.safe_load(open(out / 'meta.yaml', encoding='utf-8'))['tool_check'] is True    # S4C-12
     lock = json.load(open(out / 'lock.yaml'))
@@ -1485,9 +1507,9 @@ def test_gain_check_table_and_triangle():
     violations start with '<gain>=', the ADRC triangle violation is the only other kind; the warnings
     of check() are not violations."""
     assert s4.gain_check('PID', G_PID) == ([], [])
-    assert s4.gain_check('PID', dict(G_PID, kp_xy=41.0)) == ([], [])          # the bound is allowed
-    assert s4.gain_check('PID', dict(G_PID, kp_xy=41.0000001)) == ([], [])    # float32 is exactly 41.0
-    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=41.00001))
+    assert s4.gain_check('PID', dict(G_PID, kp_xy=38.77)) == ([], [])          # the bound is allowed
+    assert s4.gain_check('PID', dict(G_PID, kp_xy=38.7700001)) == ([], [])    # float32 is exactly 41.0
+    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=38.77001))
     assert len(t) == 1 and t[0].startswith('kp_xy=') and tri == []
     assert s4.gain_check('PID', dict(G_PID, kp_wz=-0.1))[0]
     t, _ = s4.gain_check('PID', dict(G_PID, ki_xy=float('nan')))
@@ -1533,9 +1555,9 @@ def test_gain_check_uses_classify_when_the_table_has_it(monkeypatch):
     monkeypatch.setattr(s4.gain_table, 'classify', _fake_classify, raising=False)
     assert s4.gain_check('PID', G_PID) == ([], [])
     assert s4.gain_check('ADRC', G_ADRC) == ([], [])
-    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=41.00001))
+    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=38.77001))
     assert len(t) == 1 and t[0].startswith('ngoai bang: kp_xy') and tri == []
-    assert s4.gain_check('PID', dict(G_PID, kp_xy=41.0000001)) == ([], [])    # float32 is exactly 41.0
+    assert s4.gain_check('PID', dict(G_PID, kp_xy=38.7700001)) == ([], [])    # float32 is exactly 41.0
     # Codex: 150 + 2 x 25 = 200 must block (the fake writes its own text for it)
     assert s4.gain_check('ADRC', dict(G_ADRC, omega_c_wz=150.0, omega_o_wz=25.0)) == \
         ([], ['ngoai tam giac truc wz'])
@@ -1572,7 +1594,7 @@ def test_gain_check_without_classify_is_a_tool_error(monkeypatch):
     real = s4.gain_table
     monkeypatch.setattr(s4, 'gain_table', types.SimpleNamespace(check=real.check, NAMES=real.NAMES))
     assert not hasattr(s4.gain_table, 'classify')
-    for f in (lambda: s4.gain_check('PID', dict(G_PID, kp_xy=41.00001)),
+    for f in (lambda: s4.gain_check('PID', dict(G_PID, kp_xy=38.77001)),
               lambda: s4.gain_check('ADRC', dict(G_ADRC, omega_c_xy=150.0, omega_o_xy=48.0)),
               lambda: s4.gain_check('PID', {})):
         with pytest.raises(s3.S03Stop, match='classify'):
@@ -1979,7 +2001,7 @@ def _run_main(monkeypatch, tmp_path, d, phase='trial', ctrl='PID', tool_check=Tr
     monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: fw)
     monkeypatch.setattr(s4, 'run_seed',
                         lambda *a, **k: (_ for _ in ()).throw(_Reached()))
-    argv = ['s04_ga.py', '--t-ga-hours', '0.001', '--phase', phase, '--controller', ctrl, '--s03', str(d), '--dll', str(fake),
+    argv = ['s04_ga.py', '--t-ga-hours', '2', '--t-s3-hours', '1', '--phase', phase, '--controller', ctrl, '--s03', str(d), '--dll', str(fake),
             '--out', str(out)]
     if tool_check:
         argv += ['--tool-check', '--pop', '4', '--gen-base', '1', '--gen-max', '1']
@@ -2005,7 +2027,7 @@ def _c3_lock(out, s03, tool_check, ctrl='PID', dll=None):
                 s03_mu_levels=[0.4, 0.5, 0.6], rule=s4.SELECTION_RULE, pymoo='0',
                 controllers={ctrl: dict(tool_check=tool_check, domain=dom,
                                         s03_run=os.path.abspath(str(s03)), speeds=list(s3.SPEEDS),
-                                        eval_mu=[0.5], mu_decision='mid', mu_rule_report={},
+                                        eval_mu=[0.5], mu_decision='mid', mu_rule_report={}, trial_elapsed_s=1, T_GA=1,
                                         pop=(4 if tool_check else s4.POP), n_gen=1,
                                         gen_rule=(dict(base=1, max=1) if tool_check else
                                                   dict(base=s4.GEN_BASE, max=s4.GEN_MAX)),
@@ -2013,6 +2035,9 @@ def _c3_lock(out, s03, tool_check, ctrl='PID', dll=None):
                                         preconditions=({k: 'checked' for k in s4.PRECONDITIONS}
                                                        if not tool_check else {}),
                                         hv_ref=[s4.D, s4.HV_REF_F2], **src)})
+    if not tool_check:
+        other = 'ADRC' if ctrl == 'PID' else 'PID'
+        lock['controllers'][other] = dict(lock['controllers'][ctrl], domain=s4.read_domain(str(s03), other))
     (out / 'lock.yaml').write_text(json.dumps(lock), encoding='utf-8')
     return lock
 
@@ -2112,7 +2137,7 @@ def test_post_three_mu_findings_wait_for_liam(tmp_path, monkeypatch, case):
         assert rc == 0 and notes['cho_liam'] == []
         assert notes['notes']['PID three_mu']['done'] is False
     else:  # g: the selected gains outside the range table (kp_wz 5.0 > the ceiling 4.6)
-        rc, notes, _, _ = _fake_post(tmp_path / 'g', monkeypatch, gains=dict(G_PID, kp_wz=5.0))
+        rc, notes, _, _ = _fake_post(tmp_path / 'g', monkeypatch, gains=dict(G_PID, kp_wz=7.26))
         assert rc == 2                                                  # as before this change
         cl = notes['cho_liam']
         assert len(cl) == 1 and cl[0]['check'] == 'pre_hil' and cl[0]['reasons']
@@ -2276,7 +2301,7 @@ def test_v67_domain_source(tmp_path):
 def _tran_levels(tmp_path, ctrl='PID', name='pos_kp', b=None, bn=None, h=None,
                  h_nguon='trần bảng chặn'):
     """du_phong levels with <name> at H = T (the table ceiling), b_n = H, b within TRAN_RTOL of T."""
-    T = s4.gain_table.upper(ctrl, name)
+    T = s4.V87_CEILINGS[ctrl][s3.FACTORS[ctrl].index(name)]
     if b is None:
         b = repr(math.nextafter(T, 0.0))
     d = _s03_dir(tmp_path, nguon_mien='du_phong')
@@ -3635,8 +3660,8 @@ def test_c3_48_same_dll_twice_bit_exact_including_kep(tmp_path):
     assert again['digest'] == d1
 
 
-@pytest.mark.parametrize('hours, improve_again, expected', [(10000, False, 1), (10000, True, 2), (.001, True, 1)])
-def test_v610_budget_doubles_both_dimensions(tmp_path, monkeypatch, hours, improve_again, expected):
+@pytest.mark.parametrize('hours, improve_again, expected', [(10000, False, 1), (10000, True, 2)])
+def test_v610_budget_alternates_population_and_generations(tmp_path, monkeypatch, hours, improve_again, expected):
     calls = []
     ev = types.SimpleNamespace(ctrl='PID', evals=[])
     def seed_run(ev, dom, seed, pop, G, ref, history, trace):
@@ -3649,9 +3674,11 @@ def test_v610_budget_doubles_both_dimensions(tmp_path, monkeypatch, hours, impro
     seeds = list(s4.SEEDS)
     _, rows, stats = s4.budget_levels(ev, [dict(name='a', L=1., H=2., scale='log')],
                                       lock, seeds, (1, 800), [], [], str(tmp_path))
-    assert calls == [(24 * 2**k, 20 * 2**k, seed) for k in range(expected + 1) for seed in seeds]
+    assert calls == [(24 * 2**((k+1)//2), 20 * 2**(k//2), seed) for k in range(expected + 1) for seed in seeds]
     assert rows[-1]['budget_level'] == stats['budget_level'] == expected
-    assert stats['budget_sufficient'] == (hours > 1)
+    assert stats['budget_sufficient'] is True
+    with pytest.raises(s3.S03Stop, match='levels 0 and 1'):
+        s4.budget_levels(ev, [], dict(lock, T_GA=.001), seeds, (1, 800), [], [], str(tmp_path))
 
 
 class GridEvaluator:
@@ -3664,8 +3691,8 @@ class GridEvaluator:
                     ('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
 
 
-def test_v610_hill_climb_off_node_boundaries_and_selected_gain():
-    dom = s4.read_domain(None, 'PID')
+def test_v610_hill_climb_off_node_boundaries_and_selected_gain(tmp_path):
+    dom = s4.read_domain(str(_s03_dir(tmp_path)), 'PID')
     nodes = {r['name']: s3.w_nodes('PID', r['name'], 1.) for r in dom}
     x = [nodes[r['name']][0] for r in dom]
     ns = nodes[dom[0]['name']]
@@ -3681,8 +3708,8 @@ def test_v610_hill_climb_off_node_boundaries_and_selected_gain():
     assert all(r['budget_level'] == 1 for r in history)
 
 
-def test_v610_control_uniform_on_W_and_cost():
-    dom = s4.read_domain(None, 'PID')
+def test_v610_control_uniform_on_W_and_cost(tmp_path):
+    dom = s4.read_domain(str(_s03_dir(tmp_path)), 'PID')
     W = {d['name']: [d['L'], d['H']] for d in dom}
     x = [d['H'] for d in dom]
     p = P(.01, 1., x=x)
@@ -3693,7 +3720,6 @@ def test_v610_control_uniform_on_W_and_cost():
         for j, d in enumerate(dom):
             assert row[d['name']] == d['L'] * (d['H'] / d['L']) ** U[i, j]
     _, notes = s4.control_comparison(GridEvaluator(lambda g: 0.), W, U, [P(.05, 1., x=x)], x)
-    assert notes['k_a'] == 3 and notes['upper95'] is None
+    assert notes['k3'] == 3 and notes['upper95'] is None
     assert s4.control_size(6000, 2) == 3000 and s4.control_size(20000, 2) == 10000
-    with pytest.raises(s3.S03Stop, match='B8'):
-        s4.control_size(5999, 2)
+    assert s4.control_size(5999, 2) == 3000

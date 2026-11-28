@@ -181,7 +181,8 @@ def make_s03(tmp_path, q1=q1_convex, q2=q2_convex, mods=None, fake=True, dll=Non
     s3.write_csv(str(d / 'sealed' / 'design.csv'), design)
     s3.write_csv(str(d / 'sealed' / 'runs.csv'), runs)
     s3.write_csv(str(d / 'sealed_test' / 'runs_test.csv'), trows)
-    (d / 'sealed' / 'notes.json').write_text(json.dumps(dict(elapsed_s_main_design=123, run_error_reruns=[])))
+    (d / 'sealed' / 'notes.json').write_text(json.dumps(dict(elapsed_s_main_design=123, run_error_reruns=[],
+        pha=[dict(controller='all', pha='W', n_luot_tong=27, giay_may=3.5)])))
     (d / 'sealed' / 'sangloc' / 'ket_qua.json').write_text(json.dumps(
         {'N': None, 'N_da_dung': 0, 'm_min': 86,
          **{c: dict(nhanh='nhan', trang_thai='hoan_tat', ly_do=[], nguon_mien='sang_loc')
@@ -581,8 +582,9 @@ def test_opt_confirm_classify_default(tmp_path, dummy_dll, fake_eval):
     lock = json.load(open(s04 / 'rsm' / 'opt_lock.yaml', encoding='utf-8'))
     assert all(p.split('/')[0] in ('opt', 'confirm', 'check') for p in lock['files'])
     cost = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'cost.csv')))
-    assert {r['part'] for r in cost} == {'a', 'b', 'c', 'mixed'} and not any('test' in r['item'] for r in cost)
-    a = next(r for r in cost if r['part'] == 'a')
+    assert {r['part'] for r in cost} == {'a', 'b', 'c'} and not any('test' in r['item'] for r in cost)
+    assert next(r for r in cost if r['part'] == 'a' and r['item'] == 'S03 W')['n_runs_actual'] == '27'
+    a = next(r for r in cost if r['part'] == 'b' and r['item'].startswith('S03 design'))
     assert a['n_runs_planned'] == '2313' and a['n_runs_actual'] == str(257 * 9)
     ax = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'axial_sens.csv')))
     assert len(ax) == 14 and all(abs(float(r['d_f1_hat'])) < 1e-9 for r in ax)   # exact quadratic: no change

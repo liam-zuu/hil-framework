@@ -914,3 +914,19 @@ def test_baseline_name_case(world, monkeypatch, capsys):
     capsys.readouterr()
     assert C.main(['--stra-a', str(sa), 'ke-khai', '--out', a2, '--truoc', str(kk / 'HOP_THU_A_0.YAML')]) == 2
     assert 'follows' in capsys.readouterr().out
+
+
+
+def test_v351_mien_check_uses_firmware_precision(tmp_path):
+    from math import nextafter, inf
+    import gain_table
+    for ctrl, campaign in [('PID', 'PID'), ('ADRC', 'LADRC')]:
+        for gain, col in C.GAIN_COL.items():
+            if gain not in gain_table.NAMES[ctrl]:
+                continue
+            lo, hi = gain_table.lower(ctrl, gain), gain_table.upper(ctrl, gain)
+            wcsv(tmp_path / 'mien_A.csv', C.MIEN_COLS,
+                 [dict(controller_s03=ctrl, controller=campaign, gain=gain, lo=lo, hi=hi)])
+            for x in (nextafter(lo, -inf), nextafter(hi, inf)):
+                out, error = C.mien_check(dict(campaign="A-" + campaign, **{col: str(x)}), tmp_path)
+                assert (out, error) == ([], None), (ctrl, gain, x)

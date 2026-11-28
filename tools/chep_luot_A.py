@@ -38,7 +38,6 @@ import math
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -433,7 +432,7 @@ def mien_check(row, hop):
         if v in ('', None):
             continue
         x = _f(v, f'{col}')
-        if not (float(r['lo']) <= x <= float(r['hi'])):
+        if not (gain_table._f32(r['lo']) <= gain_table._f32(x) <= gain_table._f32(r['hi'])):
             out.append(dict(gain=r['gain'], value=x, lo=float(r['lo']), hi=float(r['hi'])))
     return out, None
 
@@ -730,10 +729,6 @@ def _f(x, what):
     return v
 
 
-def _f32(x):
-    return struct.unpack('f', struct.pack('f', x))[0]
-
-
 def kiem_check(run):
     """S03 v8.4 §3.1, S05 v3.48 §2.5: kiem_ngoai_mien.csv at the root of the run (by name) has one total row per
     controller, each 'đã kiểm đủ', and every result a valid one; anything else refuses the domain. A flagged point
@@ -849,7 +844,7 @@ def mien_rows(run):
                     raise Refused(f'{c} {fac} = {v}: rows at speeds {got}, need {speeds} once each')
             lo, hi = gain_table.lower(c, fac), gain_table.upper(c, fac)
             a = gain_table.positive_lower(c, fac)
-            if any(not lo <= x <= hi for x in pts):
+            if any(not gain_table._f32(lo) <= gain_table._f32(x) <= gain_table._f32(hi) for x in pts):
                 raise Refused(f'{c} {fac}: sweep.csv contains a value outside the firmware gain table')
             for x, rs in pts.items():
                 if any(r['tran'] != ('true' if x == hi else 'false') for r in rs):
@@ -865,9 +860,9 @@ def mien_rows(run):
                 raise Refused(f'{c} {fac}: levels.csv a, T differ from the campaign table')
             d = _f(L['default'], f'{c} {fac} default')
             Lo, Hi = _f(L['L'], f'{c} {fac} L'), _f(L['H'], f'{c} {fac} H')
-            if not (lo <= d <= hi):
+            if not (gain_table._f32(lo) <= gain_table._f32(d) <= gain_table._f32(hi)):
                 raise Refused(f'{c} {fac}: default {d} outside [{lo}, {hi}]')
-            if not (lo <= Lo <= Hi <= hi):                             # levels sit on the original grid only
+            if not (gain_table._f32(lo) <= gain_table._f32(Lo) <= gain_table._f32(Hi) <= gain_table._f32(hi)):                             # levels sit on the original grid only
                 raise Refused(f'{c} {fac}: [L, H] = [{Lo}, {Hi}] not inside [{lo}, {hi}]')
             for x in pts:                                      # S84-5: every point (original or extension) outside
                 if x < Lo or x > Hi:                           # [L, H] must have its row in kiem_ngoai_mien.csv

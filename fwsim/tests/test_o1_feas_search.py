@@ -205,7 +205,7 @@ def test_runner_level_passes_configuration(monkeypatch):
     monkeypatch.setattr(F.fwsim, 'run_validity', lambda log: dict(run_bad=0))
     monkeypatch.setattr(F.o1, 'A_R', 0.4)
     r = F.Runner.__new__(F.Runner)
-    r.fw, r.path, r._cmd = None, None, {}
+    r.fw, r.path, r._cmd, r.campaign = None, None, {}, False
     row, _ = r.level('PID', dict(kp_xy=1.0), 0.5, 0.413)
     sch = F.o1.Schedule(0.5)
     assert sch.Tr == pytest.approx(sch.vmax / 0.4)                    # --a-r reaches the schedule
@@ -511,6 +511,10 @@ def test_recheck_intersection_set_and_a_r(fake, tmp_path):
     assert {(c[0], c[1]) for c in FakeRunner.calls} == {(c, v) for c in F.CONTROLLERS for v in (0.2, 0.8)}
     meta = yaml.safe_load((tmp_path / 'rc' / 'meta.yaml').read_text(encoding='utf-8'))
     assert meta['a_r'] == 0.4 and meta['status'] == 'complete' and meta['levels'] == [0.2, 0.8]
+    import s03_w
+    anchors = s03_w.c12_starts(tmp_path / 'rc', [.2, .8], fake, F.CONTROLLERS)
+    original, _ = F.read_source(out)
+    assert anchors == {'PID': original['PID', F.SET_NAMES[0]]['gains'], 'ADRC': None}
     assert 'gain' not in text
     code, _ = _recheck(fake, out, tmp_path / 'rc2', '0.5')
     assert code == 0                                                    # {0.5}: T3, T2 hold it
@@ -883,3 +887,15 @@ def test_strict_yaml_reads_the_written_meta(fake, tmp_path):
     assert meta == yaml.safe_load((out / 'meta.yaml').read_text(encoding='utf-8'))
     code, _ = _recheck(fake, out, tmp_path / 'rc', '0.2')
     assert code == 0
+
+
+
+def test_v1143_repeat_search_intersects_original_box_and_table():
+    import gain_table
+    for c in F.CONTROLLERS:
+        old = F.box_of(c, DEFAULTS[c])
+        new = F.box_of(c, DEFAULTS[c], campaign=True)
+        for original, bounded in zip(old, new):
+            n = original['name']
+            assert bounded['a'] == max(original['a'], gain_table.lower(c, n))
+            assert bounded['b'] == min(original['b'], gain_table.upper(c, n))

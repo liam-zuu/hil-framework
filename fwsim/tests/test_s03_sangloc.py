@@ -161,9 +161,9 @@ def _W():
     row can break the triangle)."""
     def g5(a, b):
         return list(np.geomspace(a, b, 5))
-    common = dict(pos_kp=g5(1.0, 150.0), pos_ki=g5(1.0, 5000.0), k_psi=g5(0.5, 45.0))
+    common = dict(pos_kp=g5(1.0, 150.0), pos_ki=g5(1.0, 5000.0), k_psi=g5(0.5, 42.0))
     return {'PID': dict(common, kp_xy=g5(1.0, 32.0), ki_xy=g5(1.0, 1000.0), kp_wz=g5(0.5, 4.5),
-                        ki_wz=g5(1.0, 200.0)),
+                        ki_wz=g5(1.0, 190.0)),
             'ADRC': dict(common, omega_c_xy=g5(1.0, 150.0), omega_o_xy=g5(1.0, 48.0),
                          omega_c_wz=g5(1.0, 150.0), omega_o_wz=g5(1.0, 48.0))}
 
@@ -863,9 +863,9 @@ def test_levels_rows_labels_and_scale():
     rows = {r['factor']: r for r in sl.levels_rows('PID', mien, {'PID': W}, gi, defaults, [], 'nhan', [],
                                                   [0.5])}
     r = rows['kp_xy']                                             # b_n = T = 41 after the cut
-    assert r['L_nguon'] == 'đáy bảng chặn' and r['H_nguon'] == 'trần bảng chặn' and r['scale'] == 'log'
+    assert r['L_nguon'] == 'biên W' and r['H_nguon'] == 'biên W' and r['scale'] == 'log'
     r = rows['pos_ki']                                            # b_n < T at the last node
-    assert r['L_nguon'] == 'biên W' and r['H_nguon'] == 'trần bảng chặn' and r['nguon_mien'] == 'sang_loc' and r['ly_do'] == ''
+    assert r['L_nguon'] == 'biên W' and r['H_nguon'] == 'biên W' and r['nguon_mien'] == 'sang_loc' and r['ly_do'] == ''
     mien2 = {n: (W[n][1], W[n][-2]) for n in W}                   # strictly inside W
     rows2 = {r['factor']: r for r in sl.levels_rows('PID', mien2, {'PID': W}, gi, defaults, [], 'nhan', [],
                                                    [0.5])}
@@ -878,7 +878,7 @@ def test_levels_rows_labels_and_scale():
     mien_a = {n: (W_a[n][0], W_a[n][-1]) for n in W_a}
     rows_a = {r['factor']: r for r in sl.levels_rows('ADRC', mien_a, {'ADRC': W_a}, gi_a, defaults_a, [],
                                                     'nhan', [], [0.5])}
-    assert rows_a['omega_o_xy']['H_nguon'] == 'trần bảng chặn'          # H = 48, T = 100: no bang cut
+    assert rows_a['omega_o_xy']['H_nguon'] == 'biên W'          # H = 48, T = 100: no bang cut
 
 
 def test_levels_rows_labels_ceiling_with_no_grid_points_removed(monkeypatch):
@@ -892,7 +892,7 @@ def test_levels_rows_labels_ceiling_with_no_grid_points_removed(monkeypatch):
     rows = sl.levels_rows(ctrl, mien, {ctrl: W}, gi, defaults, [], 'nhan', [], [0.5])
     row = next(r for r in rows if r['factor'] == name)
     assert row['H'] == row['T'] == info['T']
-    assert row['H_nguon'] == 'trần bảng chặn'
+    assert row['H_nguon'] == 'biên W'
 
 
 def test_levels_rows_fallback_and_readback(tmp_path):

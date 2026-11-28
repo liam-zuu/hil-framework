@@ -135,13 +135,14 @@ import tune_ga                                          # noqa: E402
 _TOOLS = os.path.join(HERE, '..', 'tools')              # as o1_gate_eval puts it on sys.path
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
+import s03_jobs
+from s03_v88 import NODES_PER_DECADE, NODE_RTOL, T_W_HOURS, W_SHA_KEY
 import gain_table                                       # noqa: E402  (tools/: the PC gain table, S03 v8.6 2.1)
 
 CONTROLLERS = ('PID', 'ADRC')
 SPEEDS = (0.2, 0.5, 0.8)
 FACTORS = {m: list(tune_ga.VARS_BY_MODE[m]) for m in CONTROLLERS}       # X1..X7 (S03 section 2.1)
 K_PSI_DEFAULT = 1.0           # heading.h HEADING_PARAMS_DEFAULT (no getter in fw_sim.c); AGV b0047ac line 25
-NODE_RTOL = 1e-9
 SEED = 1                                      # plant seed (no random plant input) and IMU noise seed; recorded
 # BNO085 20 Hz (C4, L73) with the replay of the measured noise, seed fixed = SEED (S03 v8
 # section 3.3: "when the IMU noise model is turned on, S03 is run again with a fixed seed
@@ -311,7 +312,7 @@ def w_nodes(ctrl, name, default):
     a, T = gain_table.positive_lower(ctrl, name), gain_table.upper(ctrl, name)
     nodes = []
     k = 0
-    while (x := a * 10 ** (k / 5)) < T * (1 - NODE_RTOL):
+    while (x := a * 10 ** (k / NODES_PER_DECADE)) < T * (1 - NODE_RTOL):
         nodes.append(default if math.isclose(x, default, rel_tol=NODE_RTOL) else x)
         k += 1
     nodes.append(default if math.isclose(T, default, rel_tol=NODE_RTOL) else T)
@@ -320,7 +321,7 @@ def w_nodes(ctrl, name, default):
 
 def sweep_grid(ctrl, name, default):
     lo, T = gain_table.lower(ctrl, name), gain_table.upper(ctrl, name)
-    if not lo <= default <= T:
+    if not gain_table._f32(lo) <= gain_table._f32(default) <= gain_table._f32(T):
         raise S03Stop(f'{ctrl} {name}: default {default} outside the firmware table [{lo}, {T}]')
     nodes = w_nodes(ctrl, name, default)
     grid = set(nodes)
@@ -338,7 +339,7 @@ H_SOURCES = ('trần bảng chặn', 'điểm kế tiếp không hoàn thành')
 def level_sources(grid, L, H, info):
     if L == 0:
         lower = '0'
-    elif L == grid[0]:
+    elif L == info['a']:
         lower = 'đáy bảng chặn'
     else:
         lower = 'điểm kế tiếp không hoàn thành'
@@ -927,7 +928,7 @@ def run_in_new_process(dll, runs, work, timeout=None):
         with open(job, 'wb') as f:
             pickle.dump(dict(dll=dll, runs=runs), f)
         r = subprocess.run([sys.executable, os.path.abspath(__file__), '--child', job], capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout, env={**os.environ, **s03_jobs.THREAD_ENV})
         if r.returncode != 0:
             raise S03Stop(f'child process failed ({r.returncode}): {r.stderr[-2000:]}')
         with open(job + '.out', 'rb') as f:
@@ -1159,6 +1160,7 @@ def sweep_counts(rows):
 
 
 def main():
+    import s03_w
     import s03_sangloc as sl              # lazy: s03_sangloc imports this module (circular at top level)
     # the docstring holds Vietnamese; --help must print on every console encoding
     ap = argparse.ArgumentParser(description=__doc__.encode('ascii', 'replace').decode(),
@@ -1178,7 +1180,12 @@ def main():
     ap.add_argument('--screen-r', type=int, default=0,
                     help='rerun index r of the numbers file (S03 3.1b item 3): checked, the file '
                     'must be the numbers of seed 2026112100 + 10 r + t')
-    ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 2),
+    ap.add_argument('--t-w-hours', type=float, default=T_W_HOURS, help='§1m scheduled wall-clock hours')
+    ap.add_argument('--w-seeds', help='public JSON of predeclared search seeds, keyed by controller/gain/end/search')
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument('--c12-recheck', help='complete C12 recheck run for the current DLL and gate speeds')
+    source.add_argument('--no-c12-witness', action='store_true', help='§2 S20: explicitly record no C12 witness')
+    ap.add_argument('--jobs', type=int, default=s03_jobs.DEFAULT_JOBS,
                     help='worker processes of the screening step (S03 3.1b item 5)')
     ap.add_argument('--sangloc-thu', action='store_true',
                     help='tool check of section 3.1b (S03 8.11): its own numbers file; trial: true')
@@ -1249,8 +1256,12 @@ def main():
     mu_levels = sorted(a.mu)
     mu_mid = mu_levels[len(mu_levels) // 2]
     fw = fwsim.FirmwareSim(a.dll)
+    def sweep_message(*parts, **kwargs):
+        if is_trial:
+            print(*parts, **kwargs)
+
     if fw.build_info.get('esp32', {}).get('dirty', True):
-        print('WARNING: fwsim.dll was built from a dirty firmware tree; not usable as a main result')
+        sweep_message('WARNING: fwsim.dll was built from a dirty firmware tree; not usable as a main result')
     path = o1.Path8()
     # S3G-1 (Codex round 1): the script commit and the evaluator files are taken BEFORE the first run and
     # taken again at the end; S3G2-1: the evaluator files are also compared with their hash read at the end
@@ -1284,13 +1295,16 @@ def main():
     files = {}                                        # sha256 of the public files (empty before the sweep)
     meta_state = {}                                   # what write_meta(final=True) computed (status, src)
 
-    def checked(ctrl, g, v, mu, ids=None, sink=None, work=None, notes_to=None, sweep=None):
+    machine = s03_jobs.machine_info(a.jobs)
+    w_sha, w_seeds = None, {}
+
+    def checked(ctrl, g, v, mu, ids=None, sink=None, work=None, notes_to=None, sweep=None, result=None):
         """One run; a run_error is recorded (S3C-12), rerun once in a new process for diagnosis
         (B8b-20), then S03 stops. ids = (point_id, box) for a main-design run (sealed). The test
         set (v8) passes its own sink (rows), work folder and notes list, all under sealed_test/.
         sweep = (factor, value, is_default, luoi, tran) of a sweep run: its run_error row goes to
         sweep.csv (S3G-2)."""
-        row, log = safe_run(fw, path, ctrl, g, v, mu)
+        row, log = result if result is not None else safe_run(fw, path, ctrl, g, v, mu)
         if row['status'] != 'run_error':
             return row, log
         if ids is not None:
@@ -1299,7 +1313,7 @@ def main():
                                                              ngoai_tam_giac=outside_triangle(ctrl, g),
                                                              **row, **kep_frac_fields(ctrl, row, log)))
         elif sweep is not None:
-            sweep_rows.append(dict(controller=ctrl, factor=sweep[0], value=sweep[1], is_default=sweep[2],
+            sweep_rows.append(dict(controller=ctrl, factor=sweep[0], value=sweep[1], is_default=sweep[2], ngoai_tam_giac=outside_triangle(ctrl, g),
                                    tran=sweep[3], v=v, mu=mu, **row))
         note = dict(controller=ctrl, gains=g, v=v, mu=mu, point=ids, first=row.get('error'))
         (rerun_notes if notes_to is None else notes_to).append(note)
@@ -1407,6 +1421,10 @@ speeds: {json.dumps(list(SPEEDS))}
 gate_speeds: {json.dumps(gate)}
 controllers: {json.dumps(a.controllers)}
 factors: {json.dumps(FACTORS)}
+machine: {json.dumps(machine)}
+T_W_hours: {json.dumps(a.t_w_hours)}
+W_seeds: {json.dumps(w_seeds, sort_keys=True)}
+{W_SHA_KEY}: {json.dumps(w_sha)}
 gain_table: {json.dumps(gain_table.TABLE_VERSION)}
 thresholds: {json.dumps(THRESH)}   # S03 v8.6 section 5.2: tv_duty 0.4 s^-1 absolute, every speed and mu, worst and range (y3_reference below is reported beside it, not a base)
 y3_reference: {json.dumps({f'{c} v={v}': y for (c, v), y in y3_ref.items()})}
@@ -1495,11 +1513,24 @@ files:
         if screening is not None:
             screen, screen_info = sl.load_screen_u(a.screen_u or sl.SCREEN_U, trial=False,
                                                    r=a.screen_r, che_do=screening)   # 8.9, C3-36
+        if not is_trial:
+            if not math.isfinite(a.t_w_hours or 0) or (a.t_w_hours or 0) <= 0:
+                raise S03Stop('§1m: --t-w-hours must be finite and positive')
+            if not (a.c12_recheck or a.no_c12_witness):
+                raise S03Stop('S20: declare --c12-recheck or --no-c12-witness')
+            if src_start['script']['dirty'] or fw.build_info.get('esp32', {}).get('dirty', True):
+                raise S03Stop('§1m: campaign requires clean hil and firmware sources')
+        if a.c12_recheck:
+            grids_before = {c: s03_w.grid(c, defaults(fw, c)) for c in a.controllers}
+            try:
+                w_seeds = s03_w.seed_plan(a.w_seeds, grids_before)
+            except (ValueError, OSError) as exc:
+                raise S03Stop(str(exc)) from exc
     except S03Stop as exc:
         stop_before = f'before the sweep: {exc}'
         tp_info = getattr(exc, 'tp_info', tp_info)
         screen_info = getattr(exc, 'screen_info', screen_info)
-        print(f'[STOP] {stop_before}', flush=True)
+        sweep_message(f'[STOP] {stop_before}', flush=True)
 
     if stop_before is None:
         # S03 section 8 condition 9: the SHA-256 of the numbers file is in the public meta.yaml
@@ -1520,7 +1551,7 @@ files:
                                        sweep=('(default check)', '', True, False))
                     # recorded and logged before the stop test (S3D-4); public like the sweep
                     sweep_rows.append(dict(controller=ctrl, factor='(default check)', value='',
-                                           is_default=True, tran=False, v=v,
+                                           is_default=True, ngoai_tam_giac=False, tran=False, v=v,
                                            mu=mu_mid, **row))
                     if row['completed'] != 'true':
                         save_log(os.path.join(a.out, 'logs_sweep'), f'{ctrl}_default_check_v{v}', log)
@@ -1543,16 +1574,19 @@ files:
                     grid, ginfo = grids[(ctrl, name)]
                     d_node = dflt[name]
                     ok = []
+                    tasks = [((x, v), ctrl, dict(dflt, **{name: x}), v, mu_mid) for x in grid for v in SPEEDS]
+                    results = s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path)
                     for x in grid:
                         g = dict(dflt, **{name: x})
                         done = True
                         for v in SPEEDS:
-                            row, log = checked(ctrl, g, v, mu_mid, sweep=(name, x, x == d_node,
-
+                            key, result = next(results)
+                            if key != (x, v):
+                                raise S03Stop('unexpected sweep run identifier')
+                            row, log = checked(ctrl, g, v, mu_mid, result=result, sweep=(name, x, x == d_node,
                                                                           x == ginfo['T']))
                             sweep_rows.append(dict(controller=ctrl, factor=name, value=x,
                                                    is_default=x == d_node,
-
                                                    tran=(x == ginfo['T']), v=v, mu=mu_mid, **row))
                             if x == d_node:
                                 y3_ref[(ctrl, v)] = row['tv_duty']
@@ -1561,7 +1595,7 @@ files:
                             if v in gate:
                                 done &= row['completed'] == 'true'
                         ok.append(done)
-                        print(f'[sweep {ctrl}] {name} = {x:.4g}: completes at gate speeds = {done}', flush=True)
+                        sweep_message(f'[sweep {ctrl}] {name} = {x:.4g}: completes at gate speeds = {done}', flush=True)
                     try:
                         L, H = levels_from_sweep(grid, d_node, ok)
                     except S03Stop as exc:
@@ -1575,7 +1609,7 @@ files:
                                            + ' '.join(map(str, gate)),
                                            a=ginfo['a'], T=ginfo['T'],
                                            L_nguon=l_src, H_nguon=h_src))
-                    print(f'[levels {ctrl}] {name}: L={L:.4g} H={H:.4g} scale={sc}', flush=True)
+                    sweep_message(f'[levels {ctrl}] {name}: L={L:.4g} H={H:.4g} scale={sc}', flush=True)
                 same = [n for n, (L, H, _) in levels[ctrl].items() if L == H]
                 if same:
                     raise S03Stop(f'{ctrl}: L = H for {same} (S03 3.1 (ii)): Liam decides, no main design',
@@ -1586,14 +1620,14 @@ files:
                     for v in SPEEDS:
                         row, log = checked(ctrl, dflt, v, mu, sweep=('(default)', '', True, False))
                         sweep_rows.append(dict(controller=ctrl, factor='(default)', value='',
-                                               is_default=True, tran=False, v=v, mu=mu, **row))
+                                               is_default=True, ngoai_tam_giac=False, tran=False, v=v, mu=mu, **row))
                         if row['completed'] != 'true':                      # S3C-20
                             save_log(os.path.join(a.out, 'logs_sweep'), f'{ctrl}_default_mu{mu}_v{v}', log)
             t_sweep_end = time.time()
-        except S03Stop as exc:
+        except (OSError, RuntimeError, S03Stop) as exc:
             stop_public = str(exc)                          # sweep phase: public (S03 3.1 is not sealed)
-            stop_case = exc.case
-            print(f'[STOP] {exc}', flush=True)
+            stop_case = getattr(exc, 'case', None)
+            sweep_message(f'[STOP] {exc}', flush=True)
 
     # S03 v8.4 section 3.1: the out-of-range check, from the public sweep only, before the main design
     if stop_before is not None:
@@ -1602,19 +1636,19 @@ files:
         kiem_rows, kiem_sum = out_of_range_check(sweep_rows, levels, grids, dflts, a.controllers,
                                                  gate, mu_mid, y3_ref, stop_case)
     for ctrl, s in kiem_sum.items():
-        print(f'[out-of-range check {ctrl}] {s["ket_qua"]}: {s["n_diem_ngoai"]} points outside, cờ {s["n_co"]}, '
+        sweep_message(f'[out-of-range check {ctrl}] {s["ket_qua"]}: {s["n_diem_ngoai"]} points outside, cờ {s["n_co"]}, '
               f'chưa kết luận {s["n_chua_ket_luan"]}, không cờ {s["n_khong_co"]}, not checked {s["n_chua_kiem"]}',
               flush=True)
         if s['bao_rieng']:
-            print(f'[out-of-range check {ctrl}] e_perp_max lower by >= 0.01 m at one speed, not flagged: '
+            sweep_message(f'[out-of-range check {ctrl}] e_perp_max lower by >= 0.01 m at one speed, not flagged: '
                   f'{" ".join(s["bao_rieng"])}', flush=True)
     flagged = {c: s['co'] for c, s in kiem_sum.items() if s['co']}
     if flagged:                                     # S03 v8.5 3.1 (K6): reported and kept, S03 goes on
-        print('[out-of-range check] flagged points (S03 v8.5 3.1, K6: written in kiem_ngoai_mien.csv and '
+        sweep_message('[out-of-range check] flagged points (S03 v8.5 3.1, K6: written in kiem_ngoai_mien.csv and '
               'meta.yaml, S03 goes on): ' +
               '; '.join(f'{c}: {" ".join(p)}' for c, p in flagged.items()), flush=True)
     if any(s['chua_ket_luan'] for s in kiem_sum.values()):
-        print('WARNING: out-of-range check has inconclusive points (S03 v8.5 3.1: reported, S03 goes on): ' +
+        sweep_message('WARNING: out-of-range check has inconclusive points (S03 v8.5 3.1: reported, S03 goes on): ' +
               '; '.join(f'{c}: {" ".join(s["chua_ket_luan"])}' for c, s in kiem_sum.items() if s['chua_ket_luan']),
               flush=True)
 
@@ -1626,7 +1660,7 @@ files:
         cols = (LEVEL_COLS if name == 'levels.csv' else     # S83-1: the header even when S03 stops early
                 KIEM_COLS if name == 'kiem_ngoai_mien.csv' else None)   # S03 v8.4: fixed header too
         if name == 'sweep.csv':     # S3G-2, S3G2-3: one fixed header (identifiers, run columns), other keys after
-            cols = list(dict.fromkeys(list(SWEEP_ID_COLS) + RUN_COLS[5:] + [k for r in rows for k in r]))
+            cols = list(dict.fromkeys(list(SWEEP_ID_COLS) + RUN_COLS[5:] + [TRIANGLE_COL] + [k for r in rows for k in r]))
         write_csv(p, rows, cols)
         files[name] = sha256_file(p)
 
@@ -1634,7 +1668,7 @@ files:
         """Append the live notes entry of a main-design phase at its start (C3-39, D2A-2):
         trang_thai 'dung_giua_pha', moc_bat_dau; returns the live record pha_close fills."""
         e = dict(pha=name, controller=ctrl, n_luot_ke_hoach=planned, n_luot_thuc=0,
-                 n_chay_lai_chan_doan=0, n_luot_tong=0, giay_may=None, so_tien_trinh=1,
+                 n_chay_lai_chan_doan=0, n_luot_tong=0, giay_may=None, so_tien_trinh=a.jobs,
                  trang_thai='dung_giua_pha', moc_bat_dau=sl._stamp(), moc_ket_thuc=None)
         pha_notes.append(e)
         return dict(e=e, n=len(all_runs), rr=len(rerun_notes), t=_mono(), n_thuc=None)
@@ -1661,15 +1695,39 @@ files:
             try:
                 # 4a: the public meta.yaml with the PLAN of section 3.1b on disk before S0
                 # (item 10 last item, 8.10)
-                write_meta(final=False, running='running: the sweep is done; the sealed phases '
-                                                '(screening, main design) and the test set are '
-                                                'not finished')
                 # 4b 'sang_loc': the screening step of section 3.1b (fwsim/s03_sangloc.py)
+                pha_name = 'W'
+                table_nodes = {c: s03_w.grid(c, dflts[c]) for c in a.controllers}
+                folder = os.path.join(sealed, 'W')
+                os.makedirs(folder)
+                started = time.time()
+                w_state = 'dung_giua_pha'
+                try:
+                    with open(os.path.join(folder, 'diag.txt'), 'w', encoding='utf-8') as w_diag, \
+                            contextlib.redirect_stdout(w_diag), contextlib.redirect_stderr(w_diag):
+                        try:
+                            witnesses = (s03_w.c12_starts(a.c12_recheck, gate, a.dll, a.controllers)
+                                         if a.c12_recheck else dict.fromkeys(a.controllers))
+                            w_sha = s03_w.build(folder, table_nodes, dflts, witnesses, w_seeds, a.t_w_hours,
+                                                a.dll, gate, mu_mid, a.jobs)
+                        except (Exception, SystemExit):
+                            traceback.print_exc(file=w_diag)
+                            raise S03Stop('W stopped; see sealed/W/diag.txt') from None
+                    write_meta(final=False, running='running: sealed phases')
+                    box = s03_w.read_locked(a.out)
+                    W = {c: s03_w.selected_nodes(c, box[c]) for c in a.controllers}
+                    w_state = 'xong'
+                except SystemExit as exc:
+                    raise S03Stop(str(exc)) from exc
+                finally:
+                    ended = time.time()
+                    counts = {c: s03_w.phase_count(folder, c) for c in a.controllers}
+                    pha_notes.append(dict(pha='W', controller='all', n_luot_ke_hoach=None,
+                                          n_luot_thuc=sum(counts.values()), n_luot_tong=sum(counts.values()),
+                                          n_luot_theo_controller=counts, n_chay_lai_chan_doan=0,
+                                          giay_may=ended-started, so_tien_trinh=a.jobs, trang_thai=w_state,
+                                          moc_bat_dau=sl._stamp(started), moc_ket_thuc=sl._stamp(ended)))
                 pha_name = 'sang_loc'
-                W = {ctrl: {} for ctrl in a.controllers}
-                for ctrl in a.controllers:
-                    for name in FACTORS[ctrl]:
-                        W[ctrl][name] = w_nodes(ctrl, name, dflts[ctrl][name])
                 quet = {ctrl: {n: lv[:2] for n, lv in levels[ctrl].items()}
                         for ctrl in a.controllers}
                 t_sl0 = _mono()
@@ -1738,25 +1796,27 @@ files:
 
                     def run_points(points):
                         # L56: nothing about the main design goes to the console or outside sealed/
-                        for pid, box, codes in points:
-                            g = gains_at(codes)
-                            for mu in mu_levels:
-                                for v in SPEEDS:
-                                    row, log = checked(ctrl, g, v, mu, ids=(pid, box))
-                                    runs[(pid, mu, v)] = row
-                                    all_runs.append(dict(controller=ctrl, point_id=pid, box=box,
-                                                         mu=mu, v=v,
-                                                         ngoai_tam_giac=outside_triangle(ctrl, g),
-                                                         **row, **kep_frac_fields(ctrl, row, log)))
-                                    name = f'{ctrl}_p{pid}_mu{mu}_v{v}'
-                                    # v8: the determinism points are the centre and 3 OUTER corners,
-                                    # chosen by box, not only by point_id (section 11 item 4)
-                                    if pid in det_ids and box in ('centre', 'outer'):
-                                        keep_logs[(pid, mu, v)] = (g, box, row, log_digest(log))
-                                        save_log_csv(sealed_logs, name, log)      # S03 3.4: log.csv
-                                    data = npz_bytes(log)    # S3E-1: compressed for every run, same work
-                                    if box == 'centre' or row['completed'] != 'true':
-                                        save_log(sealed_logs, name, log, data)
+                        tasks = [((pid, box, mu, v), ctrl, gains_at(codes), v, mu)
+                                 for pid, box, codes in points for mu in mu_levels for v in SPEEDS]
+                        gains = {pid: gains_at(codes) for pid, _, codes in points}
+                        for key, result in s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path, sealed):
+                            pid, box, mu, v = key
+                            g = gains[pid]
+                            row, log = checked(ctrl, g, v, mu, ids=(pid, box), result=result)
+                            runs[(pid, mu, v)] = row
+                            all_runs.append(dict(controller=ctrl, point_id=pid, box=box,
+                                                 mu=mu, v=v,
+                                                 ngoai_tam_giac=outside_triangle(ctrl, g),
+                                                 **row, **kep_frac_fields(ctrl, row, log)))
+                            name = f'{ctrl}_p{pid}_mu{mu}_v{v}'
+                            # v8: the determinism points are the centre and 3 OUTER corners,
+                            # chosen by box, not only by point_id (section 11 item 4)
+                            if pid in det_ids and box in ('centre', 'outer'):
+                                keep_logs[(pid, mu, v)] = (g, box, row, log_digest(log))
+                                save_log_csv(sealed_logs, name, log)      # S03 3.4: log.csv
+                            data = npz_bytes(log)    # S3E-1: compressed for every run, same work
+                            if box == 'centre' or row['completed'] != 'true':
+                                save_log(sealed_logs, name, log, data)
                     pha_live = pha_open('tam_va_hai_hop', ctrl, 257 * len(mu_levels) * len(SPEEDS))
                     run_points(todo)
                     # L41 (Liam 06/11, 'Chot B'): the inner box always runs, so the run time does not
@@ -1846,7 +1906,7 @@ files:
                 p = os.path.join(sealed, name)
                 if os.path.isfile(p):
                     sfiles[name] = sha256_file(p)
-            for sub in ('sangloc', 'sangloc_thu'):      # every file the screening step wrote
+            for sub in ('W', 'sangloc', 'sangloc_thu'):      # every file the screening step wrote
                 root_dir = os.path.join(sealed, sub)
                 if os.path.isdir(root_dir):
                     for root, _dirs, fnames in os.walk(root_dir):
@@ -1886,7 +1946,7 @@ files:
             quet_entry = dict(pha='quet', controller='all', n_luot_ke_hoach=sweep_planned,
                               n_luot_thuc=len(sweep_rows),
                               n_chay_lai_chan_doan=sum(1 for n in rerun_notes if n['point'] is None),
-                              giay_may=(t_sweep_end or t_end) - t0, so_tien_trinh=1,
+                              giay_may=(t_sweep_end or t_end) - t0, so_tien_trinh=a.jobs,
                               n_luot_tong=(len(sweep_rows)
                                            + sum(1 for n in rerun_notes if n['point'] is None)),
                               trang_thai='xong' if t_sweep_end else 'dung_giua_pha',
@@ -1960,17 +2020,18 @@ files:
                 os.makedirs(sealed_test, exist_ok=True)
                 for ctrl in a.controllers:
                     gains_at, test_pts = plan[ctrl][0], plan[ctrl][5]
-                    for pid, codes in test_pts:
-                        g = gains_at(codes)
-                        for v in SPEEDS:
-                            row, log = checked(ctrl, g, v, mu_mid, ids=(pid, 'test'), sink=test_rows,
-                                               work=work_test, notes_to=test_notes)
-                            test_rows.append(dict(controller=ctrl, point_id=pid, box='test', mu=mu_mid, v=v,
-                                                  ngoai_tam_giac=outside_triangle(ctrl, g), **row,
-                                                  **kep_frac_fields(ctrl, row, log)))
-                            data = npz_bytes(log)             # same work for every run (S3E-1)
-                            if row['completed'] != 'true':    # logs kept by the rule of section 7
-                                save_log(test_logs, f'{ctrl}_p{pid}_mu{mu_mid}_v{v}', log, data)
+                    gains = {pid: gains_at(codes) for pid, codes in test_pts}
+                    tasks = [((pid, v), ctrl, g, v, mu_mid) for pid, g in gains.items() for v in SPEEDS]
+                    for (pid, v), result in s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path, sealed_test):
+                        g = gains[pid]
+                        row, log = checked(ctrl, g, v, mu_mid, ids=(pid, 'test'), sink=test_rows,
+                                           work=work_test, notes_to=test_notes, result=result)
+                        test_rows.append(dict(controller=ctrl, point_id=pid, box='test', mu=mu_mid, v=v,
+                                              ngoai_tam_giac=outside_triangle(ctrl, g), **row,
+                                              **kep_frac_fields(ctrl, row, log)))
+                        data = npz_bytes(log)             # same work for every run (S3E-1)
+                        if row['completed'] != 'true':    # logs kept by the rule of section 7
+                            save_log(test_logs, f'{ctrl}_p{pid}_mu{mu_mid}_v{v}', log, data)
             except S03Stop as exc:
                 stop_test = str(exc)
             except Exception as exc:          # noqa: BLE001 (S3V8-2: any failure of the phase stays sealed)

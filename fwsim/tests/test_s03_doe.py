@@ -452,7 +452,7 @@ def test_v7_deadline_is_strict(path):
 def test_v88_sweep_and_w_nodes(ctrl):
     for n, default in FAKE_DEFAULTS[ctrl].items():
         lo = s3.gain_table.lower(ctrl, n)
-        a = lo or {'ki_xy': 0.00335, 'ki_wz': 0.00698, 'pos_ki': 0.000012}[n]
+        a = s3.gain_table.positive_lower(ctrl, n)
         T = s3.gain_table.upper(ctrl, n)
         k = math.ceil(5 * math.log10(T * (1 - 1e-9) / a))
         want = [a * 10 ** (j / 5) for j in range(k)] + [T]
@@ -695,15 +695,22 @@ FAKE_DEFAULTS = dict(PID=dict(kp_xy=1.5, ki_xy=0.05, kp_wz=1.0, ki_wz=0.05, pos_
                                pos_ki=3.0, k_psi=1.0))
 
 
-def test_x5_shared_gain_uses_its_controllers_lower_bound(monkeypatch):
-    """S03 v8.7 §3.1: the same pos_ki can have different firmware bounds for PID and ADRC."""
-    name = 'pos_ki'
-    adrc_lo = list(s3.gain_table.LO['ADRC'])
-    adrc_lo[s3.gain_table.NAMES['ADRC'].index(name)] = 0.001
-    monkeypatch.setitem(s3.gain_table.LO, 'ADRC', tuple(adrc_lo))
-    pid, _ = s3.sweep_grid('PID', name, 3.0)
-    adrc, _ = s3.sweep_grid('ADRC', name, 3.0)
-    assert pid[:2] == [0.0, 1.2e-5] and adrc[0] == 0.001
+def test_v88_shared_integral_has_two_positive_floors():
+    pid, _ = s3.sweep_grid('PID', 'pos_ki', 3.0)
+    adrc, _ = s3.sweep_grid('ADRC', 'pos_ki', 3.0)
+    assert pid[:2] == [0., 9.4e-6] and adrc[:2] == [0., 1.49e-5]
+
+
+def test_v88_campaign_sweep_count():
+    counts, triangles = [], []
+    for ctrl in s3.CONTROLLERS:
+        base = FAKE_DEFAULTS[ctrl]
+        grids = [s3.sweep_grid(ctrl, n, base[n])[0] for n in s3.FACTORS[ctrl]]
+        counts.append(sum(map(len, grids)))
+        triangles.append(sum(s3.outside_triangle(ctrl, dict(base, **{n: x}))
+                             for n, grid in zip(s3.FACTORS[ctrl], grids) for x in grid))
+    assert counts == [205, 225] and triangles == [0, 6]
+    assert sum(3 * n + 9 for n in counts) == 1308
 
 
 @pytest.mark.parametrize('ctrl', s3.CONTROLLERS)
@@ -884,6 +891,9 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
     other fakes; patch_screen=False keeps the real functions, e.g. the --sangloc-thu check)."""
     fsr, fnp, calls, works = _fake(**kw)
     argv = argv or ['--mu', '0.5', '--trial']
+    if '--trial' not in argv and '--sangloc-thu' not in argv:
+        argv = argv + ['--t-w-hours', '1', '--no-c12-witness']
+        monkeypatch.setattr(s3, 'git_state', lambda repo: dict(commit='fixture', dirty=False, modified=[]))
     if '--trial' not in argv and patch_screen:
         monkeypatch.setattr(sl, 'load_screen_u', load_screen or _fake_load_screen_u)
         monkeypatch.setattr(sl, 'run_step', run_step or _fake_run_step)
@@ -932,6 +942,13 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
     analyse_watch.real = real_analyse
     monkeypatch.setattr(s3, 'analyse', analyse_watch)
     calls.seen = seen
+    # This harness instruments calls in the parent. The process tests exercise real spawn.
+    batch = s3.s03_jobs.run_batch
+    base_batch = getattr(batch, 'original', batch)
+    def batch_in_process(tasks, jobs, dll, fw, path, diag=None):
+        return base_batch(tasks, 1, dll, fw, path, diag)
+    batch_in_process.original = base_batch
+    monkeypatch.setattr(s3.s03_jobs, 'run_batch', batch_in_process)
     monkeypatch.setattr(s3, 'safe_run', fsr_watch)
     monkeypatch.setattr(s3, 'run_in_new_process', fnp)
     monkeypatch.setattr(s3, 'defaults', lambda fw, ctrl: dict(FAKE_DEFAULTS[ctrl]))
@@ -1698,7 +1715,7 @@ def test_v82_main_writes_the_gate_columns_and_meta(tmp_path, monkeypatch, capsys
         # only (2.1 last item, section 7, 11 item 6 (c))
         assert next(_csv.reader(open(out / f))) == \
             V8_COLS + V82_COLS + G1C_COLS + ['ngoai_tam_giac'] + s3.KEP_FRAC_COLS, f
-    assert next(_csv.reader(open(out / 'sweep.csv'))) == list(s3.SWEEP_ID_COLS) + s3.RUN_COLS[5:]   # S3G2-3
+    assert next(_csv.reader(open(out / 'sweep.csv'))) == list(s3.SWEEP_ID_COLS) + s3.RUN_COLS[5:] + [s3.TRIANGLE_COL]   # S3G2-3
     sweep_head = next(_csv.reader(open(out / 'sweep.csv')))
     assert 'ngoai_tam_giac' not in sweep_head and not set(s3.KEP_FRAC_COLS) & set(sweep_head)
     for f in ('sealed/runs.csv', 'sealed_test/runs_test.csv'):
@@ -1808,7 +1825,7 @@ def test_v82_sweep_run_error_is_a_sweep_row(tmp_path, monkeypatch, capsys, mode)
     code, out, console, _, _ = _run_main(tmp_path, monkeypatch, capsys, error_in_sweep=mode)
     assert code == 2 and '[STOP]' in console
     head = next(_csv.reader(open(out / 'sweep.csv')))
-    assert head == list(s3.SWEEP_ID_COLS) + s3.RUN_COLS[5:]                      # S3G2-3: one fixed header
+    assert head == list(s3.SWEEP_ID_COLS) + s3.RUN_COLS[5:] + [s3.TRIANGLE_COL]                      # S3G2-3: one fixed header
     assert next(_csv.reader(open(out / 'levels.csv', encoding='utf-8'))) == s3.LEVEL_COLS   # S83-1
     rows = list(_csv.DictReader(open(out / 'sweep.csv')))
     err = [r for r in rows if r['status'] == 'run_error']
@@ -2302,9 +2319,9 @@ def test_v86_bounds_check_gain_table():
     NOT checked there. check_bounds keeps its v8 behaviour: a gain outside the table but inside
     [L, H] does not raise. Lower bounds of the table: firmware AGV 1882010 (0 only for the integral
     gains ki_xy, ki_wz, pos_ki; X5)."""
-    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.0004, pos_ki=0.0, k_psi=0.0027)
+    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.00031, pos_ki=0.0, k_psi=0.00522)
     lv = {n: (lo_pid[n], 1.0, 'lin') for n in s3.FACTORS['PID']}
-    lv['kp_wz'] = (0.001, 4.6, 'lin')
+    lv['kp_wz'] = (0.001, 7.25, 'lin')
 
     def gains_at(codes):
         return {n: s3.decode(c, *lv[n]) for n, c in zip(s3.FACTORS['PID'], codes)}
@@ -2317,9 +2334,9 @@ def test_v86_bounds_check_gain_table():
             s3.check_table('PID', pts, gains_at)
         lv.clear()
         lv.update(lv0)
-    lv['kp_wz'] = (0.001, 4.60000001, 'lin')                # float32 of the corner is f32(4.6): passes
+    lv['kp_wz'] = (0.001, 7.25000001, 'lin')                # float32 of the corner is f32(4.6): passes
     s3.check_table('PID', pts, gains_at)
-    lv['kp_wz'] = (0.001, 4.6000002, 'lin')                 # float32 above the table bound
+    lv['kp_wz'] = (0.001, 7.2500005, 'lin')                 # float32 above the table bound
     s3.check_bounds('PID', lv, pts, gains_at)               # inside [L, H]: the v8 check does not raise
     with pytest.raises(s3.S03Stop, match='gain table'):
         s3.check_table('PID', pts, gains_at)
@@ -2400,11 +2417,11 @@ def test_v86_candidate_check_and_outside_triangle():
     # PID: inside -> 'ok' (never 'ngoai_bang'); a float32 above the table bound -> step 3
     gp = dict(FAKE_DEFAULTS['PID'])
     Wp = {n: (0.0, 10.0) for n in s3.FACTORS['PID']}
-    Wp['kp_wz'] = (0.0, 5.0)
+    Wp['kp_wz'] = (0.0, 8.0)
     assert s3.check_candidate('PID', gp, Wp) == 'ok' and s3.outside_triangle('PID', gp) is False
-    assert s3.check_candidate('PID', dict(gp, kp_wz=4.6), Wp) == 'ok'         # 4.6 is the table bound
+    assert s3.check_candidate('PID', dict(gp, kp_wz=7.25), Wp) == 'ok'         # 4.6 is the table bound
     with pytest.raises(s3.S03Stop, match='step 3'):
-        s3.check_candidate('PID', dict(gp, kp_wz=4.6000002), Wp)  # float32 is 4.6000004 > 4.6
+        s3.check_candidate('PID', dict(gp, kp_wz=7.2500005), Wp)  # float32 is 4.6000004 > 4.6
     with pytest.raises(s3.S03Stop, match='step 3'):
         s3.check_candidate('PID', dict(gp, kp_xy=41.1), dict(Wp, kp_xy=(0.0, 50.0)))  # 41.1 > 41.0
     # malformed input: a wrong key set of g or w -> ValueError
@@ -2444,8 +2461,8 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
         assert r['ngoai_tam_giac'] == want_flag(r), (r['controller'], r['point_id'])
     outer_flag = [r for r in design if r['controller'] == 'ADRC' and r['ngoai_tam_giac'] == 'true'
                   and r['box'] == 'outer']
-    # At 1882010 either upper coordinate alone violates the axis triangle.
-    assert len(outer_flag) == 128 - 2 ** 3
+    # Each axis fails only at (high, high): 3 valid pairs per axis, 2³ outer-loop corners.
+    assert len(outer_flag) == 128 - 3 ** 2 * 2 ** 3
     assert not any(r['ngoai_tam_giac'] == 'true' for r in design if r['controller'] == 'PID')
     flags = {(r['controller'], r['point_id']): r['ngoai_tam_giac'] for r in design}
     for f in ('sealed/runs.csv', 'sealed_test/runs_test.csv'):
@@ -2466,7 +2483,9 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
     assert 'ngoai_tam_giac_points:' not in meta
     assert 'ngoai_tam_giac' not in console.replace(str(out), '')  # nothing of it on the console
     # (the tmp path itself contains the test name)
-    assert 'ngoai_tam_giac' not in next(_csv.reader(open(out / 'sweep.csv', encoding='utf-8')))
+    with open(out / 'sweep.csv', encoding='utf-8') as f:
+        sweep = list(_csv.DictReader(f))
+    assert sum(row['ngoai_tam_giac'] == 'true' for row in sweep) == 6 * 3
 
 
 @needs_dll
@@ -2537,7 +2556,7 @@ def test_x5_complete_sweep_fallback_passes_design_table(tmp_path, monkeypatch, c
         sweep = list(csv.DictReader(f))
     assert all(r['completed'] == 'true' for r in sweep)
     # Three speeds per cut-grid point, plus 3 default checks and 6 defaults at the other mu levels.
-    for ctrl, n_points in [('PID', 206), ('ADRC', 193)]:  # one zero removed per affected gain
+    for ctrl, n_points in [('PID', 205), ('ADRC', 225)]:  # §1h: nodes plus separate defaults and integral zeros
         assert sum(r['controller'] == ctrl for r in sweep) == 3 * n_points + 9
 
 
@@ -2681,7 +2700,10 @@ def test_v86_main_run_order_and_plan_meta(tmp_path, monkeypatch, capsys):
     def step(sealed, dll, controllers, gate, mu_levels, W, quet, screen, n_proc, tool_check=None):
         root = os.path.dirname(sealed)
         meta = open(os.path.join(root, 'meta.yaml'), encoding='utf-8').read()
-        seen['meta_running'] = 'status: "running: the sweep is done' in meta
+        import s03_w
+        locked = s03_w.read_locked(root)
+        assert W == {c: s03_w.selected_nodes(c, locked[c]) for c in controllers}
+        seen['meta_running'] = 'status: "running: sealed phases' in meta
         seen['plan'] = next((l for l in meta.splitlines() if l.startswith('sang_loc: ')), '')
         seen['public'] = {n: os.path.isfile(os.path.join(root, n))
                           for n in ('sweep.csv', 'sweep_counts.csv', 'levels.csv',
@@ -2694,6 +2716,7 @@ def test_v86_main_run_order_and_plan_meta(tmp_path, monkeypatch, capsys):
 
     code, out, console, calls, _ = _run_main(tmp_path, monkeypatch, capsys, run_step=step,
                                              argv=MU3)
+    assert len(console.strip().splitlines()) == 1
     assert code == 0 and seen['meta_running'] and seen['sweep_done'] and seen['not_yet']
     assert all(seen['public'].values())
     for frag in ('"m_min": 86', '"T_max_gio": 24.0', sl.T_MAX_LABEL, '0' * 64):
@@ -3603,7 +3626,7 @@ def test_c3_39_split_elapsed(tmp_path, monkeypatch, capsys):
     (s04dir / 'phases.json').write_text('[]', encoding='utf-8')
     import rsm_compare
     rows = rsm_compare.shared_cost_rows(types.SimpleNamespace(s03=str(out), s04=str(s04dir)))
-    assert rows[0]['machine_s'] == 28
+    assert next(r for r in rows if r['item'].startswith('S03 main design time'))['machine_s'] == 28
 
 
 # ── C3-40 / D2A-4: through main(), the real run_step and run_jobs ───────────────

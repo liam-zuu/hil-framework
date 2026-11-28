@@ -1,12 +1,7 @@
 """gain_table.py: the single PC-side source of the gain range table for tools/gain_send.py.
 
-The numbers are the L142 campaign table of firmware AGV_MECANUM 1882010 src/controller/gain_set.c
-(LO_PID / HI_PID / LO_ADRC / HI_ADRC; L142-2: the PC table follows that commit cell for cell).
-Upper bounds: "chot chung cau 1 + vong 6 a.7 (Liam 21/11)", S03 v8.6 section 2.1. Lower bounds: the
-1882010 commit message, vong3/ket_luan_da_kiem.md rows 1a-1e: kp_xy, kp_wz 0.001 (1a); omega_c_xy
-0.00585, omega_c_wz 0.0103 (1c); omega_o 0.03 (1d); pos_kp 0.0004, k_psi 0.0027 (1e). 0 is in the
-table only for the integral gains ki_xy, ki_wz, pos_ki. diff_with_firmware lists the cells where a
-gain_set.c differs from this table.
+S03 v8.8 proposal v4 §1h. The printed bounds are checked against the source JSON and gain_set.c.
+Integral gains may be switched off. Their positive sweep floors are controller-specific.
 
 check() looks at one gain set and reports:
   * range violations: a gain not finite, below LO or above HI (the bounds themselves are allowed);
@@ -23,20 +18,20 @@ import struct
 import typing
 from fractions import Fraction
 
-TABLE_VERSION = '2026-11-26 L142 firmware 1882010 (LO 1a-1e; HI chot chung cau 1 + vong 6 a.7, Liam 21/11)'
+SOURCE_SHA256 = 'ada0196df8b1c53ef331afaa52344f0de85457ae30d1447b7b04efc01a58a7aa'
+TABLE_VERSION = 'S03 v8.8 v4 ' + SOURCE_SHA256
 
 NAMES = {'PID': ['kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_psi'],
          'ADRC': ['omega_c_xy', 'omega_o_xy', 'omega_c_wz', 'omega_o_wz', 'pos_kp', 'pos_ki', 'k_psi']}
 ALIASES = {'wc_xy': 'omega_c_xy', 'wo_xy': 'omega_o_xy', 'wc_wz': 'omega_c_wz', 'wo_wz': 'omega_o_wz'}
-LO = {'PID': (0.001, 0.0, 0.001, 0.0, 0.0004, 0.0, 0.0027),
-      'ADRC': (0.00585, 0.03, 0.0103, 0.03, 0.0004, 0.0, 0.0027)}
-HI = {'PID': (41.0, 1500.0, 4.6, 230.0, 200.0, 5500.0, 50.0),
-      'ADRC': (200.0, 100.0, 200.0, 100.0, 200.0, 40000.0, 50.0)}
-# S03 v8.8 proposal §1, Fable vong3/ket_luan_da_kiem.md 1b and 1e.
-# One PWM step: q_xy/0.5, q_wz/1.0, q_xy/(0.10 * 33.07 * 42), rounded.
-ONE_STEP = {'ki_xy': 3.35e-3, 'ki_wz': 6.98e-3, 'pos_ki': 1.2e-5}
-# TODO(S1): “Lúc build, CODE ghi trong gain_set.c đúng các số này.”
-# Replace LO/HI together with the campaign binary and its bit-for-bit table check.
+POSITIVE_LO = {'PID': (0.001, 0.00336, 0.001, 0.00699, 0.00031, 9.4e-06, 0.00522),
+               'ADRC': (0.00585, 0.00147, 0.0103, 0.00258, 0.00049, 1.49e-05, 0.00275)}
+# S05 §2.5 (C1): integral gains accept the interval from zero to the ceiling.
+LO = {ctrl: tuple(0.0 if name in ('ki_xy', 'ki_wz', 'pos_ki') else floor
+                  for name, floor in zip(NAMES[ctrl], floors))
+      for ctrl, floors in POSITIVE_LO.items()}
+HI = {'PID': (38.77, 1417.0, 7.25, 198.2, 196.0, 5298.0, 43.58),
+      'ADRC': (199.9, 99.8, 199.9, 96.32, 8663.0, 82900.0, 4096.0)}
 SUM_MAX = 200.0                        # omega_c + 2*omega_o must stay below on each axis (hard, S03 v8.6 2.1)
 XY_SUM_MAX = SUM_MAX
 WZ_SUM_MAX = SUM_MAX
@@ -101,12 +96,12 @@ def lower(ctrl, name) -> float:
 
 
 def positive_lower(ctrl, name) -> float:
-    """Positive end of W. A table zero denotes an integral gain that can be disabled."""
-    return lower(ctrl, name) or ONE_STEP[name]
+    """First positive sweep node. A table zero denotes an integral gain that can be disabled."""
+    return POSITIVE_LO[ctrl][_index(ctrl, name)]
 
 
 def upper(ctrl, name) -> float:
-    """The table's upper bound of one gain as written (binary64, e.g. 4.6 for PID kp_wz); the
+    """The table's upper bound of one gain as written (binary64); the
     firmware compares float32 values with the float32 of this number, see pc_arrays."""
     i = _index(ctrl, name)
     return HI[ctrl][i]

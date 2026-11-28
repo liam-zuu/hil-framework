@@ -616,3 +616,22 @@ def test_c3_47_hand_over_exception_is_code_5(fake, tmp_path, capsys, monkeypatch
     assert gs.main(_manual_args(fake, '--ctrl', 'PID', '--id', '5', '--gains', gains_arg(PID),
                                 '--s04-run', str(run))) == 5
     assert fake.received == [] and capsys.readouterr().out.rstrip().endswith('#ket_qua,ma=5')
+
+
+def test_v88_table_edges_reach_packet_builder(monkeypatch):
+    import gain_table as gt
+    packets = []
+    def capture(ip, port, packet, timeout, tries):
+        packets.append(packet(1))
+        return None, 1
+    monkeypatch.setattr(gs, 'exchange', capture)
+    monkeypatch.setattr(gs, 'spectral_lines', lambda *args: [])
+    for ctrl, names in gt.NAMES.items():
+        base = {n: gt.positive_lower(ctrl, n) for n in names}
+        for name in names:
+            for edge in {gt.lower(ctrl, name), gt.positive_lower(ctrl, name), gt.upper(ctrl, name)}:
+                g = dict(base, **{name: edge})
+                count = len(packets)
+                result = gs.main(['--ip', '127.0.0.1', '--ctrl', ctrl, '--id', '3', '--nguon-gain-tay',
+                                  'v8.8 test', '--gains', gains_arg(g)])
+                assert result == 3 and len(packets) == count + 1, (ctrl, name, edge)
