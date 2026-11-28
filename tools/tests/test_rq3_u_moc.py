@@ -1033,12 +1033,10 @@ def test_x3cd_4_h1_session_absent_from_verified_premise(w, u_session, u_flag):
     assert set(row['moc_flags'].split(',')) == {u_flag, 'h1_khac_doan_buoi'}
 
 
-@pytest.mark.parametrize('h1_outcome', ['khong_dat', 'hong_he_do'])
-def test_x3cd_4_apply_after_checks_session_of_split_or_lost_h1(w, h1_outcome):
-    first = w.run(1, stage='final', so_h=False, outcome='hong_he_do')
+def _third_final_h1(w, h1_outcome):
+    w.run(1, stage='final', so_h=False, outcome='hong_he_do')
     w.run(2, stage='final', so_h=False, outcome='hong_he_do')
     uid = w.run(3, stage='final', so_h=False)
-    late = w.run(4, stage='final', so_h=False)
     run = w.runs[uid]
     gf = rl.read_gate_file(w.gate, allow_fake=True)
     gate = rl.floor_gate(rl.fake_gate(gate_file=gf, stage='final'))
@@ -1050,7 +1048,14 @@ def test_x3cd_4_apply_after_checks_session_of_split_or_lost_h1(w, h1_outcome):
               khung_tuong_doi_v1=rl.fake_moc_block(run['rd'], frames, w.sources('H1'), 'H1'))
     if h1_outcome == 'khong_dat':
         h1['gate_v3'] = rl.floor_gate(rl.fake_gate(gate_file=gf, e_trk=0.5, stage='final'))
-    rl.so_h(w.ds, uid, rl.fake_score_final(run['rd'], 3.0, h1))
+    return uid, rl.fake_score_final(run['rd'], 3.0, h1)
+
+
+@pytest.mark.parametrize('h1_outcome', ['khong_dat', 'hong_he_do'])
+def test_x3cd_4_apply_after_checks_session_of_split_or_lost_h1(w, h1_outcome):
+    uid, score = _third_final_h1(w, h1_outcome)
+    late = w.run(4, stage='final', so_h=False)
+    rl.so_h(w.ds, uid, score)
     path = w.td()
     rl.tien_de(w.ds, 'S1', path)
     before = _after(w.ds)
@@ -1065,7 +1070,44 @@ def test_x3cd_4_apply_after_checks_session_of_split_or_lost_h1(w, h1_outcome):
     assert (after[uid]['run_outcome'], after[uid].get('moc_flags')) == ('chua_ket_luan', 'h1_khac_doan_buoi')
     assert not after[uid].get(rl.SO_H_LOST) and after[uid].get('fail_cause') != rl.FAIL_SO_H
     assert not after[late].get(rl.RETRO_FLAG)
-    assert after[first]['run_outcome'] == 'hong_he_do'
+    assert after['S1:1']['run_outcome'] == 'hong_he_do'
+
+
+@pytest.mark.parametrize('command', ['begin', 'end'])
+@pytest.mark.parametrize('covered', [False, True], ids=['outside-premise', 'covered'])
+def test_x3v2_7_final_loss_limit_uses_h1_session(w, command, covered):
+    gain = fr.write_gain_file(str(w.tmp / 'gain_frozen.json'), fr.sample_gain())
+    rl.freeze(w.ds, 'A-PID', 'khong_du_luot_xac_nhan', 'A-PID/G1', gain, at='2020-01-01T00:00:00')
+    uid, score = _third_final_h1(w, 'hong_he_do')
+
+    def begin_fourth():
+        return rl.begin(w.ds, 'S2', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'final', gain_set='A-PID/G1')
+
+    if command == 'end':
+        begin_fourth()
+    assert rl.so_h(w.ds, uid, score)['outcome_sau'] == 'hong_he_do'
+    path = w.td()
+    if not covered:
+        premise = json.load(open(path))
+        del premise['sha256']['sessions']['H_z']
+        wj(path, premise)
+    rl.tien_de(w.ds, 'S1', path)
+    after = _after(w.ds)
+    assert after[uid]['run_outcome'] == ('hong_he_do' if covered else 'chua_ket_luan')
+    assert (rl.final_key(after[uid]) in rl.check_final_limits(list(after.values()))) == covered
+
+    write = begin_fourth if command == 'begin' else lambda: rl.end(w.ds, 'hong_he_do', fail_cause='mat_khung_FAKE')
+    if covered:
+        with pytest.raises(rl.LogError, match='stopped after 3 lost runs'):
+            write()
+        assert len(_after(w.ds)) == 3
+        assert bool(rl._load_open(w.ds)) == (command == 'end')
+    else:
+        write()
+        if command == 'begin':
+            assert rl._load_open(w.ds)['row']['run_uid'] == 'S2:1'
+        else:
+            assert _after(w.ds)['S2:1']['run_outcome'] == 'hong_he_do'
 
 
 def test_8b_h1_covered_and_below_the_lock_keeps_dat(w):

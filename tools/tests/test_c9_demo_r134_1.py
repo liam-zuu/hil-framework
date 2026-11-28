@@ -501,18 +501,17 @@ def test_c9d4_lost_runs_of_the_block_are_out_of_the_denominator(demo_ds, tmp_pat
 
 
 def _fake_gio(folder, task, run):
-    """A FAKE c8b_gio_v1 file (ok false) and the two FAKE inputs it names, in the run folder (GT1-8)."""
-    sha = {}
-    for k in ('esp32', 'frames'):
-        q = os.path.join(folder, f'{k}.csv')
-        with open(q, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'FAKE,{k},{folder}\n')
-        sha[k] = rl.sha256_file(q)
-    p = os.path.join(folder, 'c8b_gio.json')
-    with open(p, 'w', encoding='utf-8') as f:
-        json.dump(dict(format='c8b_gio_v1', ok=False, ket_luan='hong_he_do', kiem_gio_d1=dict(trang_thai='truot'), dem_truot_kiem_gio=True, FAKE=True, run=run, task=task, sha256=sha),
-                  f)
-    return p
+    """Give each capture its own IMU lead so that its D1 lower bound exceeds its upper bound."""
+    import c8b_gio
+    from test_c8b import make_run
+
+    frames, log = make_run(folder, lam_g=-0.010 - run * 0.001, lam_r=-0.012)
+    score = os.path.join(folder, 'score.json')
+    with open(score, 'w', encoding='utf-8') as f:
+        json.dump(dict(FAKE=True, esp32_sha256=rl.sha256_file(log), thao_tac=[]), f)
+    clock = os.path.join(folder, 'c8b_gio.json')
+    assert c8b_gio.main(['--task', task, '--frames', frames, '--esp32', log, '--score', score, '--out', clock]) == 0
+    return clock
 
 
 def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path):

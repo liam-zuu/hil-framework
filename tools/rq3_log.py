@@ -574,7 +574,8 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
                 raise LogError(f'field {k}: set by begin or end, not by an extra field')   # are checked, not given
             row[k] = str(v)
     check_account_row(row, TUNING)
-    tun = apply_so_h(live_rows(read_rows(os.path.join(ds, TUNING))), ds)   # S315-R2-2; v3.37 outcome after so-h
+    history = live_rows(read_rows(os.path.join(ds, TUNING)))
+    tun = apply_after(history, ds) if stage in FINAL_PLATFORMS else apply_so_h(history, ds)
     if _map_counted(row):
         if not gain_set:
             raise LogError('a HIL run needs --gain-set (S05 v3.15 4.5 step 2 counts reruns per candidate)')
@@ -3432,7 +3433,7 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
 
 
 def apply_after(tun: List[dict], ds: str) -> List[dict]:
-    """The outcomes used by summary, freeze and s05_final_table: clip H comparison (so-h), then C8b v3 §5."""
+    """Apply the clip H comparison and session premise to logged runs before checking final limits or reporting."""
     return apply_moc(apply_so_h(tun, ds), ds)
 
 
@@ -3686,8 +3687,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
     check_trial_gain(row, ds, fill=True)
     after = live_rows(read_rows(os.path.join(ds, TUNING))) + [row]
     if stage in ('final', 'final_hil'):
-        # Earlier clip-H comparisons already known at end can free a slot or reveal a stop.
-        check_final_limits(apply_so_h(after[:-1], ds) + [row])
+        # A stop established by the recorded evidence also applies to the run currently being closed.
+        check_final_limits(apply_after(after[:-1], ds) + [row])
         check_final_ack_files(after, ds)
     check_map_rows([row])
     check_c8b_rows(after, ds)                              # GT1-8: the time file of no other run
