@@ -1771,13 +1771,13 @@ def main():
         sys.exit(f'--gate-speeds must be a non-empty subset of {list(s3.SPEEDS)}')
     if any(not any(math.isclose(v, g) for g in gate_all) for v in gate):
         sys.exit(f'a gate speed is not in the S03 gate {gate_all}: the S03 levels were not set for it')
+    try:
+        require_classify()                    # C3-25: nothing is simulated without classify(); before read_domain,
+    except s3.S03Stop as e:                   # which reads the W nodes through gain_table (S04 v6.10 2)
+        sys.exit(str(e))
     dom = read_domain(a.s03, ctrl)
     mu_mid = s03_mu[len(s03_mu) // 2]
     lock_path = os.path.join(a.out, 'lock.yaml')
-    try:
-        require_classify()                    # C3-25: nothing is simulated without classify()
-    except s3.S03Stop as e:
-        sys.exit(str(e))
     fw = fwsim.FirmwareSim(a.dll)
     if ctrl == 'PID' and not getattr(fw, 'kep_cols', 0):
         return stop_clamp(a, 'the DLL has no kep channel (fwsim_kep_cols = 0): a DLL without the clamp export '
@@ -1974,6 +1974,7 @@ SELECTION_RULE = ('section 5: f1* = min f1; keep f1 <= f1* + 0.01 m; min f2, the
                   'then seed; send_to_HIL on the union of the feasible non-dominated sets of the feasible seeds')
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 7 (4.3: HV_G is the HV of the last generation that ran)): v4 definition, may change; do not build more on it
 def budget_sufficient(selections, hv_rows, G, previous):
     """B4. Compare selections within a level and the union winner across levels."""
     chosen = selections[-1]
@@ -1995,6 +1996,7 @@ def budget_sufficient(selections, hv_rows, G, previous):
             and delta_f2 <= s3.exact(0.2) * s3.exact(previous['f2']))
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 7 (4.3: level 1 always runs; the T_GA check only from level 2)): v4 definition, may change; do not build more on it
 def budget_levels(ev, dom, lock, seeds, ref, history, hv_rows, out, reserve_s=0):
     previous = None
     level = 0
@@ -2173,6 +2175,7 @@ def _completed_phases(out):
         return json.load(f)
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 8 (5b: weak statement when time runs out; x before the 5 order on ties; one attempt id per HIL send)): v4 definition, may change; do not build more on it
 def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.inf):
     """B5: visit adjacent nodes inside W, preserving the evaluation ID on cache hits."""
     names = [d['name'] for d in dom]

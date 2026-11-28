@@ -999,7 +999,10 @@ DOM2 = [dict(name='a', L=1.0, H=2.0, scale='lin'), dict(name='b', L=1.0, H=3.0, 
 @pytest.mark.parametrize('hv, spread, f1, f2, enough', [
     (99, .01, .03, 8., True), (98.99, .01, .03, 8., False),
     (100, .01001, .03, 8., False), (100, 0, .019, 10., False),
-    (100, 0, .03, 7.99, False), (100, 0, .05, 5., True)])
+    (100, 0, .03, 7.99, False),
+    # S04 v6.10 4.3 item 3 is two-sided (R2 tolerance of 12.5): a much better level-k pick is NOT within tolerance
+    # (|df1| = 0.02 > 0.01 m, |df2| = 5 > 0.2 * 10); a worse pick inside both tolerances is
+    (100, 0, .05, 5., False), (100, 0, .035, 11.9, True)])
 def test_v610_budget_conditions(hv, spread, f1, f2, enough):
     pick = dict(ga_seed=1, f1=f1, f2=f2, feasible=True)
     selections = [dict(pick, f1=0.), dict(pick, ga_seed=2, f1=spread), pick]
@@ -1070,7 +1073,7 @@ def test_root_meta_keeps_code_notes(tmp_path):
     m = yaml.safe_load(open(tmp_path / 'meta.yaml', encoding='utf-8'))
     assert m['code_notes'] == {'PID seed 3': 'rate 12 %: lane reversal, no tool error'}
     assert set(m['pymoo_files']) == set(s4.PYMOO_FILES)                  # S4C-18
-    assert m['spec'] == s4.SPEC and m['spec'].startswith('S04 v6.6 ')    # S83-2
+    assert m['spec'] == s4.SPEC and m['spec'].startswith('S04 v6.10 ')    # S83-2
 
 
 def test_default_gains_must_give_a_valid_reference(monkeypatch):
@@ -1243,7 +1246,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
               out / 'trial' / 'ADRC' / 'meta.yaml', out / 'lock.yaml']:
         m = yaml.safe_load(open(p, encoding='utf-8'))                    # S4C-11: valid YAML on Windows paths
         if p.name.startswith('meta'):
-            assert m['spec'] == s4.SPEC and m['spec'].startswith('S04 v6.6 '), p   # S83-2: one version line
+            assert m['spec'] == s4.SPEC and m['spec'].startswith('S04 v6.10 '), p   # S83-2: one version line
 
     # S04 v6.8 6: --phase sens_after (report only) adds sens_after/ and changes no hashed input
     hashed = [out / 'phases.json', out / 'meta.yaml', out / 'lock.yaml'] + sorted(pc.iterdir())
@@ -1584,7 +1587,7 @@ def test_gain_check_uses_classify_when_the_table_has_it(monkeypatch):
     ph = s4.pre_hil_check('ADRC', dict(G_ADRC, omega_c_wz=150.0, omega_o_wz=25.0))
     assert (ph['ok'], ph['in_table'], ph['in_triangle']) == (False, True, False)
     with pytest.raises(s3.S03Stop, match='range table'):
-        s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w').candidate(dict(G_PID, kp_wz=5.0), 1, 1, 0)
+        s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w').candidate(dict(G_PID, kp_wz=7.26), 1, 1, 0)
 
 
 def test_gain_check_without_classify_is_a_tool_error(monkeypatch):
@@ -1659,7 +1662,7 @@ def test_candidate_outside_the_table_stops_before_any_run(monkeypatch):
     monkeypatch.setattr(s4, 'safe_run_gate', lambda *a, **k: calls.append(a))
     ev = s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w')
     with pytest.raises(s3.S03Stop, match='range table'):
-        ev.candidate(dict(G_PID, kp_wz=5.0), 1, 1, 0)
+        ev.candidate(dict(G_PID, kp_wz=7.26), 1, 1, 0)
     assert calls == [] and ev.evals == []
 
 
@@ -2136,7 +2139,7 @@ def test_post_three_mu_findings_wait_for_liam(tmp_path, monkeypatch, case):
             mu3_mod=lambda r, v, mu: r.update(g4_state='khong_dat'))
         assert rc == 0 and notes['cho_liam'] == []
         assert notes['notes']['PID three_mu']['done'] is False
-    else:  # g: the selected gains outside the range table (kp_wz 5.0 > the ceiling 4.6)
+    else:  # g: the selected gains outside the range table (kp_wz 7.26 > the v4 ceiling 7.25)
         rc, notes, _, _ = _fake_post(tmp_path / 'g', monkeypatch, gains=dict(G_PID, kp_wz=7.26))
         assert rc == 2                                                  # as before this change
         cl = notes['cho_liam']
@@ -2158,7 +2161,7 @@ def test_pre_hil_check():
     assert 'report only' in ph['spectral_radius_note']
     ph = s4.pre_hil_check('PID', dict(G_PID, pos_kp=0.0004, pos_ki=3.0))   # pos_kp at its lower bound (AGV 1882010)
     assert ph['ok'] is True and ph['spectral_radius_state'] == 'khong_on_dinh'  # report only: ok unchanged
-    ph = s4.pre_hil_check('PID', dict(G_PID, kp_wz=5.0))
+    ph = s4.pre_hil_check('PID', dict(G_PID, kp_wz=7.26))
     assert ph['ok'] is False and ph['in_table'] is False and ph['table_violations']
     ph = s4.pre_hil_check('ADRC', dict(G_ADRC, omega_c_xy=150.0, omega_o_xy=48.0))
     assert ph['ok'] is False and ph['in_table'] is True and ph['in_triangle'] is False
@@ -2843,8 +2846,10 @@ def test_c3_41_manifest_catches_a_tampered_sealed_file(tmp_path, monkeypatch, mo
 
 @pytest.mark.parametrize('mode', ('mm_trial', 'mm_main'))
 def test_c3_41_manifest_catches_a_tampered_runs_csv(tmp_path, monkeypatch, mode):
+    """S04 v6.10 3 (B3): the main-mode input of the mu rule is the screening files (MU_FILES), not
+    sealed/runs.csv (the name of this test is kept): one tampered screening evaluation file is caught."""
     d, _ = _s03_for_mode(tmp_path, mode)
-    p = d / 'sealed' / 'runs.csv'
+    p = d / 'sealed' / 'sangloc' / f'evals_{s4.SCREEN_SETS[0]}.csv'
     p.write_bytes(p.read_bytes() + b'\n')
     with pytest.raises(SystemExit, match='manifest'):
         _go(monkeypatch, tmp_path, d, mode)
@@ -2853,17 +2858,20 @@ def test_c3_41_manifest_catches_a_tampered_runs_csv(tmp_path, monkeypatch, mode)
 def test_c3_41_main_requires_runs_missing_from_disk_and_manifest(tmp_path, monkeypatch):
     """S04 v6.10 §3 (B3): the mu rule of a main run reads the screening files, not sealed/runs.csv (the
     v6.9 form of this test required runs.csv). A screening set with feasible rows whose evaluation file is
-    missing (gone from the disk and from the manifest) is refused; runs.csv alone missing is not."""
-    d, _ = _s03_for_mode(tmp_path, 'mm_main')
-    (d / 'sealed' / 'runs.csv').unlink()
-    _reseal(d)
-    with pytest.raises(_Reached):
-        _go(monkeypatch, tmp_path, d, 'mm_main')
-    d2, _ = _s03_for_mode(tmp_path / 'b', 'mm_main')
+    missing (gone from the disk and from the manifest) is refused; runs.csv alone missing is not.
+    The mu rule runs in the trial of a main run (its decision and the MU_FILES fingerprint are locked there;
+    the main phase reads the lock), so the missing evaluation file is refused at the trial."""
+    for mode in ('mm_trial', 'mm_main'):
+        d, _ = _s03_for_mode(tmp_path / mode, mode)
+        (d / 'sealed' / 'runs.csv').unlink()
+        _reseal(d)
+        with pytest.raises(_Reached):
+            _go(monkeypatch, tmp_path / mode, d, mode)
+    d2, _ = _s03_for_mode(tmp_path / 'b', 'mm_trial')
     (d2 / 'sealed' / 'sangloc' / f'evals_{s4.SCREEN_SETS[0]}.csv').unlink()
     _reseal(d2)
     with pytest.raises(SystemExit, match=r'missing screening scores or evaluations'):
-        _go(monkeypatch, tmp_path / 'b', d2, 'mm_main')
+        _go(monkeypatch, tmp_path / 'b', d2, 'mm_trial')
 
 
 @pytest.mark.parametrize('closed, mode', (('sealed_test', 'mm_trial'), ('sealed', 'tc_trial')))
@@ -3170,14 +3178,16 @@ def test_c3_44_hard_link_alias_refused(tmp_path, monkeypatch, rel):
 
 
 def test_c3_44_hard_link_on_runs_csv_refused(tmp_path, monkeypatch):
-    """sealed/runs.csv (the main-mode input) hard-linked to an outside file: refused, never opened."""
+    """A main-mode input hard-linked to an outside file: refused, never opened. S04 v6.10 3 (B3): the main-mode
+    input of the mu rule is a screening file (MU_FILES), no longer sealed/runs.csv (the test name is kept)."""
     fake = _fake_dll(tmp_path)
     d = _s03_dir(tmp_path, _runs(), dll=str(fake))
     target = d / 'sealed_test' / 'runs_test.csv'
     target.parent.mkdir(parents=True)
     target.write_bytes(b'sealed test bytes')
-    (d / 'sealed' / 'runs.csv').unlink()
-    os.link(target, d / 'sealed' / 'runs.csv')
+    linked = d / 'sealed' / 'sangloc' / f'evals_{s4.SCREEN_SETS[0]}.csv'
+    linked.unlink()
+    os.link(target, linked)
     spy = _OpenSpy(monkeypatch)
     with pytest.raises(SystemExit, match='one name'):
         _run_main(monkeypatch, tmp_path, d, 'trial', 'PID', False)
@@ -3620,7 +3630,8 @@ def test_c3_48_kep_lech_stops_ga_and_seals_reason(tmp_path, monkeypatch, capsys,
     monkeypatch.setattr(fwsim, 'simulate', simulate_with_kep_lech)
     monkeypatch.setattr(s4, 'run_seed', run_one_candidate)
     monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', phase, '--controller', 'PID', '--s03', str(d),
-                                    '--dll', _DLL, '--s03-unsealed', '--preconditions', str(pre), '--out', str(out)])
+                                    '--dll', _DLL, '--s03-unsealed', '--preconditions', str(pre), '--out', str(out),
+                                    '--t-ga-hours', '2', '--t-s3-hours', '1'])    # B4: T_GA before level 0
     assert s4.main() == 2
     phases = json.loads((out / 'phases.json').read_text(encoding='utf-8'))
     assert phases[-1]['status'] == 'stopped'

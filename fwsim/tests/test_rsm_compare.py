@@ -190,6 +190,14 @@ def make_s03(tmp_path, q1=q1_convex, q2=q2_convex, mods=None, fake=True, dll=Non
     (d / 'sealed' / 'sangloc_thu' / 'so_dem.json').write_text('{}')
     (d / 'sealed_test' / 'notes.json').write_text(json.dumps(dict(elapsed_s_test=45, run_error_reruns=[])))
     import hashlib
+    import s03_w
+    w_doc = {}                                          # S03 v8.8 1m / S04 v6.10 3: the locked W box (here the
+    for c, values in {'PID': (1.5, .05, 1., .05, 6., 3., 1.), 'ADRC': (8., 30., 8., 30., 6., 3., 1.)}.items():
+        dflt = dict(zip(s3.FACTORS[c], values))         # table box, nguon_W 'bang', as test_s04_ga._write_w)
+        w_doc[c] = s03_w.table_box(s03_w.grid(c, dflt), dflt)
+    (d / 'sealed' / 'W').mkdir()
+    (d / 'sealed' / 'W' / 'W.json').write_text(json.dumps(w_doc), encoding='utf-8')
+    w_sha = hashlib.sha256((d / 'sealed' / 'W' / 'W.json').read_bytes()).hexdigest()
     files = {}                                          # C3-41: sealed/manifest.json as S03 writes it
     for root, _, names in os.walk(d / 'sealed'):
         for n in names:
@@ -206,7 +214,8 @@ def make_s03(tmp_path, q1=q1_convex, q2=q2_convex, mods=None, fake=True, dll=Non
         f'script: {json.dumps(dict(commit=_head(), dirty=False))}\nfirmware:\n  dll_sha256: {dll_sha}\n'
         f'plant: {json.dumps(dict(motor_model="dc", src=fwsim.PLANT_SRC))}\n'
         f'o1: {json.dumps(s4.o1_constants())}\nimu: {json.dumps(s3.IMU)}\n'
-        f'gate_speeds: {json.dumps(list(gate))}\ny3_reference: {json.dumps(y3)}\n', encoding='utf-8')
+        f'gate_speeds: {json.dumps(list(gate))}\ny3_reference: {json.dumps(y3)}\n'
+        f'W_sha256: "{w_sha}"\n', encoding='utf-8')
     return d
 
 
@@ -1406,11 +1415,18 @@ def test_optimise_with_the_margin_check_never_uses_a_result_over_it():
         assert f1s == min(r['f1_hat'] for r in rows if r['step'] == 1 and r['converged'])
 
 
+# S03 v8.8 v4 table: the kp_xy ceiling comes from gain_table (38.77 in v4 1h, 41 before), not a literal
+_HI_KP = s3.gain_table.upper('PID', 'kp_xy')
+_HI_KP_F32 = float(np.float32(_HI_KP))
+
+
 @pytest.mark.parametrize('lv,code,ok', [
-    (dict(kp_xy=(0.5, 41.0)), [1.0, 0, 0, 0, 0, 0, 0], True),           # exactly the ceiling
-    (dict(kp_xy=(0.5, 41.0000001)), [1.0, 0, 0, 0, 0, 0, 0], True),     # binary64 above 41, float32 exactly 41.0
-    (dict(kp_xy=(0.5, 41.00001)), [1.0, 0, 0, 0, 0, 0, 0], False),      # float32 above the ceiling
-    (dict(kp_wz=(0.5, 8.0)), [0, 0, 1.0, 0, 0, 0, 0], False),           # float32 8.0 above the ceiling 4.6
+    (dict(kp_xy=(0.5, _HI_KP)), [1.0, 0, 0, 0, 0, 0, 0], True),         # exactly the ceiling
+    (dict(kp_xy=(0.5, float(np.nextafter(_HI_KP_F32, np.inf)))), [1.0, 0, 0, 0, 0, 0, 0], True),
+    # ^ binary64 above the float32 ceiling, its float32 is exactly the ceiling
+    (dict(kp_xy=(0.5, float(np.nextafter(np.float32(_HI_KP), np.float32(np.inf))))), [1.0, 0, 0, 0, 0, 0, 0],
+     False),                                                            # the next float32 above the ceiling
+    (dict(kp_wz=(0.5, 8.0)), [0, 0, 1.0, 0, 0, 0, 0], False),           # float32 8.0 above the kp_wz ceiling
     (dict(kp_wz=(0.5, 8.0)), [0.0] * 7, True),                         # inside the table
 ])
 def test_to_gains_checks_the_range_table_on_float32(tmp_path, dummy_dll, lv, code, ok):

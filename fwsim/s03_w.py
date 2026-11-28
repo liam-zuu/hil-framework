@@ -24,6 +24,7 @@ from s03_v88 import GENERATIONS, POPULATION, W_FILE, W_SHA_KEY
 import s04_ga as s4
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 5 (x_f outside the table or the positive box is projected onto [a_j, T_j] in v5)): v4 definition, may change; do not build more on it
 def c12_starts(root, speeds, dll, controllers):
     """Consume the sealed C12 recheck at the active gate speeds and its original witness."""
     import o1_feas_search as c12
@@ -100,6 +101,7 @@ def seed_plan(path, grids):
     return seeds
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 6 (1j: tv_duty missing -> run_error before score, as S04 3 v6.7; s04.score converts it today)): v4 definition, may change; do not build more on it
 def evaluate(fw, path, ctrl, gains, speeds, mu):
     valid = s3.gain_table.classify(ctrl, gains)
     if not (valid.trong_bang and valid.trong_tam_giac):
@@ -130,6 +132,7 @@ class TimeLimit(Exception):
     """The neighbouring-node search exceeded the declared wall-clock deadline."""
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 5 (F(i, 0) keeps gain 0 outside the log encoding; fixed order controller, gain, lower then upper)): v4 definition, may change; do not build more on it
 def search(nodes, anchor, seed, evaluate_one, *, name=None, side=None, fixed=None,
            population=POPULATION, generations=GENERATIONS, deadline=None):
     """Return (unrounded witness, evaluation) or None. evaluate_one journals every call."""
@@ -216,6 +219,7 @@ class Audit:
             raise s3.S03Stop('W witness failed bit-for-bit replay')
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 5 (reconcile by the hull of every witness, round out to nodes, repeat until unchanged; report 'dat tai nut' / 'trong o nut' and the stop reason)): v4 definition, may change; do not build more on it
 def find_end(job, name, side, run, confirm, *, previous=None, clock=time.monotonic):
     """E, outward rounding in firmware precision, then the sequence of adjacent F searches."""
     nodes = job['nodes']
@@ -315,6 +319,7 @@ def expand_equal(axis, ns):
         axis['expanded_equal_ends'] = True
 
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 5 (stop before the 28 E searches when T_W is below their expected time)): v4 definition, may change; do not build more on it
 def build(folder, grids, defaults, witnesses, seeds, hours, dll, speeds, mu, n_jobs):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)

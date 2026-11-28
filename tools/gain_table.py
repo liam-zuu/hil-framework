@@ -18,6 +18,7 @@ import struct
 import typing
 from fractions import Fraction
 
+# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, items 1-3 (floors 1a, saturation ceilings 1c, table lock 1f: the 14 floors and LADRC pos_kp, k_psi ceilings are recomputed in v5); the numbers come only from the _source JSON): v4 definition, may change; do not build more on it
 SOURCE_SHA256 = 'ada0196df8b1c53ef331afaa52344f0de85457ae30d1447b7b04efc01a58a7aa'
 TABLE_VERSION = 'S03 v8.8 v4 ' + SOURCE_SHA256
 
