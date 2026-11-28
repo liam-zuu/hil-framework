@@ -149,6 +149,7 @@ PEN_COLS = ['pen_' + k for k in PEN_KEYS]
 N_CONSTR = 5                  # g1 .. g5 (S04 v6.2)
 KEP_FRAC_COLS = ['kep_frac_vx', 'kep_frac_vy', 'kep_frac_wz']   # S03 v8.6 section 11 item 6: PID clamp, report only
 MU_RULE_GATE = ('g3', 'g4', 'g5')
+NO_FRAME_STATES = {c + '_state': og.cond_state(None, None, 0, og.THRESHOLDS[c]) for c in MU_RULE_GATE}
 EVAL_COLS = ['controller', 'budget_level', 'ga_seed', 'gen', 'cand_id', 'v', 'mu', 'attempt', 'status', 'completed', 'e_perp_max',
              'tv_duty', 'sat_frac', 't_end', 'e_theta_lane_max_deg', 'e_theta_cmd_max_deg', 'ds_absmax', 'e_trk_max',
              'e_bao_max'] + ['pen_' + k for k in GATE_QUANTITIES] + KEP_FRAC_COLS + [
@@ -888,7 +889,7 @@ def safe_run_gate(fw, path, ctrl, g, v, mu):
     except s3.S03Stop:
         raise
     except Exception as exc:                 # noqa: BLE001 (any DLL / numeric / evaluator failure)
-        return dict(status='run_error', completed='', error=f'{type(exc).__name__}: {exc}'), None
+        return dict(status='run_error', completed='', error=f'{type(exc).__name__}: {exc}', **NO_FRAME_STATES), None
 
 
 def _finite(x):
@@ -906,13 +907,18 @@ def _flag_set(value):
 
 
 def apply_run_penalties(row):
-    """Return the safe_run_gate row with its S04 §3 replacement values and per-quantity flags.
-    Keep measured fields and status. Flags survive scoring a prepared row or reading it back from CSV.
+    """Copy a safe_run_gate row for scoring and CSV output, preserving its status.
+    A run_error penalises all five quantities. Other runs keep each finite, unflagged value.
+    A stored flag still applies when the replacement value is read back from CSV.
     """
     prepared = row.copy()
-    error = row.get('status') == 'run_error'
+    status = row.get('status')
+    if status in ('run_error', 'diagnosis_failed'):
+        # A failed worker or diagnosis can return before the gate has any scored frames.
+        for col, state in NO_FRAME_STATES.items():
+            prepared[col] = row.get(col) or state
     for key, flag in zip(PEN_KEYS, PEN_COLS):
-        missing = error or _flag_set(row.get(flag)) or _finite(row.get(key)) is None
+        missing = status == 'run_error' or _flag_set(row.get(flag)) or _finite(row.get(key)) is None
         prepared[flag] = int(missing)
         if missing:
             prepared[key] = PENALTY
@@ -926,7 +932,7 @@ def run_values(row):
 
 
 def run_error_or_missing(row):
-    """Whether a recorded run counts once as an error under S03 §3.1a."""
+    """Count a prepared or recorded run once if it failed or carries any penalty flag (S03 §3.1a)."""
     return row.get('status') == 'run_error' or any(_flag_set(row.get(k)) for k in PEN_COLS)
 
 

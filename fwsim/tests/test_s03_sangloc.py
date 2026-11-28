@@ -768,11 +768,12 @@ def test_v76_run_step_counts_flagged_sets_s0_s1(tmp_path, monkeypatch):
             assert [r[f'g{i}_state'] for i in (3, 4, 5)] == ['dat', 'chua_ket_luan', 'khong_dat']
     errors = json.loads((tmp_path / 'sangloc_thu' / 'loi_S0.json').read_text(encoding='utf-8'))
     assert errors['n_bo_khong_phan_loai']['PID'] == dict(giua=3, ba_mu=3)
-    assert sum(e['controller'] == 'PID' and e['pha'] == 'lan_1' for e in errors['luot_loi']) == 6
+    assert [e['ma_loi'] for e in errors['luot_loi']
+            if e['controller'] == 'PID' and e['pha'] == 'lan_1'] == ['thieu_so'] * 6
     scores = _read_csv(tmp_path / 'sangloc' / 'score_S1.csv')
-    for r in scores:
-        if r['controller'] == 'PID' and r['row'] == '1':
-            assert r['phan_loai_duoc'] == r['kha_thi'] == 'false'
+    flagged = [r for r in scores if r['controller'] == 'PID' and r['row'] == '1']
+    assert {r['che_do'] for r in flagged} == set(sl.MODES)
+    assert all(r['phan_loai_duoc'] == r['kha_thi'] == 'false' for r in flagged)
     doc = _ket_qua(tmp_path)
     for m in sl.MODES:
         t = doc['PID']['che_do'][m]['tap']['S1']
@@ -1333,6 +1334,8 @@ def test_c3_40_diagnosis_fails(tmp_path, monkeypatch):
     assert rows[0]['status'] == 'run_error' and 'worker process died' in rows[0]['error']
     assert rows[1]['attempt'] == 2 and rows[1]['status'] == 'diagnosis_failed'
     assert 'child process failed (9)' in rows[1]['error']
+    for r in rows[:2]:
+        assert [r[k] for k in ('g3_state', 'g4_state', 'g5_state')] == ['chua_ket_luan'] * 3
 
 
 def test_c3_40_exit_at_start_is_a_tool_error(tmp_path, monkeypatch):

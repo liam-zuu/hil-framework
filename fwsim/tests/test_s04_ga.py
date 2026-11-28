@@ -1087,9 +1087,13 @@ def test_c2b_cli_rejects_nonpositive_jobs(monkeypatch, capsys):
     assert '--jobs must be >= 1' in capsys.readouterr().err
 
 
-def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch):
+@pytest.mark.parametrize('first, expected', [
+    (R(status='run_error', completed=''), [(1, 'run_error'), (2, 'ok')]),
+    (R(tv=None), [(1, 'ok')]),
+], ids=['run_error', 'missing_tv_duty'])
+def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch, first, expected):
     def gate(fw, path, ctrl, g, v, mu):
-        return (R(status='run_error', completed='') if v == .2 else dict(R(), kep_note='kep_lech')), None
+        return (first if v == .2 else dict(R(), kep_note='kep_lech')), None
 
     def diagnose(dll, runs, work):
         assert runs == [('PID', G_PID, .2, .5)]
@@ -1102,7 +1106,7 @@ def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch):
     ev = s4.Evaluator(None, 'x.dll', 'PID', [.2, .5], [.5], 'w')
     with pytest.raises(s4.ClampStop, match='kep_lech'):
         ev.generation([G_PID], 1, 1, lambda worker, tasks: map(worker, reversed(list(tasks))))
-    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(.2, 1, 'run_error'), (.2, 2, 'ok')]
+    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(.2, a, s) for a, s in expected]
 
 
 @pytest.mark.parametrize('hv, spread, f1, f2, enough', [
@@ -1999,6 +2003,47 @@ def test_v76_clean_score_and_csv(tmp_path, monkeypatch):
                     **{k: str(v) for k, v in row.items()}, **dict.fromkeys(s4.PEN_COLS, '0'))
     assert saved == {k: expected.get(k, '') for k in s4.EVAL_COLS}
     assert {k: saved[k] for k in states} == states
+
+
+def test_v76_failed_gate_states_reach_evals(tmp_path, monkeypatch):
+    def fail(*args):
+        raise RuntimeError('no scored frames')
+
+    monkeypatch.setattr(s4, 'run_gate', fail)
+    monkeypatch.setattr(s3, 'run_in_new_process', fail)
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2], [.5], str(tmp_path))
+    raw, log = s4.safe_run_gate(None, ev.path, 'PID', G_PID, .2, .5)
+    keys = ('g3_state', 'g4_state', 'g5_state')
+    assert raw['status'] == 'run_error' and log is None
+    assert [raw[k] for k in keys] == ['chua_ket_luan'] * 3
+    score = ev.candidate(G_PID, 1, 1, 0)
+    assert score['n_run_error'] == 1
+    path = tmp_path / 'evals.csv'
+    s4.write_rows(path, ev.evals, s4.EVAL_COLS)
+    rows = s4.read_csv(path)
+    assert [(r['attempt'], r['status']) for r in rows] == [('1', 'run_error'), ('2', 'diagnosis_failed')]
+    for r in rows:
+        assert [r[k] for k in keys] == ['chua_ket_luan'] * 3
+        assert all(r[k] == '1' for k in s4.PEN_COLS)
+
+
+@needs_dll
+def test_v76_missing_gate_maximum_keeps_frame_state(monkeypatch):
+    evaluate = s4.oge.evaluate_fig8
+
+    def without_maximum(*args, **kwargs):
+        summary, samples, frames = evaluate(*args, **kwargs)
+        del summary['e_bao_max']
+        return summary, samples, frames
+
+    monkeypatch.setattr(s4.oge, 'evaluate_fig8', without_maximum)
+    fw = fwsim.FirmwareSim(_DLL)
+    row, log = s4.safe_run_gate(fw, s4.o1.Path8(), 'PID', s3.defaults(fw, 'PID'), .2, .5)
+    assert row['status'] == 'ok' and log is not None
+    prepared = s4.apply_run_penalties(row)
+    assert (prepared['e_bao_max'], prepared['pen_e_bao_max'], prepared['g4_state']) == (1e6, 1, 'dat')
+    score = s4.score([(.5, .2, prepared)], False)
+    assert score['g4'] > 0 and score['g1'] == 0 and score['n_run_error'] == 1
 
 
 def test_hypervolume_reference_d_800():
