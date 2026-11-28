@@ -1499,6 +1499,32 @@ def check_drift_thresholds(cd, uid, original=False):
         raise LogError(f'run {uid}: {exc} (C9D-5)') from exc
 
 
+def _read_h0(r, ds):
+    path = h0_file(r, ds)
+    score, digest = read_json_sha(path, f"run {r.get('run_uid')} H0")
+    if digest != r.get('gate_json_sha256') or not isinstance(score, dict):
+        raise LogError(f'H0 scoring {path!r} changed')
+    return score, path
+
+
+def _scoring_session(block, base, lan):
+    refs = block.get('nguon')
+    if not isinstance(refs, list):  # A c7_score node keeps the campaign sources separately.
+        refs = block.get('nguon_chien_dich')
+    if not isinstance(refs, list):
+        return None, None
+    matches = [r for r in refs if isinstance(r, dict) and r.get('vai_tro') == 'session']
+    if not matches:
+        return None, None
+    ref = matches[0]
+    if len(matches) != 1 or not isinstance(ref.get('duong_dan'), str):
+        raise LogError(f'{lan}: invalid session reference')
+    session, digest = read_json_sha(os.path.join(base, ref['duong_dan']), f'{lan} session')
+    if digest != ref.get('sha256') or not isinstance(session, dict):
+        raise LogError(f'{lan}: invalid session or SHA')
+    return digest, session.get('video_sha256')
+
+
 def _h1_segment(h0, h1, h0_dir, h1_dir):
     """Return the verified closing session SHA, or None when either scoring lacks evidence."""
     blocks = [score.get('khung_tuong_doi_v1', {}) for score in (h0, h1)]
@@ -1516,50 +1542,32 @@ def _h1_segment(h0, h1, h0_dir, h1_dir):
         if (type(value) is not type(runs[1][key]) or value != runs[1][key]
                 or key.endswith('_sha256') and not _hex64(value)
                 or key == 't0_log_us' and type(value) is not int
-                or key == 'task' and not isinstance(value, str)):
+                or key == 'task' and (not isinstance(value, str) or not value)):
             raise LogError(f'H1 luot.{key} is invalid or differs from H0')
-    sessions = []
-    for run, block, lan, base in zip(runs, blocks, LANS, (h0_dir, h1_dir)):
+    for run, lan in zip(runs, LANS):
         if 'lan_cham' not in run:
             complete = False
         elif run['lan_cham'] != lan:
             raise LogError(f'{lan} luot.lan_cham differs from the scoring')
-        refs = block.get('nguon')
-        if not isinstance(refs, list):
-            refs = block.get('nguon_chien_dich')
-        matches = [r for r in refs if isinstance(r, dict) and r.get('vai_tro') == 'session'] if isinstance(refs, list) else []
-        if not matches:
-            sessions.append(None)
-            continue
-        ref = matches[0]
-        if len(matches) != 1 or not isinstance(ref.get('duong_dan'), str):
-            raise LogError(f'{lan}: invalid session reference')
-        session, digest = read_json_sha(os.path.join(base, ref['duong_dan']), f'{lan} session')
-        if digest != ref.get('sha256') or not isinstance(session, dict):
-            raise LogError(f'{lan}: invalid session or SHA')
-        sessions.append((digest, session.get('video_sha256')))
-    if all(sessions) and sessions[0][0] == sessions[1][0]:
+    h0_session, _ = _scoring_session(blocks[0], h0_dir, 'H0')
+    h1_session, h1_clip = _scoring_session(blocks[1], h1_dir, 'H1')
+    if h1_session and h1_session == h0_session:
         raise LogError('H1 session must differ from H0')
     segments = [run.get('doan_buoi') for run in runs]
-    for segment in segments:
-        if segment is None:
+    if any(s is not None and not isinstance(s, dict) for s in segments):
+        raise LogError('H1 luot.doan_buoi must identify the opening and closing clips')
+    for key in ('h_mo_sha256', 'h_dong_sha256'):
+        clips = [(s or {}).get(key) for s in segments]
+        if any(clip is not None and not _hex64(clip) for clip in clips):
+            raise LogError(f'H1 luot.doan_buoi.{key} is invalid')
+        if None in clips:
             complete = False
-            continue
-        if not isinstance(segment, dict):
-            raise LogError('H1 luot.doan_buoi must identify the opening and closing clips')
-        for key in ('h_mo_sha256', 'h_dong_sha256'):
-            if segment.get(key) is None:
-                complete = False
-            elif not _hex64(segment[key]):
-                raise LogError(f'H1 luot.doan_buoi.{key} is invalid')
-        closing = segment.get('h_dong_sha256')
-        if closing and sessions[1] and sessions[1][1] is not None and sessions[1][1] != closing:
+        elif clips[0] != clips[1]:
+            raise LogError(f'H1 luot.doan_buoi.{key} differs from H0')
+        if key == 'h_dong_sha256' and h1_clip is not None and any(c and c != h1_clip for c in clips):
             raise LogError('H1 session video differs from the closing clip of doan_buoi')
-    if all(segments) and any(segments[0].get(k) and segments[1].get(k) and segments[0][k] != segments[1][k]
-                             for k in ('h_mo_sha256', 'h_dong_sha256')):
-        raise LogError('H1 luot.doan_buoi differs from H0')
-    if complete and all(sessions) and _hex64(sessions[1][1]):
-        return sessions[1][0]
+    if complete and h0_session and _hex64(h1_clip):
+        return h1_session
     return None
 
 
@@ -1571,6 +1579,7 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
         'outcome' and 'calib_drift' changed: a file of another run with the same outcome and gate is refused;
       * J v6 §5: vuot is computed from position, heading and missing quantities; above a threshold or when a
         quantity is missing with H1 present, recompute the outcome of the kept H1 score (h1_score) and its gate;
+      * H1 must identify the H0 run and the closing clip of its segment before its verdict or loss can count;
       * the outcome and flags of the file = so_h_outcome; the gate of the file (the H0 scoring) = the logged gate."""
     uid = r.get('run_uid')
     if r.get('platform') != 'HW' or r.get('campaign') not in CAMPAIGNS:
@@ -1606,10 +1615,8 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
     if rd is None or not _inside(path, rd):
         raise LogError(f'run {uid}: score_final {path!r} is not under the results_dir of the run '
                        f'({r.get("results_dir")!r}; C9D-1)')
-    h0p = h0_file(r, ds)
-    with open(h0p, encoding='utf-8') as f:
-        h0 = json.load(f)
-    if not isinstance(h0, dict) or h0.get('outcome') != o0 or \
+    h0, h0p = _read_h0(r, ds)
+    if h0.get('outcome') != o0 or \
             {k: v for k, v in d.items() if k not in ('outcome', 'calib_drift')} != \
             {k: v for k, v in h0.items() if k != 'outcome'}:
         raise LogError(f'run {uid}: score_final {path!r} is not the H0 scorer file of the run ({h0p}) with only '
@@ -1678,7 +1685,7 @@ def check_score_final(r: dict, path: str, ds: str, drift=None, new=False) -> tup
         diff = sorted(c for c, v in g.items() if c != 'gate_json_sha256' and str(r.get(c, '')) != v)
         if diff:
             raise LogError(f'run {uid}: the gate of the file (H0 scoring) differs from the logged gate in {diff}')
-    if segment_missing and final != 'chua_ket_luan' and o0 != 'hong_he_do':
+    if segment_missing and o0 != 'hong_he_do':
         return 'chua_ket_luan', [*flags, 'h1_khac_doan_buoi'], cd
     return final, flags, cd
 
@@ -2665,27 +2672,27 @@ def canonical_sha256(data) -> str:
 
 
 def _scoring(r: dict, ds: str, lan: str) -> tuple:
-    """Read the scoring and its identity from the same bytes bound to the log."""
+    """Return the score, its SHA, its source directory and the verified H1 session (if available)."""
     uid = r.get('run_uid')
+    h0, h0_path = _read_h0(r, ds)
+    h0_dir = os.path.dirname(h0_path)
     if lan == 'H0':
-        p, expected = h0_file(r, ds), r.get('gate_json_sha256')
-    else:
-        s = _so_h_row(ds, uid)
-        if s is None or s.get('vuot') != 'true':
-            raise LogError(f'run {uid}: no H1 scoring (no so-h row above eps_H)')
-        p, expected = s['score_final_file'], s['score_final_sha256']
+        return h0, r['gate_json_sha256'], h0_dir, None
+    s = _so_h_row(ds, uid)
+    if s is None or s.get('vuot') != 'true':
+        raise LogError(f'run {uid}: no H1 scoring (no so-h row above eps_H)')
+    p = s['score_final_file']
     sc, got = read_json_sha(p, f'run {uid} {lan}')
-    if got != expected or not isinstance(sc, dict):
+    if got != s['score_final_sha256'] or not isinstance(sc, dict):
         raise LogError(f'run {uid}: scoring {p!r} changed')
-    if lan == 'H0':
-        return sc, got, os.path.dirname(p)
     cd = sc.get('calib_drift')
     if not isinstance(cd, dict) or not isinstance(cd.get('h1_score'), dict):
         raise LogError(f'run {uid}: score_final {p!r} has no calib_drift.h1_score')
     h1, expected = cd['h1_score'], cd.get('h1_score_sha256')
     if expected is not None and canonical_sha256(h1) != expected:
         raise LogError(f'run {uid}: h1_score_sha256 differs from the canonical embedded H1 scoring')
-    return h1, expected, os.path.dirname(p)
+    h1_dir = os.path.dirname(p)
+    return h1, expected, h1_dir, _h1_segment(h0, h1, h0_dir, h1_dir)
 
 
 def scoring_of(r: dict, ds: str, lan: str) -> dict:
@@ -2830,12 +2837,13 @@ def read_u_moc(path: str, r: dict, ds: str, lan: str) -> dict:
         raise LogError(f'{w}: sha256.frames (64 lowercase hex) is needed in both branches (RM1-6)')
     src = {role: (role, p, s) for role, p, s in _nguon(d, os.path.dirname(os.path.abspath(path)), w, unique=True)}
     gio = src.get('gio')
-    sc, score_sha, score_dir = _scoring(r, ds, lan)
+    sc, score_sha, score_dir, h1_session = _scoring(r, ds, lan)
     frames = frames_of(sc, gio, w)
     if sh['frames'] != frames or ('frames' in src and src['frames'][2] != frames):
         raise LogError(f'{w}: sha256.frames is not the frames of scoring {lan} of the run (the U file of another run '
                        'or scoring? RM1-2)')
-    out = dict(ok=ok, frames=frames, lan_cham_id=written_scoring_id(sc.get('khung_tuong_doi_v1')), sha256=file_sha)
+    out = dict(ok=ok, frames=frames, lan_cham_id=written_scoring_id(sc.get('khung_tuong_doi_v1')),
+               sha256=file_sha, h1_session=h1_session)
     ly = d.get('ly_do')
     if not ok:                                         # RM2-3: identity, reason, sources present; nothing compared
         if not isinstance(ly, list) or not ly or any(not isinstance(x, str) for x in ly):
@@ -3157,24 +3165,30 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             raise LogError(f'{w}: ngay / ket_qua differ from the premise file')
         tinfo[s] = info
 
-    def scoring_key(r: dict, lan: str):
+    def key_and_session(r, lan):
         u = uinfo.get((r.get('run_uid'), lan))
         if u is not None:
-            frames, sid = u[0]['frames'], u[0]['lan_cham_id']
+            info = u[0]
+            frames, sid, session = info['frames'], info['lan_cham_id'], info['h1_session']
         else:
             try:
-                sc = scoring_of(r, ds, lan)
-                frames = frames_of(sc, None, f"run {r.get('run_uid')} {lan}")
-                sid = written_scoring_id(sc.get('khung_tuong_doi_v1'))
+                sc, _, _, session = _scoring(r, ds, lan)
             except LogError:
-                return None
-        return (frames, sid) if sid else None
+                if lan == 'H1':
+                    raise
+                return None, None
+            try:
+                frames = frames_of(sc, None, f"run {r.get('run_uid')} {lan}")
+            except LogError:
+                return None, session
+            sid = written_scoring_id(sc.get('khung_tuong_doi_v1'))
+        return ((frames, sid) if sid else None), session
 
     scope_ok = {}                                      # RM2-2, RM3-1: the session's runs taken from the log
     for s, info in tinfo.items():
         if info['ket_qua'] == 'dat':
             runs = [r for r in tun if _moc_run(r) and r.get('session_id') == s and r.get('gate_json_sha256')]
-            scope_ok[s] = all(scoring_key(r, 'H0') in info['frames'] for r in runs)
+            scope_ok[s] = all(key_and_session(r, 'H0')[0] in info['frames'] for r in runs)
     out = []
     for r in tun:
         missing_segment = 'h1_khac_doan_buoi' in (r.get('so_h_flags') or '').split(',')
@@ -3187,16 +3201,14 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
         fl = {'h1_khac_doan_buoi'} if missing_segment else set()
         if so_row is None:                            # RC1-2: the scorings needed are not known before so-h
             fl.add('cho_so_h')
-        fr = {lan: scoring_key(r, lan) for lan in lans}
-        if any(v is None for v in fr.values()):
-            fl.add('khong_gan_duoc_lan_cham')
         td = tinfo.get(r.get('session_id'))
+        fr = {'H0': key_and_session(r, 'H0')[0]}
         if 'H1' in lans:
-            h0, _, h0_dir = _scoring(r, ds, 'H0')
-            h1, _, h1_dir = _scoring(r, ds, 'H1')
-            session = _h1_segment(h0, h1, h0_dir, h1_dir)
+            fr['H1'], session = key_and_session(r, 'H1')
             if not session or (td and td['ket_qua'] == 'dat' and session not in td['sessions']):
                 fl.add('h1_khac_doan_buoi')
+        if any(v is None for v in fr.values()):
+            fl.add('khong_gan_duoc_lan_cham')
         if td is None:
             fl.add('cho_tien_de')
         elif td['ket_qua'] != 'dat':
@@ -4805,7 +4817,8 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         # the two outcomes differ, chua_ket_luan with calib_drift_split (O1 4 clip H)
         so_h(out_dir, a1[0]['run_uid'], fake_score_final(run_dir('a1_1'), 1.2))
         so_h(out_dir, a1[1]['run_uid'], fake_score_final(run_dir('a1_2'), 3.1, h1=dict(
-            FAKE=True, outcome='dat', gate_v3=floor_gate(fake_gate(gate_file=gf, level='O1-F08', stage='screen')))))
+            FAKE=True, outcome='dat', khung_tuong_doi_v1=fake_h_score_block(run_dir('a1_2'), 'H1', 'O1-F08'),
+            gate_v3=floor_gate(fake_gate(gate_file=gf, level='O1-F08', stage='screen')))))
         r = a1[0]
         u_moc(out_dir, r['run_uid'], 'H0', fake_u_moc(r['results_dir'], r['trajectory'], moc_common), gate_path)
         tien_de(out_dir, 'FAKE-A1', fake_tien_de(

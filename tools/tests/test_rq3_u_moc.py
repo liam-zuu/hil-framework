@@ -664,9 +664,11 @@ def h1_setup(w, uid, h1_in_luot=True, thieu=(), xy_h1=0.005):
     rl.tien_de(w.ds, 'S1', w.td(luot=luot, thieu=thieu, h1=h1_in_luot))
 
 
-@pytest.mark.parametrize('fault', ['other_run', 'task', 't0', 'esp32', 'video', 'same_session',
-                                    'other_segment', 'other_closing_clip', 'missing_segment', 'no_run_blocks'])
-def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault, monkeypatch):
+@pytest.mark.parametrize('fault', ['other_run', 'task', 't0', 'esp32', 'video', 'same_session', 'wrong_lan',
+                                   'other_segment', 'other_closing_clip', 'missing_segment', 'missing_h0_segment',
+                                   'missing_closing_sha', 'missing_segment_lost_h1', 'missing_segment_split',
+                                   'no_run_blocks'])
+def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault):
     uid = w.run(1, so_h=False)
     run = w.runs[uid]
     gf = rl.read_gate_file(w.gate, allow_fake=True)
@@ -675,6 +677,8 @@ def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault, monkeypatch):
     s0['gate_v3'] = gate
     segment = dict(h_mo_sha256='a' * 64, h_dong_sha256='b' * 64)
     s0['khung_tuong_doi_v1']['luot']['doan_buoi'] = segment
+    if fault == 'missing_h0_segment':
+        del s0['khung_tuong_doi_v1']['luot']['doan_buoi']
     del s0['khung_tuong_doi_v1']['lan_cham_id']
     s0['khung_tuong_doi_v1']['lan_cham_id'] = rl._scoring_id(s0['khung_tuong_doi_v1'])
     if fault == 'no_run_blocks':
@@ -690,50 +694,106 @@ def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault, monkeypatch):
     for field, case in zip(changes, ('task', 't0', 'esp32', 'video')):
         if fault == case or fault == 'other_run' and case != 'task':
             luot[field] = changes[field]
+    if fault == 'wrong_lan':
+        luot['lan_cham'] = 'H0'
     if fault == 'other_segment':
         luot['doan_buoi']['h_mo_sha256'] = 'c' * 64
     if fault == 'other_closing_clip':
         wj(w.ses1, dict(video_sha256='c' * 64))
         next(r for r in block['nguon'] if r['vai_tro'] == 'session')['sha256'] = sha(w.ses1)
-    if fault == 'missing_segment':
+    if fault.startswith('missing_segment'):
         del luot['doan_buoi']
+    if fault == 'missing_closing_sha':
+        del luot['doan_buoi']['h_dong_sha256']
     del block['lan_cham_id']
     block['lan_cham_id'] = rl._scoring_id(block)
     h1 = dict(outcome='dat', gate_v3=gate, frames_sha256=sha(frames), khung_tuong_doi_v1=block)
+    if fault == 'missing_segment_lost_h1':
+        h1.update(outcome='hong_he_do', gate_v3=None)
+    if fault == 'missing_segment_split':
+        h1.update(outcome='khong_dat', gate_v3=rl.floor_gate(rl.fake_gate(e_trk=0.5, gate_file=gf, stage='screen')))
     if fault == 'no_run_blocks':
         del h1['khung_tuong_doi_v1']
     final = rl.fake_score_final(run['rd'], 3, h1)
-    if fault in ('missing_segment', 'no_run_blocks'):
+    if fault.startswith('missing_') or fault == 'no_run_blocks':
         row = rl.so_h(w.ds, uid, final)
         assert row['outcome_sau'] == 'chua_ket_luan' and 'h1_khac_doan_buoi' in row['flags']
-        assert rl.apply_after(w.rows, w.ds)[0]['run_outcome'] == 'chua_ket_luan'
+        # Replay a row written with the original combination rule, including an unverified H1 loss.
+        combined = json.load(open(final))
+        legacy = dict(row, outcome_sau=combined['outcome'], flags=','.join(combined['calib_drift']['flags']))
+        rl._write_all(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS, [legacy])
+        after, = rl.apply_after(w.rows, w.ds)
+        assert after['run_outcome'] == 'chua_ket_luan' and 'h1_khac_doan_buoi' in after['moc_flags']
+        assert not after.get(rl.SO_H_LOST)
     else:
         with pytest.raises(rl.LogError, match='H1'):
             rl.so_h(w.ds, uid, final)
-        if fault == 'other_run':
-            with monkeypatch.context() as legacy_writer:
-                legacy_writer.setattr(rl, '_h1_segment', lambda *args: sha(w.ses1), raising=False)
-                assert rl.so_h(w.ds, uid, final)['outcome_sau'] == 'dat'
-            with pytest.raises(rl.LogError, match='H1.*luot'):
-                rl.apply_after(w.rows, w.ds)
+        assert not rl.read_rows(os.path.join(w.ds, rl.SO_H))
 
 
-def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, monkeypatch):
+@pytest.mark.parametrize('reader', ['apply_after', 'apply_moc', 'u_moc'])
+def test_x3cd_2_replay_refuses_other_run_with_matching_manifest_and_premise(w, monkeypatch, reader):
     original = rl.fake_moc_block
+    other_run = False
 
-    def other_run(*args, **kwargs):
+    def score_block(*args, **kwargs):
         block = original(*args, **kwargs)
-        if block['luot']['lan_cham'] == 'H1':
+        block['luot']['doan_buoi'] = dict(h_mo_sha256='a' * 64, h_dong_sha256='b' * 64)
+        if other_run and block['luot']['lan_cham'] == 'H1':
             block['luot'].update(t0_log_us=9090000, esp32_sha256='e' * 64, video_sha256='f' * 64)
-            del block['lan_cham_id']
-            block['lan_cham_id'] = rl._scoring_id(block)
+        del block['lan_cham_id']
+        block['lan_cham_id'] = rl._scoring_id(block)
         return block
 
+    monkeypatch.setattr(rl, 'fake_moc_block', score_block)
     uid = w.run(1, so_h=False)
-    monkeypatch.setattr(rl, 'fake_moc_block', other_run)
-    h1_setup(w, uid)
+    run = w.runs[uid]
+    gate = rl.floor_gate(rl.fake_gate(gate_file=rl.read_gate_file(w.gate, allow_fake=True), stage='screen'))
+    h0 = json.load(open(run['score']))
+    assert h0['khung_tuong_doi_v1']['luot']['t0_log_us'] == 1000000
+    session0 = next(r for r in h0['khung_tuong_doi_v1']['nguon'] if r['vai_tro'] == 'session')
+    session0['duong_dan'] = os.path.relpath(w.ses, run['rd'])
+    w.rows[0].update(rl.gate_columns(gate, sha(wj(run['score'], dict(h0, gate_v3=gate)))))
+    w.save()
+    frames = wt(run['rd'] / 'h1' / 'frames.csv', 'H1 frames')
+    luot = {'L0': run['frames'], 'L0@H1': (frames, 'H1')}
+
+    def score_final():
+        block = score_block(run['rd'], frames, w.sources('H1'), 'H1')
+        session1 = next(r for r in block['nguon'] if r['vai_tro'] == 'session')
+        session1['duong_dan'] = os.path.relpath(w.ses1, run['rd'] / 'h1')
+        h1 = dict(outcome='dat', gate_v3=gate, frames_sha256=sha(frames), khung_tuong_doi_v1=block)
+        return rl.fake_score_final(run['rd'], 3, h1, name='h1/score_final.json')
+
+    so = rl.so_h(w.ds, uid, score_final())
+    u0 = rl.u_moc(w.ds, uid, 'H0', w.u(uid), w.gate)
+    u1 = rl.u_moc(w.ds, uid, 'H1', w.u(uid, 'H1', frames=frames), w.gate)
+    rl.tien_de(w.ds, 'S1', w.td(luot=luot, h1=True))
+    good, = rl.apply_after(w.rows, w.ds)
+    assert (good['run_outcome'], good['moc_flags']) == ('dat', '')
+
+    # Recreate the historical receipts with every H1 hash and scoring ID pointing to the other run.
+    other_run = True
+    so['score_final_sha256'] = sha(score_final())
+    rl._write_all(os.path.join(w.ds, rl.SO_H), rl.SO_H_COLS, [so])
+    path = w.u(uid, 'H1', frames=frames)
+    u1['u_sha256'] = sha(path)
+    rl._write_all(os.path.join(w.ds, rl.U_MOC), rl.U_MOC_COLS, [u0, u1])
+    w.drop_row(rl.TIEN_DE, lambda _: False)
+    premise = w.td(luot=luot, h1=True)
+    rl.tien_de(w.ds, 'S1', premise)
+    manifest = json.load(open(path + '.manifest.json'))
+    assert manifest['file_cham_sha256'] == sha(run['rd'] / 'score_H1.json')
+    assert manifest['lan_cham_id'] == json.load(open(premise))['sha256']['luot']['L0@H1']['lan_cham_id']
+
     with pytest.raises(rl.LogError, match='H1.*luot'):
-        w.moc()
+        if reader == 'u_moc':
+            w.drop_row(rl.U_MOC, lambda r: r['lan'] == 'H0')
+            rl.u_moc(w.ds, uid, 'H1', path, w.gate)
+        else:
+            apply = rl.apply_after if reader == 'apply_after' else rl.apply_moc
+            row, = apply(w.rows, w.ds)
+            pytest.fail(f"{reader} accepted the other run: {row['run_outcome']=}, {row['moc_flags']=}")
 
 
 @pytest.mark.parametrize('have_u', [False, True])
