@@ -960,6 +960,11 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
         return base_batch(tasks, 1, dll, fw, path, diag)
     batch_in_process.original = base_batch
     monkeypatch.setattr(s3.s03_jobs, 'run_batch', batch_in_process)
+    # These DOE fixtures use the full table downstream. Exercise the XF fallback in-process.
+    from contextlib import nullcontext
+    import s03_w
+    monkeypatch.setattr(s03_w.jobs, 'pool', lambda *args: nullcontext(map))
+    monkeypatch.setattr(s03_w, 'search', lambda *args, **kw: None)
     monkeypatch.setattr(s3, 'safe_run', fsr_watch)
     monkeypatch.setattr(s3, 'run_in_new_process', fnp)
     monkeypatch.setattr(s3, 'defaults', lambda fw, ctrl: dict(FAKE_DEFAULTS[ctrl]))
@@ -2715,7 +2720,7 @@ def test_v86_main_run_order_and_plan_meta(tmp_path, monkeypatch, capsys):
         import s03_w
         locked = s03_w.read_locked(root)
         assert W == {c: s03_w.selected_nodes(c, locked[c]) for c in controllers}
-        # v8.8 3.1a (proposal v4 1m): the sweep is done and W is locked (W_sha256) before the screening step
+        # S03 v8.8 §3.1a locks W_sha256 after the sweep and before screening.
         seen['meta_running'] = ('status: "running: the sweep is done' in meta
                                 and '; W is locked (W_sha256)' in meta)
         seen['plan'] = next((l for l in meta.splitlines() if l.startswith('sang_loc: ')), '')
@@ -2739,6 +2744,11 @@ def test_v86_main_run_order_and_plan_meta(tmp_path, monkeypatch, capsys):
     # meta.yaml holds the numbers-file SHA-256 and the plan of section 3.1b
     first = calls.seen['meta_at_first_run']
     assert 'status: "running: started; the sweep is not finished"' in first
+    import yaml
+    seeds = yaml.safe_load(first)['W_seeds']
+    assert seeds['identity'] == 'S03v8.8|W|<loai>|<controller>|<gain>|<dau>|<nut>|<lan>'
+    assert seeds['example'] == 'S03v8.8|W|XF|pid|-|-|-|1'
+    assert all(part in seeds['formula'] for part in ('sha256', 'ascii', '[:4]', 'big'))
     plan0 = next(l for l in first.splitlines() if l.startswith('sang_loc: '))
     for frag in ('"m_min": 86', '"T_max_gio": 24.0', sl.T_MAX_LABEL, '0' * 64):
         assert frag in plan0

@@ -1,9 +1,11 @@
-"""V4 §1i–1n. Endpoint searches with analytical gates and small real-DLL runs."""
+"""S03 v8.8 §3.1a. W searches with analytical gates and small real-DLL runs."""
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
 import sys
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -51,7 +53,7 @@ def test_round_out_adjacent_restart_zero_and_replay(side, end, expected, reason)
         assert [x['result'] for x in f['checks']] == [True, False]
         assert calls[-1][1] == {'ki_xy': 8.}
     else:
-        assert f['zero'] is True and calls[-1][0].endswith('/zero')
+        assert f['zero'] is True and calls[-1][0] == 'S03v8.8|W|F0|pid|ki_xy|duoi|0|1'
     assert len(confirmed) == 2
 
 
@@ -65,24 +67,35 @@ def test_time_limit_and_equal_end_expansion():
     assert (axis['L']['value'], axis['H']['value']) == (1., 4.)
 
 
-def test_seed_plan_requires_predeclared_distinct_search_ids(tmp_path):
-    grids = {'PID': {'ki_xy': [1., 2.]}}
-    plan = dict(zip(w.seed_keys('PID', grids['PID']), range(20)))
-    p = tmp_path / 'seed.json'
-    p.write_text(json.dumps(plan))
-    assert w.seed_plan(p, grids) == plan
-    p.write_text(json.dumps(dict.fromkeys(plan, 1)))
-    with pytest.raises(ValueError, match='distinct'):
-        w.seed_plan(p, grids)
-    with pytest.raises(ValueError, match='CODE'):
-        w.seed_plan(None, grids)
+@pytest.mark.parametrize('args,expected', [
+    (('XF', 'PID'), 'S03v8.8|W|XF|pid|-|-|-|1'),
+    (('E', 'ADRC', 'omega_o_xy', 'H'), 'S03v8.8|W|E|ladrc|omega_o_xy|tren|-|1'),
+    (('F', 'PID', 'ki_wz', 'L', 0), 'S03v8.8|W|F|pid|ki_wz|duoi|0|1'),
+    (('F', 'PID', 'ki_wz', 'H', 23, 2), 'S03v8.8|W|F|pid|ki_wz|tren|23|2'),
+    (('F0', 'ADRC', 'pos_ki', 'L', 0), 'S03v8.8|W|F0|ladrc|pos_ki|duoi|0|1'),
+])
+def test_search_id_and_seed(args, expected):
+    assert w.search_id(*args) == expected
+    assert w.search_seed(expected) == int(hashlib.sha256(expected.encode('ascii')).hexdigest()[:8], 16)
 
 
-def test_domain_commitment_and_no_population_reuse(tmp_path):
+def test_repeated_adjacent_node_uses_next_attempt():
+    job = dict(ctrl='PID', nodes={'kp_xy': [1., 2., 4.]}, deadline=10)
+    end = dict(value=2., source='phep_tim', witness={'kp_xy': 2.}, checks=[])
+    searches = []
+    for _ in range(2):
+        w.find_end(job, 'kp_xy', 'H', lambda key, *a, **kw: searches.append(key),
+                   pytest.fail, previous=end, clock=lambda: 1.)
+    assert searches == ['S03v8.8|W|F|pid|kp_xy|tren|2|1', 'S03v8.8|W|F|pid|kp_xy|tren|2|2']
+
+
+def test_domain_commitment_and_no_population_reuse(tmp_path, toy_gate):
     defaults = dict(zip(s3.FACTORS['PID'], (1.5,.05,1.,.05,6.,3.,1.)))
     nodes = w.grid('PID', defaults)
     folder = tmp_path / 'sealed' / 'W'
-    sha = w.build(folder, {'PID': nodes}, {'PID': defaults}, {'PID': None}, {}, None, '', [], .5, 1)
+    toy_gate(lambda ctrl, g: False)
+    sha = w.build(folder, {'PID': nodes}, {'PID': defaults}, {},
+                  hours=1, dll='', speeds=[.2], mu=.5, n_jobs=1, population=4, generations=1)
     path = folder / 'W.json'
     assert sha == hashlib.sha256(path.read_bytes()).hexdigest()
     doc = json.loads(path.read_bytes())
@@ -117,32 +130,30 @@ def test_real_runs_have_identical_per_run_and_combined_digests(tmp_path):
     assert digests(1) == digests(2)
 
 
-def test_real_w_build_has_identical_journals_and_digests_across_job_counts(tmp_path):
+def test_real_w_build_has_identical_journals_and_digests_across_job_counts(tmp_path, monkeypatch):
     dll = str(Path(s3.HERE) / 'build' / 'fwsim.dll')
     defaults = s3.defaults(s3.fwsim.FirmwareSim(dll), 'PID')
     nodes = {name: [gain * .99, gain * 1.01] for name, gain in defaults.items()}
     # Leave adjacent nodes for F after E rounds outward on this axis.
     nodes['kp_xy'] = [defaults['kp_xy'] * x for x in (.99, .9901, 1., 1.0099, 1.01)]
     grids = {'PID': nodes}
-    schedule = tmp_path / 'seeds.json'
-    schedule.write_text(json.dumps({k: i for i, k in enumerate(w.seed_keys('PID', nodes))}), encoding='utf-8')
-    seeds = w.seed_plan(schedule, grids)
     population, generations = 4, 1
     endpoints = {f'PID-{name}-{side}-E' for name in nodes for side in ('L', 'H')}
 
     def run(n_jobs):
         folder = tmp_path / f'jobs-{n_jobs}'
-        digest = w.build(folder, grids, {'PID': defaults}, {'PID': defaults}, seeds, hours=24,
+        digest = w.build(folder, grids, {'PID': defaults}, {'PID': None}, hours=24,
                          dll=dll, speeds=[.5], mu=.436, n_jobs=n_jobs,
                          population=population, generations=generations)
         data = (folder / 'W.json').read_bytes()
         assert digest == hashlib.sha256(data).hexdigest()
         box = json.loads(data)['PID']
-        assert box['nguon_W'] == 'phep_tim' and b'dung_T_W' not in data
+        assert box['XF'] == 'tìm thấy' and box['nguon_W'] == 'phep_tim' and b'dung_T_W' not in data
         assert any(box['gains']['kp_xy'][side]['checks'] for side in ('L', 'H'))
 
         journals = {}
         combined = hashlib.sha256()
+        kinds = set()
         for path in sorted(folder.glob('*.jsonl')):
             journals[path.stem] = path.read_bytes()
             rows = [json.loads(line) for line in journals[path.stem].splitlines()]
@@ -150,48 +161,137 @@ def test_real_w_build_has_identical_journals_and_digests_across_job_counts(tmp_p
                 assert sum(r.get('repeat') is False for r in rows) == population * generations, path.stem
             for row in rows:
                 if 'search' in row:
-                    assert row['seed'] == seeds[row['search']]
+                    assert row['seed'] == int(hashlib.sha256(row['search'].encode('ascii')).hexdigest()[:8], 16)
+                    kinds.add(row['search'].split('|')[2])
                     continue
                 run_digest, = row['digests']  # one gate speed per evaluation or replay
                 assert len(run_digest) == 64
                 combined.update(bytes.fromhex(run_digest))
-        assert endpoints <= journals.keys()
+        assert endpoints <= journals.keys() and {'XF', 'E', 'F', 'F0'} == kinds
         return data, journals, combined.hexdigest()
 
-    assert run(1) == run(2)
-
-
-def test_build_search_repairs_one_start_falls_back_for_other(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-    defaults = {c: dict(zip(s3.FACTORS[c], v)) for c, v in
-                [('PID', (1.5,.05,1.,.05,6.,3.,1.)), ('ADRC', (8.,30.,8.,30.,6.,3.,1.))]}
-    grids = {c: w.grid(c, d) for c, d in defaults.items()}
-    schedule = {k: i for i, k in enumerate(k for c, ns in grids.items() for k in w.seed_keys(c, ns))}
+    serial = run(1)
+    pool = jobs.pool
 
     @contextmanager
-    def serial(*args):
-        yield map
-    monkeypatch.setattr(w.jobs, 'pool', serial)
-    confirmed = []
-    class ToyAudit:
-        def __init__(self, job, tag):
-            self.ctrl = job['ctrl']
-            self.journal = tmp_path / (tag + '.jsonl')
-        def __call__(self, g):
-            good = self.ctrl == 'PID' and g != defaults['PID']
-            return dict(score=dict(g1=0. if good else 1., g2=0., g3=0., g4=0., g5=0.))
-        def confirm(self, hit):
-            assert self(hit[0]) == hit[1]
-            confirmed.append(hit[0])
-    monkeypatch.setattr(w, 'Audit', ToyAudit)
-    dest = tmp_path / 'W'
-    w.build(dest, grids, defaults, defaults.copy(), schedule, 1., '', [.2], .5, 2, population=4, generations=2)
-    doc = json.loads((dest / 'W.json').read_bytes())
-    assert doc['PID']['x_f'] != defaults['PID'] and doc['PID']['x_f'] in confirmed
-    assert doc['ADRC']['nguon_W'] == 'bang' and doc['ADRC']['x_f'] is None
-    assert len([f for f in tmp_path.glob('PID-*-E.jsonl') if 'start' not in f.name]) == 14
+    def reverse_submission(*args):
+        with pool(*args) as ordered:
+            def reverse_batch(fn, tasks):
+                return reversed(list(ordered(fn, reversed(tasks))))
+            yield reverse_batch
+
+    monkeypatch.setattr(jobs, 'pool', reverse_submission)
+    assert serial == run(2)
+
+
+@pytest.fixture
+def toy_gate(monkeypatch):
+    """Exercise the production jobs and journals with a deterministic feasibility function."""
+    monkeypatch.setattr(jobs, 'pool', lambda *args: nullcontext(map))
+    monkeypatch.setattr(s3.fwsim, 'FirmwareSim', lambda dll: None)
+    monkeypatch.setattr(s3.o1, 'Path8', lambda: None)
+
+    def install(passes):
+        def gate(fw, path, ctrl, gains, speed, mu):
+            completed = 'true' if passes(ctrl, gains) else 'false'
+            row = dict(status='ok', completed=completed, tv_duty=1., e_perp_max=.05,
+                       e_trk_max=.04, e_bao_max=.03, e_theta_cmd_max_deg=4.,
+                       **dict.fromkeys(s4.KEP_FRAC_COLS, 0.))
+            return row, gains
+
+        def replay(cmd, *, input, **kwargs):
+            job = json.loads(input)
+            result = w.evaluate(None, None, job['ctrl'], job['gains'], job['speeds'], job['mu'])
+            Path(cmd[-1]).write_text(json.dumps(result), encoding='utf-8')
+        monkeypatch.setattr(s4, 'safe_run_gate', gate)
+        monkeypatch.setattr(w.subprocess, 'run', replay)
+    return install
+
+
+DEFAULTS = {c: dict(zip(s3.FACTORS[c], v)) for c, v in
+            [('PID', (1.5,.05,1.,.05,6.,3.,1.)), ('ADRC', (8.,30.,8.,30.,6.,3.,1.))]}
+
+
+def build_toy(folder, witnesses, **sizes):
+    grids = {c: w.grid(c, DEFAULTS[c]) for c in witnesses}
+    w.build(folder, grids, DEFAULTS, witnesses, hours=1., dll='', speeds=[.2], mu=.5, n_jobs=1, **sizes)
+    return json.loads((folder / 'W.json').read_bytes())
+
+
+def start_rows(folder, ctrl):
+    journal = folder / f'{ctrl}-start.jsonl'
+    return [json.loads(line) for line in journal.read_bytes().splitlines()]
+
+
+def test_project_c12_in_float32_before_replay(tmp_path, toy_gate):
+    table = s3.gain_table
+    floor = table.positive_lower('PID', 'pos_ki')
+    ceiling = table.upper('PID', 'kp_wz')
+    original = dict(DEFAULTS['PID'], ki_xy=0., ki_wz=.005, kp_wz=ceiling * 2,
+                    pos_ki=np.nextafter(floor, 0.), kp_xy=np.nextafter(table.upper('PID', 'kp_xy'), np.inf))
+    projected = dict(original, ki_xy=table.positive_lower('PID', 'ki_xy'),
+                     ki_wz=table.positive_lower('PID', 'ki_wz'), kp_wz=ceiling)
+    toy_gate(lambda ctrl, g: g == projected)
+    box = build_toy(tmp_path, {'PID': original}, population=4, generations=1)['PID']
+    assert box['x_p'] == box['x_f'] == projected and box['XF'] == 'không chạy'
+    assert box['projection'] == {n: {'from': original[n], 'to': projected[n]} for n in ('ki_xy','ki_wz','kp_wz')}
+    rows = start_rows(tmp_path, 'PID')
+    assert [(r['gains'], r['repeat']) for r in rows] == [(projected, False), (projected, True)]
+
+
+def test_failed_xp_xf_finds_first_hit_other_controller_uses_table(tmp_path, toy_gate):
+    pid = DEFAULTS['PID']
+    toy_gate(lambda ctrl, g: ctrl == 'PID' and g != pid)
+    doc = build_toy(tmp_path, {'PID': pid, 'ADRC': None}, population=4, generations=2)
+    xf = doc['PID']['x_f']
+    assert doc['PID']['XF'] == 'tìm thấy' and xf != pid
+    rows = start_rows(tmp_path, 'PID')
+    assert [(r['gains'], r['repeat']) for r in rows if 'gains' in r] == [(pid, False), (xf, False), (xf, True)]
+    header, = [row for row in rows if 'search' in row]
+    assert header['reuse_first'] == 'x_p'
+    nodes = w.grid('PID', pid)
+    expected = np.exp(np.random.default_rng(header['seed']).uniform(
+        np.log([ns[0] for ns in nodes.values()]), np.log([ns[-1] for ns in nodes.values()])))
+    np.testing.assert_array_equal([xf[n] for n in nodes], expected)
     for n, ns in w.selected_nodes('PID', doc['PID']).items():
-        assert ns[0] <= doc['PID']['x_f'][n] <= ns[-1]
+        assert ns[0] <= xf[n] <= ns[-1]
+    assert len(list(tmp_path.glob('PID-*-?-E.jsonl'))) == 14
+    assert_failed_xf(tmp_path, 'ADRC', doc['ADRC'], 8)
+
+
+def assert_failed_xf(folder, ctrl, box, count):
+    rows = start_rows(folder, ctrl)
+    identity = f'S03v8.8|W|XF|{"pid" if ctrl == "PID" else "ladrc"}|-|-|-|1'
+    assert [r['search'] for r in rows if 'search' in r] == [identity]
+    assert len([r for r in rows if 'gains' in r]) == count
+    assert len(list(folder.glob(ctrl + '-*.jsonl'))) == 1
+    assert box['nguon_W'] == 'bang' and box['XF'] == 'không tìm thấy' and box['x_f'] is None
+    for n, axis in box['gains'].items():
+        for side, bound in [('L', s3.gain_table.positive_lower), ('H', s3.gain_table.upper)]:
+            end = axis[side]
+            assert end['value'] == bound(ctrl, n) and end['source'] == 'can_bang'
+            assert end['E'] == end['F'] == 'không chạy'
+            assert end['witness'] is None and end['n_checks'] == 0 and end['checks'] == []
+        if s3.gain_table.lower(ctrl, n) == 0:
+            assert axis['L']['F0'] == axis['L']['zero'] == 'không chạy'
+
+
+def test_both_xf_fail_full_budget_without_witness_or_valid_triangle(tmp_path, toy_gate):
+    invalid = dict(DEFAULTS['ADRC'], omega_c_xy=190.)
+    toy_gate(lambda ctrl, g: False)
+    doc = build_toy(tmp_path, {'PID': None, 'ADRC': invalid})
+    for ctrl, candidate in [('PID', None), ('ADRC', invalid)]:
+        assert doc[ctrl]['x_p'] == candidate
+        assert_failed_xf(tmp_path, ctrl, doc[ctrl], 480 + int(candidate is not None))
+        rows = start_rows(tmp_path, ctrl)
+        if candidate is not None:
+            assert rows[0]['score']['status'] == 'ngoai_bang' and rows[0]['score']['n_runs'] == 0
+        header = next(i for i, r in enumerate(rows) if 'search' in r)
+        first_pop = [r['gains'] for r in rows[header + 1:header + 25]]
+        nodes = w.grid(ctrl, DEFAULTS[ctrl])
+        expected = np.exp(np.random.default_rng(rows[header]['seed']).uniform(
+            np.log([ns[0] for ns in nodes.values()]), np.log([ns[-1] for ns in nodes.values()]), (24, 7)))
+        np.testing.assert_array_equal([[g[n] for n in nodes] for g in first_pop], expected)
 
 
 def test_w_replay_rejects_changed_log_or_loss_of_feasibility(tmp_path, monkeypatch):

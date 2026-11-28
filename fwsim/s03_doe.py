@@ -1181,7 +1181,6 @@ def main():
                     help='rerun index r of the numbers file (S03 3.1b item 3): checked, the file '
                     'must be the numbers of seed 2026112100 + 10 r + t')
     ap.add_argument('--t-w-hours', type=float, default=T_W_HOURS, help='§1m scheduled wall-clock hours')
-    ap.add_argument('--w-seeds', help='public JSON of predeclared search seeds, keyed by controller/gain/end/search')
     source = ap.add_mutually_exclusive_group()
     source.add_argument('--c12-recheck', help='complete C12 recheck run for the current DLL and gate speeds')
     source.add_argument('--no-c12-witness', action='store_true', help='§2 S20: explicitly record no C12 witness')
@@ -1296,7 +1295,7 @@ def main():
     meta_state = {}                                   # what write_meta(final=True) computed (status, src)
 
     machine = s03_jobs.machine_info(a.jobs)
-    w_sha, w_seeds = None, {}
+    w_sha = None
 
     def checked(ctrl, g, v, mu, ids=None, sink=None, work=None, notes_to=None, sweep=None, result=None):
         """One run; a run_error is recorded (S3C-12), rerun once in a new process for diagnosis
@@ -1423,7 +1422,7 @@ controllers: {json.dumps(a.controllers)}
 factors: {json.dumps(FACTORS)}
 machine: {json.dumps(machine)}
 T_W_hours: {json.dumps(a.t_w_hours)}
-W_seeds: {json.dumps(w_seeds, sort_keys=True)}
+W_seeds: {json.dumps(s03_w.SEED_META)}
 {W_SHA_KEY}: {json.dumps(w_sha)}
 gain_table: {json.dumps(gain_table.TABLE_VERSION)}
 thresholds: {json.dumps(THRESH)}   # S03 v8.6 section 5.2: tv_duty 0.4 s^-1 absolute, every speed and mu, worst and range (y3_reference below is reported beside it, not a base)
@@ -1520,12 +1519,6 @@ files:
                 raise S03Stop('S20: declare --c12-recheck or --no-c12-witness')
             if src_start['script']['dirty'] or fw.build_info.get('esp32', {}).get('dirty', True):
                 raise S03Stop('§1m: campaign requires clean hil and firmware sources')
-        if a.c12_recheck:
-            grids_before = {c: s03_w.grid(c, defaults(fw, c)) for c in a.controllers}
-            try:
-                w_seeds = s03_w.seed_plan(a.w_seeds, grids_before)
-            except (ValueError, OSError) as exc:
-                raise S03Stop(str(exc)) from exc
     except S03Stop as exc:
         stop_before = f'before the sweep: {exc}'
         tp_info = getattr(exc, 'tp_info', tp_info)
@@ -1696,8 +1689,7 @@ files:
             try:
                 # 4a: the public meta.yaml with the PLAN of section 3.1b on disk before S0
                 # (item 10 last item, 8.10)
-                # v8.8 §3.1a (proposal v4 §1k, §1m): T_W and the seed of every W search are in the public
-                # meta.yaml BEFORE the W search runs; W_sha256 follows once W.json is locked, before S0
+                # §3.1a: publish the W seed formula before searching. Seal W.json before S0.
                 running = ('running: the sweep is done; the sealed phases (W search, screening, main design) '
                            'and the test set are not finished')
                 write_meta(final=False, running=running)
@@ -1714,7 +1706,7 @@ files:
                         try:
                             witnesses = (s03_w.c12_starts(a.c12_recheck, gate, a.dll, a.controllers)
                                          if a.c12_recheck else dict.fromkeys(a.controllers))
-                            w_sha = s03_w.build(folder, table_nodes, dflts, witnesses, w_seeds, a.t_w_hours,
+                            w_sha = s03_w.build(folder, table_nodes, dflts, witnesses, a.t_w_hours,
                                                 a.dll, gate, mu_mid, a.jobs)
                         except (Exception, SystemExit):
                             traceback.print_exc(file=w_diag)
