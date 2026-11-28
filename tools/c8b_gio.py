@@ -861,7 +861,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
                     hong.append(f'{k_} {v_ * 1e3:.1f} ms outside the C8 range [{lo_ * 1e3:.1f}, {hi_ * 1e3:.1f}] ms')
                     loai['kiem_gio_d1'].append(hong[-1])
     else:
-        kiem['c8_range'] = 'khong kiem (luot C8 hay chua khoa)'
+        kiem['c8_range'] = 'khong kiem (khong co dai cho muc nay)'
     out.update(ok=not (fails or hong), ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails,
                ket_luan='hong_he_do' if hong else ('chua_ket_luan' if fails else 'ok'))
     out.update(f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac))
@@ -888,8 +888,8 @@ def score_thao_tac(score_path, log_path):
 
 
 def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
-    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a). Campaign D1 checks L <= U~ and every judged channel fit.
-    An explicit diagnostic lock adds the two ranges of the level (S05 C15).
+    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a). Campaign D1 checks L <= U~ and every judged channel fit (S05 C15).
+    An explicit diagnostic lock adds the two ranges of the level.
     M2 (J v6 section 5, item 12(e) approved, J5-9): a run with a firmware restart (boot) does not count as a failed
     clock check unless the check failed on log rows before the boot and its whole window lies before the boot."""
     xet = out.get('kenh_xet') or CHANNELS                 # the channels judged for the task (Liam 22/11)

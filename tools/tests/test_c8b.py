@@ -221,8 +221,8 @@ def test_negative_age_has_no_limit(tmp_path, age):
     assert out['ok'] and out['kiem']['n_age_neg'] >= 1 and out['kiem']['age_min_ms'] == pytest.approx(float(age))
 
 
-def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path):
-    fp, lp = make_run(str(tmp_path))
+def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path, base_run):
+    fp, lp = base_run[1:3]
     gio = tmp_path / 'campaign.json'
     assert G.main(['--frames', fp, '--esp32', lp, '--task', 'O1-F05', '--out', str(gio)]) == 0
     out = json.loads(gio.read_text(encoding='utf-8'))
@@ -234,23 +234,31 @@ def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path):
     assert not out['dem_truot_kiem_gio']
 
 
-@pytest.mark.parametrize('missing', [False, True])
-def test_x3cd_6_diagnostic_lock(tmp_path, missing):
-    fp, lp = make_run(str(tmp_path))
-    dai = {} if missing else {'O1-F05': dict(width_s=[8, 9], gyro_minus_rv_s=[8, 9])}
+@pytest.mark.parametrize('lock_task', ['O1-F05', 'O1-F08'], ids=['outside-both-ranges', 'missing-level'])
+def test_x3cd_6_diagnostic_lock(tmp_path, base_run, lock_task):
+    fp, lp = base_run[1:3]
+    dai = {lock_task: dict(width_s=[8, 9], gyro_minus_rv_s=[8, 9])}
     lock = dict(U_p_m=0.2, U_psi_deg=4, dai=dai)
     path = tmp_path / 'khoa.json'
     path.write_text(json.dumps(lock), encoding='utf-8')
     gio = tmp_path / 'diagnostic.json'
-    rc = G.main(['--frames', fp, '--esp32', lp, '--task', 'O1-F05', '--out', str(gio), '--khoa', str(path)])
+    assert G.main(['--frames', fp, '--esp32', lp, '--task', 'O1-F05', '--out', str(gio), '--khoa', str(path)]) == 0
     out = json.loads(gio.read_text(encoding='utf-8'))
-    assert rc == 0 and out['ok'] is False
-    if not missing:
-        assert not out['kiem']['width_s_in_c8_range'] and not out['kiem']['gyro_minus_rv_s_in_c8_range']
+    d1 = out['kiem_gio_d1']
+    decision = out['ket_luan'], d1['trang_thai'], out['dem_truot_kiem_gio']
+    if lock_task == 'O1-F05':
+        assert decision == ('hong_he_do', 'truot', True)
+        assert d1['trong_dai_c8'] is False
+        for field in ('width_s', 'gyro_minus_rv_s'):
+            assert out['kiem'][f'{field}_in_c8_range'] is False
+            assert any(reason.startswith(field) for reason in d1['ly_do'])
+    else:
+        assert decision == ('chua_ket_luan', 'khong_kiem', False)
+        assert d1['trong_dai_c8'] is None
+        assert out['ly_do_chua'] and not d1['ly_do']
+    assert out['ok'] is False
     assert out['khoi_dong']['e_p_m'] == pytest.approx(2 * lock['U_p_m'])
     assert out['khoi_dong']['e_psi_deg'] == pytest.approx(2 * lock['U_psi_deg'])
-    assert (out['ket_luan'], out['kiem_gio_d1']['trang_thai'], out['dem_truot_kiem_gio']) == (
-        ('chua_ket_luan', 'khong_kiem', False) if missing else ('hong_he_do', 'truot', True))
 
 
 def test_f11_blocks_on_a_good_run(tmp_path):
