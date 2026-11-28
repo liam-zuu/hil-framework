@@ -3,6 +3,7 @@ the last test needs fwsim/build/fwsim.dll and runs the three phases end to end w
 budget (--tool-check). Run: python -m pytest fwsim/tests -q"""
 import argparse
 import collections
+from contextlib import contextmanager
 import csv
 import hashlib
 import json
@@ -21,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 import fwsim  # noqa: E402
 import s03_doe as s3  # noqa: E402
+import s03_jobs  # noqa: E402
 import s04_ga as s4  # noqa: E402
 
 _DLL = os.path.join(fwsim.HERE, 'build', 'fwsim.dll')
@@ -996,6 +998,113 @@ class FakeEv:
 DOM2 = [dict(name='a', L=1.0, H=2.0, scale='lin'), dict(name='b', L=1.0, H=3.0, scale='lin')]
 
 
+# TODO(C2-b part 2): compare per-run and aggregate digests with real DLL workers at jobs 1 and N.
+def test_c2b_generation_collects_reversed_results_by_run_id(monkeypatch):
+    batches, retries = [], []
+    speeds, mus = [.8, .2], [.6, .4]  # preserve the declared order of both axes
+    failed_gains = None
+
+    def gate(fw, path, ctrl, g, v, mu):
+        nonlocal failed_gains
+        if failed_gains is None:
+            failed_gains = g.copy()
+        if g == failed_gains and (mu, v) == (.6, .8):
+            return R(status='run_error'), None
+        return R(e=g['omega_c_xy'] / 4000, tv=g['k_psi'] * v + mu), {'t': [*g.values(), mu, v]}
+
+    def diagnose(dll, runs, work):
+        retries.extend(runs)
+        return [dict(row=R(), digest=None)]
+
+    @contextmanager
+    def pool(jobs, initializer, initargs):
+        assert jobs == 3 and initializer is s03_jobs.init_sim and initargs == ('x.dll',)
+        monkeypatch.setattr(s03_jobs, 'firmware', object(), raising=False)
+        monkeypatch.setattr(s03_jobs, 'path', object(), raising=False)
+
+        def dispatch(worker, tasks):
+            tasks = list(tasks)
+            batches.append([key for key, g in tasks])
+            return [worker(task) for task in reversed(tasks)]
+
+        yield dispatch
+
+    monkeypatch.setattr(s4, 'safe_run_gate', gate)
+    monkeypatch.setattr(s3, 'run_in_new_process', diagnose)
+    monkeypatch.setattr(s03_jobs, 'pool', pool)
+
+    def run(jobs):
+        ev = s4.Evaluator(None, 'x.dll', 'ADRC', speeds, mus, 'w')
+        ev.jobs = jobs
+        history, hv = [], []
+        final = s4.run_seed(ev, DOM_ADRC7, 3, 12, 2, (s4.D, 50.), history, hv, log=lambda *_: None)
+        return final, history, hv, ev.evals
+
+    serial = run(1)
+    assert retries == [('ADRC', failed_gains, .8, .6)] and not batches
+    retries.clear()
+    assert run(3) == serial
+    assert retries == [('ADRC', failed_gains, .8, .6)]
+    _, history, _, evals = serial
+    assert {r['status'] for r in history} == {'ok', 'run_error', 'ngoai_bang'}
+    assert len(batches) == 2
+    for gen, keys in enumerate(batches, 1):
+        wanted = [(r['controller'], 3, gen, r['cand_id'], mu, v, 1)
+                  for r in history if r['gen'] == gen and r['status'] != 'ngoai_bang'
+                  for mu in mus for v in speeds]
+        assert len({key[3] for key in wanted}) > 1
+        assert sorted(keys) == sorted(wanted)
+        assert [tuple(e[k] for k in ('controller', 'ga_seed', 'gen', 'cand_id', 'mu', 'v', 'attempt'))
+                for e in evals if e['gen'] == gen and e['attempt'] == 1] == wanted
+    retry_index, = [i for i, e in enumerate(evals) if e['attempt'] == 2]
+    first, retry = evals[retry_index - 1:retry_index + 1]
+    assert (first['status'], retry['status']) == ('run_error', 'ok')
+    assert all(first[k] == retry[k] for k in ('controller', 'ga_seed', 'gen', 'cand_id', 'mu', 'v'))
+
+
+@pytest.mark.parametrize('jobs', [1, 3])
+def test_c2b_generation_checks_last_candidate_before_any_run(monkeypatch, jobs):
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2], [.5], 'w')
+    ev.jobs = jobs
+    gains = iter([G_PID, G_PID, dict(G_PID, kp_wz=7.26)])
+    monkeypatch.setattr(s4, 'decode', lambda dom, x: next(gains))
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: pytest.fail('simulated before checking all gains'))
+
+    @contextmanager
+    def pool(*args):
+        yield lambda *args: pytest.fail('dispatched before checking all gains')
+
+    monkeypatch.setattr(s03_jobs, 'pool', pool)
+    with pytest.raises(s3.S03Stop, match=r'cand 2.*outside the range table'):
+        s4.run_seed(ev, DOM_PID7, 1, 3, 1, (s4.D, 50.), [], [])
+    assert not ev.evals
+
+
+def test_c2b_cli_rejects_nonpositive_jobs(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--out', 'w', '--jobs', '0'])
+    with pytest.raises(SystemExit):
+        s4.main()
+    assert '--jobs must be >= 1' in capsys.readouterr().err
+
+
+def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch):
+    def gate(fw, path, ctrl, g, v, mu):
+        return (R(tv=None) if v == .2 else dict(R(), kep_note='kep_lech')), None
+
+    def diagnose(dll, runs, work):
+        assert runs == [('PID', G_PID, .2, .5)]
+        return [dict(row=R(), digest=None)]
+
+    monkeypatch.setattr(s4, 'safe_run_gate', gate)
+    monkeypatch.setattr(s3, 'run_in_new_process', diagnose)
+    monkeypatch.setattr(s03_jobs, 'firmware', None, raising=False)
+    monkeypatch.setattr(s03_jobs, 'path', None, raising=False)
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2, .5], [.5], 'w')
+    with pytest.raises(s4.ClampStop, match='kep_lech'):
+        ev.generation([G_PID], 1, 1, lambda worker, tasks: map(worker, reversed(list(tasks))))
+    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(.2, 1, 'run_error'), (.2, 2, 'ok')]
+
+
 @pytest.mark.parametrize('hv, spread, f1, f2, enough', [
     (99, .01, .03, 8., True), (98.99, .01, .03, 8., False),
     (100, .01001, .03, 8., False), (100, 0, .019, 10., False),
@@ -1150,9 +1259,11 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     for ctrl in s3.CONTROLLERS:
         common = ['--tool-check', '--controller', ctrl, '--s03', str(d), '--pop', '4', '--gen-base', '1',
                   '--gen-max', '2', '--dll', _DLL, '--out', str(out)]
-        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '2', '--t-s3-hours', '1'] + common)
+        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--t-ga-hours', '2', '--t-s3-hours', '1',
+                                          '--jobs', '2'] + common)
         assert s4.main() in (0, 2)
-        assert yaml.safe_load(open(out / 'meta.yaml', encoding='utf-8'))['tool_check'] is True    # S4C-12
+        meta = yaml.safe_load(open(out / 'meta.yaml', encoding='utf-8'))
+        assert meta['tool_check'] is True and meta['phases'][-1]['jobs'] == 2
     lock = json.load(open(out / 'lock.yaml'))
     assert lock['common']['s03_source_diff'] == []                         # S4C-2: S03 record of this checkout
     # C3-45: the fingerprint locks the union of every phase's sources (screening script + mo_hinh_con too)
@@ -1173,6 +1284,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
                                           '--s03', str(d), '--seeds', '1', '2', '--dll', _DLL, '--out', str(out)])
         s4.main()
     m_adrc = yaml.safe_load(open(out / 'meta_ADRC.yaml', encoding='utf-8'))
+    assert m_adrc['jobs'] == 1
     assert 'screen_u' not in open(out / 'meta_PID.yaml', encoding='utf-8').read()   # C3-45: stale wording gone
     # S04 v6.8 2: the outside-triangle count of every seed (0 here: the domain lies inside the triangle)
     assert m_adrc['run']['n_ngoai_bang_per_seed'] == {'1': 0, '2': 0}

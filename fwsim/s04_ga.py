@@ -79,6 +79,7 @@ from __future__ import annotations
 import argparse
 import bisect
 from collections import Counter
+from contextlib import nullcontext
 import csv
 import hashlib
 import io
@@ -101,6 +102,7 @@ sys.path.insert(0, HERE)
 import fwsim                 # noqa: E402
 import o1_feasibility as o1  # noqa: E402
 import s03_doe as s3         # noqa: E402
+import s03_jobs              # noqa: E402
 import o1_gate as og         # noqa: E402  (THETA_MAX_DEG of G5)
 import o1_gate_eval as oge   # noqa: E402  (G4 e_bao_max; evaluate_v7 inside, unchanged)
 from plant_blob import git_blob, same_plant   # noqa: E402  (rpi5/ is on sys.path through fwsim)
@@ -773,49 +775,77 @@ def validate_attempt_one(ctrl, row, row_no=None, *, require_fractions=True):
     return tv_duty_run_error(row)
 
 
-class Evaluator:
-    """Runs one candidate on every (mu, v) of the evaluation; keeps every run (evals.csv)."""
+def _gate_attempt(fw, path, key, gains):
+    ctrl, _, _, _, mu, v, _ = key
+    row, log = safe_run_gate(fw, path, ctrl, gains, v, mu)
+    return row, log_sha(log)
 
-    def __init__(self, fw, dll, ctrl, speeds, mus, work):
+
+def _worker_gate(task):
+    key, gains = task
+    return key, _gate_attempt(s03_jobs.firmware, s03_jobs.path, key, gains)
+
+
+class Evaluator:
+    """Scores candidates in GA order and keeps their attempts in evals.csv order."""
+
+    def __init__(self, fw, dll, ctrl, speeds, mus, work, jobs=s03_jobs.DEFAULT_JOBS):
         self.fw, self.dll, self.ctrl, self.speeds, self.mus, self.work = fw, dll, ctrl, list(speeds), list(mus), work
+        self.jobs = jobs
         self.path = o1.Path8()
         self.evals = []
 
-    def _rec(self, ga_seed, gen, cand, v, mu, attempt, row, log, **extra):
-        r = dict(controller=self.ctrl, ga_seed=ga_seed, gen=gen, cand_id=cand, v=v, mu=mu, attempt=attempt,
-                 log_sha256=log_sha(log), cause='', **{k: row.get(k, '') for k in EVAL_COLS if k in row})
+    def _rec(self, key, row, sha, **extra):
+        ctrl, ga_seed, gen, cand, mu, v, attempt = key
+        r = dict(controller=ctrl, ga_seed=ga_seed, gen=gen, cand_id=cand, v=v, mu=mu, attempt=attempt,
+                 log_sha256=sha, cause='', **{k: row.get(k, '') for k in EVAL_COLS if k in row})
         r.update(extra)
         self.evals.append(r)
         return r
 
-    def candidate(self, g, ga_seed, gen, cand):
+    def _run_keys(self, g, ga_seed, gen, cand):
         table, tri = gain_check(self.ctrl, g)          # S04 v6.8 section 2: before any run of the candidate
         if table:
             raise s3.S03Stop(f'{self.ctrl} candidate (ga_seed {ga_seed}, gen {gen}, cand {cand}): gain outside '
                              f'the range table of the campaign binary ({"; ".join(table)}): tool error, the GA '
                              f'domain lies inside the table (S04 v6.8 section 2)')
         if tri:
+            return None
+        return [(self.ctrl, ga_seed, gen, cand, mu, v, 1) for mu in self.mus for v in self.speeds]
+
+    def _score_candidate(self, g, keys, results):
+        if keys is None:
             return score_ngoai_bang(len(self.mus) * len(self.speeds))
         rows, error = [], False
-        for mu in self.mus:
-            for v in self.speeds:
-                row, log = safe_run_gate(self.fw, self.path, self.ctrl, g, v, mu)
-                row = validate_attempt_one(self.ctrl, row, require_fractions=False)
-                self._rec(ga_seed, gen, cand, v, mu, 1, row, log, **run_values(row)[1])
-                rows.append((mu, v, row))
-                if row['status'] == 'run_error':
-                    error = True
-                    try:                     # section 3: once more in a new process, for diagnosis only
-                        again = s3.run_in_new_process(self.dll, [(self.ctrl, g, v, mu)], self.work)[0]
-                        # diagnosis only: s03_doe's evaluator; an s03_doe without e_bao_max gives pen_e_bao_max = 1
-                        # here (an s03_doe that writes G1-G5, hil feat/s03-gate, has it; S3G-6)
-                        self._rec(ga_seed, gen, cand, v, mu, 2, again['row'], None,
-                                  log_sha256=digest_sha(again['digest']) if again.get('digest') else '',
-                                  **run_values(again['row'])[1])
-                    except Exception as exc:  # noqa: BLE001
-                        self._rec(ga_seed, gen, cand, v, mu, 2, dict(status='diagnosis_failed'), None,
-                                  error=f'{type(exc).__name__}: {exc}', **run_values(dict(status='run_error'))[1])
+        for key in keys:
+            ctrl, ga_seed, gen, cand, mu, v, _ = key
+            row, sha = _gate_attempt(self.fw, self.path, key, g) if results is None else results[key]
+            # TODO(S03 v8.8 v6 §3): revisit missing quantities and tv_duty when the proposal is approved.
+            row = validate_attempt_one(ctrl, row, require_fractions=False)
+            self._rec(key, row, sha, **run_values(row)[1])
+            rows.append((mu, v, row))
+            if row['status'] == 'run_error':
+                error = True
+                retry = (ctrl, ga_seed, gen, cand, mu, v, 2)
+                try:                     # section 3: once more in a new process, for diagnosis only
+                    again = s3.run_in_new_process(self.dll, [(ctrl, g, v, mu)], self.work)[0]
+                    sha = digest_sha(again['digest']) if again.get('digest') else ''
+                    self._rec(retry, again['row'], sha, **run_values(again['row'])[1])
+                except Exception as exc:  # noqa: BLE001
+                    self._rec(retry, dict(status='diagnosis_failed'), '', error=f'{type(exc).__name__}: {exc}',
+                              **run_values(dict(status='run_error'))[1])
         return score(rows, error)
+
+    def candidate(self, g, ga_seed, gen, cand):
+        return self._score_candidate(g, self._run_keys(g, ga_seed, gen, cand), None)
+
+    def generation(self, gains, ga_seed, gen, ordered):
+        keys = [self._run_keys(g, ga_seed, gen, cand) for cand, g in enumerate(gains)]
+        results = None
+        if ordered is not None:
+            tasks = ((key, g) for g, runs in zip(gains, keys) if runs is not None for key in runs)
+            results = dict(ordered(_worker_gate, tasks))
+        return [self._score_candidate(g, runs, results) for g, runs in zip(gains, keys)]
 
 
 def kep_fields(ctrl, log, t_end):
@@ -958,9 +988,12 @@ def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, log=print):
         def _evaluate(self, X, out, *args, **kwargs):
             F, G = [], []
             state['ids'] = [(state['gen'], k) for k in range(len(X))]
-            for k, x in enumerate(X):
-                g = decode(dom, x)
-                s = ev.candidate(g, ga_seed, state['gen'], k)
+            gains = [decode(dom, x) for x in X]
+            if hasattr(ev, 'generation'):
+                scores = ev.generation(gains, ga_seed, state['gen'], ordered)
+            else:
+                scores = [ev.candidate(g, ga_seed, state['gen'], k) for k, g in enumerate(gains)]
+            for k, (x, g, s) in enumerate(zip(X, gains, scores, strict=True)):
                 F.append([s['f1'], s['f2']])
                 G.append([s[f'g{i}'] for i in range(1, N_CONSTR + 1)])
                 # S4C-6: every evaluation of this vector (pymoo may evaluate a vector again)
@@ -975,23 +1008,26 @@ def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, log=print):
     problem = Gains()
     alg = NSGA2(pop_size=pop)
     alg.setup(problem, termination=('n_gen', n_gen), seed=ga_seed, verbose=False)
-    while alg.has_next():
-        state['gen'] += 1
-        infills = alg.ask()
-        todo = [ind for ind in infills if not (ind.evaluated and 'F' in ind.evaluated)]
-        state['ids'] = []
-        alg.evaluator.eval(problem, infills)
-        if len(state['ids']) != len(todo):
-            raise RuntimeError(f'pymoo evaluated {len(state["ids"])} of {len(todo)} new individuals')
-        for ind, eid in zip(todo, state['ids']):  # S4C-6: the evaluation id rides on the Individual
-            ind.set('eval_id', eid)
-        alg.tell(infills=infills)
-        pts = points_of(alg.pop, dom, ga_seed, seen)
-        feas = [p for p in pts if p['feasible']]
-        hv, n_out = hypervolume(feas, ref)
-        hv_rows.append(dict(controller=ev.ctrl, ga_seed=ga_seed, gen=state['gen'], hv=hv, n_feasible=len(feas),
-                            n_nd_feasible=len(nondominated(feas)), n_nd_on_or_beyond_ref=n_out))
-        log(f'[{ev.ctrl} seed {ga_seed}] gen {state["gen"]}: feasible {len(feas)}/{len(pts)}, HV {hv:.6g}')
+    jobs = getattr(ev, 'jobs', 1)
+    workers = s03_jobs.pool(jobs, s03_jobs.init_sim, (ev.dll,)) if jobs > 1 else nullcontext()
+    with workers as ordered:
+        while alg.has_next():
+            state['gen'] += 1
+            infills = alg.ask()
+            todo = [ind for ind in infills if not (ind.evaluated and 'F' in ind.evaluated)]
+            state['ids'] = []
+            alg.evaluator.eval(problem, infills)
+            if len(state['ids']) != len(todo):
+                raise RuntimeError(f'pymoo evaluated {len(state["ids"])} of {len(todo)} new individuals')
+            for ind, eid in zip(todo, state['ids']):  # S4C-6: the evaluation id rides on the Individual
+                ind.set('eval_id', eid)
+            alg.tell(infills=infills)
+            pts = points_of(alg.pop, dom, ga_seed, seen)
+            feas = [p for p in pts if p['feasible']]
+            hv, n_out = hypervolume(feas, ref)
+            hv_rows.append(dict(controller=ev.ctrl, ga_seed=ga_seed, gen=state['gen'], hv=hv, n_feasible=len(feas),
+                                n_nd_feasible=len(nondominated(feas)), n_nd_on_or_beyond_ref=n_out))
+            log(f'[{ev.ctrl} seed {ga_seed}] gen {state["gen"]}: feasible {len(feas)}/{len(pts)}, HV {hv:.6g}')
     return points_of(alg.pop, dom, ga_seed, seen), state['gen'], False
 
 
@@ -1695,7 +1731,7 @@ def stop_clamp(a, reason, elapsed_s=0, lock=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(dict(phase=a.phase, controller=a.controller, stop=str(reason)), f, indent=1)
-    log_phase(a.out, dict(phase=a.phase, controller=a.controller, status='stopped',
+    log_phase(a.out, dict(phase=a.phase, controller=a.controller, jobs=a.jobs, status='stopped',
                           elapsed_s=elapsed_s, stop_file=rel))
     if lock is not None:
         write_root_meta(a.out, a.dll, lock)
@@ -1716,6 +1752,8 @@ def main():
     ap.add_argument('--gate-speeds', type=float, nargs='+', default=None,
                     help='speeds still in the O1 gate (default: gate_speeds of the S03 meta.yaml)')
     ap.add_argument('--dll', default=os.path.join(HERE, 'build', 'fwsim.dll'))
+    ap.add_argument('--jobs', type=int, default=s03_jobs.DEFAULT_JOBS,
+                    help='worker processes for GA generations in trial and main (default: %(default)s)')
     ap.add_argument('--tool-check', action='store_true', help='tool test only, never main numbers')
     ap.add_argument('--t-s3-hours', type=float, help='scheduled hours for both random controls (B10)')
     ap.add_argument('--t-ga-hours', type=float, help='scheduled campaign machine hours, locked at trial')
@@ -1727,6 +1765,8 @@ def main():
                     help='--phase sens_after only: measured loop delay of the HIL bench [ms] (S06); not a whole '
                          'number: both the rounding down and up are run; not given: 1 and 2 ms (S04 v6.8 section 6)')
     a = ap.parse_args()
+    if a.jobs < 1:
+        ap.error('--jobs must be >= 1')
     if a.io_delay_ms is not None and a.phase != 'sens_after':
         sys.exit('--io-delay-ms only with --phase sens_after: the GA, its trial and the post checks run with '
                  'io_delay_ms = 0 and slip_omega_s = 0.1 (S04 v6.8 section 6; S03 v8.6 section 8 condition 12)')
@@ -1847,7 +1887,7 @@ def main():
                         running=f'trial {ctrl}')
         work = os.path.join(tdir, '_work')
         ref = (D, HV_REF_F2)                    # S04 v6.8 section 4.2: fixed reference, the default gains do not run
-        ev = Evaluator(fw, a.dll, ctrl, gate, eval_mu, work)
+        ev = Evaluator(fw, a.dll, ctrl, gate, eval_mu, work, jobs=a.jobs)
         history, hv_rows = [], []
         try:
             final, n_gen, extended = run_seed(ev, dom, SEEDS[0], a.pop, a.gen_base, ref, history, hv_rows)
@@ -1874,7 +1914,7 @@ def main():
             mu_decision=decision, eval_mu=eval_mu, speeds=gate, pop=a.pop, seeds_locked=L_new['seeds'],
             gen_rule=L_new['gen_rule'], hv_ref=list(ref), preconditions=pre,
             n_ngoai_bang=ngoai_bang_counts(history, ctrl).get(SEEDS[0], 0)), pymoo, eval_mu)
-        log_phase(a.out, dict(phase='trial', controller=ctrl, elapsed_s=round(elapsed)))
+        log_phase(a.out, dict(phase='trial', controller=ctrl, jobs=a.jobs, elapsed_s=round(elapsed)))
         write_root_meta(a.out, a.dll, lock)
         print(f'[{ctrl}] trial: {n_gen} generations, extended {extended}, feasible at the end {feasible_final}; '
               f'locked n_gen {locked_gen}; {round(elapsed)} s -> {tdir}')
@@ -1914,7 +1954,7 @@ def main():
         sys.exit('seeds differ from lock.yaml')
     if os.path.isfile(os.path.join(a.out, f'history_{ctrl}.csv')):
         sys.exit(f'{a.out} already holds the main runs of {ctrl}')
-    ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], os.path.join(a.out, '_work'))
+    ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], os.path.join(a.out, '_work'), jobs=a.jobs)
     history, hv_rows, finals = [], [], {}
     ref = tuple(L['hv_ref'])
     finished = {p['controller'] for p in _completed_phases(a.out) if p['phase'] == 'main'}
@@ -1955,7 +1995,7 @@ def main():
         phase='main', elapsed_s=round(elapsed), seeds=seeds, n_gen=L['n_gen'], pop=L['pop'], eval_mu=L['eval_mu'],
         speeds=L['speeds'], selection=stats, seed_error_rates=errs, n_ngoai_bang_per_seed=n_ngoai,
         seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']]), pymoo, L['eval_mu'])
-    log_phase(a.out, dict(phase='main', controller=ctrl, elapsed_s=elapsed, seeds=seeds,
+    log_phase(a.out, dict(phase='main', controller=ctrl, jobs=a.jobs, elapsed_s=elapsed, seeds=seeds,
                           budget_level=stats['budget_level'], hill_candidates=sum(r['origin'] == 'chay_moi' for r in steps) if sel[-1]['feasible'] else 0))
     write_root_meta(a.out, a.dll, lock)
     w = os.path.join(a.out, '_work')
@@ -2523,6 +2563,7 @@ def write_root_meta(out, dll, lock, running=None):
     every phase. Only JSON values (valid YAML). Do not edit meta.yaml by hand: notes of CODE (for
     example the cause found for a seed error rate over 10 %, S04 3) go to <out>/code_notes.json,
     which is copied verbatim into meta.yaml (code_notes) every time it is written (S4C-R-1)."""
+    # TODO(C2-b part 2): record s03_jobs.machine_info for the machine running each GA phase.
     p = os.path.join(out, 'phases.json')
     phases = json.load(open(p, encoding='utf-8')) if os.path.isfile(p) else []
     pn = os.path.join(out, 'code_notes.json')
@@ -2594,6 +2635,7 @@ setup: sim                     # fwsim: ESP32 firmware C code (DLL) + rpi5/plant
 operator: Claude (phiên CODE)
 tool_check: {str(a.tool_check).lower()}     # true: tool test, never main numbers
 controller: {ctrl}
+jobs: {a.jobs}
 run: {json.dumps(extra, default=str)}
 script: {json.dumps(s3.git_state(os.path.join(HERE, '..')))}
 firmware:
