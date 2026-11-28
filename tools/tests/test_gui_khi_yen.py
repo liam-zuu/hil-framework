@@ -1,0 +1,278 @@
+"""C14 floor-car send path, using local CSVs and a sender with no network code."""
+
+import hashlib
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from tools import gui_khi_yen as gui
+from tools import l140_yaw_gate as gate
+
+
+EVENTS = '#fw,env=ladrc\n#gain,ctrl=ADRC\n#us,ev=start,on=0,swb=2000\n'
+HEADER = 'timestamp_us,log_seq,fl_count,fr_count,rl_count,rr_count,motor_on,sp_vx,sp_vy,sp_wz,yaw_rad\n'
+
+
+def append(log, start, stop, *, slope=0.01, motor=1, sp=0, yaw_offset=0):
+    """Append a flushed batch of 100 Hz samples, with continuous encoder counts."""
+    with log.open('a', encoding='utf-8') as stream:
+        for i in range(start, stop):
+            yaw = math.radians(yaw_offset + slope * i / 100)
+            stream.write(f'{10000*i},{i},11,-5,8,90,{motor},{sp},0,0,{yaw}\n')
+
+
+@pytest.fixture
+def log(tmp_path):
+    path = tmp_path / 'run.csv'
+    path.write_text(HEADER, encoding='utf-8')
+    Path(str(path) + '.events.txt').write_text(EVENTS, encoding='utf-8')
+    return path
+
+
+def records(log):
+    path = Path(str(log) + '.l140.jsonl')
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.on_sleep = lambda: None
+
+    def sleep(self, delay):
+        self.now += delay
+        assert self.now < 60, 'send path kept waiting after the test input was complete'
+        self.on_sleep()
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return 1_700_000_000 + self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(gui, 'time', clock)
+    monkeypatch.setattr(gui, 'os', SimpleNamespace(
+        path=gui.os.path, execvp=lambda *args: pytest.fail(f'unexpected sender exec {args}')
+    ))
+    return clock
+
+
+def test_original_constants():
+    assert (gui.CHO_S, gui.LE_S, gui.HOLE_S, gui.NHIP_ON) == (6.15, 2.0, 0.2, 100.0)
+
+
+def test_pass_execs_sender_with_exact_args_and_flushed_log(log):
+    append(log, 0, 801)
+    sender = log.with_name('fake_sender.py')
+    sender.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "rows = Path(__file__).with_name('run.csv.l140.jsonl').read_text().splitlines()\n"
+        "assert json.loads(rows[-1])['status'] == 'pass'\n"
+        "print(json.dumps(sys.argv[1:]))\n",
+        encoding='utf-8',
+    )
+    result = subprocess.run(
+        [sys.executable, '-B', gui.__file__, '--csv', str(log), '--sender', str(sender),
+         '--python', sys.executable, '--ip', '127.0.0.9', '--o1', 'O1-F02'],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [json.dumps(['--ip', '127.0.0.9', '--o1', 'O1-F02'])]
+    assert '#gui_khi_yen L140 pass' in result.stderr
+    start, final = records(log)
+    assert start['sha256'] == {
+        Path(module.__file__).name: hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+        for module in (gui, gate)
+    }
+    assert (start['threshold_deg_s'], start['min_still_s'], start['trim_s']) == (0.015, 7.0, 0.5)
+    assert start['pi_epoch_s'] <= final['pi_epoch_s']
+    assert final['slope_deg_s'] == pytest.approx(0.01)
+    assert final['total_hold_s'] == 0
+
+
+def test_hold_waits_for_next_window_beyond_timeout_then_sends(log, clock, monkeypatch, capsys):
+    append(log, 0, 801, slope=0.04)
+    end = 801
+    flat_yaw = None
+    sent = []
+
+    def feed():
+        nonlocal end, flat_yaw
+        if clock.now < 8.5:
+            return
+        # Grow the same live CSV in batches. Keep drifting for one whole retry,
+        # then flatten yaw. The logger continues while the schedule is pending.
+        stop = end + 10
+        _, *holds = records(log)
+        assert holds and all(hold['status'] == 'hold' for hold in holds)
+        assert not sent
+        if len(holds) == 1:
+            append(log, end, stop, slope=0.04)
+        else:
+            if flat_yaw is None:
+                flat_yaw = 0.04 * (end - 1) / 100
+            append(log, end, stop, slope=0, yaw_offset=flat_yaw)
+        end = stop
+
+    def sender(executable, argv):
+        sent.append((executable, argv, records(log), clock.now))
+        raise SystemExit(0)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '8.4'])
+    assert done.value.code == 0
+    [(executable, argv, audit, sent_at)] = sent
+    assert argv == [executable, 'stub.py', '--ip', '192.168.1.69', '--o1', 'O1-F08']
+    start, *holds, final = audit
+    assert len(holds) == 2
+    for hold in holds:
+        assert hold['status'] == 'hold'
+        assert hold['slope_deg_s'] == pytest.approx(0.04)
+        assert hold['threshold_deg_s'] == 0.015
+        assert hold['window_end_us'] - hold['window_start_us'] == 7_000_000
+    assert holds[0]['waiting_s'] == 0 < holds[1]['waiting_s']
+    assert holds[0]['window_end_us'] <= holds[1]['window_start_us']
+    assert holds[1]['window_end_us'] <= final['window_start_us']
+    assert final['status'] == 'pass' and abs(final['slope_deg_s']) <= 0.015
+    assert final['total_hold_s'] == pytest.approx(sent_at - (holds[0]['pi_epoch_s'] - start['pi_epoch_s']))
+    assert sent_at > 8.4
+    out, err = capsys.readouterr()
+    assert out == '' and err.count('#gui_khi_yen L140 hold') == 2
+
+
+def test_gate_read_error_never_sends(log, clock, capsys):
+    append(log, 0, 801)
+    with log.open('a', encoding='utf-8') as stream:
+        stream.write('8010000,801,11,-5,8,90,1,0,0,0,broken\n')
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08']) == 2
+    start, final = records(log)
+    assert final['status'] == 'error' and 'broken' in final['reason']
+    assert final['total_hold_s'] == 0 and capsys.readouterr().out == ''
+
+
+def test_corrupt_csv_while_held_exits_without_a_new_window(log, clock):
+    append(log, 0, 801, slope=-0.04)
+
+    def corrupt():
+        if clock.now >= 9:
+            assert records(log)[-1]['status'] == 'hold'
+            with log.open('a', encoding='utf-8') as stream:
+                stream.write('broken,complete,line\n')
+            clock.on_sleep = lambda: None
+
+    clock.on_sleep = corrupt
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '8.4']) == 2
+    _, hold, final = records(log)
+    assert hold['slope_deg_s'] == pytest.approx(-0.04)
+    assert final['status'] == 'error' and 'fields' in final['reason']
+    assert final['total_hold_s'] > 0
+
+
+def test_incomplete_yaw_window_waits_for_logger(log, clock):
+    append(log, 0, 701)
+
+    def complete():
+        if clock.now >= 11:
+            assert [r['status'] for r in records(log)] == ['start']
+            append(log, 701, 751)
+            clock.on_sleep = lambda: None
+
+    clock.on_sleep = complete
+    assert gui.main(['--csv', str(log), '--kho', '--het-gio', '8.4']) == 0
+    _, final = records(log)
+    assert final['status'] == 'pass' and final['window_end_us'] == 7_500_000
+    assert final['total_hold_s'] == 0
+
+
+def test_original_timeout_resumes_if_motor_stops_during_hold(log, clock):
+    append(log, 0, 801, slope=0.04)
+
+    def stop_motor():
+        if clock.now >= 12:
+            append(log, 801, 802, motor=0)
+            clock.on_sleep = lambda: None
+
+    clock.on_sleep = stop_motor
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
+    start, hold, final = records(log)
+    assert hold['status'] == 'hold'
+    assert final['status'] == 'timeout' and 'motor_on' in final['reason']
+    assert final['total_hold_s'] == pytest.approx(12 - (hold['pi_epoch_s'] - start['pi_epoch_s']), abs=0.06)
+    assert 9 < clock.now - final['total_hold_s'] < 9.06
+
+
+def test_dry_run_reports_gate_and_preserves_each_invocation(log, clock, capsys):
+    append(log, 0, 701, slope=0.025)
+    args = ['--csv', str(log), '--o1', 'O1-F08', '--kho',
+            '--threshold', '0.03', '--min-still-s', '6.5', '--trim-s', '0.2']
+    assert gui.main(args) == 0
+    start, final = records(log)
+    assert start['dry_run']
+    assert (start['threshold_deg_s'], start['min_still_s'], start['trim_s']) == (0.03, 6.5, 0.2)
+    assert final['status'] == 'pass' and final['slope_deg_s'] == pytest.approx(0.025)
+    assert final['window_end_us'] - final['window_start_us'] == 6_500_000
+    assert gui.main(args) == 0
+    assert len(list(log.parent.glob('run.csv*.jsonl'))) == 2
+    assert records(log) == [start, final]
+    out, err = capsys.readouterr()
+    assert out == '' and 'L140 pass' in err and 'KHO' in err
+
+
+@pytest.mark.parametrize('missing', ['events', 'clock', 'motor', 'counts', 'setpoint', 'density', 'gap', 'age'])
+def test_original_conditions_still_block_send(log, clock, missing):
+    append(log, 0, 801)
+    lines = log.read_text(encoding='utf-8').splitlines(keepends=True)
+    if missing == 'events':
+        Path(str(log) + '.events.txt').write_text(EVENTS.replace('swb=2000', 'swb=1500'), encoding='utf-8')
+    elif missing == 'motor':
+        append(log, 801, 802, motor=0)
+    elif missing == 'counts':
+        lines[-1] = lines[-1].replace(',11,-5,', ',12,-5,')
+    elif missing == 'setpoint':
+        append(log, 801, 802, sp=1)
+    elif missing == 'density':
+        lines = [lines[0], *lines[1::2]]
+    elif missing == 'gap':
+        del lines[351:381]
+    elif missing == 'age':
+        lines = lines[:501]
+    if missing in ('counts', 'density', 'gap', 'age'):
+        log.write_text(''.join(lines), encoding='utf-8')
+    budget = '8.0' if missing == 'clock' else '8.5'
+    assert gui.main(['--csv', str(log), '--het-gio', budget, '--o1', 'O1-F08']) == 3
+    _, final = records(log)
+    assert final['status'] == 'timeout' and final['total_hold_s'] == 0
+
+
+def test_motor_switching_off_during_gate_check_blocks_send(log, clock, monkeypatch):
+    append(log, 0, 801)
+    check = gate.check
+
+    def motor_off(path, **options):
+        append(log, 801, 802, motor=0)
+        return check(path, **options)
+
+    monkeypatch.setattr(gate, 'check', motor_off)
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
+    assert records(log)[-1]['status'] == 'timeout'
+
+
+@pytest.mark.parametrize('with_command', [True, False])
+def test_replay_reports_original_window_offline(log, clock, capsys, with_command):
+    append(log, 0, 851)
+    if with_command:
+        append(log, 851, 861, sp=1)
+    assert gui.main(['--replay', str(log), '0']) == 0
+    assert 'dieu kien dat luc' in capsys.readouterr().out
+    assert not list(log.parent.glob('*.jsonl'))
