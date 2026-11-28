@@ -474,6 +474,15 @@ def test_v88_near_ceiling_single_node(monkeypatch, eps):
         s3.sweep_grid('PID', 'kp_xy', 2)
 
 
+@pytest.mark.parametrize('default,on_node', [(1.0, True), (1.0 + 5e-10, True), (1.5, False)])
+def test_v88_default_on_or_between_nodes(default, on_node):
+    nodes = s3.w_nodes('PID', 'kp_wz', default)  # the k=15 node is 1.0
+    grid, _ = s3.sweep_grid('PID', 'kp_wz', default)
+    assert (default in nodes) == on_node
+    assert grid.count(default) == 1
+    assert len(grid) == len(nodes) + (0 if on_node else 1)
+
+
 def test_level_rule():
     grid = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     assert s3.levels_from_sweep(grid, 2.0, [False, True, True, True, False, True]) == (1.0, 3.0)
@@ -625,6 +634,7 @@ def test_defaults_and_gain_setting(ctrl):
             dict(omega_c_xy=8.0, omega_o_xy=30.0, omega_c_wz=8.0, omega_o_wz=30.0))
     want.update(pos_kp=6.0, pos_ki=3.0, k_psi=1.0)          # S03 v6 section 2.1 table
     assert d == pytest.approx(want)
+    assert s3.gain_table.classify(ctrl, d).trong_bang
     kw = s3.sim_kwargs(fw, ctrl, dict(d, **{s3.FACTORS[ctrl][2]: 2.5}))
     inner = kw['pid'] if ctrl == 'PID' else kw['adrc']
     assert inner[2][0] == 2.5 and inner[0][0] == pytest.approx(want[s3.FACTORS[ctrl][0]])
@@ -709,8 +719,9 @@ def test_v88_campaign_sweep_count():
         counts.append(sum(map(len, grids)))
         triangles.append(sum(s3.outside_triangle(ctrl, dict(base, **{n: x}))
                              for n, grid in zip(s3.FACTORS[ctrl], grids) for x in grid))
-    assert counts == [205, 225] and triangles == [0, 6]
-    assert sum(3 * n + 9 for n in counts) == 1308
+    assert counts == [204, 225] and triangles == [0, 6]
+    runs = [3 * n + 9 for n in counts]
+    assert runs == [621, 684] and sum(runs) == 1305
 
 
 @pytest.mark.parametrize('ctrl', s3.CONTROLLERS)
@@ -2319,16 +2330,15 @@ def test_v86_bounds_check_gain_table():
     """S03 v8.6 section 3.1b item 4: check_table compares the float32 of every gain with the
     gain table (bounds themselves pass, 0 accepted where the lower bound is 0); the triangle is
     NOT checked there. check_bounds keeps its v8 behaviour: a gain outside the table but inside
-    [L, H] does not raise. Lower bounds of the table: firmware AGV 1882010 (0 only for the integral
-    gains ki_xy, ki_wz, pos_ki; X5)."""
-    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.00031, pos_ki=0.0, k_psi=0.00522)
+    [L, H] does not raise. Only integral gains accept zero."""
+    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.000311, pos_ki=0.0, k_psi=0.00522)
     lv = {n: (lo_pid[n], 1.0, 'lin') for n in s3.FACTORS['PID']}
-    lv['kp_wz'] = (0.001, 7.25, 'lin')
+    lv['kp_wz'] = (0.001, 7.249, 'lin')
 
     def gains_at(codes):
         return {n: s3.decode(c, *lv[n]) for n, c in zip(s3.FACTORS['PID'], codes)}
     pts = [(1, 'outer', (1.0,) * 7), (2, 'outer', (-1.0,) * 7)]
-    s3.check_table('PID', pts, gains_at)                    # 4.6, the lower bounds and 0 (integral) are in
+    s3.check_table('PID', pts, gains_at)                    # both bounds are included
     for n in ('kp_xy', 'kp_wz', 'pos_kp', 'k_psi'):         # 0 where the lower bound is not 0: refused
         lv0 = dict(lv)
         lv[n] = (0.0, 1.0, 'lin')
@@ -2336,9 +2346,9 @@ def test_v86_bounds_check_gain_table():
             s3.check_table('PID', pts, gains_at)
         lv.clear()
         lv.update(lv0)
-    lv['kp_wz'] = (0.001, 7.25000001, 'lin')                # float32 of the corner is f32(4.6): passes
+    lv['kp_wz'] = (0.001, 7.24900001, 'lin')                # rounds to the ceiling
     s3.check_table('PID', pts, gains_at)
-    lv['kp_wz'] = (0.001, 7.2500005, 'lin')                 # float32 above the table bound
+    lv['kp_wz'] = (0.001, 7.2490005, 'lin')                 # rounds to the next float32
     s3.check_bounds('PID', lv, pts, gains_at)               # inside [L, H]: the v8 check does not raise
     with pytest.raises(s3.S03Stop, match='gain table'):
         s3.check_table('PID', pts, gains_at)
@@ -2350,11 +2360,11 @@ def test_v86_bounds_check_gain_table():
         return {n: s3.decode(c, *lv[n]) for n, c in zip(s3.FACTORS['ADRC'], codes)}
     s3.check_bounds('ADRC', lv, [(2, 'outer', (-1.0,) * 7)], gains_at_a)      # inside [L, H]: no raise
     with pytest.raises(s3.S03Stop, match='gain table'):
-        s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)       # 0.0058 < lower bound 0.00585
+        s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)       # 0.0058 < 0.00586
     lv['omega_c_xy'] = (1.0, 8.0, 'log')
     lv['pos_ki'] = (0.0, 6.0, 'lin')                        # 0 where the lower bound is 0: passes
     s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)
-    lv['pos_kp'] = (0.0, 6.0, 'lin')                        # 0 below the lower bound 0.0004: refused
+    lv['pos_kp'] = (0.0, 6.0, 'lin')                        # 0 below the positive floor
     with pytest.raises(s3.S03Stop, match='pos_kp=0 < lower bound'):
         s3.check_table('ADRC', [(2, 'outer', (-1.0,) * 7)], gains_at_a)
     lv['pos_kp'] = (1.0, 8.0, 'log')
@@ -2403,7 +2413,7 @@ def test_v86_candidate_check_and_outside_triangle():
     assert s3.check_candidate('ADRC', dict(base, omega_o_xy=48.0000001), W) == 'ok'
     assert s3.check_candidate('ADRC', dict(base, omega_o_xy=48.00001), W) == 'ok'
     # step 3: the float32 must be inside the gain table (0 accepted where the lower bound is 0);
-    # lower bounds of firmware AGV 1882010 (X5): omega_c_xy 0.00585
+    # omega_c_xy has a positive floor of 0.00586.
     with pytest.raises(s3.S03Stop, match='step 3'):
         s3.check_candidate('ADRC', dict(base, omega_c_xy=0.0058), w_adrc(omega_c_xy=(0.003, 200.0)))
     assert s3.check_candidate('ADRC', dict(base, omega_c_xy=0.4), w_adrc(omega_c_xy=(0.3, 200.0))) == 'ok'
@@ -2421,9 +2431,9 @@ def test_v86_candidate_check_and_outside_triangle():
     Wp = {n: (0.0, 10.0) for n in s3.FACTORS['PID']}
     Wp['kp_wz'] = (0.0, 8.0)
     assert s3.check_candidate('PID', gp, Wp) == 'ok' and s3.outside_triangle('PID', gp) is False
-    assert s3.check_candidate('PID', dict(gp, kp_wz=7.25), Wp) == 'ok'         # 4.6 is the table bound
+    assert s3.check_candidate('PID', dict(gp, kp_wz=7.249), Wp) == 'ok'
     with pytest.raises(s3.S03Stop, match='step 3'):
-        s3.check_candidate('PID', dict(gp, kp_wz=7.2500005), Wp)  # float32 is 4.6000004 > 4.6
+        s3.check_candidate('PID', dict(gp, kp_wz=7.2490005), Wp)  # one float32 above the ceiling
     with pytest.raises(s3.S03Stop, match='step 3'):
         s3.check_candidate('PID', dict(gp, kp_xy=41.1), dict(Wp, kp_xy=(0.0, 50.0)))  # 41.1 > 41.0
     # malformed input: a wrong key set of g or w -> ValueError
@@ -2557,8 +2567,8 @@ def test_x5_complete_sweep_fallback_passes_design_table(tmp_path, monkeypatch, c
     with (out / 'sweep.csv').open(encoding='utf-8') as f:
         sweep = list(csv.DictReader(f))
     assert all(r['completed'] == 'true' for r in sweep)
-    # Three speeds per cut-grid point, plus 3 default checks and 6 defaults at the other mu levels.
-    for ctrl, n_points in [('PID', 205), ('ADRC', 225)]:  # §1h: nodes plus separate defaults and integral zeros
+    # Three speeds per grid point, plus 3 default checks and 6 defaults at the other mu levels.
+    for ctrl, n_points in [('PID', 204), ('ADRC', 225)]:  # §1h: nodes plus separate defaults and integral zeros
         assert sum(r['controller'] == ctrl for r in sweep) == 3 * n_points + 9
 
 

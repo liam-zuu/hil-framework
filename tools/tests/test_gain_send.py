@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -618,14 +619,23 @@ def test_c3_47_hand_over_exception_is_code_5(fake, tmp_path, capsys, monkeypatch
     assert fake.received == [] and capsys.readouterr().out.rstrip().endswith('#ket_qua,ma=5')
 
 
-def test_v88_table_edges_reach_packet_builder(monkeypatch):
-    import gain_table as gt
+@pytest.fixture
+def packets(monkeypatch):
+    """Acknowledge the fields of each packet built by gain_send, in memory."""
     packets = []
+
     def capture(ip, port, packet, timeout, tries):
-        packets.append(packet(1))
-        return None, 1
+        fields = dict(field.split('=', 1) for field in packet(1).split(',')[1:])
+        packets.append(fields)
+        return dict(fields, ok='1', req_id=fields['id']), 1
+
     monkeypatch.setattr(gs, 'exchange', capture)
     monkeypatch.setattr(gs, 'spectral_lines', lambda *args: [])
+    return packets
+
+
+def test_v88_table_edges_reach_packet_builder(packets):
+    import gain_table as gt
     for ctrl, names in gt.NAMES.items():
         base = {n: gt.positive_lower(ctrl, n) for n in names}
         for name in names:
@@ -634,4 +644,27 @@ def test_v88_table_edges_reach_packet_builder(monkeypatch):
                 count = len(packets)
                 result = gs.main(['--ip', '127.0.0.1', '--ctrl', ctrl, '--id', '3', '--nguon-gain-tay',
                                   'v8.8 test', '--gains', gains_arg(g)])
-                assert result == 3 and len(packets) == count + 1, (ctrl, name, edge)
+                assert result == 0 and len(packets) == count + 1, (ctrl, name, edge)
+
+
+@pytest.mark.parametrize('ctrl,name,lo,hi', [
+    ('PID', 'kp_wz', 0.001, 7.249),
+    ('PID', 'pos_kp', 0.000311, 196.0),
+    ('ADRC', 'omega_c_xy', 0.00586, 199.9),
+    ('ADRC', 'pos_kp', 0.000491, 8663.0),
+    ('ADRC', 'pos_ki', 0.0, 82910.0),
+])
+def test_v88_changed_gain_send_float32_bounds(ctrl, name, lo, hi, packets, capsys):
+    # Keep the xy triangle valid even at the omega_c_xy ceiling.
+    base = DEFAULT_PID if ctrl == 'PID' else dict(DEFAULT_ADRC, omega_o_xy=0.00147)
+    argv = ['--ip', '127.0.0.1', '--ctrl', ctrl, '--id', '3', '--nguon-gain-tay', 'v8.8 test']
+    for edge, direction, bound in [(lo, -np.inf, 'lower bound'), (hi, np.inf, 'upper bound')]:
+        at = float(np.float32(edge))
+        assert gs.main([*argv, '--gains', gains_arg(dict(base, **{name: at}))]) == 0
+        assert gs.f32(packets[-1][name]) == at
+
+        outside = float(np.nextafter(np.float32(edge), direction, dtype=np.float32))
+        count = len(packets)
+        assert gs.main([*argv, '--gains', gains_arg(dict(base, **{name: outside}))]) == 1
+        assert len(packets) == count
+        assert any(name + '=' in line and bound in line for line in capsys.readouterr().err.splitlines())
