@@ -1244,6 +1244,49 @@ def test_plant_dump_keeps_nested_values():
 # ── end to end, tiny budget (needs the DLL) ──────────────────────────────────────────
 
 @needs_dll
+def test_c2b_real_trial_digests_and_machine_across_jobs(tmp_path, monkeypatch):
+    speeds = (0.2, 0.5)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(0.5,), gate=speeds)
+    trials = []
+    combined = []
+    for jobs in (1, 2):
+        out = tmp_path / f'jobs{jobs}'
+        if jobs == 2:
+            # Spawned workers import the real gate. Catch a silent fallback to the parent.
+            monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: pytest.fail('parallel trial ran in the parent'))
+        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'trial', '--tool-check', '--controller', 'PID',
+                                         '--s03', str(s03), '--dll', _DLL, '--out', str(out), '--jobs', str(jobs),
+                                         '--pop', '4', '--gen-base', '1', '--gen-max', '1', '--seeds', '1',
+                                         '--t-ga-hours', '1'])
+        assert s4.main() == 0
+        trial = out / 'trial' / 'PID'
+        trials.append(trial)
+        rows = s4.read_csv(trial / 'evals.csv')
+        assert [(r['controller'], r['ga_seed'], r['gen'], int(r['cand_id']), float(r['mu']), float(r['v']),
+                 r['attempt']) for r in rows] == [
+            ('PID', '1', '1', cand, 0.5, v, '1') for cand in range(4) for v in speeds]
+        hashes = [r['log_sha256'] for r in rows]
+        assert all(re.fullmatch(r'[0-9a-f]{64}', h) for h in hashes)
+        combined.append(hashlib.sha256(b''.join(bytes.fromhex(h) for h in hashes)).hexdigest())
+        assert [r['cand_id'] for r in s4.read_csv(trial / 'history.csv')] == ['0', '1', '2', '3']
+
+    for name in ('evals.csv', 'history.csv'):
+        assert (trials[0] / name).read_bytes() == (trials[1] / name).read_bytes(), name
+    assert combined[0] == combined[1]
+
+    for jobs, trial in enumerate(trials, start=1):
+        meta = (trial / 'meta.yaml').read_text(encoding='utf-8')
+        machine = s4.meta_value(meta, 'machine')
+        root = (trial.parents[1] / 'meta.yaml').read_text(encoding='utf-8')
+        assert s4.meta_value(root, 'phases')[-1]['machine'] == s4.meta_value(root, 'machine') == machine
+        assert machine['jobs'] == jobs and machine['cpu'] == s03_jobs.machine_info(jobs)['cpu']
+        assert machine['logical_threads'] == os.cpu_count()
+        assert machine['python'] == sys.version and machine['numpy'] == np.__version__
+        assert "'simd_extensions':" in machine['numpy_runtime'] and "'found':" in machine['numpy_runtime']
+        assert machine['NPY_DISABLE_CPU_FEATURES'] == os.getenv('NPY_DISABLE_CPU_FEATURES')
+
+
+@needs_dll
 def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     """trial -> lock.yaml, main (2 seeds) -> selected.csv with a send_to_HIL row whose gains read back
     from the file reproduce every GA run bit for bit in a new process (post)."""
@@ -1351,7 +1394,12 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     assert 'G3, G4 or G5 state' in notes['criterion']
     root_meta = yaml.safe_load(open(out / 'meta.yaml', encoding='utf-8'))
     assert set(root_meta['pre_hil']) == {'PID pre_hil', 'ADRC pre_hil'}
+    machines = {(p['phase'], p['controller']): p['machine'] for p in root_meta['phases']
+                if p['phase'] in ('trial', 'main')}
     for c in s3.CONTROLLERS:                                             # S04 v6.7 9.6: in meta.yaml too
+        for phase, jobs, path in [('trial', 2, out / 'trial' / c / 'meta.yaml'), ('main', 1, out / f'meta_{c}.yaml')]:
+            machine = s4.meta_value(path.read_text(encoding='utf-8'), 'machine')
+            assert machines[phase, c] == machine and machine['jobs'] == jobs
         assert root_meta['controllers'][c]['nguon_mien'] == 'W'
         assert 'ly_do' in root_meta['controllers'][c]
     for p in [out / 'meta.yaml', out / 'meta_PID.yaml', out / 'meta_ADRC.yaml', out / 'trial' / 'PID' / 'meta.yaml',

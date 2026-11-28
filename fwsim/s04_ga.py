@@ -1731,7 +1731,7 @@ def stop_clamp(a, reason, elapsed_s=0, lock=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(dict(phase=a.phase, controller=a.controller, stop=str(reason)), f, indent=1)
-    log_phase(a.out, dict(phase=a.phase, controller=a.controller, jobs=a.jobs, status='stopped',
+    log_phase(a.out, dict(phase=a.phase, controller=a.controller, jobs=a.jobs, machine=a.machine, status='stopped',
                           elapsed_s=elapsed_s, stop_file=rel))
     if lock is not None:
         write_root_meta(a.out, a.dll, lock)
@@ -1818,6 +1818,7 @@ def main():
     dom = read_domain(a.s03, ctrl)
     mu_mid = s03_mu[len(s03_mu) // 2]
     lock_path = os.path.join(a.out, 'lock.yaml')
+    a.machine = s03_jobs.machine_info(a.jobs)
     fw = fwsim.FirmwareSim(a.dll)
     if ctrl == 'PID' and not getattr(fw, 'kep_cols', 0):
         return stop_clamp(a, 'the DLL has no kep channel (fwsim_kep_cols = 0): a DLL without the clamp export '
@@ -1884,7 +1885,7 @@ def main():
                      nguon_mien='W', ly_do=gain_table.TABLE_VERSION)                # nguon_mien, ly_do (S04 v6.7 9.6)
         # S4C-12: the root meta.yaml holds the locked items and the pymoo reading before the GA runs
         write_root_meta(a.out, a.dll, dict(lock, controllers=dict(lock['controllers'], **{ctrl: L_new})),
-                        running=f'trial {ctrl}')
+                        running=f'trial {ctrl}', machine=a.machine)
         work = os.path.join(tdir, '_work')
         ref = (D, HV_REF_F2)                    # S04 v6.8 section 4.2: fixed reference, the default gains do not run
         ev = Evaluator(fw, a.dll, ctrl, gate, eval_mu, work, jobs=a.jobs)
@@ -1914,7 +1915,7 @@ def main():
             mu_decision=decision, eval_mu=eval_mu, speeds=gate, pop=a.pop, seeds_locked=L_new['seeds'],
             gen_rule=L_new['gen_rule'], hv_ref=list(ref), preconditions=pre,
             n_ngoai_bang=ngoai_bang_counts(history, ctrl).get(SEEDS[0], 0)), pymoo, eval_mu)
-        log_phase(a.out, dict(phase='trial', controller=ctrl, jobs=a.jobs, elapsed_s=round(elapsed)))
+        log_phase(a.out, dict(phase='trial', controller=ctrl, jobs=a.jobs, machine=a.machine, elapsed_s=round(elapsed)))
         write_root_meta(a.out, a.dll, lock)
         print(f'[{ctrl}] trial: {n_gen} generations, extended {extended}, feasible at the end {feasible_final}; '
               f'locked n_gen {locked_gen}; {round(elapsed)} s -> {tdir}')
@@ -1995,7 +1996,7 @@ def main():
         phase='main', elapsed_s=round(elapsed), seeds=seeds, n_gen=L['n_gen'], pop=L['pop'], eval_mu=L['eval_mu'],
         speeds=L['speeds'], selection=stats, seed_error_rates=errs, n_ngoai_bang_per_seed=n_ngoai,
         seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']]), pymoo, L['eval_mu'])
-    log_phase(a.out, dict(phase='main', controller=ctrl, jobs=a.jobs, elapsed_s=elapsed, seeds=seeds,
+    log_phase(a.out, dict(phase='main', controller=ctrl, jobs=a.jobs, machine=a.machine, elapsed_s=elapsed, seeds=seeds,
                           budget_level=stats['budget_level'], hill_candidates=sum(r['origin'] == 'chay_moi' for r in steps) if sel[-1]['feasible'] else 0))
     write_root_meta(a.out, a.dll, lock)
     w = os.path.join(a.out, '_work')
@@ -2558,14 +2559,15 @@ def log_phase(out, entry):
         json.dump(log, f, indent=1)
 
 
-def write_root_meta(out, dll, lock, running=None):
+def write_root_meta(out, dll, lock, running=None, machine=None):
     """S4C-12: <out>/meta.yaml of S04 8, rewritten at the start of a trial (before any GA run) and after
     every phase. Only JSON values (valid YAML). Do not edit meta.yaml by hand: notes of CODE (for
     example the cause found for a seed error rate over 10 %, S04 3) go to <out>/code_notes.json,
     which is copied verbatim into meta.yaml (code_notes) every time it is written (S4C-R-1)."""
-    # TODO(C2-b part 2): record s03_jobs.machine_info for the machine running each GA phase.
     p = os.path.join(out, 'phases.json')
     phases = json.load(open(p, encoding='utf-8')) if os.path.isfile(p) else []
+    if machine is None:
+        machine = next((phase['machine'] for phase in reversed(phases) if 'machine' in phase), None)
     pn = os.path.join(out, 'code_notes.json')
     code_notes = json.load(open(pn, encoding='utf-8')) if os.path.isfile(pn) else None
     pp = os.path.join(out, 'post_checks', 'notes.json')
@@ -2585,7 +2587,7 @@ def write_root_meta(out, dll, lock, running=None):
     lines = dict(spec=SPEC, date=time.strftime('%Y-%m-%d'),
                  setup='sim: fwsim, ESP32 firmware C code (DLL) + rpi5/plant_step.py, NOT hardware',
                  operator='Claude (phiên CODE)', tool_check=common.get('tool_check'),
-                 not_main_numbers=bool(common.get('tool_check')), running=running,
+                 not_main_numbers=bool(common.get('tool_check')), running=running, machine=machine,
                  script=s3.git_state(os.path.join(HERE, '..')), fwsim_build=fw_info,
                  s03_run=common.get('s03_run'), s03_mu_levels=common.get('s03_mu_levels'),
                  fingerprint=common.get('fingerprint'), s03_source_diff=common.get('s03_source_diff'),
@@ -2636,6 +2638,7 @@ operator: Claude (phiên CODE)
 tool_check: {str(a.tool_check).lower()}     # true: tool test, never main numbers
 controller: {ctrl}
 jobs: {a.jobs}
+machine: {json.dumps(a.machine)}
 run: {json.dumps(extra, default=str)}
 script: {json.dumps(s3.git_state(os.path.join(HERE, '..')))}
 firmware:
