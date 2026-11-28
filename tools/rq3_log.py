@@ -2455,7 +2455,7 @@ def _campaign_d1(clock, k1, require_components):
         return  # Historical files without component results cannot establish the M2 exception.
     if ((require_components or l_ok is not None) and type(l_ok) is not bool) or type(fit) is not bool:
         raise LogError('D1: invalid L_le_U or ghep_ok')
-    if 'L_s' in clock or 'U_s' in clock:
+    if require_components or 'L_s' in clock or 'U_s' in clock:
         lower, upper = clock.get('L_s'), clock.get('U_s')
         for value in (lower, upper):
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
@@ -2463,9 +2463,9 @@ def _campaign_d1(clock, k1, require_components):
         measured = None if lower is None or upper is None else lower <= upper
         if measured is not l_ok:
             raise LogError('D1: L_le_U disagrees with the clock bounds')
-    if 'kenh' in clock:
+    if require_components or 'kenh' in clock:
         from c8b_gio import LOWER, UPPER, kenh_theo_bai
-        channels = clock['kenh']
+        channels = clock.get('kenh')
         judged = kenh_theo_bai(clock.get('task'))
         if not isinstance(channels, dict) or any(not isinstance(channels.get(k), dict)
                 or type(channels[k].get('ok')) is not bool for k in judged):
@@ -2474,6 +2474,8 @@ def _campaign_d1(clock, k1, require_components):
             raise LogError('D1: ghep_ok disagrees with the judged channels')
         if 'kenh_xet' in clock and clock['kenh_xet'] != list(judged):
             raise LogError('D1: kenh_xet differs from the judged channels of this task')
+        if any('xet' in channels[k] and channels[k]['xet'] is not True for k in judged):
+            raise LogError('D1: a judged channel is marked as excluded')
         offsets = [channels[k].get('D_s') for k in judged]
         if any(t is not None and (type(t) not in (int, float) or not math.isfinite(t)) for t in offsets):
             raise LogError('D1: invalid judged channel offset')
@@ -2526,8 +2528,8 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
                        f'(truot) is a {C8B_GIO_FAIL} run counted against the reruns; a run lost by cap_dem / ho_log '
                        'alone is hong_he_do with another fail cause, not counted (F11)')
     tb = k1.get('truoc_boot')
-    if not boot and isinstance(tb, dict) and tb.get('co_boot') is True:
-        raise LogError('M2: the clock file reports a boot, which requires the boot fail cause')
+    if not boot and isinstance(tb, dict) and (tb.get('co_boot') is True or tb.get('thao_tac')):
+        raise LogError('M2: the clock file reports an operation on a run logged as a plain D1 slip')
     if boot and (count or isinstance(tb, dict) and tb.get('co_boot') is True):
         if not isinstance(tb, dict):
             raise LogError(f'--c8b-gio {path!r}: missing truoc_boot evidence (J5-9)')
@@ -2547,15 +2549,16 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
     _campaign_d1(d, k1, require_components=boot and count)
     if task is not None and d.get('task') != task:
         raise LogError(f'--c8b-gio {path!r}: the time file of task {d.get("task")!r}, the run is {task!r} (GT1-8)')
+    if boot and count and (not results_dir or row is None):
+        raise LogError('M2: a counted pre-boot slip needs the ESP32 log of the run')
     if results_dir is not None:
         sh = d.get('sha256')
         if not isinstance(sh, dict) or any(not _hex64(sh.get(k)) for k in C8B_GIO_INPUTS):
             raise LogError(f'--c8b-gio {path!r}: no sha256 {{{", ".join(C8B_GIO_INPUTS)}}} of 64 lowercase hex digits '
                            f'({C8B_GIO_FORMAT}, the inputs of the run; GT1-8)')
         if boot and count:
-            checks = d.get('kiem', {})
-            if (not isinstance(checks, dict) or ('t_boot_log_s' in checks
-                    and not gate_c8._same(checks['t_boot_log_s'], tb['t_boot_log_s']))):
+            checks = d.get('kiem')
+            if not isinstance(checks, dict) or not gate_c8._same(checks.get('t_boot_log_s'), tb['t_boot_log_s']):
                 raise LogError('M2: pre-boot evidence disagrees with the boot time of the clock check')
             _check_preboot_log(esp32_path(row, results_dir), sh['esp32'], window, tb['t_boot_log_s'])
         have = _hashes_under(results_dir, skip=path)
