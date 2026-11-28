@@ -151,6 +151,7 @@ def test_x3_boot_counts_once_and_rehashes_capture(tmp_path, transcript):
     row = end()
     assert row['fail_cause'] == rl.BOOT_FAIL and row['dem_truot_kiem_gio'] == 'true'
     assert next(r for r in rl.summary(ds) if r['campaign'] == 'A-LADRC')['san_gio_c8b_n'] == '1'
+    rl.gate_c8._m2(json.loads(original), ['boot'], 'file_gio', root=str(tmp_path), log_path=str(log))
     # Same decoded evidence, different bytes. Check replay against the named sidecar even with a spare copy.
     bound = events if transcript else raw
     (tmp_path / 'spare').write_bytes(bound.read_bytes())
@@ -169,6 +170,89 @@ def test_x3_boot_incomplete_window_has_no_bound(tmp_path, cutoff):
     tb = g['kiem_gio_d1']['truoc_boot']
     assert g['kiem']['t_boot_log_s'] is None and tb['t_boot_log_s'] is None
     assert tb['ly_do'] and not tb['du_cua_so'] and not g['dem_truot_kiem_gio']
+
+
+@requires_c8
+@pytest.mark.parametrize('change', ['window', 'frames'])
+def test_x3v2_3_replays_judged_matches(tmp_path, change):
+    log, _, _ = joined(tmp_path, 100)
+    clock, g = clock_file(log, slipped_frames(tmp_path))
+    assert g['dem_truot_kiem_gio']
+    if change == 'frames':
+        # The original camera speed gives a passing D1 with the very same log.
+        frames = tmp_path / 'frames.csv'
+        frames.write_bytes(FRAMES.read_bytes())
+        for src in g['nguon']:
+            if src['sha256'] == g['sha256']['frames']:
+                src['sha256'] = sha(frames)
+        g['sha256']['frames'] = sha(frames)
+    else:
+        for ch in g['kenh_xet']:
+            g['kenh'][ch]['window_log_s'][0] += 0.1
+        g['cua_so_ghep_log_s'][0] += 0.1
+    clock.write_text(json.dumps(g), encoding='utf-8')
+    row = dict(trajectory='O1-F02', run_uid='S:1', platform='HW', run_outcome='hong_he_do', fail_cause=rl.BOOT_FAIL,
+               esp32_log=log.name, results_dir=str(tmp_path), c8b_gio_sha256=sha(clock), dem_truot_kiem_gio='true',
+               gain_set_id='G01')
+    with pytest.raises(rl.LogError, match='M2'):
+        rl.check_c8b_rows([row])
+    with pytest.raises(rl.gate_c8.GateFileError, match='M2'):
+        rl.gate_c8._m2(g, ['boot'], 'file_gio', root=str(tmp_path), log_path=str(log))
+
+
+@requires_c8
+@pytest.mark.parametrize('score_kind', ['omitted', 'empty_ops', 'other_log'])
+def test_x3v2_4_plain_d1_cannot_bypass_boot(tmp_path, score_kind):
+    log, last, _ = joined(tmp_path, 96.6, new_rows=False)
+    frames = slipped_frames(tmp_path)
+    boot_clock, boot = clock_file(log, frames)
+    assert boot['cua_so_ghep_log_s'][1] > last and not boot['dem_truot_kiem_gio']
+    if score_kind == 'empty_ops':
+        boot_clock.unlink()
+        clock, g = clock_file(log, frames, ops=())
+        sidecar(log, '.events.txt').unlink()  # the transition is visible in raw alone
+    else:
+        clock = tmp_path / 'plain.json'
+        assert G.main(['--frames', str(frames), '--esp32', str(log), '--task', 'O1-F02', '--out', str(clock)]) == 0
+        g = json.loads(clock.read_bytes())
+        if score_kind == 'other_log':
+            score = tmp_path / 'other_score.json'
+            score.write_text(json.dumps(dict(esp32_sha256='0' * 64, thao_tac=[])))
+            g['thao_tac_nguon'] = dict(file=score.name, sha256=sha(score))
+            clock.write_text(json.dumps(g), encoding='utf-8')
+            for suffix in ('.raw.jsonl', '.events.txt'):
+                sidecar(log, suffix).unlink()  # the score's foreign ESP32 SHA alone must be refused
+    assert g['dem_truot_kiem_gio'] and not g['kiem_gio_d1']['truoc_boot']['co_boot']
+    ds = str(tmp_path / 'ds')
+    Path(ds).mkdir()
+    rl.migrate(ds)
+    rl.begin(ds, 'S', 'A-LADRC', 'HW', 'LADRC', 'O1-F02', '0.2', 'screen', gain_set='A-LADRC/G01')
+    with pytest.raises(rl.LogError, match='M2'):
+        rl.end(ds, 'hong_he_do', completed=1, results_dir=str(tmp_path), fail_cause=rl.C8B_GIO_FAIL, c8b_gio=str(clock))
+    assert not rl.read_rows(str(Path(ds) / rl.TUNING))
+
+
+@requires_c8
+def test_x3v2_4_plain_recount_checks_raw_and_reads_legacy(tmp_path):
+    log, _, _ = joined(tmp_path, 100, marker=False, new_rows=False)
+    clock, g = clock_file(log, slipped_frames(tmp_path), ops=())
+    assert g['dem_truot_kiem_gio']
+    ds = str(tmp_path / 'ds')
+    Path(ds).mkdir()
+    rl.migrate(ds)
+    rl.begin(ds, 'S', 'A-LADRC', 'HW', 'LADRC', 'O1-F02', '0.2', 'screen', gain_set='A-LADRC/G01')
+    row = rl.end(ds, 'hong_he_do', results_dir=str(tmp_path), fail_cause=rl.C8B_GIO_FAIL, c8b_gio=str(clock))
+    assert rl.check_c8b_rows([row], ds)[rl.map_key(row)] == 1
+    raw = sidecar(log, '.raw.jsonl')
+    packet = json.loads(raw.read_bytes().splitlines()[-1])
+    packet['b64'] = base64.b64encode(b'#gain,boot=eb77128d\n').decode()
+    with raw.open('a', encoding='utf-8') as f:
+        f.write(json.dumps(packet) + '\n')
+    with pytest.raises(rl.LogError, match='M2'):
+        rl.summary(ds)
+    legacy = dict(row)
+    legacy.pop('dem_truot_kiem_gio', None)
+    assert rl.check_c8b_rows([legacy], ds)[rl.map_key(row)] == 1
 
 
 @requires_c8

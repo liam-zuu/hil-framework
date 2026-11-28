@@ -304,7 +304,7 @@ def test_x3_18_so_h_requires_h1_for_heading_or_missing_quantity(tmp_path, headin
     d = json.loads(path.read_text(encoding='utf-8'))
     cd = d['calib_drift']
     del cd['version']  # historical gop omitted both version and heading evidence
-    cd.update(D_H_mm=.5, s0_session_sha256='0' * 64, s1_session_sha256='1' * 64)
+    cd['D_H_mm'] = .5
     path.write_text(json.dumps(d), encoding='utf-8')
     drift = {k: cd[k] for k in ('s0_session_sha256', 's1_session_sha256', 'D_H_mm', 'eps_H_mm', 'thieu_H1', 'vuot')}
     drift.update(kind='c7_calib_drift', version='c7_calib_drift_v2', tasks=['O1-F08'], tag_offset=[0, 0, 0],

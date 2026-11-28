@@ -1642,10 +1642,8 @@ def _time_file(goc: str, ref: dict, w: str, cell: dict) -> Tuple[dict, str, list
     return fg, logs[0]['file'], sorted(tt)
 
 
-def _m2(fg: dict, ops: list, w: str) -> None:
-    """GC6-2 (round 3): the slip counter of a time file recomputed from the operations of the run (score.json, CODE
-    19/11) by the rule of CODE_C8B design v7 7a (J v6 section 5 M2, J5-9): a slip counts unless the run is lost to an
-    operation, except a boot whose locked check ran on its whole window before the boot and slipped there."""
+def _m2_flags(fg: dict, ops: list, w: str) -> None:
+    """Check the declared counter against the score operations and the declared pre-boot result."""
     k1 = fg['kiem_gio_d1']
     tb = k1['truoc_boot']
     co = 'boot' in ops
@@ -1664,6 +1662,35 @@ def _m2(fg: dict, ops: list, w: str) -> None:
         raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}; from kiem_gio_d1 '
                             f'{k1.get("trang_thai")!r}, the operations {ops} and truoc_boot it is {want} (M2, J5-9; '
                             'GC6-2)')
+
+
+def _m2(fg, ops, w, *, root=None, log_path=None, khoa_ref=None):
+    _m2_flags(fg, ops, w)
+    if not fg['dem_truot_kiem_gio']:
+        return
+    if root is None or log_path is None:
+        raise GateFileError(f'{w}: M2 needs the run capture for a counted slip')
+    import c8b_gio as gio
+    try:
+        if 'boot' not in ops:
+            gio.check_plain_d1_log(log_path, root, fg['sha256']['esp32'])
+            return
+        if not _hex64(fg['sha256'].get('boot_raw')):
+            raise GateFileError(f'{w}: M2 needs the SHA of the raw boot evidence')
+        kho = _Kho(root)
+
+        def find_input(digest, source_file=None):
+            ref = kho.by(digest, w)
+            return os.path.join(root, kho.ref(ref['duong_dan'])['duong_dan'])
+
+        khoa = None
+        if fg['kiem_gio_d1'].get('trong_dai_c8') is not None:
+            if not khoa_ref or not any(s['sha256'] == khoa_ref['sha256'] for s in fg['nguon']):
+                raise GateFileError(f'{w}: M2 range check needs the C8 lock used for the time file')
+            khoa = _open_ref(root, khoa_ref, w)
+        gio.verify_preboot_slip(fg, log_path, root, find_input, khoa)
+    except (gio.GioError, gio.cu.InputError, OSError, ValueError, KeyError, IndexError, TypeError, csv.Error) as exc:
+        raise GateFileError(f'{w}: M2: {exc}') from exc
 
 
 def _scoring_file(goc: str, ref: dict, w: str, cell: dict, gio_ref: Optional[dict], clip: str) -> dict:
@@ -2457,7 +2484,8 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt != tops:
                     raise GateFileError(f'{w}: the time file states the operations {tt}, score.json {tops} (score.json '
                                         'wins: the time file was made from another list; GC6-2)')
-                _m2(fg, tops, f'{w}: file_gio')
+                _m2(fg, tops, f'{w}: file_gio', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']),
+                    khoa_ref=d['khoa_c8b'])
             # GC6-1 (rounds 3, 4): the log itself, hashed, named as thu_tu_clip.csv names the log of the clip, also on a
             # lost run without a time file
             lp = os.path.basename((row.get('log_pi') or '').strip().replace('\\', '/'))
@@ -2511,7 +2539,8 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt1 != tops or fg1['thao_tac_nguon']['sha256'] not in allowed:
                     raise GateFileError(f'{w}: the second time file states the operations {tt1} from another '
                                         f'source; the run has {tops} (GC6-2)')
-                _m2(fg1, tops, f'{w}: file_gio_h1')
+                _m2(fg1, tops, f'{w}: file_gio_h1', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']),
+                    khoa_ref=d['khoa_c8b'])
             src = set()
             thieu = False
             for (fcx, ndx, _), fgx, ix in zip(scorings, (fg, fg1), idxs):

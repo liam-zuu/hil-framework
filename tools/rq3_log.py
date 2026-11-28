@@ -2462,17 +2462,19 @@ def check_khong_nut_rows(tun: List[dict], ds: str) -> None:
 def _clock_slip(r: dict, ds: str) -> bool:
     cause, flag = r.get('fail_cause'), r.get('dem_truot_kiem_gio', '')
     sha = r.get('c8b_gio_sha256', '')
-    if cause != BOOT_FAIL or not (flag or sha):
+    if cause == C8B_GIO_FAIL and not flag:
+        return True  # Historical plain D1 rows predate the verified count flag.
+    if cause not in (BOOT_FAIL, C8B_GIO_FAIL) or not (flag or sha):
         if flag:
             raise LogError(f"{r.get('run_uid')}: unexpected dem_truot_kiem_gio for {cause}")
-        return cause == C8B_GIO_FAIL
+        return False
     if r.get('platform') != 'HW' or r.get('run_outcome') != 'hong_he_do' or flag not in ('true', 'false') or not _hex64(sha):
-        raise LogError(f"{r.get('run_uid')}: a boot with clock evidence needs a floor loss, time file SHA and verified count flag")
+        raise LogError(f"{r.get('run_uid')}: clock evidence needs a floor loss, time file SHA and verified count flag")
     rd = _results_dir(r, ds)
     path = rd and _file_by_sha(rd, sha)
     if not path:
         raise LogError(f"{r.get('run_uid')}: time file {sha} missing or changed")
-    got, count = _read_clock_evidence(path, r.get('trajectory'), rd, boot=True, row=r)
+    got, count, _ = _read_clock_evidence(path, r.get('trajectory'), rd, boot=cause == BOOT_FAIL, row=r)
     if got != sha or flag != str(count).lower():
         raise LogError(f"{r.get('run_uid')}: dem_truot_kiem_gio or SHA differs from its time file")
     return count
@@ -2506,10 +2508,10 @@ C8B_HASH_MAX_BYTES = 200 * 2 ** 20       # [DE XUAT] files hashed when looking f
 C8B_HASH_SKIP = ('.mov', '.mp4', '.m4v')  # clips (L88) are never the scored inputs
 
 
-def _hashes_under(folder: str, skip: str = '') -> set:
-    """sha256 of the files under `folder` that may be scored inputs (links resolved inside it; clips, files above
+def _hashes_under(folder: str, skip: str = '') -> dict:
+    """Paths by sha256 under `folder` that may be scored inputs (links resolved inside it; clips, files above
     C8B_HASH_MAX_BYTES, unreadable files and `skip` left out)."""
-    out = set()
+    out = defaultdict(list)
     for root, _, names in os.walk(folder):
         for n in names:
             p = os.path.join(root, n)
@@ -2520,7 +2522,7 @@ def _hashes_under(folder: str, skip: str = '') -> set:
                 continue
             try:
                 if os.path.isfile(p) and os.path.getsize(p) <= C8B_HASH_MAX_BYTES and _inside(p, folder):
-                    out.add(sha256_file(p))
+                    out[sha256_file(p)].append(p)
             except OSError:
                 continue
     return out
@@ -2641,7 +2643,7 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
         if (count or 'thao_tac' in tb) and (not isinstance(tb.get('thao_tac'), list) or 'boot' not in tb['thao_tac']):
             raise LogError(f'--c8b-gio {path!r}: truoc_boot.thao_tac does not report a boot (M2)')
         try:
-            gate_c8._m2(d, ['boot'], f'--c8b-gio {path!r}')
+            gate_c8._m2_flags(d, ['boot'], f'--c8b-gio {path!r}')
         except gate_c8.GateFileError as exc:
             raise LogError(str(exc))
         window = d.get('cua_so_ghep_log_s')
@@ -2656,33 +2658,67 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
         raise LogError(f'--c8b-gio {path!r}: the time file of task {d.get("task")!r}, the run is {task!r} (GT1-8)')
     if boot and count and (not results_dir or row is None):
         raise LogError('M2: a counted pre-boot slip needs the ESP32 log of the run')
+    capture = None
     if results_dir is not None:
         sh = d.get('sha256')
         if not isinstance(sh, dict) or any(not _hex64(sh.get(k)) for k in C8B_GIO_INPUTS):
             raise LogError(f'--c8b-gio {path!r}: no sha256 {{{", ".join(C8B_GIO_INPUTS)}}} of 64 lowercase hex digits '
                            f'({C8B_GIO_FORMAT}, the inputs of the run; GT1-8)')
-        if boot and (count or 'boot_raw' in sh or 'boot_events' in sh):
-            checks = d.get('kiem')
-            if (not isinstance(checks, dict) or not isinstance(tb, dict) or 't_boot_log_s' not in tb
-                    or not gate_c8._same(checks.get('t_boot_log_s'), tb['t_boot_log_s'])):
-                raise LogError('M2: pre-boot evidence disagrees with the boot time of the clock check')
-            _check_preboot_log(esp32_path(row, results_dir), sh, d.get('cua_so_ghep_log_s'), tb['t_boot_log_s'], results_dir)
-            if count:
-                source = d.get('thao_tac_nguon')
-                score_sha = source.get('sha256') if isinstance(source, dict) else None
-                score_path = _file_by_sha(results_dir, score_sha) if _hex64(score_sha) else None
-                if score_path is None:
-                    raise LogError('M2: missing or changed source score for the reported boot')
-                score, digest = read_json_sha(score_path, 'M2 source score')
-                if (digest != score_sha or not isinstance(score, dict) or score.get('esp32_sha256') != sh['esp32']
-                        or not isinstance(score.get('thao_tac'), list) or 'boot' not in score['thao_tac']):
-                    raise LogError('M2: the source score does not report a boot for this ESP32 log')
         have = _hashes_under(results_dir, skip=path)
         miss = [k for k in C8B_GIO_INPUTS if sh[k] not in have]
         if miss:
             raise LogError(f'--c8b-gio {path!r}: the {" and ".join(miss)} input(s) it was made from are not files under '
                            f'the run folder {results_dir!r} (the time file of another run? GT1-8)')
-    return sha, count
+        if boot and (count or 'boot_raw' in sh or 'boot_events' in sh):
+            checks = d.get('kiem')
+            if (not isinstance(checks, dict) or not isinstance(tb, dict) or 't_boot_log_s' not in tb
+                    or not gate_c8._same(checks.get('t_boot_log_s'), tb['t_boot_log_s'])):
+                raise LogError('M2: pre-boot evidence disagrees with the boot time of the clock check')
+            if not count:
+                _check_preboot_log(esp32_path(row, results_dir), sh, d.get('cua_so_ghep_log_s'), tb['t_boot_log_s'], results_dir)
+        if count:
+            capture = _check_counted_clock(d, row or {}, results_dir, have, boot)
+    return sha, count, capture
+
+
+def _check_counted_clock(clock, row, results_dir, inputs, boot):
+    import c8b_gio as gio
+    sh = clock['sha256']
+    source = clock.get('thao_tac_nguon')
+    digest = source.get('sha256') if isinstance(source, dict) else None
+    if not _hex64(digest) or digest not in inputs:
+        raise LogError('M2: missing or changed source score for this run (c8b_gio --score)')
+    path = esp32_path(row, results_dir)
+    captures = inputs[sh['esp32']]
+    try:
+        if not boot and not row.get('esp32_log') and not os.path.exists(path):
+            if len(captures) != 1:
+                raise LogError('M2: multiple copies of the run capture, give --esp32-log')
+            path, = captures
+        if not os.path.isfile(path) or not any(os.path.samefile(path, p) for p in captures):
+            raise LogError('M2: the time file does not name the ESP32 log of the run')
+        ops, src = gio.score_thao_tac(inputs[digest][0], path)
+        tb = clock['kiem_gio_d1'].get('truoc_boot', {})
+        if (src['sha256'] != digest or not isinstance(tb, dict) or set(tb.get('thao_tac', [])) != set(ops)
+                or ('boot' in ops) != boot or (not boot and ops)):
+            raise LogError('M2: the source score operations disagree with the logged cause')
+        if boot:
+            def find_input(sha, source_file=None):
+                if _hex64(sha) and sha in inputs:
+                    return inputs[sha][0]
+                # K borrows its upper bound from F runs in the same camera session.
+                if _hex64(sha) and isinstance(source_file, str) and os.path.isabs(source_file):
+                    return source_file  # u_tu_luot_f checks the bytes against this SHA
+                raise LogError(f'M2: missing clock input with SHA {sha!r}')
+
+            gio.verify_preboot_slip(clock, path, results_dir, find_input)
+        else:
+            # A spare copy of the CSV without its sidecars cannot hide a transition in the capture.
+            for p in captures:
+                gio.check_plain_d1_log(p, results_dir, sh['esp32'])
+    except (gio.GioError, gio.cu.InputError, OSError, ValueError, KeyError, IndexError, TypeError, csv.Error) as exc:
+        raise LogError(f'M2: {exc}') from exc
+    return os.path.relpath(path, results_dir)
 
 
 # ── C8b v3 §5: session premise and shifted-anchor bound of campaign car runs (CODE_GATE 18/11) ──────────────
@@ -3533,8 +3569,10 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         if not results_dir or not os.path.isdir(results_dir) or not _inside(c8b_gio, results_dir):   # GT1-8
             raise LogError(f'--c8b-gio {c8b_gio!r}: the C8b time file of this run, under its --results-dir folder '
                            f'({results_dir!r}; GT1-8)')
-        c8b_sha, clock_slip = _read_clock_evidence(c8b_gio, run['row'].get('trajectory'), results_dir,
-                                                   boot=fail_cause == BOOT_FAIL, row=evidence_row)
+        c8b_sha, clock_slip, capture = _read_clock_evidence(c8b_gio, run['row'].get('trajectory'), results_dir,
+                                                            boot=fail_cause == BOOT_FAIL, row=evidence_row)
+        if capture and not esp32_log:
+            evidence_row['esp32_log'] = capture
     if gate_khong_nut:                                                                       # F11 (KG-2)
         if gate is not None or not gate_sha256 or plat != 'HW':
             raise LogError('a c8b_luoi file without a scored node is the scorer file (gate_v3 null) of a floor run')
@@ -3625,7 +3663,7 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         row['notes'] = (row.get('notes', '') + ' ' + notes).strip()
     if c8b_sha:
         row['c8b_gio_sha256'] = c8b_sha
-        if fail_cause == BOOT_FAIL:
+        if fail_cause in (C8B_GIO_FAIL, BOOT_FAIL):
             row['dem_truot_kiem_gio'] = str(clock_slip).lower()
     if gain_file:
         try:

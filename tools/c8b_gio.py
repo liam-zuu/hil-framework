@@ -344,6 +344,24 @@ def covered_boot_time(rows, window):
     return float(times[-1])
 
 
+def check_capture_paths(log_path, root):
+    folder = Path(root).resolve()
+    for suffix in ('', '.events.txt', '.raw.jsonl', '.segments.csv'):
+        if not Path(log_path + suffix).resolve().is_relative_to(folder):
+            raise GioError(f'{log_path + suffix}: capture evidence outside the run folder')
+
+
+def check_plain_d1_log(log_path, root, esp_sha):
+    """A plain D1 count cannot override a changed boot ID in this capture."""
+    check_capture_paths(log_path, root)
+    if _event_transition(Path(log_path + '.events.txt')) is not None:
+        raise GioError('changed boot ID in the events of a plain D1 slip')
+    if Path(log_path + '.raw.jsonl').is_file():
+        _, _, boundary = read_log_evidence(log_path, scored_boot=True, expected_sha=esp_sha)
+        if boundary is not None:
+            raise GioError('changed boot ID in the raw packets of a plain D1 slip')
+
+
 def controller_of(log_path):
     """C8BS-14: the controller of the run from the '#gain ... ctrl=X' lines of the logger events file
     (<log>.events.txt); None when the file or the lines are missing or name more than one controller."""
@@ -625,9 +643,12 @@ def match(t_cam, v_cam, valid, t_log, v_log, window_log, coarse, kiem=None):
 
 # ── frames ───────────────────────────────────────────────────────────────────────────────────
 
-def read_frames(path):
+def read_frames(path, expected_sha=None):
     cu.check_path(path)
-    with open(path, newline='', encoding='utf-8') as f:
+    data = Path(path).read_bytes()
+    if expected_sha is not None and hashlib.sha256(data).hexdigest() != expected_sha:
+        raise GioError('the frames differ from the SHA in the time file')
+    with io.TextIOWrapper(io.BytesIO(data), newline='', encoding='utf-8') as f:
         fr = list(csv.DictReader(f))
     if not fr:
         raise GioError(f'{path}: no frame')
@@ -782,7 +803,7 @@ def nodes(c, h, step=STEP_S):
         k += 1
 
 
-def u_tu_luot_f(files, controller):
+def u_tu_luot_f(files, controller, *, expected_shas=None):
     """K upper bound from F runs of the SAME camera part (Liam 22/11, Fable (ii)(b) b3): the largest
     U~ - D(speed_cnt) over the given clock files, each a c8b_gio_v1 file with ket_luan ok of an F task and of the same
     controller as this run (the caller gives the F runs of the same part; the controller is the check of that).
@@ -790,24 +811,29 @@ def u_tu_luot_f(files, controller):
     if not files:
         return None, []
     src = []
-    for p in files:
+    for i, p in enumerate(files):
         cu.check_path(p)
-        with open(p, encoding='utf-8') as f:
-            g = json.load(f)
-        if g.get('format') != FORMAT or g.get('ket_luan') != 'ok' or not str(g.get('task', '')).startswith('O1-F'):
+        data = Path(p).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if expected_shas is not None and digest != expected_shas[i]:
+            raise GioError(f'{p}: F clock SHA differs from the time file')
+        g = json.loads(data)
+        if (not isinstance(g, dict) or g.get('format') != FORMAT or g.get('ket_luan') != 'ok'
+                or not str(g.get('task', '')).startswith('O1-F')):
             raise GioError(f'{p}: not a c8b_gio_v1 file of an F run with ket_luan ok (--u-tu-luot-F)')
         if g.get('controller') != controller:
             raise GioError(f'{p}: controller {g.get("controller")!r} is not {controller!r} of this run: not the same '
                            f'camera part (--u-tu-luot-F)')
         d = g['U_s'] - g['kenh']['speed_cnt']['D_s']
-        src.append(dict(file=os.path.abspath(p), sha256=cu.sha256(p), task=g['task'], U_tru_D_speed_s=float(d)))
+        src.append(dict(file=os.path.abspath(p), sha256=digest, task=g['task'], U_tru_D_speed_s=float(d)))
     return max(x['U_tru_D_speed_s'] for x in src), src
 
 
-def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_tac=(), u_tu_f=None):
+def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_tac=(), u_tu_f=None, *, expected_sha=None):
     """u_tu_f: (delta_s, sources) of u_tu_luot_f, for a task without an IMU channel judged (K)."""
-    F = read_frames(frames_path)
-    rows, n_dup, boundary = read_log_evidence(log_path, scored_boot='boot' in thao_tac)
+    F = read_frames(frames_path, expected_sha['frames'] if expected_sha is not None else None)
+    rows, n_dup, boundary = read_log_evidence(log_path, scored_boot='boot' in thao_tac,
+                                             expected_sha=expected_sha['esp32'] if expected_sha is not None else None)
     kiem = dict(n_dup_dropped=n_dup, t_boot_log_s=None)
     out = dict(format=FORMAT, task=task, kiem=kiem)
     if boundary is not None:
@@ -1037,6 +1063,54 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
 THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lost to an operation
 
 
+def verify_preboot_slip(clock, log_path, root, find_input, khoa=None):
+    """Replay the generator on the SHA-bound inputs and the old-boot prefix of the run."""
+    check_capture_paths(log_path, root)
+    sh = clock['sha256']
+    if not sh.get('boot_raw'):
+        raise GioError('missing raw SHA for the pre-boot clock check')
+    task = clock['task']
+    u_tu_f = None
+    if task in KENH_KHONG_QUAY:
+        sources = clock['uoc_luong_gia_dinh']['nguon']
+        shas = [ref['sha256'] for ref in sources]
+        files = [find_input(ref['sha256'], ref.get('file')) for ref in sources]
+        controller, _ = controller_of(log_path)
+        u_tu_f = u_tu_luot_f(files, controller, expected_shas=shas)
+    measured, _, _ = analyse(find_input(sh['frames']), log_path, task, khoa=khoa, thao_tac=['boot'],
+                             u_tu_f=u_tu_f, expected_sha=sh)
+    if measured.get('sha256') != {k: sh[k] for k in ('esp32', 'boot_raw', 'boot_events') if k in sh}:
+        raise GioError('missing or changed boot ID evidence for the ESP32 log of the run')
+    if measured['dem_truot_kiem_gio'] is not True:
+        raise GioError('the matched pre-boot window does not establish a D1 slip')
+    k1 = clock['kiem_gio_d1']
+    boot_time = measured['kiem']['t_boot_log_s']
+    if boot_time != k1['truoc_boot']['t_boot_log_s'] or boot_time != clock['kiem']['t_boot_log_s']:
+        raise GioError('declared boot time differs from the last old-boot sample')
+
+    def same(a, b):
+        # The fit uses floating-point correlation and parabolic interpolation.
+        return type(a) in (float, int) and math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
+
+    def same_window(a, b):
+        return isinstance(a, list) and len(a) == 2 and all(same(t, u) for t, u in zip(a, b))
+
+    judged = measured['kenh_xet']
+    if clock.get('kenh_xet', judged) != judged:
+        raise GioError('declared D1 channels differ from the judged channels of the task')
+    for ch in judged:
+        claim, fit = clock['kenh'][ch], measured['kenh'][ch]
+        if (not isinstance(claim, dict) or claim.get('xet', True) is not True or claim.get('ok') is not fit['ok']
+                or not same(claim.get('D_s'), fit['D_s'])
+                or not same_window(claim.get('window_log_s'), fit['window_log_s'])):
+            raise GioError(f'{ch}: declared D1 fit differs from the match on the locked log and frames')
+    if (not same_window(clock.get('cua_so_ghep_log_s'), measured['cua_so_ghep_log_s'])
+            or not all(same(clock.get(k), measured[k]) for k in ('L_s', 'U_s'))
+            or any(k1.get(k) is not measured['kiem_gio_d1'][k] for k in ('L_le_U', 'ghep_ok'))
+            or (khoa is not None and k1.get('trong_dai_c8') is not measured['kiem_gio_d1']['trong_dai_c8'])):
+        raise GioError('declared D1 window or clock bounds differ from the replay')
+
+
 def score_thao_tac(score_path, log_path):
     """The operator kinds of the run from the scorer's score.json (c7_score relative mode: thao_tac [kinds], absent
     when none; esp32_sha256 must be the log given). Returns (kinds, {file, sha256})."""
@@ -1047,7 +1121,9 @@ def score_thao_tac(score_path, log_path):
         raise GioError(f'{score_path}: not a score.json')
     if sc.get('esp32_sha256') != cu.sha256(log_path):
         raise GioError(f'{score_path}: esp32_sha256 is not the log given: the score of another run')
-    tt = sc.get('thao_tac') or []
+    tt = sc.get('thao_tac')
+    if tt is None:
+        tt = []
     if not isinstance(tt, list) or any(x not in THAO_TAC for x in tt):
         raise GioError(f'{score_path}: thao_tac {tt!r}: kinds must be in {THAO_TAC} (CODE 19/11, CT3-6)')
     return tuple(tt), dict(file=os.path.abspath(score_path), sha256=hashlib.sha256(data).hexdigest())
