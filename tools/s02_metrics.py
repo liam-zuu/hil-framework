@@ -814,6 +814,8 @@ def run_status(r):
     res = (r.get('result') or '').strip().lower()
     why = (r.get('reason') or '').strip()
     hs = (r.get('block_status') or '').strip()
+    if hs == 'interrupted' and not res:                 # S2C3-3 (Sol round 3): a run not started, not history
+        return 'chua_chay', 'interrupted block, run not started'
     if hs in ('battery_rerun', 'interrupted'):         # S02 v1.24: an interrupted block is history too (P2-5)
         return hs, why
     if res == 'replaced':
@@ -1090,7 +1092,7 @@ def cell_line(key, c, refused=None):
     if hist:
         s += '; history: ' + ', '.join(f'{k} {c[k]}' for k in hist)
     if later:
-        s += '; not scored (--den-khoi): ' + ', '.join(f'{k} {c[k]}' for k in later)
+        s += '; not scored: ' + ', '.join(f'{k} {c[k]}' for k in later)
     return s
 
 

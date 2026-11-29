@@ -604,8 +604,11 @@ def test_s2k2_a_later_block_keeps_the_condition_order(tmp_path):
     again = [dict(r, block='21', run_id=r['run_id'] + '_b', rerun_of_block='1') for r in b1]   # the whole block
     rest = [dict(r) for r in rr if r['block'] != '1']
     first_floor = next(i for i, r in enumerate(rest) if r['condition'] == 'floor')
-    ok = rerun + rest[:first_floor] + again + rest[first_floor:]           # re-run before the floor blocks
+    ok = rerun + again + rest                                              # re-run before block 2 (S2C3-1)
     assert sp.check(ok, blocks, sp.REPS_MAIN) == [], sp.check(ok, blocks, sp.REPS_MAIN)
+    mid = rerun + rest[:first_floor] + again + rest[first_floor:]          # after blocks 2..10: S2C3-1 refuses
+    p = sp.check(mid, blocks, sp.REPS_MAIN)
+    assert any(x.startswith('block 21: the re-run of block 1 runs after planned block 2') for x in p), p
     late = rerun + rest + again                                            # re-run after every floor block
     p = sp.check(late, blocks, sp.REPS_MAIN)
     assert any(x.startswith('block 21 (lifted) runs after block 11 (floor)') for x in p), p
@@ -836,7 +839,7 @@ def test_metrics_den_khoi_does_not_score_rows_not_run(tmp_path):
     res = sm.run_dir_metrics(str(d), 'm2.csv', den_khoi=10)
     assert res[0]['status'] == 'chua_dien'
     line = sm.cell_line(('A-L1', 'real', 'PID'), {'chua_chay': 5})
-    assert 'not scored (--den-khoi): chua_chay 5' in line and 'ok 0 / 5' in line
+    assert 'not scored: chua_chay 5' in line and 'ok 0 / 5' in line
 
 
 # Sol round 1 of fix/s02-check-tung-buoi (S2C-1..8): 03_CODE/docs/review/raw/2026-11-29_Sol_s02_check_tung_buoi/tra_loi.md
@@ -1034,7 +1037,8 @@ def test_s2c2_3_a_duplicate_key_in_meta_yaml_is_refused(tmp_path, capsys):
     assert sp.main(['check', str(d)]) == 1
     (d / 'meta.yaml').write_text(f'a: &x {{b: 1}}\nc:\n  <<: *x\ncau_hinh:\n  s02_plan_json_sha256: {good}\n',
                                  encoding='utf-8')
-    assert sp.main(['check', str(d)]) == 0                 # valid YAML (an anchor, a merge key) still read
+    assert sp.main(['check', str(d)]) == 1                 # S2C3-6: a merge key is refused too
+    assert 'merge key' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('body', ['cau_hinh: [1, 2]\n', 'cau_hinh: 7\n', '- 1\n',
@@ -1072,7 +1076,7 @@ def test_s2c2_5_a_later_block_with_a_key_outside_the_plan_is_not_scored(tmp_path
     res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
     assert res[k + 1]['status'] == 'ngoai_plan', res[k + 1]
     line = sm.cell_line(('A-L1', 'real', 'PID'), {'ngoai_plan': 1})
-    assert 'not scored (--den-khoi): ngoai_plan 1' in line
+    assert 'not scored: ngoai_plan 1' in line
 
 
 def test_s2c2_6_metrics_den_khoi_reports_a_missing_manifest_or_column(tmp_path):
@@ -1163,7 +1167,7 @@ def _interrupted(rows, b, ran=1):
     for k, i in enumerate(ix):
         rows[i]['block_status'] = 'interrupted'
         if k >= ran:
-            rows[i].update(result='', missing_pct='', gen_pause_n='')
+            rows[i].update(result='', missing_pct='', gen_pause_n='', reason='', cause_group='', aborted='')
     rows[ix[-1]]['v_batt_end'] = ''
     return ix
 
@@ -1178,7 +1182,8 @@ def test_v124_s2c5_an_interrupted_block_waits_then_runs_again_whole(tmp_path, ca
     assert sp.main(['check', str(d), '--den-khoi', '10']) == 0      # 2882d99: N=10 refused (empty rows)
     assert '#cho block 10: interrupted' in capsys.readouterr().out
     res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
-    assert {res[i]['status'] for i in ix} == {'interrupted'}, [res[i] for i in ix]
+    # S2C3-3 (Sol round 3): the run made is history, the runs not started are not
+    assert [res[i]['status'] for i in ix] == ['interrupted'] + ['chua_chay'] * (len(ix) - 1), [res[i] for i in ix]
     gap = [dict(r) for r in rows]
     gap[ix[0]].update(result='')
     gap[ix[1]].update(result='completed', missing_pct='0', gen_pause_n='0')   # an empty run before a run made
@@ -1211,3 +1216,121 @@ def test_v124_a_runs_csv_planned_before_v124_has_no_column(tmp_path, capsys):
         w.writerows(rr)
     capsys.readouterr()
     assert sp.main(['check', str(d)]) == 0, capsys.readouterr().out
+
+
+# Sol round 3 of fix/s02-check-tung-buoi (S2C3-1..8): raw/2026-11-29_Sol_s02_check_tung_buoi_vong3/tra_loi.md
+
+def _after_block(rows, b, new):
+    k = max(i for i, r in enumerate(rows) if r['block'] == b) + 1
+    return rows[:k] + new + rows[k:]
+
+
+def test_s2c3_1_a_rerun_after_the_next_planned_block_is_refused(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    b14 = [dict(r) for r in rr if r['block'] == '14']
+    for n in (15, None):
+        rows = _after(rr, 15) if n else [dict(r) for r in rr]
+        _interrupted(rows, '14')                         # floor block 14 stopped (charging)
+        late = _after_block(rows, '15', _blk(b14, '21', 'r21_', rerun_of_block='14'))   # run again after 15
+        p = sp.check(late, pj['blocks'], sp.REPS_MAIN, n)
+        assert any(x.startswith('block 21: the re-run of block 14 runs after planned block 15') for x in p), (n, p)
+        ok = _after_block(rows, '14', _blk(b14, '21', 'r21_', rerun_of_block='14'))
+        assert sp.check(ok, pj['blocks'], sp.REPS_MAIN, n) == [], (n, sp.check(ok, pj['blocks'], sp.REPS_MAIN, n))
+
+
+def test_s2c3_2_an_interrupted_replacement_block_waits(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _after(rr, 14)
+    i11 = [i for i, r in enumerate(rows) if r['block'] == '11']
+    src = [dict(rows[i]) for i in i11[:2]]
+    for i in i11[:2]:
+        rows[i] = dict(rows[i], result='replaced', cause_group='1', reason='camera_lost (gap)')
+    b21 = _blk(src, '21', 'x21_', block_status='interrupted')
+    b21[1].update(result='', missing_pct='', gen_pause_n='', v_batt_end='')   # stopped after its first run
+    rows = _after_block(rows, '14', b21)
+    _write(d / 'runs.csv', rows)
+    capsys.readouterr()
+    assert sp.main(['check', str(d), '--den-khoi', '14']) == 0          # f4e6a8b: block 12 "already ran"
+    assert '#cho block 21: interrupted' in capsys.readouterr().out
+    again = _after_block(rows, '21', _blk(src, '22', 'x22_', rerun_of_block='21'))
+    assert sp.check(again, pj['blocks'], sp.REPS_MAIN, 14) == [], sp.check(again, pj['blocks'], sp.REPS_MAIN, 14)
+
+
+def test_s2c3_3_interrupted_needs_a_run_made_and_a_run_not_started(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    base = _after(rr, 10)
+    for ran, want in ((0, 'no run of it has a result'), (3, 'every run of it has a result')):
+        rows = [dict(r) for r in base]
+        _interrupted(rows, '10', ran=ran)
+        p = sp.check(rows, pj['blocks'], sp.REPS_MAIN, 10)
+        assert any(x.startswith('block 10: interrupted, but ') and want in x for x in p), (ran, p)
+    rows = [dict(r) for r in base]
+    ix = _interrupted(rows, '10')
+    rows[ix[-1]].update(aborted='1', reason='estop')     # a run stopped part way is not a run not started
+    p = sp.check(rows, pj['blocks'], sp.REPS_MAIN, 10)
+    assert any(x.startswith(f'line {ix[-1] + 2} ') and "aborted, reason" in x for x in p), p
+
+
+def test_s2c3_4_a_run_not_started_does_not_reset_the_clock_sync_count():
+    old = _rows(('A-L1', 1, 'replaced', '1', CSF), ('A-L1', 1, 'replaced', '1', CSF), ('A-L2', 1, 'completed', '', ''),
+                ('A-L1', 1, '', '', ''), v=('12.4', ''))
+    for r in old:
+        r['block_status'] = 'interrupted'
+    old[-1].update(missing_pct='', gen_pause_n='')
+    new = _rows(('A-L1', 1, 'replaced', '1', CSF), ('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''),
+                block='2', rerun_of='1')
+    p = sp.check(old + new)
+    assert len(p) == 1 and 'stop' in p[0] and 'lines [2, 3, 6]' in p[0], p
+
+
+def test_s2c3_5_a_rerun_runs_exactly_the_tests_of_its_block(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    ok = _s2c2_7_rows(rr)
+    i23 = next(i for i, r in enumerate(ok) if r['block'] == '23')
+    b22 = next(r for r in ok if r['block'] == '22')
+    extra = ok[:i23] + [dict(b22, block='23', run_id='b23', rerun_of_block='21', v_batt_start='12.4', v_batt_end='')] \
+        + [dict(ok[i23], v_batt_start='')] + ok[i23 + 1:]
+    p = sp.check(extra, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 21: the re-run block 23 of') and f"runs {[b22['test_id']]} not in it" in x
+               for x in p), p
+
+
+def test_s2c3_6_a_merge_key_in_meta_yaml_is_refused(tmp_path, capsys):
+    import hashlib
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    good = hashlib.sha256((d / 's02_plan.json').read_bytes()).hexdigest()
+    for body in (f'cau_hinh:\n  <<: {{s02_plan_json_sha256: {"0" * 64}, s02_plan_json_sha256: {good}}}\n',
+                 f'b: &b {{x: 1}}\ncau_hinh:\n  <<: *b\n  s02_plan_json_sha256: {good}\n'):
+        (d / 'meta.yaml').write_text(body, encoding='utf-8')
+        capsys.readouterr()
+        assert sp.main(['check', str(d)]) == 1, body
+        assert 'merge key' in capsys.readouterr().out
+
+
+def test_s2c3_7_a_planned_block_without_a_number(tmp_path):
+    import json
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _broken_upto(_after(rr, 10), 10)
+    i11 = next(i for i, r in enumerate(rows) if r['block'] == '11')
+    rows[i11].update(result='completed', missing_pct='0', gen_pause_n='0')
+    _write(d / 'runs.csv', rows)
+    blocks = [dict(bl) for bl in pj['blocks']]
+    del blocks[10]['block']
+    (d / 's02_plan.json').write_text(json.dumps(dict(pj, blocks=blocks)), encoding='utf-8')
+    with pytest.raises(sm.ScopeError, match='no block number'):
+        sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    for n in (10, None):
+        p = sp.check([dict(r) for r in rows], blocks, sp.REPS_MAIN, n)
+        assert any('no block number' in x for x in p), (n, p)
+
+
+def test_s2c3_8_an_old_runs_csv_with_a_rerun_says_to_add_the_column(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _rerun_rows(rr, pj['blocks'][0]['tests'])
+    for r in rows:
+        del r['rerun_of_block']
+    p = sp.check(rows, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 1: battery_rerun but no later block') and 'add the rerun_of_block column' in x
+               for x in p), p

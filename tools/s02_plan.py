@@ -87,6 +87,7 @@ OPTIONAL_COLUMNS = (RERUN_COL,)                # a runs.csv planned before v1.24
 RESULTS = ('completed', 'broken', 'replaced')
 BLOCK_STATUS = ('', 'ok', 'battery_rerun', 'interrupted')   # S2P1-9: battery sagged > 0.3 V; v1.24: stopped part way
 HIST_STATUS = ('battery_rerun', 'interrupted')              # blocks run again whole, their rows history (P2-5)
+NOT_STARTED_EMPTY = ('v_batt_start', 'aborted', 'reason', 'cause_group', 'missing_pct', 'gen_pause_n')   # S2C3-3
 SAG_MAX_V = Decimal('0.3')                     # P2-5; compared as decimals of the written values (S2P2-4)
 REPS_MAIN = 5                                  # P2-4: 5 runs per cell; another N only as a declared trial (S2P1-8)
 HIL_ARGS = '--ground traction --mu 0.436 --imu-noise 20'     # S02 P2-2: traction, mu_hd 0.436, IMU 20 Hz
@@ -293,6 +294,17 @@ def _block_problems(rows, blocks, planned, rer=None):
                 # S2K-6 (Sol round 1): a test run early is kept only as a wrong test run by mistake, group 3 (P2-5)
                 out.append(f"block {b}: {r['run_id']} ({t}) runs before {plan_t[i]} (planned order {plan_t}; P2-2)")
                 break
+    # S2C3-1 (Sol round 3 of this branch): a re-run standing for the planned block P runs before every planned block
+    # after P (P2-5: the remaining blocks in the planned order), however it was found (a re-run written late)
+    ppos = {str(bl['block']).strip(): k for k, bl in enumerate(planned)}
+    for b in blocks:
+        p = _root(rer[b], pb, rer) if b in rer else None
+        if p is None:
+            continue
+        q = next((x for x in blocks if x in ppos and ppos[x] > ppos[p] and idx[x][0] < idx[b][0]), None)
+        if q is not None:
+            out.append(f'block {b}: the re-run of block {rer[b]} runs after planned block {q} (the remaining blocks '
+                       'in the planned order, P2-5)')
     return out
 
 
@@ -307,6 +319,11 @@ def _system_fault(r):
     return next((f for f in SYSTEM_FAULTS if why.startswith(f)), '')
 
 
+def _not_started(r):
+    """A run not started of an interrupted block (S02 v1.24): its result empty."""
+    return r['block_status'].strip() == 'interrupted' and not (r['result'] or '').strip()
+
+
 def _sync_fail_streaks(rows):
     """S02 v1.17 P2-5 (Liam 17/11, CODE_S02): SYNC_FAIL_STOP runs in a row of one test and one controller (rows of
     the pair in file order, across repetitions, a battery_rerun block included: its video was matched all the same)
@@ -314,6 +331,8 @@ def _sync_fail_streaks(rows):
     the run). Any other row of the pair resets the count."""
     out, run = [], {}
     for i, r in enumerate(rows, start=2):
+        if _not_started(r):                           # S2C3-4 (Sol round 3): not a run, no reset
+            continue
         pair = (r['test_id'].strip(), r['controller'].strip())
         if r['result'].strip() == 'replaced' and _system_fault(r) == 'clock_sync_failed':
             run.setdefault(pair, []).append(i)
@@ -323,6 +342,14 @@ def _sync_fail_streaks(rows):
         else:
             run[pair] = []
     return out
+
+
+def _root(b, pb, rer):
+    """The planned block a block b stands for: b itself (planned), or through rerun_of_block (a re-run of a re-run
+    ... of a planned block); None for a replacement block or a re-run of one (S2C3-1, S2C3-2, Sol round 3)."""
+    while b not in pb and b in rer:
+        b = rer[b]
+    return b if b in pb else None
 
 
 def _rerun_map(blocks, key, planned):
@@ -369,8 +396,11 @@ def pham_vi(rows, planned, den_khoi):
     with the key of a planned block after N, 'ngoai_plan' = a later block with the key of no planned block (S2C2-5,
     check reports it). s02_metrics --den-khoi uses the same scope (S2C-2). Rows are read with .get (S2C2-6: a
     runs.csv without a column is reported by check, not raised here)."""
+    bad = [k for k, bl in enumerate(planned) if not isinstance(bl, dict) or _num(bl.get('block')) is None]
+    if bad:                                           # S2C3-7 (Sol round 3): the scope cannot be placed
+        raise ValueError(f's02_plan.json: planned blocks {bad[:5]} (list index) have no block number')
     pb = {str(bl.get('block')).strip(): bl for bl in planned}
-    late = {b for b, bl in pb.items() if _num(bl.get('block')) is not None and int(bl['block']) > den_khoi}
+    late = {b for b, bl in pb.items() if int(bl['block']) > den_khoi}
     late_keys, keys = set(), set()
     for b, bl in pb.items():
         rep = _num(bl.get('rep'))
@@ -422,27 +452,22 @@ def _partial(rows, planned, den_khoi):
     return keep, [bl for bl in planned if str(bl['block']).strip() not in late], out
 
 
-def _late_ran(rows, blocks, bkey, planned, full):
+def _late_ran(rows, blocks, bkey, planned, full, rer):
     """S2C2-2 (Sol round 2 of this branch; P2-2, P2-5): work left for a later session is due only while it can still
     run in order. Returns why(block, battery): why it no longer can, or ''. battery (a battery_rerun block waiting for
     its re-run): a planned block after its own (a later block: after the planned block of its key) has a result, or a
     block of a later condition has one; a replaced run waiting for its later run (battery False): a block of a later
     condition has a result (replacement blocks of one condition have no order rule). rows, blocks, bkey: as in check;
-    planned: the planned blocks 1..N; full: the whole plan (its condition order). A later block is placed by its key
-    (a v1.24 re-run has the key of the block it runs again, so the same planned block)."""
+    planned: the planned blocks 1..N; full: the whole plan (its condition order); rer: _rerun_map. S2C3-2 (Sol round 3):
+    the planned rule only for a block standing for a planned block (_root); a replacement block, or a re-run of one,
+    keeps the condition order only."""
     ppos = {str(bl.get('block')).strip(): k for k, bl in enumerate(planned)}
-    origin = {}
-    for bl in planned:
-        rep = _num(bl.get('rep'))
-        k = (bl.get('controller'), bl.get('condition'), int(rep) if rep is not None and rep == int(rep) else None)
-        if _hashable(k):
-            origin.setdefault(k, str(bl.get('block')).strip())
     corder = list(dict.fromkeys(c for c in (bl.get('condition') for bl in full) if isinstance(c, str)))
     ran = {b: any((x['result'] or '').strip() for x in rs) for b, rs in blocks.items()}
 
     def why(b, battery):
         if battery:
-            o = b if b in ppos else origin.get(bkey[b])
+            o = _root(b, ppos, rer)
             if o is not None:
                 b2 = next((p for p in ppos if ppos[p] > ppos[o] and ran.get(p)), None)
                 if b2 is not None:
@@ -475,6 +500,13 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
     if miss:
         return [f'runs.csv lacks columns {miss}']
     full = planned
+    if planned is not None:
+        # S2C3-7 (Sol round 3 of this branch): every planned block has a block number and a repetition, or the plan
+        # cannot place the rows (and --den-khoi its scope)
+        bad = [k for k, bl in enumerate(planned) if not isinstance(bl, dict) or _num(bl.get('block')) is None
+               or _num(bl.get('rep')) is None]
+        if bad:
+            return out + [f's02_plan.json: planned blocks {bad[:5]} (list index) have no block number or repetition']
     if den_khoi is not None:
         if planned is None:
             return ['--den-khoi needs s02_plan.json (the planned blocks)']
@@ -500,7 +532,7 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
     out += rp
     out += _block_problems(rows, blocks, planned, rer)
     pend_cells = set()
-    late_ran = _late_ran(rows, blocks, bkey, planned, full) if den_khoi is not None else None
+    late_ran = _late_ran(rows, blocks, bkey, planned, full, rer) if den_khoi is not None else None
     for b, rs in blocks.items():
         st = {r['block_status'].strip() for r in rs}
         for hs in HIST_STATUS:
@@ -530,12 +562,17 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
                     pend.append(f'block {b}: {hs}, its re-run of {key} is due in a later session (P2-5)')
                     pend_cells |= {(t, rs[0]['controller'], rs[0]['_rep']) for t in tests}
                 else:
-                    out.append(f'block {b}: {hs} but no later block of {key} with {RERUN_COL} {b} (P2-5, P2-6)')
+                    hint = '' if RERUN_COL in rows[0] else (f'; runs.csv has no {RERUN_COL} column: add the '
+                                                             f'{RERUN_COL} column (S02 v1.24)')
+                    out.append(f'block {b}: {hs} but no later block of {key} with {RERUN_COL} {b} (P2-5, P2-6{hint})')
             else:
                 again = {x['test_id'] for x in blocks[rbs[0]]}
                 if not tests <= again:
                     out.append(f'block {b}: the re-run block {rbs[0]} of {key} does not run again '
                                f'{sorted(tests - again)} (one whole block, P2-5)')
+                if again - tests:                     # S2C3-5 (Sol round 3): the same tests, no other
+                    out.append(f'block {b}: the re-run block {rbs[0]} of {key} runs {sorted(again - tests)} not in it '
+                               '(the whole block again, its tests only, P2-5)')
         if not real:
             continue
         if st == {'interrupted'}:
@@ -602,9 +639,26 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
             continue
         res = (r['result'] or '').strip()
         b = r['block'].strip()
-        if res in RESULTS or (hs == 'interrupted' and not res and blocks[b].index(r) > last[b]):
+        if hs == 'interrupted' and not res and blocks[b].index(r) > last[b]:
+            # S2C3-3 (Sol round 3): a run not started has nothing of a run filled in (a run stopped part way is
+            # broken or replaced, P2-5)
+            got = [c for c in NOT_STARTED_EMPTY if (r.get(c) or '').strip() not in ('', '0' if c == 'aborted' else '')]
+            if got:
+                out.append(f'line {i} {r["run_id"]}: a run not started of the interrupted block {b} has '
+                           f'{", ".join(got)} filled in (a run stopped part way is broken or replaced, P2-5)')
+            continue
+        if res in RESULTS:
             continue
         out.append(f'line {i} {r["run_id"]}: result {res!r} not in {RESULTS} (a {hs} history row, P2-5)')
+    for b, rs in blocks.items():
+        if {r['block_status'].strip() for r in rs} != {'interrupted'}:
+            continue
+        if last[b] < 0:
+            out.append(f'block {b}: interrupted, but no run of it has a result (a block not started is not run '
+                       'yet, P2-5)')
+        elif last[b] == len(rs) - 1:
+            out.append(f'block {b}: interrupted, but every run of it has a result (a whole block: rest voltage after, '
+                       'P2-5)')
     # S02 v1.17 P2-5: a run replaced for a measuring system fault is group 1, on every row (S2C1-1, Codex round 1:
     # a battery_rerun block's history included); an empty or unknown group of a counted row is reported above
     # S2C2-1 (Codex round 2): cause_group read only on such a row, None (a short CSV line) as empty
@@ -645,8 +699,8 @@ META_SHA = re.compile(r'^\s*s02_plan_json_sha256:\s*([0-9a-fA-F]{64})\b', re.M)
 
 def _yaml_no_dup(text):
     """yaml.safe_load that refuses a key written twice in one mapping (S2C2-3, Sol round 2 of this branch: safe_load
-    keeps the later value, so a second cau_hinh.s02_plan_json_sha256 would hide the first). A merge key (<<) is
-    still merged as safe_load does."""
+    keeps the later value, so a second cau_hinh.s02_plan_json_sha256 would hide the first), and a merge key (<<:
+    S2C3-6, it can carry a second value too)."""
     import yaml
 
     class _NoDup(yaml.SafeLoader):
@@ -654,7 +708,9 @@ def _yaml_no_dup(text):
             seen = set()
             for k, _ in node.value:
                 if k.tag == 'tag:yaml.org,2002:merge':
-                    continue
+                    # S2C3-6 (Sol round 3): a merge key can carry a second value of a key; meta.yaml needs none
+                    raise yaml.constructor.ConstructorError(None, None, 'merge key << not accepted in meta.yaml',
+                                                            k.start_mark)
                 kv = self.construct_object(k, deep=True)
                 if kv in seen:
                     raise yaml.constructor.ConstructorError(None, None, f'duplicate key {kv!r}', k.start_mark)
