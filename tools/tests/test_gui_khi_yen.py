@@ -6,9 +6,11 @@ import io
 import json
 import math
 from pathlib import Path
+import statistics
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +21,15 @@ from tools import l140_yaw_gate as gate
 
 EVENTS = '#fw,env=ladrc\n#gain,ctrl=ADRC\n#us,ev=start,on=0,swb=2000\n'
 HEADER = 'timestamp_us,log_seq,fl_count,fr_count,rl_count,rr_count,motor_on,sp_vx,sp_vy,sp_wz,yaw_rad\n'
+C8_BASE = Path('D:/CLAUDE_THESIS/05_DATA/results/C8')
+C8_CSVS = (
+    sorted(p for p in C8_BASE.glob('*/pi/*.csv') if not p.name.endswith('.segments.csv'))
+    if C8_BASE.is_dir() else []
+)
+COMPARE_KEYS = (
+    'status', 'reason', 'slope_deg_s', 'window_start_us', 'window_end_us',
+    'lines_used', 'duplicates_ignored', 'threshold_deg_s',
+)
 
 
 def append(log, start, stop, *, slope=0.01, motor=1, sp=0, yaw_offset=0,
@@ -388,35 +399,6 @@ def test_new_yaw_row_after_gate_pass_changes_decision_and_blocks_send(log, clock
     assert audit[-1]['total_hold_s'] >= 7.0
 
 
-def test_motor_off_during_audit_write_blocks_send(log, clock, monkeypatch):
-    append(log, 0, 100, slope=0.01)
-    end = 100
-    motor = 1
-
-    def feed():
-        nonlocal end
-        append(log, end, end + 5, slope=0.01, motor=motor)
-        end += 5
-
-    orig_write = gui.write_record
-
-    def motor_off_on_pass(stream, **fields):
-        nonlocal end, motor
-        orig_write(stream, **fields)
-        if fields.get('status') == 'pass' and motor == 1:
-            motor = 0
-            append(log, end, end + 1, slope=0.01, motor=0)
-            end += 1
-
-    clock.on_sleep = feed
-    monkeypatch.setattr(gui, 'write_record', motor_off_on_pass)
-    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
-    audit = records(log)
-    assert any(r['status'] == 'revoked' for r in audit)
-    assert audit[-1]['status'] == 'timeout'
-    assert 'motor_on' in audit[-1]['reason']
-
-
 def test_stalled_csv_from_start_never_sends(log, clock):
     append(log, 0, 801, slope=0.01)
     assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
@@ -584,7 +566,7 @@ def test_row_after_size_seek_during_confirm_blocks_send(log, clock, monkeypatch)
     append(log, 0, 100, slope=0.01499)
     end = 100
     motor = 1
-    pass_written = False
+    gate_passed = False
     injected = False
 
     def feed():
@@ -592,13 +574,14 @@ def test_row_after_size_seek_during_confirm_blocks_send(log, clock, monkeypatch)
         append(log, end, end + 5, slope=0.01499, motor=motor)
         end += 5
 
-    orig_write = gui.write_record
+    orig_check = gate._check_samples
 
-    def track_pass(stream, **fields):
-        nonlocal pass_written
-        orig_write(stream, **fields)
-        if fields.get('status') == 'pass':
-            pass_written = True
+    def track_pass(*args, **kwargs):
+        nonlocal gate_passed
+        res = orig_check(*args, **kwargs)
+        if res['status'] == 'pass':
+            gate_passed = True
+        return res
 
     real_open = builtins.open
 
@@ -616,7 +599,7 @@ def test_row_after_size_seek_during_confirm_blocks_send(log, clock, monkeypatch)
         def seek(self, offset, whence=0):
             nonlocal end, motor, injected
             pos = self._inner.seek(offset, whence)
-            if pass_written and not injected and whence == io.SEEK_END:
+            if gate_passed and not injected and whence == io.SEEK_END:
                 injected = True
                 motor = 0
                 yaw = math.radians(0.01499 * end / 100 + 1.0)
@@ -630,106 +613,16 @@ def test_row_after_size_seek_during_confirm_blocks_send(log, clock, monkeypatch)
 
     def hooked_open(file, mode='r', *args, **kwargs):
         f = real_open(file, mode, *args, **kwargs)
-        if str(file) == str(log) and mode == 'rb' and pass_written and not injected:
+        if str(file) == str(log) and mode == 'rb' and gate_passed and not injected:
             return SeekHookFile(f)
         return f
 
     clock.on_sleep = feed
-    monkeypatch.setattr(gui, 'write_record', track_pass)
+    monkeypatch.setattr(gate, '_check_samples', track_pass)
     monkeypatch.setattr(builtins, 'open', hooked_open)
     assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
     assert injected
     audit = records(log)
-    assert any(r['status'] == 'revoked' for r in audit)
-    assert audit[-1]['status'] == 'timeout'
-    assert 'motor_on' in audit[-1]['reason']
-
-
-def test_row_during_final_recheck_blocks_send(log, clock, monkeypatch):
-    append(log, 0, 100, slope=0.01)
-    end = 100
-    motor = 1
-    in_final_confirm = False
-    injected_during_recheck = False
-
-    def feed():
-        nonlocal end
-        append(log, end, end + 5, slope=0.01, motor=motor)
-        end += 5
-
-    orig_write = gui.write_record
-
-    def append_valid_on_pass(stream, **fields):
-        nonlocal end, in_final_confirm
-        orig_write(stream, **fields)
-        if fields.get('status') == 'pass' and not in_final_confirm:
-            in_final_confirm = True
-            append(log, end, end + 1, slope=0.01, motor=1)
-            end += 1
-
-    orig_check = gate._check_samples
-
-    def inject_motor_off_in_recheck(samples, duplicates, threshold, min_still_s, trim_s):
-        nonlocal end, motor, injected_during_recheck
-        res = orig_check(samples, duplicates, threshold, min_still_s, trim_s)
-        if in_final_confirm and not injected_during_recheck and res['status'] == 'pass':
-            injected_during_recheck = True
-            motor = 0
-            append(log, end, end + 1, slope=0.01, motor=0)
-            end += 1
-        return res
-
-    clock.on_sleep = feed
-    monkeypatch.setattr(gui, 'write_record', append_valid_on_pass)
-    monkeypatch.setattr(gate, '_check_samples', inject_motor_off_in_recheck)
-    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
-    assert injected_during_recheck
-    audit = records(log)
-    assert any(r['status'] == 'revoked' for r in audit)
-    assert audit[-1]['status'] == 'timeout'
-    assert 'motor_on' in audit[-1]['reason']
-
-
-def test_row_during_audit_close_blocks_send(log, clock, monkeypatch):
-    append(log, 0, 100, slope=0.01)
-    end = 100
-    motor = 1
-    injected = False
-
-    def feed():
-        nonlocal end
-        append(log, end, end + 5, slope=0.01, motor=motor)
-        end += 5
-
-    orig_open_audit = gui.open_audit
-
-    class CloseHookAudit:
-        def __init__(self, inner):
-            self._inner = inner
-
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *exc):
-            nonlocal end, motor, injected
-            res = self._inner.__exit__(*exc)
-            if not injected:
-                injected = True
-                motor = 0
-                append(log, end, end + 1, slope=0.01, motor=0)
-                end += 1
-            return res
-
-        def __getattr__(self, name):
-            return getattr(self._inner, name)
-
-    clock.on_sleep = feed
-    monkeypatch.setattr(gui, 'open_audit', lambda p: CloseHookAudit(orig_open_audit(p)))
-    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
-    assert injected
-    audit = records(log)
-    assert any(r['status'] == 'revoked' for r in audit)
     assert audit[-1]['status'] == 'timeout'
     assert 'motor_on' in audit[-1]['reason']
 
@@ -745,25 +638,26 @@ def test_audit_final_pass_matches_rechecked_window_and_slope(log, clock, monkeyp
         append(log, end, end + 5, slope=0.01)
         end += 5
 
-    orig_write = gui.write_record
+    orig_check = gate._check_samples
 
-    def append_row_on_first_pass(stream, **fields):
+    def append_row_after_first_pass(*args, **kwargs):
         nonlocal end, injected
-        orig_write(stream, **fields)
-        if fields.get('status') == 'pass' and not injected:
+        res = orig_check(*args, **kwargs)
+        if res['status'] == 'pass' and not injected:
             injected = True
             # Append one valid row with +0.5 deg bump -> slope ~0.010610 (still <= 0.015, pass).
             yaw = math.radians(0.01 * end / 100 + 0.5)
             with log.open('a', encoding='utf-8') as out:
                 out.write(f'{10000*end},{end},11,-5,8,90,1,0,0,0,{yaw}\n')
             end += 1
+        return res
 
     def sender(executable, argv):
         sent.append((records(log), gate.check(log)))
         raise SystemExit(0)
 
     clock.on_sleep = feed
-    monkeypatch.setattr(gui, 'write_record', append_row_on_first_pass)
+    monkeypatch.setattr(gate, '_check_samples', append_row_after_first_pass)
     monkeypatch.setattr(gui.os, 'execvp', sender)
     with pytest.raises(SystemExit) as done:
         gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
@@ -773,7 +667,6 @@ def test_audit_final_pass_matches_rechecked_window_and_slope(log, clock, monkeyp
     assert audit[-1]['status'] == 'pass'
     assert audit[-1]['window_end_us'] == independent['window_end_us']
     assert audit[-1]['slope_deg_s'] == pytest.approx(independent['slope_deg_s'], abs=1e-9)
-    assert any(r['status'] == 'revoked' for r in audit)
 
 
 def test_incomplete_tail_during_hold_does_not_timeout_or_cut_hold(log, clock, monkeypatch):
@@ -843,3 +736,567 @@ def test_replay_matches_original_with_backward_clock_after_motor_off(log, capsys
     t_first, bad = gui.replay(str(log), 0.0)
     assert bad == 0
     assert t_first == pytest.approx(9.99, abs=0.01)
+
+
+def _assert_decisions_equal(actual, expected):
+    for key in COMPARE_KEYS:
+        assert actual[key] == expected[key], f'mismatch on {key}: {actual} != {expected}'
+
+
+def test_tail_eval_matches_full_history_on_72k_and_edge_cases():
+    a = SimpleNamespace(threshold=0.015, min_still_s=7.0, trim_s=0.5)
+    base = [
+        gate.Sample(10_000 * i, (11, -5, 8, 90), True, math.radians(0.01 * i / 100))
+        for i in range(72_000)
+    ]
+
+    cases = [('72k_still', base, 3)]
+
+    s_gap_in = list(base[-2000:])
+    s_gap_in[-300:] = [s._replace(timestamp_us=s.timestamp_us + 210_000) for s in s_gap_in[-300:]]
+    cases.append(('gap_inside_window', s_gap_in, 0))
+
+    s_gap_pre = list(base[-2000:])
+    s_gap_pre[-750:] = [s._replace(timestamp_us=s.timestamp_us + 210_000) for s in s_gap_pre[-750:]]
+    cases.append(('gap_just_inside_trim', s_gap_pre, 0))
+
+    s_gap_before = list(base[-2000:])
+    s_gap_before[-752:] = [s._replace(timestamp_us=s.timestamp_us + 210_000) for s in s_gap_before[-752:]]
+    cases.append(('gap_just_before_trim', s_gap_before, 0))
+
+    s_enc_short = list(base[-2000:])
+    s_enc_short[-751] = s_enc_short[-751]._replace(counts=(12, -5, 8, 90))
+    cases.append(('encoder_change_short_by_1', s_enc_short, 0))
+
+    s_enc_exact = list(base[-2000:])
+    s_enc_exact[-753] = s_enc_exact[-753]._replace(counts=(12, -5, 8, 90))
+    cases.append(('encoder_change_exact_trim', s_enc_exact, 0))
+
+    cases.append(('exact_751', base[:751], 0))
+    cases.append(('short_750', base[:750], 0))
+
+    prefix = base[:2000]
+    after_reset_short = [
+        gate.Sample(10_000 * i, (11, -5, 8, 90), True, math.radians(0.01 * i / 100))
+        for i in range(751)
+    ]
+    after_reset_exact = [
+        gate.Sample(10_000 * i, (11, -5, 8, 90), True, math.radians(0.01 * i / 100))
+        for i in range(752)
+    ]
+    cases.append(('clock_reset_short_by_1', prefix + after_reset_short, 0))
+    cases.append(('clock_reset_exact', prefix + after_reset_exact, 0))
+
+    for _, samples, dup in cases:
+        expected = gate._check_samples(samples, dup, a.threshold, a.min_still_s, a.trim_s)
+        actual = gui.check_snapshot(samples, dup, a)
+        _assert_decisions_equal(actual, expected)
+
+
+@pytest.mark.skipif(len(C8_CSVS) < 5, reason='fewer than 5 real C8 CSV logs available')
+def test_tail_eval_matches_full_history_on_real_c8_logs():
+    a = SimpleNamespace(threshold=0.015, min_still_s=7.0, trim_s=0.5)
+    selected = C8_CSVS[:6]
+    assert len(selected) >= 5
+    for csv_path in selected:
+        samples, dup = gate.read_log(csv_path, require_header=True)
+        n = len(samples)
+        cuts = sorted({
+            min(n, 750), min(n, 751), min(n, 1000),
+            n // 4, n // 2, (3 * n) // 4, n,
+        })
+        for cut in cuts:
+            if cut == 0:
+                continue
+            sub = samples[:cut]
+            expected = gate._check_samples(sub, dup, a.threshold, a.min_still_s, a.trim_s)
+            actual = gui.check_snapshot(sub, dup, a)
+            _assert_decisions_equal(actual, expected)
+
+
+def test_eval_time_does_not_grow_with_history_length():
+    a = SimpleNamespace(threshold=0.015, min_still_s=7.0, trim_s=0.5)
+    s72 = [
+        gate.Sample(10_000 * i, (11, -5, 8, 90), True, math.radians(0.01 * i / 100))
+        for i in range(72_000)
+    ]
+    s7 = s72[:7_000]
+    gui.check_snapshot(s7, 0, a)
+    gui.check_snapshot(s72, 0, a)
+
+    t7 = []
+    for _ in range(60):
+        t0 = time.perf_counter()
+        res7 = gui.check_snapshot(s7, 0, a)
+        t7.append(time.perf_counter() - t0)
+        assert res7['status'] == 'pass'
+
+    t72 = []
+    for _ in range(60):
+        t0 = time.perf_counter()
+        res72 = gui.check_snapshot(s72, 0, a)
+        t72.append(time.perf_counter() - t0)
+        assert res72['status'] == 'pass'
+
+    med7 = statistics.median(t7)
+    med72 = statistics.median(t72)
+    assert med72 <= 2.0 * med7, f'72k ({med72*1e3:.3f} ms) > 2x 7k ({med7*1e3:.3f} ms)'
+
+
+def test_live_10ms_writer_after_72k_history_passes_dry_run_real_clock(log):
+    pre = 72_000
+    with log.open('a', encoding='utf-8') as stream:
+        stream.writelines(
+            f'{10000*i},{i},11,-5,8,90,1,0,0,0,{math.radians(0.01 * i / 100)}\n'
+            for i in range(pre)
+        )
+    stop_feed = threading.Event()
+
+    def live_logger():
+        idx = pre
+        next_t = time.monotonic() + 0.01
+        with log.open('a', encoding='utf-8') as stream:
+            while not stop_feed.is_set():
+                wait = next_t - time.monotonic()
+                if wait > 0 and stop_feed.wait(wait):
+                    break
+                yaw = math.radians(0.01 * idx / 100)
+                stream.write(f'{10000*idx},{idx},11,-5,8,90,1,0,0,0,{yaw}\n')
+                stream.flush()
+                idx += 1
+                next_t += 0.01
+
+    writer = threading.Thread(target=live_logger, daemon=True)
+    writer.start()
+    t0 = time.monotonic()
+    try:
+        code = gui.main(['--csv', str(log), '--kho', '--het-gio', '20'])
+    finally:
+        stop_feed.set()
+        writer.join(timeout=5)
+    elapsed = time.monotonic() - t0
+    assert code == 0
+    assert elapsed <= 20.0
+    audit = records(log)
+    assert audit[-1]['status'] == 'pass'
+    assert audit[-1]['window_end_us'] >= 10_000 * pre
+
+
+@pytest.mark.parametrize('slow_at', ['yaw', 'write_pass', 'close_audit'])
+def test_liveness_when_csv_grows_10ms_and_handoff_step_takes_11ms(log, clock, monkeypatch, slow_at):
+    append(log, 0, 100, slope=0.01)
+    end = 100
+    next_row_t = 0.01
+    sent = []
+
+    def advance_csv_to(target_t):
+        nonlocal end, next_row_t
+        count = 0
+        while next_row_t <= target_t + 1e-9:
+            count += 1
+            next_row_t += 0.01
+        if count:
+            append(log, end, end + count, slope=0.01)
+            end += count
+
+    clock.on_sleep = lambda: advance_csv_to(clock.now)
+
+    if slow_at == 'yaw':
+        orig_check = gate._check_samples
+
+        def slow_check(*args, **kwargs):
+            res = orig_check(*args, **kwargs)
+            clock.now += 0.011
+            advance_csv_to(clock.now)
+            return res
+
+        monkeypatch.setattr(gate, '_check_samples', slow_check)
+    elif slow_at == 'write_pass':
+        orig_write = gui.write_record
+
+        def slow_write(stream, **fields):
+            orig_write(stream, **fields)
+            if fields.get('status') == 'pass':
+                clock.now += 0.011
+                advance_csv_to(clock.now)
+
+        monkeypatch.setattr(gui, 'write_record', slow_write)
+    elif slow_at == 'close_audit':
+        real_open = builtins.open
+
+        class SlowCloseAudit:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                res = self._inner.__exit__(*exc)
+                clock.now += 0.011
+                advance_csv_to(clock.now)
+                return res
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def hooked_open(file, mode='r', *args, **kwargs):
+            f = real_open(file, mode, *args, **kwargs)
+            if str(file).endswith('.jsonl') and ('x' in mode or 'a' in mode):
+                return SlowCloseAudit(f)
+            return f
+
+        monkeypatch.setattr(builtins, 'open', hooked_open)
+
+    def sender(executable, argv):
+        sent.append((executable, argv, records(log)))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
+    assert done.value.code == 0
+    [(executable, argv, audit)] = sent
+    assert audit[-1]['status'] == 'pass'
+    assert 'total_hold_s' in audit[-1]
+
+
+@pytest.mark.parametrize('branch', ['pass', 'error', 'timeout', 'cancelled', 'close_growth'])
+def test_every_exit_branch_ends_with_matching_terminal_record(log, clock, monkeypatch, branch):
+    sent = []
+
+    def sender(executable, argv):
+        sent.append(argv)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+
+    if branch == 'pass':
+        append(log, 0, 100, slope=0.01)
+        end = 100
+
+        def feed():
+            nonlocal end
+            append(log, end, end + 5, slope=0.01)
+            end += 5
+
+        clock.on_sleep = feed
+        with pytest.raises(SystemExit) as done:
+            gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py'])
+        assert done.value.code == 0
+        assert len(sent) == 1
+        final = records(log)[-1]
+        assert final['status'] == 'pass'
+        assert 'reason' in final and 'total_hold_s' in final
+    elif branch == 'error':
+        append(log, 0, 100)
+        with log.open('a', encoding='utf-8') as stream:
+            stream.write('bad,line\n')
+        assert gui.main(['--csv', str(log), '--o1', 'O1-F08']) == 2
+        assert not sent
+        final = records(log)[-1]
+        assert final['status'] == 'error'
+        assert 'reason' in final and 'total_hold_s' in final
+    elif branch == 'timeout':
+        append(log, 0, 801)
+        assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
+        assert not sent
+        final = records(log)[-1]
+        assert final['status'] == 'timeout'
+        assert 'reason' in final and 'total_hold_s' in final
+    elif branch == 'cancelled':
+        append(log, 0, 100, slope=0.04)
+        end = 100
+
+        def feed_interrupt():
+            nonlocal end
+            append(log, end, end + 5, slope=0.04)
+            end += 5
+            if clock.now >= 10.0:
+                raise KeyboardInterrupt()
+
+        clock.on_sleep = feed_interrupt
+        assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 130
+        assert not sent
+        final = records(log)[-1]
+        assert final['status'] == 'cancelled'
+        assert 'reason' in final and 'total_hold_s' in final
+    elif branch == 'close_growth':
+        append(log, 0, 100, slope=0.01)
+        end = 100
+
+        def feed():
+            nonlocal end
+            append(log, end, end + 5, slope=0.01)
+            end += 5
+
+        real_open = builtins.open
+
+        class GrowOnClose:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                nonlocal end
+                res = self._inner.__exit__(*exc)
+                append(log, end, end + 1, slope=0.01)
+                end += 1
+                return res
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def hooked_open(file, mode='r', *args, **kwargs):
+            f = real_open(file, mode, *args, **kwargs)
+            if str(file).endswith('.jsonl') and ('x' in mode or 'a' in mode):
+                return GrowOnClose(f)
+            return f
+
+        clock.on_sleep = feed
+        monkeypatch.setattr(builtins, 'open', hooked_open)
+        try:
+            code = gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
+        except SystemExit as done:
+            code = done.code
+        audit = records(log)
+        final = audit[-1]
+        assert 'reason' in final and 'total_hold_s' in final
+        if code == 0:
+            assert len(sent) == 1 and final['status'] == 'pass'
+        else:
+            assert not sent and final['status'] != 'pass'
+
+
+@pytest.mark.parametrize('interrupt_at', [
+    'confirm_read', 'write_pass_before', 'write_pass_after', 'close_audit',
+])
+def test_ctrl_c_during_handoff_always_records_cancelled_and_returns_130(
+    log, clock, monkeypatch, interrupt_at
+):
+    append(log, 0, 100, slope=0.04)
+    end = 100
+    flat_yaw = None
+    gate_passed = False
+
+    def feed():
+        nonlocal end, flat_yaw
+        _, *holds = records(log)
+        stop = end + 5
+        if not holds:
+            append(log, end, stop, slope=0.04)
+        else:
+            if flat_yaw is None:
+                flat_yaw = 0.04 * (end - 1) / 100
+            append(log, end, stop, slope=0.0, yaw_offset=flat_yaw)
+        end = stop
+
+    orig_check = gate._check_samples
+
+    def track_pass(*args, **kwargs):
+        nonlocal gate_passed
+        res = orig_check(*args, **kwargs)
+        if res['status'] == 'pass':
+            gate_passed = True
+        return res
+
+    monkeypatch.setattr(gate, '_check_samples', track_pass)
+
+    if interrupt_at == 'confirm_read':
+        real_open = builtins.open
+        raised = False
+
+        def hooked_open(file, mode='r', *args, **kwargs):
+            nonlocal raised
+            if str(file) == str(log) and mode == 'rb' and gate_passed and not raised:
+                raised = True
+                raise KeyboardInterrupt()
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, 'open', hooked_open)
+    elif interrupt_at in ('write_pass_before', 'write_pass_after'):
+        orig_write = gui.write_record
+        raised = False
+
+        def interrupt_write(stream, **fields):
+            nonlocal raised
+            if fields.get('status') == 'pass' and not raised:
+                raised = True
+                if interrupt_at == 'write_pass_before':
+                    raise KeyboardInterrupt()
+                orig_write(stream, **fields)
+                raise KeyboardInterrupt()
+            orig_write(stream, **fields)
+
+        monkeypatch.setattr(gui, 'write_record', interrupt_write)
+    elif interrupt_at == 'close_audit':
+        orig_open_audit = gui.open_audit
+        raised = False
+
+        class InterruptOnClose:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                nonlocal raised
+                res = self._inner.__exit__(*exc)
+                if gate_passed and not raised:
+                    raised = True
+                    raise KeyboardInterrupt()
+                return res
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(gui, 'open_audit', lambda p: InterruptOnClose(orig_open_audit(p)))
+
+    clock.on_sleep = feed
+    try:
+        code = gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9'])
+    except KeyboardInterrupt:
+        pytest.fail(f'unhandled KeyboardInterrupt escaped main at {interrupt_at}')
+    assert code == 130
+    audit = records(log)
+    start, hold = audit[0], audit[1]
+    assert hold['status'] == 'hold'
+    assert audit[-1]['status'] == 'cancelled'
+    expected_hold = clock.now - (hold['pi_epoch_s'] - start['pi_epoch_s'])
+    assert audit[-1]['total_hold_s'] == pytest.approx(expected_hold, abs=0.06)
+    assert audit[-1]['total_hold_s'] >= 7.0
+    if interrupt_at in ('write_pass_after', 'close_audit'):
+        pass_indices = [i for i, r in enumerate(audit) if r['status'] == 'pass']
+        assert pass_indices
+        assert audit[pass_indices[-1] + 1]['status'] == 'revoked'
+
+
+def test_hold_time_continuous_with_incomplete_tail_at_handoff(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.04)
+    end = 100
+    flat_yaw = None
+    partial_start = None
+    partial_done = False
+    sent = []
+
+    def feed():
+        nonlocal end, flat_yaw, partial_done
+        if partial_start is not None and not partial_done:
+            if clock.now - partial_start < 0.40:
+                return
+            partial_done = True
+            with log.open('a', encoding='utf-8') as out:
+                out.write(f',{math.radians(flat_yaw)}\n')
+            end += 1
+            return
+        _, *holds = records(log)
+        stop = end + 5
+        if not holds:
+            append(log, end, stop, slope=0.04)
+        else:
+            if flat_yaw is None:
+                flat_yaw = 0.04 * (end - 1) / 100
+            append(log, end, stop, slope=0.0, yaw_offset=flat_yaw)
+        end = stop
+
+    orig_check = gate._check_samples
+
+    def inject_partial_on_pass(*args, **kwargs):
+        nonlocal partial_start
+        res = orig_check(*args, **kwargs)
+        if res['status'] == 'pass' and partial_start is None:
+            partial_start = clock.now
+            with log.open('a', encoding='utf-8') as out:
+                out.write(f'{10000*end},{end},11,-5,8,90,1,0,0,0')
+        return res
+
+    def sender(executable, argv):
+        sent.append((records(log), clock.now))
+        raise SystemExit(0)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gate, '_check_samples', inject_partial_on_pass)
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '8.4'])
+    assert done.value.code == 0
+    [(audit, sent_at)] = sent
+    assert partial_done
+    start, hold, final = audit[0], audit[1], audit[-1]
+    assert hold['status'] == 'hold' and final['status'] == 'pass'
+    expected_hold = sent_at - (hold['pi_epoch_s'] - start['pi_epoch_s'])
+    assert final['total_hold_s'] == pytest.approx(expected_hold, abs=0.05)
+
+
+def test_hold_time_not_dropped_with_incomplete_tail_at_audit_close(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.04)
+    end = 100
+    flat_yaw = None
+    partial_start = None
+    partial_done = False
+    sent = []
+
+    def feed():
+        nonlocal end, flat_yaw, partial_done
+        if partial_start is not None and not partial_done:
+            if clock.now - partial_start < 0.40:
+                return
+            partial_done = True
+            with log.open('a', encoding='utf-8') as out:
+                out.write(f',{math.radians(flat_yaw)}\n')
+            end += 1
+            return
+        _, *holds = records(log)
+        stop = end + 5
+        if not holds:
+            append(log, end, stop, slope=0.04)
+        else:
+            if flat_yaw is None:
+                flat_yaw = 0.04 * (end - 1) / 100
+            append(log, end, stop, slope=0.0, yaw_offset=flat_yaw)
+        end = stop
+
+    orig_open_audit = gui.open_audit
+
+    class PartialOnClose:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            nonlocal partial_start
+            res = self._inner.__exit__(*exc)
+            if partial_start is None and flat_yaw is not None:
+                partial_start = clock.now
+                with log.open('a', encoding='utf-8') as out:
+                    out.write(f'{10000*end},{end},11,-5,8,90,1,0,0,0')
+                clock.now += 0.40
+            return res
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def sender(executable, argv):
+        sent.append((records(log), clock.now))
+        raise SystemExit(0)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui, 'open_audit', lambda p: PartialOnClose(orig_open_audit(p)))
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '8.4'])
+    assert done.value.code == 0
+    [(audit, sent_at)] = sent
+    start, hold, final = audit[0], audit[1], audit[-1]
+    assert hold['status'] == 'hold' and final['status'] == 'pass'
+    expected_hold = final['pi_epoch_s'] - hold['pi_epoch_s']
+    assert final['total_hold_s'] == pytest.approx(expected_hold, abs=0.05)

@@ -15,14 +15,16 @@ Dieu kien gui (tat ca):
       setpoint = 0, va du dong (>= 90 % cua NHIP_ON x CHO_S dong), khong lo > 0,2 s;
   (4) dong log dau tien som hon lenh it nhat CHO_S (J dong 51).
 Khi (1)-(4) dat va CSV con dang tang (khong dong cuoi ghi do, khong ngung tang qua STALE_S),
-l140_yaw_gate do tren cung anh chup CSV da loai trung. Sau hold, cho du mot cua so log moi
-theo vi tri mau sau cua so da giu de do lai. --het-gio dem den khi pass hoac vao hold dau
-(ke ca luc L140 not_ready), va dem lai neu mat dieu kien cu trong luc hold.
+l140_yaw_gate do tren phan duoi can thiet cua cung anh chup CSV da loai trung (chi phi khong tang
+theo lich su). Sau hold, cho du mot cua so log moi theo vi tri mau sau cua so da giu de do lai.
+--het-gio dem den khi pass hoac vao hold dau (ke ca luc L140 not_ready), va chi dem lai khi mat
+dieu kien cu (1)-(4) trong luc hold.
 Khi gui that, khong duoc noi --threshold > 0.015 hay --min-still-s < 7.0 (chi dung voi --kho).
-Chi pass (sau khi xac nhan lai duoi CSV) moi exec pc_sender.py --ip <ip> --o1 <task>.
+Truoc khi ghi pass, doc lai CSV mot lan tren dung anh chup moi nhat; dat thi ghi pass, dong audit
+va exec pc_sender.py --ip <ip> --o1 <task> (khe giua lan doc cuoi va execvp la gioi han C14V3-1).
 Chan doan ra stderr, stdout danh cho sender.
 --kho cung do va ghi quyet dinh, roi thoat 0 khi pass. Loi cong/ghi nhat ky: ma 2; het gio: ma 3;
-huy bang Ctrl-C: ghi ban ghi cancelled kem total_hold_s va thoat 130.
+huy bang Ctrl-C o bat ky doan nao truoc exec: ghi ban ghi cancelled kem total_hold_s va thoat 130.
 Moi lan gui/kho tao <csv>.l140.jsonl (them .2, .3,... truoc .jsonl neu da co).
 Dong dau ghi tham so va SHA-256; moi hold ghi waiting_s tich luy, dong cuoi ghi total_hold_s.
 Hai so nay dem giay don dieu cho rieng cong tu hold dau, khi (1)-(4) dat.
@@ -127,8 +129,9 @@ class LogReader:
         self.duplicates = 0
 
     def _snapshot(self, *, has_incomplete_tail, file_size, fresh, error=None):
+        row_start = max(self.epoch_start, len(self.rows) - 3000)
         return LogSnapshot(
-            rows=self.rows[self.epoch_start:][-3000:],
+            rows=self.rows[row_start:],
             sample_count=len(self.samples),
             epoch_start=self.epoch_start,
             duplicates=self.duplicates,
@@ -252,39 +255,47 @@ def snapshot_tail_ok(snap):
     return True, 'duoi csv hop le'
 
 
-def is_same_clean_snapshot(latest, snap):
-    return (
-        latest.error is None
-        and latest.sample_count == snap.sample_count
-        and latest.duplicates == snap.duplicates
-        and latest.read_pos == snap.read_pos
-        and latest.file_size == snap.file_size
-        and latest.file_size == latest.read_pos
-        and not latest.has_incomplete_tail
-        and latest.fresh
-    )
+def gate_tail_slice(samples, sample_count, min_still_s, trim_s):
+    """Return the minimal suffix of samples[:sample_count] giving the exact same
+    l140_yaw_gate._check_samples result as the full history.
+    """
+    if sample_count <= 0:
+        return []
+    end_us = samples[sample_count - 1].timestamp_us
+    start_us = end_us - min_still_s * l140_yaw_gate.US_PER_S
+    cutoff_us = math.floor(start_us - trim_s * l140_yaw_gate.US_PER_S) - 1
+    idx = sample_count - 1
+    while idx > 0:
+        prev_us = samples[idx - 1].timestamp_us
+        curr_us = samples[idx].timestamp_us
+        if curr_us < prev_us or curr_us < cutoff_us:
+            return samples[idx - 1:sample_count]
+        idx -= 1
+    return samples[0:sample_count]
 
 
-def check_snapshot(samples, duplicates, a):
+def check_snapshot(samples, duplicates, a, *, sample_count=None):
     try:
         l140_yaw_gate._validate_number(a.threshold, 'threshold')
         l140_yaw_gate._validate_number(a.min_still_s, 'min-still-s', positive=True)
         l140_yaw_gate._validate_number(a.trim_s, 'trim-s')
+        count = len(samples) if sample_count is None else sample_count
+        tail = gate_tail_slice(samples, count, a.min_still_s, a.trim_s)
         return l140_yaw_gate._check_samples(
-            samples, duplicates, a.threshold, a.min_still_s, a.trim_s
+            tail, duplicates, a.threshold, a.min_still_s, a.trim_s
         )
     except (ValueError, ArithmeticError) as exc:
         return l140_yaw_gate._error_record(exc, duplicates)
 
 
-def has_new_window(samples, epoch_start, held_end_idx, min_still_s):
+def has_new_window(samples, sample_count, epoch_start, held_end_idx, min_still_s):
     if held_end_idx is None:
         return True
-    if len(samples) - 1 <= held_end_idx:
+    if sample_count - 1 <= held_end_idx:
         return False
     if epoch_start > held_end_idx:
         return True
-    start_us = samples[-1].timestamp_us - min_still_s * l140_yaw_gate.US_PER_S
+    start_us = samples[sample_count - 1].timestamp_us - min_still_s * l140_yaw_gate.US_PER_S
     if start_us < samples[held_end_idx].timestamp_us:
         return False
     if held_end_idx > epoch_start and samples[held_end_idx - 1].timestamp_us >= start_us:
@@ -368,16 +379,16 @@ class YawRetry:
         if now < self.next_poll:
             return None
         self.next_poll = now + 0.5
-        if not has_new_window(samples, snap.epoch_start, self.held_end_idx, a.min_still_s):
+        if not has_new_window(samples, snap.sample_count, snap.epoch_start, self.held_end_idx, a.min_still_s):
             return None
-        decision = check_snapshot(samples, snap.duplicates, a)
+        decision = check_snapshot(samples, snap.duplicates, a, sample_count=snap.sample_count)
         if decision['status'] == 'hold':
-            self.held_end_idx = len(samples) - 1
+            self.held_end_idx = snap.sample_count - 1
         return decision
 
 
 class WaitState:
-    """Persistent wait-loop state across audit close/reopen verification."""
+    """Persistent wait-loop state for timers, reader, and retry tracking."""
     def __init__(self, csv_path, start):
         self.start = start
         self.timers = WaitTimes(start)
@@ -389,167 +400,164 @@ class WaitState:
         self.gate_why = None
 
 
-def _confirm_pass(a, reader, snap, decision):
-    """Confirm CSV tail has not changed and still passes both legacy and L140 checks.
+def _final_confirm(a, reader, snap, decision):
+    """Re-read CSV once before writing pass and evaluate on that exact snapshot.
 
-    Re-evaluates whenever new bytes/samples arrive (including during check_snapshot)
-    until a fresh read confirms the checked snapshot is unchanged.
+    Does not loop waiting for a quiet gap so steady 100 Hz logging never starves handoff.
     Returns (outcome, latest_snap, latest_decision, fail_why_or_None, legacy_lost).
-    outcome is one of: 'pass', 'hold', 'not_ready', 'error', 'blocked'.
     """
-    for _ in range(8):
-        latest = reader.refresh(time.monotonic())
-        if latest.error is not None:
-            return 'error', latest, latest.error, None, False
-        if is_same_clean_snapshot(latest, snap):
-            return 'pass', latest, decision, None, False
-        if latest.file_size > latest.read_pos and not latest.has_incomplete_tail:
-            continue
-        legacy_ok, why = still_ok(latest.rows)
-        if not legacy_ok:
-            return 'blocked', latest, decision, why, True
-        tail_ok, tail_why = snapshot_tail_ok(latest)
-        if not tail_ok:
-            return 'blocked', latest, decision, tail_why, False
-        if latest.sample_count == snap.sample_count and latest.read_pos == snap.read_pos:
-            snap = latest
-            continue
-        recheck = check_snapshot(reader.samples[:latest.sample_count], latest.duplicates, a)
-        status = recheck['status']
-        if status in ('error', 'hold', 'not_ready'):
-            return status, latest, recheck, None, False
-        snap, decision = latest, recheck
-    return 'blocked', snap, decision, 'csv dang thay doi lien tuc', False
+    latest = reader.refresh(time.monotonic())
+    if latest.error is not None:
+        return 'error', latest, latest.error, None, False
+    legacy_ok, why = still_ok(latest.rows)
+    if not legacy_ok:
+        return 'blocked', latest, decision, why, True
+    tail_ok, tail_why = snapshot_tail_ok(latest)
+    if not tail_ok:
+        return 'blocked', latest, decision, tail_why, False
+    if (latest.sample_count == snap.sample_count
+            and latest.duplicates == snap.duplicates
+            and latest.read_pos == snap.read_pos):
+        return 'pass', latest, decision, None, False
+    recheck = check_snapshot(reader.samples, latest.duplicates, a, sample_count=latest.sample_count)
+    status = recheck['status']
+    if status in ('error', 'hold', 'not_ready'):
+        return status, latest, recheck, None, False
+    return 'pass', latest, recheck, None, False
 
 
-def _revoke_pass(audit, timers, yaw, reason):
-    timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
-    write_record(audit, status='revoked', reason=reason, total_hold_s=timers.hold_s)
-    print(f'#gui_khi_yen L140 revoked | {reason}', flush=True, file=sys.stderr)
+def _last_audit_status(audit_path):
+    if not audit_path:
+        return None
+    try:
+        with open(audit_path, encoding='utf-8') as stream:
+            last_line = ''
+            for line in stream:
+                if line.strip():
+                    last_line = line
+        return json.loads(last_line).get('status') if last_line else None
+    except (OSError, ValueError):
+        return None
+
+
+def _record_cancelled(audit, audit_path, state, *, close_open=False):
+    """Finalize monotonic hold timer and write cancelled (revoking any trailing pass)."""
+    state.timers.enter('cancelled')
+    decision = {'status': 'cancelled', 'reason': 'interrupted by user'}
+    needs_revoke = _last_audit_status(audit_path) == 'pass'
+    try:
+        if audit is not None and not getattr(audit, 'closed', False):
+            try:
+                if needs_revoke:
+                    write_record(audit, status='revoked', reason='interrupted before exec',
+                                 total_hold_s=state.timers.hold_s)
+                report(audit, decision, state.timers)
+            finally:
+                if close_open:
+                    try:
+                        audit.close()
+                    except BaseException:
+                        pass
+            return
+        if audit_path:
+            with open(audit_path, 'a', encoding='utf-8') as reopened:
+                if needs_revoke:
+                    write_record(reopened, status='revoked', reason='interrupted before exec',
+                                 total_hold_s=state.timers.hold_s)
+                report(reopened, decision, state.timers)
+    except OSError:
+        pass
 
 
 def wait_to_send(a, audit, state):
     timers, reader, yaw = state.timers, state.reader, state.yaw
-    try:
-        while True:
-            now = time.monotonic()
-            snap = reader.refresh(now)
-            if snap.error is not None:
-                timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
-                report(audit, snap.error, timers)
-                return 2, snap
-            if not state.ev_ok:
-                state.ev_ok, state.ev_why = check_events(a.csv + '.events.txt', a.env, a.ctrl)
-            if state.ev_ok:
-                legacy_ok, why = still_ok(snap.rows)
-                tail_ok, tail_why = snapshot_tail_ok(snap) if legacy_ok else (False, why)
-                display_why = tail_why if (legacy_ok and not tail_ok) else why
-            else:
-                legacy_ok, tail_ok = False, False
-                why = display_why = state.ev_why
-            el = now - state.start
-            if display_why != state.last:
-                cho_log = snap.rows[-1][0] - snap.rows[0][0] if snap.rows else 0.0
-                print(f'#gui_khi_yen {el:5.1f} s | {display_why} | log {cho_log:.1f} s',
-                      flush=True, file=sys.stderr)
-                state.last = display_why
+    while True:
+        now = time.monotonic()
+        snap = reader.refresh(now)
+        if snap.error is not None:
+            timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
+            report(audit, snap.error, timers)
+            return 2
+        if not state.ev_ok:
+            state.ev_ok, state.ev_why = check_events(a.csv + '.events.txt', a.env, a.ctrl)
+        if state.ev_ok:
+            legacy_ok, why = still_ok(snap.rows)
+            tail_ok, tail_why = snapshot_tail_ok(snap) if legacy_ok else (False, why)
+            display_why = tail_why if (legacy_ok and not tail_ok) else why
+        else:
+            legacy_ok, tail_ok = False, False
+            why = display_why = state.ev_why
+        el = now - state.start
+        if display_why != state.last:
+            cho_log = snap.rows[-1][0] - snap.rows[0][0] if snap.rows else 0.0
+            print(f'#gui_khi_yen {el:5.1f} s | {display_why} | log {cho_log:.1f} s',
+                  flush=True, file=sys.stderr)
+            state.last = display_why
 
-            legacy_ready = legacy_ok and el >= CHO_S + LE_S
-            ready = legacy_ready and tail_ok
-            if ready:
-                if yaw.held_end_idx is not None:
+        legacy_ready = legacy_ok and el >= CHO_S + LE_S
+        ready = legacy_ready and tail_ok
+        if ready:
+            if yaw.held_end_idx is not None:
+                timers.enter('hold')
+            decision = yaw.poll(a, reader.samples, snap, now)
+            if decision is not None:
+                status = decision['status']
+                if status == 'error':
+                    timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
+                    report(audit, decision, timers)
+                    return 2
+                if status == 'not_ready':
+                    state.gate_why = f"L140 not_ready: {decision['reason']}"
+                if status == 'hold':
                     timers.enter('hold')
-                decision = yaw.poll(a, reader.samples[:snap.sample_count], snap, now)
-                if decision is not None:
-                    status = decision['status']
-                    if status == 'error':
+                    report(audit, decision, timers)
+                if status == 'pass':
+                    outcome, snap, decision, fail_why, legacy_lost = _final_confirm(
+                        a, reader, snap, decision
+                    )
+                    if outcome == 'error':
                         timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
                         report(audit, decision, timers)
-                        return 2, snap
-                    if status == 'not_ready':
-                        state.gate_why = f"L140 not_ready: {decision['reason']}"
-                    if status == 'hold':
+                        return 2
+                    if outcome == 'hold':
+                        yaw.held_end_idx = snap.sample_count - 1
+                        yaw.next_poll = time.monotonic() + 0.5
                         timers.enter('hold')
                         report(audit, decision, timers)
-                    if status == 'pass':
-                        outcome, snap, decision, fail_why, legacy_lost = _confirm_pass(
-                            a, reader, snap, decision
-                        )
-                        if outcome == 'error':
-                            timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
-                            report(audit, decision, timers)
-                            return 2, snap
-                        if outcome == 'hold':
-                            yaw.held_end_idx = snap.sample_count - 1
-                            yaw.next_poll = time.monotonic() + 0.5
-                            timers.enter('hold')
-                            report(audit, decision, timers)
-                        elif outcome == 'pass':
-                            for _ in range(8):
-                                timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
-                                report(audit, decision, timers)
-                                written_snap = snap
-                                outcome, snap2, decision2, fail_why, legacy_lost = _confirm_pass(
-                                    a, reader, written_snap, decision
-                                )
-                                if outcome == 'pass' and is_same_clean_snapshot(snap2, written_snap):
-                                    timers.enter('done')
-                                    print(f'#gui_khi_yen DAT luc {timers.last - state.start:.2f} s sau khi bat dau '
-                                          f'(cho_s {CHO_S}, le_s {LE_S})', flush=True, file=sys.stderr)
-                                    return 0, snap2
-                                revoke_reason = (
-                                    'superseded by newer CSV snapshot'
-                                    if outcome == 'pass'
-                                    else (fail_why or decision2.get('reason', 'csv changed during audit write'))
-                                )
-                                _revoke_pass(audit, timers, yaw, revoke_reason)
-                                if outcome == 'pass':
-                                    snap, decision = snap2, decision2
-                                    continue
-                                snap, decision = snap2, decision2
-                                if outcome == 'error':
-                                    timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
-                                    report(audit, decision, timers)
-                                    return 2, snap
-                                if outcome == 'hold':
-                                    yaw.held_end_idx = snap.sample_count - 1
-                                    yaw.next_poll = time.monotonic() + 0.5
-                                    timers.enter('hold')
-                                    report(audit, decision, timers)
-                                break
-                            else:
-                                outcome, fail_why, legacy_lost = 'blocked', 'csv dang thay doi lien tuc', False
-                        if outcome == 'not_ready':
-                            state.gate_why = f"L140 not_ready: {decision['reason']}"
-                        elif outcome == 'blocked' and fail_why is not None:
-                            if legacy_lost:
-                                legacy_ok, legacy_ready, why = False, False, fail_why
-                            else:
-                                tail_ok, tail_why = False, fail_why
-                            ready = False
+                    elif outcome == 'pass':
+                        # Keep current phase continuous right up to handoff (C14V3-5).
+                        timers.enter('hold' if yaw.held_end_idx is not None else 'legacy')
+                        report(audit, decision, timers)
+                        print(f'#gui_khi_yen DAT luc {timers.last - state.start:.2f} s sau khi bat dau '
+                              f'(cho_s {CHO_S}, le_s {LE_S})', flush=True, file=sys.stderr)
+                        return 0
+                    elif outcome == 'not_ready':
+                        state.gate_why = f"L140 not_ready: {decision['reason']}"
+                    elif outcome == 'blocked' and fail_why is not None:
+                        if legacy_lost:
+                            legacy_ok, legacy_ready, why = False, False, fail_why
+                        else:
+                            tail_ok, tail_why = False, fail_why
+                        ready = False
 
-            if not legacy_ready or yaw.held_end_idx is None:
-                timers.enter('legacy')
-                if timers.legacy_s > a.het_gio:
-                    if not legacy_ok:
-                        timeout_why = why
-                    elif el < CHO_S + LE_S:
-                        timeout_why = 'chua du CHO_S + LE_S tren dong ho Pi'
-                    elif not tail_ok:
-                        timeout_why = tail_why
-                    else:
-                        timeout_why = state.gate_why or 'L140 not_ready'
-                    report(audit, {'status': 'timeout', 'reason': timeout_why}, timers)
-                    print(f'#gui_khi_yen HET_GIO {timers.legacy_s:.1f} s: KHONG GUI ({timeout_why})',
-                          flush=True, file=sys.stderr)
-                    return 3, snap
-            else:
-                timers.enter('hold')
-            time.sleep(0.05)
-    except KeyboardInterrupt:
-        timers.enter('cancelled')
-        report(audit, {'status': 'cancelled', 'reason': 'interrupted by user'}, timers)
-        return 130, None
+        if not legacy_ready or yaw.held_end_idx is None:
+            timers.enter('legacy')
+            if timers.legacy_s > a.het_gio:
+                if not legacy_ok:
+                    timeout_why = why
+                elif el < CHO_S + LE_S:
+                    timeout_why = 'chua du CHO_S + LE_S tren dong ho Pi'
+                elif not tail_ok:
+                    timeout_why = tail_why
+                else:
+                    timeout_why = state.gate_why or 'L140 not_ready'
+                report(audit, {'status': 'timeout', 'reason': timeout_why}, timers)
+                print(f'#gui_khi_yen HET_GIO {timers.legacy_s:.1f} s: KHONG GUI ({timeout_why})',
+                      flush=True, file=sys.stderr)
+                return 3
+        else:
+            timers.enter('hold')
+        time.sleep(0.05)
 
 
 def finite_float(value):
@@ -596,42 +604,33 @@ def main(argv=None):
             )
     start = time.monotonic()
     state = WaitState(a.csv, start)
+    audit = None
+    audit_path = None
     try:
         audit = open_audit(a.csv)
         audit_path = getattr(audit, 'name', None)
         with audit:
-            hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                      for path in (Path(__file__), Path(l140_yaw_gate.__file__))}
-            write_record(audit, status='start', csv=a.csv, o1=a.o1, dry_run=a.kho, sha256=hashes,
-                         threshold_deg_s=a.threshold, min_still_s=a.min_still_s, trim_s=a.trim_s)
-            code, handed_snap = wait_to_send(a, audit, state)
-        for _ in range(8):
-            if code != 0:
-                break
-            post = state.reader.refresh(time.monotonic())
-            if is_same_clean_snapshot(post, handed_snap):
-                break
-            if not audit_path:
-                print('#gui_khi_yen L140 error | csv changed while closing audit',
-                      file=sys.stderr, flush=True)
-                return 2
-            with open(audit_path, 'a', encoding='utf-8') as audit:
-                _revoke_pass(audit, state.timers, state.yaw, 'csv changed while closing audit')
-                state.yaw.next_poll = 0.0
-                code, handed_snap = wait_to_send(a, audit, state)
-        else:
-            if code == 0:
-                print('#gui_khi_yen L140 error | csv kept changing while closing audit',
-                      file=sys.stderr, flush=True)
-                return 2
+            try:
+                hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                          for path in (Path(__file__), Path(l140_yaw_gate.__file__))}
+                write_record(audit, status='start', csv=a.csv, o1=a.o1, dry_run=a.kho, sha256=hashes,
+                             threshold_deg_s=a.threshold, min_still_s=a.min_still_s, trim_s=a.trim_s)
+                code = wait_to_send(a, audit, state)
+            except KeyboardInterrupt:
+                _record_cancelled(audit, audit_path, state)
+                return 130
+        if code:
+            return code
+        if a.kho:
+            print('#gui_khi_yen KHO: se gui, khong gui', flush=True, file=sys.stderr)
+            return 0
+    except KeyboardInterrupt:
+        _record_cancelled(audit, audit_path, state, close_open=True)
+        return 130
     except OSError as exc:
         print(f'#gui_khi_yen L140 error | {exc}', file=sys.stderr, flush=True)
         return 2
-    if code:
-        return code
-    if a.kho:
-        print('#gui_khi_yen KHO: se gui, khong gui', flush=True, file=sys.stderr)
-        return 0
+    # C14V3-1 (gioi han da biet): khe giua lan doc cuoi va execvp khong dong duoc neu khong bat tay voi logger.
     os.execvp(a.python, [a.python, a.sender, '--ip', a.ip, '--o1', a.o1])
 
 
