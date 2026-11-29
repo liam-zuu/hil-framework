@@ -601,6 +601,23 @@ def clock_loss_identity(a, gio, gio_sha):
             or gio.get('task') != a.task or a.lan_cham != 'H1' or a.cung_buoi_12b not in ('true', 'false')
             or not a.luot_id or not a.doan_buoi or not a.u_so):
         raise ValueError('H1 clock loss needs the failed time file and planned campaign scoring inputs')
+    # M2R-6 (X3V4-1; Liam 29/11, direction (i)): the loss is recomputed from the H1 frames and the run's capture
+    # (c8b_gio.kiem_lai_luot), the ok / ket_luan of the time file compared, never taken
+    import c8b_gio
+    frames_sha = cu.sha256(a.frames)
+
+    def find_input(sha):
+        if sha == frames_sha:
+            return a.frames
+        raise c8b_gio.GioError(f'input {sha!r} is not the H1 frames given')
+
+    try:
+        res = c8b_gio.kiem_lai_luot(gio, a.esp32, None, find_input)
+        c8b_gio.doi_chieu(gio, res)
+    except (c8b_gio.GioError, cu.InputError, OSError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError(f'H1 clock loss: recomputed from its frames and capture: {exc}') from exc
+    if res['out'].get('ok') is not False or res['out'].get('ket_luan') != 'hong_he_do':
+        raise ValueError('H1 clock loss: recomputed from its frames and capture, the H1 scoring is not lost')
     track_path = os.path.join(os.path.dirname(a.frames), 'track.json')
     track, track_sha = kc.load_json_sha(track_path)
     if not isinstance(track, dict) or not isinstance(gio.get('sha256'), dict):

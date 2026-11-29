@@ -39,18 +39,19 @@ Checks that BLOCK (section 7, C8B4-13; O1 v11.34 3.5, Liam 17/11 at THESIS Q2 "H
 reruns, at most 3 per gain set and level, is kept outside this script): fewer than PAIR_MIN (95 % [DE XUAT]) of the
 consecutive line pairs of the log window valid, a log hole above LOG_HOLE_S (100 ms [DE XUAT]), and the per-run
 checks of section 3: a channel fit not ok (correlation, start / end thirds, o1_time_sync limits), L > U~, the
-start-up estimate not meeting the scoring interval. With an explicit diagnostic lock the C8 width and gyro - RV
+start-up estimate not meeting the scoring interval (khong_nhat_quan: a D1 slip, kiem_gio_d1, M2R-7). With an explicit diagnostic lock the C8 width and gyro - RV
 ranges also decide D1. Campaign runs record the two values (S05 C15). No finite clock
 bound (ket_luan chua_ket_luan: G1-G5 not concluded; design 7): reset_n not constant (the IMU chip reset count,
 AGV logger.c 147 / main.c 299, NOT a firmware boot: the IMU report counters restart; the scorer loses the run to the
 command path, J v6 5 (1)), g_valid or r_valid 0 in the log
 window, or an explicit lock without the range for the level (no negative age limit: J v6 J4-14, item 12(f); the ages
 are recorded only). F11 (design C8B v7 section 7a): kiem_gio_d1 / cap_dem / ho_log split the lost-run reasons;
-M2 (J v6 J5-9): kiem_gio_d1.truoc_boot and dem_truot_kiem_gio say whether a failed clock check counts; the operator
-kinds (boot, khoa_sieu_am, loi_nap_gain) come from ONE source, the scorer's score.json of the run (--score, field
-thao_tac; CODE 19/11, CT3-6). For a scored boot the first changed firmware boot ID in receive order bounds the
-old log. A covered window ending strictly before its last data timestamp can establish a pre-boot slip. A scored
-boot with a clock reset and no receive-order boundary produces an unknown boot time and a false count. Refused
+M2 (Liam 29/11, direction (i) + P-A; plan 03_CODE/docs/2026-11-29_Ke_hoach_sua_X3_M2_huong_i_v1.md): a failed D1
+check counts (dem_truot_kiem_gio) only on a run without any operation (boot, khoa_sieu_am, loi_nap_gain); a run with a
+boot ID change never counts (J5-9 exception dropped). The counters recompute the run with kiem_lai_luot from its own
+capture (CSV + .events.txt + .raw.jsonl), frames and task and only compare the fields of the time file (doi_chieu).
+Limit (Liam 29/11): the slip counter guards against a wrong file and tool faults; it does not guard against a
+deliberate edit of the self-declared files. --score gives the scorer's operations, kept as a cross-check. Refused
 (exit 2): duplicate log lines not marked by the logger segments file (a repeated log_seq, L92), a log_seq jump in the
 run window (o1_time_sync.log_window), non-increasing times within a single clock.
 Start-up check (F5; C8B4R2-3; a consistency check only, never narrows the interval): from standstill, over the
@@ -362,38 +363,11 @@ def read_log(path, thao_tac=()):
     return rows, dropped
 
 
-def covered_boot_time(rows, window):
-    """Last old data timestamp if the entire clock window has continuous coverage (J5-9)."""
-    if not rows or window is None:
-        return None
-    stamps = np.array([int(row['timestamp_us']) for row in rows])
-    times = stamps / 1e6
-    start, end = window
-    if not times[0] <= start < end < times[-1]:
-        return None
-    left = times.searchsorted(start, side='right') - 1
-    right = times.searchsorted(end)
-    if np.any(np.diff(stamps[left:right + 1]) > LOG_HOLE_S * 1e6):
-        return None
-    return float(times[-1])
-
-
 def check_capture_paths(log_path, root):
     folder = Path(root).resolve()
     for suffix in ('', '.events.txt', '.raw.jsonl', '.segments.csv'):
         if not Path(log_path + suffix).resolve().is_relative_to(folder):
             raise GioError(f'{log_path + suffix}: capture evidence outside the run folder')
-
-
-def check_plain_d1_log(log_path, root, esp_sha):
-    """A plain D1 count cannot override a changed boot ID in this capture."""
-    check_capture_paths(log_path, root)
-    if _event_transition(Path(log_path + '.events.txt')) is not None:
-        raise GioError('changed boot ID in the events of a plain D1 slip')
-    if Path(log_path + '.raw.jsonl').is_file():
-        _, _, boundary = read_log_evidence(log_path, scored_boot=True, expected_sha=esp_sha)
-        if boundary is not None:
-            raise GioError('changed boot ID in the raw packets of a plain D1 slip')
 
 
 def controller_of(log_path):
@@ -1034,8 +1008,6 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     # matching window on the log clock: union over the four channels
     wl = [kenh[ch]['window_log_s'] for ch in xet]
     cw = [min(w[0] for w in wl), max(w[1] for w in wl)]
-    if boundary is not None:
-        kiem['t_boot_log_s'] = covered_boot_time(rows, cw)
     td = t_deadline(task)
     out['t_deadline_s'] = td
     out['cua_so_ghep_log_s'] = cw
@@ -1073,8 +1045,10 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
         meet = max(c - h, lo_b) <= min(c + h, hi_b) + 1e-12
         st['ket_qua'] = 'nhat_quan' if meet else 'khong_nhat_quan'
         if not meet:
+            # M2R-7 (THESIS F-M2-7, Liam 29/11): a start-up estimate that does not meet the scoring interval is a D1
+            # slip (counted), not another loss; khong_xac_dinh stays a non-blocking result
             hong.append('start-up estimate does not meet the scoring interval')
-            loai['khac'].append(hong[-1])
+            loai['kiem_gio_d1'].append(hong[-1])
     out['khoi_dong'] = st
     # The diagnostic lock checks the two ranges of this level.
     if khoa is not None:
@@ -1100,57 +1074,122 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
 
 
 THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lost to an operation
+GIOI_HAN_M2 = 'bo dem truot kiem gio chong nham file va loi cong cu; khong chong sua co y file tu khai (Liam 29/11)'
 
 
-def verify_preboot_slip(clock, log_path, root, find_input, khoa=None, *, frames_sha, boot_queries=(None, None)):
-    """Replay the generator on the SHA-bound inputs and the old-boot prefix of the run. frames_sha is the frames
-    SHA the caller read from the scoring source of the run; the time file must name the same frames."""
-    check_capture_paths(log_path, root)
-    sh = clock['sha256']
-    if not sh.get('boot_raw'):
-        raise GioError('missing raw SHA for the pre-boot clock check')
-    if not (isinstance(frames_sha, str) and re.fullmatch(r'[0-9a-f]{64}', frames_sha)) or sh.get('frames') != frames_sha:
-        raise GioError('the frames of the time file are not the frames of the scoring source of the run')
-    task = clock['task']
+def thao_tac_capture(log_path, boot_queries=None):
+    """M2R-1, M2R-3 (Liam 29/11, direction (i)): (operations, reasons) of the run from its own capture, never from a
+    self-declared field: c7_score.thao_tac_of on the CSV and its '#' events (boot, khoa_sieu_am, loi_nap_gain), plus a
+    boot when the event transcript or the raw receive order shows a changed DUT boot ID. boot_queries (before, after),
+    when given (the tuning log): a missing or differing answer is a boot (P-A: such a run never counts)."""
+    import c7_score as cs
+    import o1_cmd_path as ocp
+    rows, ev_in, _, _ = cs.read_esp32(log_path)
+    i_edge, _, _ = ocp.find_edge(rows)
+    events = ev_in + ocp.read_events(log_path + '.events.txt')
+    kinds, why = cs.thao_tac_of(rows, events, i_edge)
+    kinds, why = set(kinds), list(why)
+    if _event_transition(Path(log_path + '.events.txt')) is not None:
+        kinds.add('boot')
+        why.append('boot: doi ma boot trong .events.txt')
+    try:
+        _, _, boundary = read_log_evidence(log_path, scored_boot=True)
+    except GioError as exc:
+        raise GioError(f'M2: the capture cannot be read in raw receive order: {exc}') from exc
+    if boundary is not None:
+        kinds.add('boot')
+        why.append('boot: doi ma boot trong .raw.jsonl')
+    if boot_queries is not None:
+        before, after = ((x or '').strip().lower() for x in boot_queries)
+        if not before or not after:
+            kinds.add('boot')
+            why.append('boot: thieu cau truy van boot truoc hay sau luot (M2R-5)')
+        elif before != after:
+            kinds.add('boot')
+            why.append(f'boot: truy van truoc {before} khac sau {after}')
+    return sorted(kinds), why
+
+
+def kiem_lai_luot(clock, log_path, root, find_input, *, score_path=None, boot_queries=None, score_frames_sha=None):
+    """M2 (Liam 29/11, direction (i)): the run recomputed from the hashed files of the run itself. The time file is
+    used only for its pointers (sha256 of the ESP32 log and the frames, the F runs of a K task); the operations come
+    from the capture (thao_tac_capture), the D1 check from analyse with no lock (S05 C15; M2R-9). Returns
+    dict(trang_thai, dem, thao_tac, ly_do_thao_tac, out) where out is the recomputed time file; the counters take dem
+    from here and compare the time file with doi_chieu. root: the run folder the capture must lie under (None: not
+    checked). find_input(sha256) -> path of an input of that SHA (the caller's search, under its own folder).
+    M2R-4: the capture needs its .events.txt and .raw.jsonl next to the CSV (a missing one is refused, never read as
+    no boot). score_path: the scorer's score.json, cross-checked against the capture (M2R-3); its frames_sha256 (or
+    score_frames_sha) must be the frames of the time file (X3V3-3: a time file made from other frames is a wrong file)."""
+    if root is not None:
+        check_capture_paths(log_path, root)
+    for suffix in ('.events.txt', '.raw.jsonl'):
+        if not os.path.isfile(log_path + suffix):
+            raise GioError(f'M2R-4: {log_path + suffix} missing: a counted run needs the events and raw files of its '
+                           'capture next to the ESP32 log (agv_logger writes both)')
+    sh = clock.get('sha256') if isinstance(clock, dict) else None
+    if not isinstance(sh, dict) or not all(isinstance(sh.get(k), str) and re.fullmatch(r'[0-9a-f]{64}', sh[k])
+                                           for k in ('esp32', 'frames')):
+        raise GioError('the time file names no sha256 {esp32, frames} of its run')
+    esp = cu.sha256(log_path)
+    if esp != sh['esp32']:
+        raise GioError(f'{log_path}: not the ESP32 log the time file was made from (sha256.esp32)')
+    ops, why = thao_tac_capture(log_path, boot_queries)
+    if score_path is not None:
+        sops, _ = score_thao_tac(score_path, log_path)
+        if sorted(set(sops)) != ops:
+            raise GioError(f'M2R-3: the score.json states the operations {sorted(set(sops))}, the capture gives {ops}')
+        with open(score_path, encoding='utf-8') as f:
+            score_frames_sha = json.load(f).get('frames_sha256', score_frames_sha)
+    if score_frames_sha is not None and score_frames_sha != sh['frames']:
+        raise GioError('X3V3-3: the frames of the time file are not the frames of the scoring source of the run '
+                       '(score.json frames_sha256)')
+    task = clock.get('task')
     u_tu_f = None
     if task in KENH_KHONG_QUAY:
-        sources = clock['uoc_luong_gia_dinh']['nguon']
+        sources = (clock.get('uoc_luong_gia_dinh') or {}).get('nguon')
+        if not isinstance(sources, list) or not sources:
+            raise GioError(f'{task}: no F runs named for the upper clock bound (uoc_luong_gia_dinh.nguon)')
         shas = [ref['sha256'] for ref in sources]
-        files = [find_input(ref['sha256'], ref.get('file')) for ref in sources]
         controller, _ = controller_of(log_path)
-        u_tu_f = u_tu_luot_f(files, controller, expected_shas=shas)
-    measured, _, _ = analyse(find_input(frames_sha), log_path, task, khoa=khoa, thao_tac=['boot'],
-                             u_tu_f=u_tu_f, expected_sha=sh, boot_queries=boot_queries)
-    if measured.get('sha256') != {k: sh[k] for k in ('esp32', 'boot_raw', 'boot_events') if k in sh}:
-        raise GioError('missing or changed boot ID evidence for the ESP32 log of the run')
-    if measured['dem_truot_kiem_gio'] is not True:
-        raise GioError('the matched pre-boot window does not establish a D1 slip')
-    k1 = clock['kiem_gio_d1']
-    boot_time = measured['kiem']['t_boot_log_s']
-    if boot_time != k1['truoc_boot']['t_boot_log_s'] or boot_time != clock['kiem']['t_boot_log_s']:
-        raise GioError('declared boot time differs from the last old-boot sample')
+        u_tu_f = u_tu_luot_f([find_input(x) for x in shas], controller, expected_shas=shas)
+    frames = find_input(sh['frames'])
+    out, _, _ = analyse(frames, log_path, task, khoa=None, thao_tac=ops, u_tu_f=u_tu_f,
+                        expected_sha=dict(esp32=esp, frames=sh['frames']),
+                        boot_queries=tuple(boot_queries) if boot_queries is not None else (None, None))
+    out = _clean(out)
+    return dict(trang_thai=out['kiem_gio_d1']['trang_thai'], dem=out['dem_truot_kiem_gio'], thao_tac=ops,
+                ly_do_thao_tac=why, out=out)
+
+
+def doi_chieu(clock, res):
+    """M2R-2: the time file agrees with the recomputed run res (kiem_lai_luot) on what decides the count: ok, ket_luan,
+    D1 state and count flag, L and U~, the judged channels and their fit, the operations. Raises GioError."""
+    out = res['out']
 
     def same(a, b):
-        # The fit uses floating-point correlation and parabolic interpolation.
-        return type(a) in (float, int) and math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
+        if a is None or b is None:
+            return a is None and b is None
+        return type(a) in (int, float) and type(b) in (int, float) and math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
 
-    def same_window(a, b):
-        return isinstance(a, list) and len(a) == 2 and all(same(t, u) for t, u in zip(a, b))
-
-    judged = measured['kenh_xet']
-    if clock.get('kenh_xet', judged) != judged:
-        raise GioError('declared D1 channels differ from the judged channels of the task')
-    for ch in judged:
-        claim, fit = clock['kenh'][ch], measured['kenh'][ch]
-        if (not isinstance(claim, dict) or claim.get('xet', True) is not True or claim.get('ok') is not fit['ok']
-                or not same(claim.get('D_s'), fit['D_s'])
-                or not same_window(claim.get('window_log_s'), fit['window_log_s'])):
-            raise GioError(f'{ch}: declared D1 fit differs from the match on the locked log and frames')
-    if (not same_window(clock.get('cua_so_ghep_log_s'), measured['cua_so_ghep_log_s'])
-            or not all(same(clock.get(k), measured[k]) for k in ('L_s', 'U_s'))
-            or any(k1.get(k) is not measured['kiem_gio_d1'][k] for k in ('L_le_U', 'ghep_ok'))
-            or (khoa is not None and k1.get('trong_dai_c8') is not measured['kiem_gio_d1']['trong_dai_c8'])):
-        raise GioError('declared D1 window or clock bounds differ from the replay')
+    k1 = clock.get('kiem_gio_d1') if isinstance(clock.get('kiem_gio_d1'), dict) else {}
+    tb = k1.get('truoc_boot') if isinstance(k1.get('truoc_boot'), dict) else {}
+    diff = [k for k in ('ok', 'ket_luan', 'dem_truot_kiem_gio') if clock.get(k) != out.get(k)]
+    if k1.get('trang_thai') != out['kiem_gio_d1']['trang_thai']:
+        diff.append('kiem_gio_d1.trang_thai')
+    diff += [k for k in ('L_s', 'U_s') if not same(clock.get(k), out.get(k))]
+    if clock.get('kenh_xet') != out.get('kenh_xet'):
+        diff.append('kenh_xet')
+    else:
+        for ch in out.get('kenh_xet') or []:
+            claim, fit = (clock.get('kenh') or {}).get(ch), out['kenh'][ch]
+            if (not isinstance(claim, dict) or claim.get('ok') is not fit.get('ok')
+                    or not same(claim.get('D_s'), fit.get('D_s'))):
+                diff.append(f'kenh.{ch}')
+    if sorted(set(tb.get('thao_tac') or [])) != res['thao_tac']:
+        diff.append('kiem_gio_d1.truoc_boot.thao_tac')
+    if diff:
+        raise GioError(f'M2R-2: the time file differs from the run recomputed from its capture and frames in {diff} '
+                       '(a time file of another run, another version or edited)')
 
 
 def score_thao_tac(score_path, log_path):
@@ -1172,10 +1211,9 @@ def score_thao_tac(score_path, log_path):
 
 
 def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
-    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a). Campaign D1 checks L <= U~ and every judged channel fit (S05 C15).
-    An explicit diagnostic lock adds the two ranges of the level.
-    M2 (J v6 section 5, item 12(e) approved, J5-9): a run with a firmware restart (boot) does not count as a failed
-    clock check unless the check failed on log rows before the boot and its whole window lies before the boot."""
+    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a). Campaign D1 checks L <= U~, every judged channel fit (S05 C15)
+    and the start-up check (M2R-7). An explicit diagnostic lock adds the two ranges of the level.
+    M2 (Liam 29/11, P-A; replaces J5-9): a run with any operation (boot included) never counts as a failed clock check."""
     xet = out.get('kenh_xet') or CHANNELS                 # the channels judged for the task (Liam 22/11)
     have_d = all(kenh[c].get('D_s') is not None for c in xet) and out.get('U_s', 0.0) is not None
     L, U = out.get('L_s'), out.get('U_s')
@@ -1183,31 +1221,23 @@ def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
     ghep_ok = all(bool(kenh[c].get('ok')) for c in xet)
     keys = [k for k in ('width_s_in_c8_range', 'gyro_minus_rv_s_in_c8_range') if k in kiem]
     dai = None if khoa is None or len(keys) < 2 else all(kiem[k] for k in keys)
-    if l_le_u is False or (have_d and not ghep_ok) or dai is False:
+    khoi = (out.get('khoi_dong') or {}).get('ket_qua')
+    if l_le_u is False or (have_d and not ghep_ok) or dai is False or khoi == 'khong_nhat_quan':
         st = 'truot'                    # the check ran and failed (a failure found is kept even if a part is missing)
     elif not have_d or (khoa is not None and dai is None):
         st = 'khong_kiem'               # no data to check, or a lock file without the C8 range of the level
     else:
         st = 'dat'
-    # CODE 19/11 (J v6 section 5 'do thao tac' + M2, J5-9; CT3-6): the operator kinds of the run come from the
-    # scorer's score.json only (thao_tac); a run lost to ANY operation does not count, except a boot whose check failed
-    # on the rows before it over its whole window (needs the boot time in the log: t_boot_log_s)
     tt = sorted(set(thao_tac))
     bad_tt = [x for x in tt if x not in THAO_TAC]
     if bad_tt:
         raise GioError(f'unknown operation {bad_tt}: one of {THAO_TAC}')
     co_boot = 'boot' in tt
-    t_boot = kiem.get('t_boot_log_s') if co_boot else None
-    du = bool(co_boot and t_boot is not None and cw is not None and cw[1] < t_boot)   # whole window before the boot
-    truoc = dict(co_boot=co_boot, t_boot_log_s=t_boot, du_cua_so=du,
-                 trang_thai=(st if du else 'khong_kiem') if co_boot else None)
-    if co_boot and not du:
-        kiem['t_boot_log_s'] = truoc['t_boot_log_s'] = None
-        truoc['ly_do'] = ('doan log truoc boot khong phu du cua so kiem gio'
-                          if 't_boot_pi_tren_s' in kiem or t_boot is not None
-                          else 'khong co bang chung doi ma boot gan voi thu tu dong log cua luot')
-    truoc['thao_tac'] = tt
-    dem = st == 'truot' and (not tt or (co_boot and du and truoc['trang_thai'] == 'truot'))
+    # truoc_boot kept for the c8b_gio_v1 format: the boot time and a pre-boot result are never used (P-A)
+    truoc = dict(co_boot=co_boot, t_boot_log_s=None, du_cua_so=False, trang_thai=None, thao_tac=tt)
+    if co_boot:
+        truoc['ly_do'] = 'P-A (Liam 29/11): luot doi ma boot khong bao gio dem'
+    dem = st == 'truot' and not tt
     return dict(
         kiem_gio_d1=dict(trang_thai=st, L_le_U=l_le_u, ghep_ok=ghep_ok, trong_dai_c8=dai, ly_do=list(loai['kiem_gio_d1']),
                          truoc_boot=truoc),

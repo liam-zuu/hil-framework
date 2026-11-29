@@ -930,9 +930,9 @@ def _chain_entry(x, w: str) -> dict:
 def count_chain(chain: list, hong_theo_liam: bool = False, sau_hong_theo_liam: bool = False
                 ) -> Tuple[str, Dict[str, int]]:
     """The reruns cap of one C8 cell (J v6 section 5, O1 3.5 line 342, M2 in force): two counters in chain order,
-    never reset: time check (a lost run whose time file says dem_truot_kiem_gio: a slip, not lost by a boot unless
-    the locked check slipped on the whole window before the boot; CODE_C8B design v7 7a, counted by the field, not
-    inferred) and reference window (cua_so_tham_chieu without thao_tac). The fourth of a kind closes the cell (dong_tran) and must
+    never reset: time check (a lost run whose time file says dem_truot_kiem_gio: a slip, never on a run with an
+    operation, a boot included (P-A, Liam 29/11); the field is checked against the run recomputed from its capture,
+    _m2) and reference window (cua_so_tham_chieu without thao_tac). The fourth of a kind closes the cell (dong_tran) and must
     be the last run; otherwise the last run must not be lost (co_luot). GateFileError when neither.
     hong_theo_liam (Liam 22/11, C8 contract section 3 (a): PID F08-1, F08-2 of session 2 recorded lost, not saved):
     the cell's last run is lost to the measurement (he_do, no operation) and Liam's recorded choice keeps it so, not
@@ -1642,91 +1642,36 @@ def _time_file(goc: str, ref: dict, w: str, cell: dict) -> Tuple[dict, str, list
     return fg, logs[0]['file'], sorted(tt)
 
 
-def _m2_flags(fg: dict, ops: list, w: str) -> None:
-    """Check the declared counter against the score operations and the declared pre-boot result."""
+def _m2(fg, ops, w, *, root=None, log_path=None, score=None):
+    """M2 (Liam 29/11, direction (i) + P-A; plan 03_CODE/docs/2026-11-29_Ke_hoach_sua_X3_M2_huong_i_v1.md): a time
+    file that reports a slip of the D1 check or a count is recomputed from the run's own capture (log_path, the log of
+    thu_tu_clip.csv, with its .events.txt and .raw.jsonl), its frames and its task (c8b_gio.kiem_lai_luot, no lock:
+    M2R-9) and must agree with the result (doi_chieu, M2R-2); the operations of score.json (ops) must be those of the
+    capture (M2R-3), the frames of score.json (score, frames_sha256) those of the time file (X3V3-3). A run with an
+    operation never counts (P-A). A time file reporting neither a slip nor a count is
+    not recomputed here (limit). Limit (Liam 29/11): the counter guards against a wrong file and tool faults, not a
+    deliberate edit of the self-declared files."""
     k1 = fg['kiem_gio_d1']
-    tb = k1['truoc_boot']
-    co = 'boot' in ops
-    if tb.get('co_boot') is not co:
-        raise GateFileError(f'{w}: truoc_boot.co_boot {tb.get("co_boot")!r}, the operations of the run {ops} say '
-                            f'{co} (GC6-2)')
-    cw = fg.get('cua_so_ghep_log_s')
-    if tb.get('du_cua_so') is True and not (co and _isnum(tb.get('t_boot_log_s')) and isinstance(cw, list)
-                                           and len(cw) == 2 and all(_isnum(v) for v in cw)
-                                           and cw[1] < tb['t_boot_log_s']):
-        raise GateFileError(f'{w}: truoc_boot.du_cua_so true without a boot time in the log (t_boot_log_s): the window '
-                            'before the boot cannot be told (c8b_gio f11; GC6-2)')
-    want = k1.get('trang_thai') == 'truot' and (not ops or (co and tb.get('du_cua_so') is True
-                                                           and tb.get('trang_thai') == 'truot'))
-    if fg.get('dem_truot_kiem_gio') is not want:
-        raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}; from kiem_gio_d1 '
-                            f'{k1.get("trang_thai")!r}, the operations {ops} and truoc_boot it is {want} (M2, J5-9; '
-                            'GC6-2)')
-
-
-def _khoa_gio_ref(kho, fg: dict, w: str) -> dict:
-    """The lock c8b_gio --khoa read for the time file fg, found under the C8 folder by the SHA the time file names:
-    the one source in its nguon that is not its frames, its ESP32 log, a sidecar of that log or an F clock file."""
-    sh = fg['sha256']
-    nguon = [n for n in fg.get('nguon') or [] if isinstance(n, dict)]
-    log = next((n.get('file') for n in nguon if n.get('sha256') == sh.get('esp32')), None)
-    f_src = fg['uoc_luong_gia_dinh'].get('nguon') if isinstance(fg.get('uoc_luong_gia_dinh'), dict) else None
-    known = {sh.get(k) for k in ('frames', 'esp32', 'boot_raw', 'boot_events')}
-    known |= {s.get('sha256') for s in f_src or [] if isinstance(s, dict)}
-    rest = [n for n in nguon if n.get('sha256') not in known
-            and n.get('file') not in (f'{log}.events.txt', f'{log}.raw.jsonl')]
-    if len(rest) != 1 or not isinstance(rest[0].get('file'), str):
-        raise GateFileError(f'{w}: M2 range check needs the C8 lock used for the time file, named once in its sources '
-                            '(c8b_gio --khoa)')
-    return kho.by(rest[0].get('sha256'), f'{w}: the lock of the time file', rest[0]['file'])
-
-
-def _copies(goc: str, path: str, sha: str) -> List[str]:
-    """X3V3-4: path, a file of sha256 sha, then every other file under the C8 folder goc with the same bytes: what the
-    sidecars next to one copy of a capture show holds for the capture, whichever copy is named."""
-    if sha256_file(path) != sha:
-        raise GateFileError(f'{path}: not the ESP32 log the time file read (sha256.esp32)')
-    size, out = os.path.getsize(path), [path]
-    for root, dirs, names in os.walk(goc):
-        dirs.sort()
-        for n in sorted(names):
-            p = os.path.join(root, n)
-            if os.path.isfile(p) and os.path.getsize(p) == size and not os.path.samefile(p, path) \
-                    and sha256_file(p) == sha:
-                out.append(p)
-    return out
-
-
-def _m2(fg, ops, w, *, root=None, log_path=None):
-    _m2_flags(fg, ops, w)
-    if not fg['dem_truot_kiem_gio']:
+    if not isinstance(fg.get('dem_truot_kiem_gio'), bool):
+        raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}: true / false (F11, M2)')
+    if k1.get('trang_thai') != 'truot' and fg['dem_truot_kiem_gio'] is not True:
         return
     if root is None or log_path is None:
-        raise GateFileError(f'{w}: M2 needs the run capture for a counted slip')
+        raise GateFileError(f'{w}: M2 needs the run capture for a time file with a D1 slip')
     import c8b_gio as gio
     try:
-        if 'boot' not in ops:
-            esp = fg['sha256']['esp32']
-            for p in _copies(root, log_path, esp):
-                gio.check_plain_d1_log(p, root, esp)
-            return
-        if not _hex64(fg['sha256'].get('boot_raw')):
-            raise GateFileError(f'{w}: M2 needs the SHA of the raw boot evidence')
         kho = _Kho(root)
 
-        def find_input(digest, source_file=None):
+        def find_input(digest):
             ref = kho.by(digest, w)
             return os.path.join(root, kho.ref(ref['duong_dan'])['duong_dan'])
 
-        src = _ref_of(kho, fg.get('thao_tac_nguon'), f'{w}: thao_tac_nguon')
-        score = None if src is None else _open_ref(root, src, f'{w}: thao_tac_nguon')
-        if score is None or score.get('esp32_sha256') != fg['sha256']['esp32']:
-            raise GateFileError(f'{w}: M2 needs the score.json of this ESP32 log the time file took its operations '
-                                'from (thao_tac_nguon)')
-        khoa = None
-        if fg['kiem_gio_d1'].get('trong_dai_c8') is not None:
-            khoa = _open_ref(root, _khoa_gio_ref(kho, fg, w), f'{w}: the lock of the time file')
-        gio.verify_preboot_slip(fg, log_path, root, find_input, khoa, frames_sha=score.get('frames_sha256'))
+        res = gio.kiem_lai_luot(fg, log_path, root, find_input,
+                                score_frames_sha=score.get('frames_sha256') if isinstance(score, dict) else None)
+        gio.doi_chieu(fg, res)
+        if res['thao_tac'] != sorted(set(ops)):
+            raise GateFileError(f'{w}: score.json states the operations {sorted(set(ops))}, the capture gives '
+                                f'{res["thao_tac"]} (M2R-3)')
     except (gio.GioError, gio.cu.InputError, OSError, ValueError, KeyError, IndexError, TypeError, csv.Error) as exc:
         raise GateFileError(f'{w}: M2: {exc}') from exc
 
@@ -2522,7 +2467,8 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt != tops:
                     raise GateFileError(f'{w}: the time file states the operations {tt}, score.json {tops} (score.json '
                                         'wins: the time file was made from another list; GC6-2)')
-                _m2(fg, tops, f'{w}: file_gio', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']))
+                _m2(fg, tops, f'{w}: file_gio', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']),
+                    score=sj)
             # GC6-1 (rounds 3, 4): the log itself, hashed, named as thu_tu_clip.csv names the log of the clip, also on a
             # lost run without a time file
             lp = os.path.basename((row.get('log_pi') or '').strip().replace('\\', '/'))
