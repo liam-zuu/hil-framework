@@ -2723,6 +2723,10 @@ def _check_counted_clock(clock, row, results_dir, inputs, boot):
                 or ('boot' in ops) != boot or (not boot and ops)):
             raise LogError('M2: the source score operations disagree with the logged cause')
         if boot:
+            score, got = read_json_sha(inputs[digest][0], 'M2 source score')
+            if got != digest or not isinstance(score, dict):
+                raise LogError('M2: missing or changed source score for this run (c8b_gio --score)')
+
             def find_input(sha, source_file=None):
                 if _hex64(sha) and sha in inputs:
                     return inputs[sha][0]
@@ -2732,7 +2736,8 @@ def _check_counted_clock(clock, row, results_dir, inputs, boot):
                 raise LogError(f'M2: missing clock input with SHA {sha!r}')
 
             gio.verify_preboot_slip(clock, path, results_dir, find_input,
-                                    boot_queries=(row.get('boot_before'), row.get('boot_after')))
+                                    boot_queries=(row.get('boot_before'), row.get('boot_after')),
+                                    frames_sha=score.get('frames_sha256'))
         else:
             # A spare copy of the CSV without its sidecars cannot hide a transition in the capture.
             for p in captures:

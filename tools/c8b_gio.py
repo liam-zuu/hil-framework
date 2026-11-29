@@ -1102,12 +1102,15 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
 THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lost to an operation
 
 
-def verify_preboot_slip(clock, log_path, root, find_input, khoa=None, *, boot_queries=(None, None)):
-    """Replay the generator on the SHA-bound inputs and the old-boot prefix of the run."""
+def verify_preboot_slip(clock, log_path, root, find_input, khoa=None, *, frames_sha, boot_queries=(None, None)):
+    """Replay the generator on the SHA-bound inputs and the old-boot prefix of the run. frames_sha is the frames
+    SHA the caller read from the scoring source of the run; the time file must name the same frames."""
     check_capture_paths(log_path, root)
     sh = clock['sha256']
     if not sh.get('boot_raw'):
         raise GioError('missing raw SHA for the pre-boot clock check')
+    if not (isinstance(frames_sha, str) and re.fullmatch(r'[0-9a-f]{64}', frames_sha)) or sh.get('frames') != frames_sha:
+        raise GioError('the frames of the time file are not the frames of the scoring source of the run')
     task = clock['task']
     u_tu_f = None
     if task in KENH_KHONG_QUAY:
@@ -1116,7 +1119,7 @@ def verify_preboot_slip(clock, log_path, root, find_input, khoa=None, *, boot_qu
         files = [find_input(ref['sha256'], ref.get('file')) for ref in sources]
         controller, _ = controller_of(log_path)
         u_tu_f = u_tu_luot_f(files, controller, expected_shas=shas)
-    measured, _, _ = analyse(find_input(sh['frames']), log_path, task, khoa=khoa, thao_tac=['boot'],
+    measured, _, _ = analyse(find_input(frames_sha), log_path, task, khoa=khoa, thao_tac=['boot'],
                              u_tu_f=u_tu_f, expected_sha=sh, boot_queries=boot_queries)
     if measured.get('sha256') != {k: sh[k] for k in ('esp32', 'boot_raw', 'boot_events') if k in sh}:
         raise GioError('missing or changed boot ID evidence for the ESP32 log of the run')

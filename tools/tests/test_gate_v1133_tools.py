@@ -508,7 +508,8 @@ def _boot_gio(tmp, name, times=range(1000000, 2000001, 50000), l_le_u=False, fit
     data['sha256']['esp32'] = rl.sha256_file(log)
     data['sha256']['boot_raw'] = rl.sha256_file(raw)
     score = tmp / f'{name}_score.json'
-    score.write_text(json.dumps(dict(esp32_sha256=data['sha256']['esp32'], thao_tac=['boot'])), encoding='utf-8')
+    score.write_text(json.dumps(dict(esp32_sha256=data['sha256']['esp32'], frames_sha256=data['sha256']['frames'],
+                                     thao_tac=['boot'])), encoding='utf-8')
     data['thao_tac_nguon'] = dict(file=score.name, sha256=rl.sha256_file(score))
     with open(gio, 'w', encoding='utf-8') as f:
         json.dump(data, f)
@@ -533,7 +534,8 @@ def matched_boot(tmp_path_factory):
         for p in packets:
             f.write(json.dumps(dict(b64=base64.b64encode(p.encode()).decode())) + '\n')
     score = folder / 'score.json'
-    score.write_text(json.dumps(dict(esp32_sha256=rl.sha256_file(log), thao_tac=['boot'])))
+    score.write_text(json.dumps(dict(esp32_sha256=rl.sha256_file(log), frames_sha256=rl.sha256_file(frames),
+                                     thao_tac=['boot'])))
     path = folder / 'clock.json'
     assert G.main(['--frames', frames, '--esp32', log_name, '--task', 'O1-F05', '--score', str(score),
                    '--out', str(path)]) == 0
@@ -561,6 +563,10 @@ def test_x3v2_3_covered_idle_log_cannot_prove_d1(ds, consumer):
     frames = tmp / 'idle_frames.csv'
     frames.write_text('t_s,valid,x,y,psi,speed,wz,row_px\n0,1,0,0,0,0,0,1\n', encoding='utf-8')
     clock['sha256']['frames'] = rl.sha256_file(frames)
+    score = tmp / 'idle_score.json'
+    score.write_text(json.dumps(dict(esp32_sha256=clock['sha256']['esp32'], frames_sha256=clock['sha256']['frames'],
+                                     thao_tac=['boot'])), encoding='utf-8')
+    clock['thao_tac_nguon']['sha256'] = rl.sha256_file(score)
     measured, _, _ = G.analyse(str(frames), str(log), 'O1-F05', thao_tac=['boot'])
     assert measured['kiem_gio_d1']['trang_thai'] == 'khong_kiem'
     assert measured['kiem']['t_boot_log_s'] is None and not measured['dem_truot_kiem_gio']
@@ -577,11 +583,11 @@ def test_x3v2_3_covered_idle_log_cannot_prove_d1(ds, consumer):
         row = dict(run_uid='S:1', trajectory='O1-F05', platform='HW', run_outcome='hong_he_do',
                    fail_cause=rl.BOOT_FAIL, results_dir=str(tmp), esp32_log=log.name, gain_set_id='G01',
                    c8b_gio_sha256=rl.sha256_file(gio), dem_truot_kiem_gio='true')
-        with pytest.raises(rl.LogError, match='M2'):
+        with pytest.raises(rl.LogError, match='D1 slip'):
             rl.check_c8b_rows([row], d)
         return
     rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
-    with pytest.raises(rl.LogError, match='M2'):
+    with pytest.raises(rl.LogError, match='D1 slip'):
         rl.end(d, 'hong_he_do', fail_cause=rl.BOOT_FAIL, c8b_gio=gio, results_dir=str(tmp), esp32_log=log.name)
     assert not rl.read_rows(os.path.join(d, rl.TUNING))
 
@@ -681,7 +687,8 @@ def test_x3cd_5_rechecks_measurements_before_counting(ds, matched_boot, defect, 
         log.write_text('timestamp_us\n1000000\n1050000\n', encoding='utf-8')
         clock['sha256']['esp32'] = rl.sha256_file(log)
         score = log.parent / 'score.json'
-        score.write_text(json.dumps(dict(esp32_sha256=clock['sha256']['esp32'], thao_tac=['boot'])))
+        score.write_text(json.dumps(dict(esp32_sha256=clock['sha256']['esp32'],
+                                         frames_sha256=clock['sha256']['frames'], thao_tac=['boot'])))
         clock['thao_tac_nguon']['sha256'] = rl.sha256_file(score)
     else:
         del clock[defect]

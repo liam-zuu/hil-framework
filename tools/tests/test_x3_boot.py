@@ -101,7 +101,7 @@ def slipped_frames(folder):
 
 def clock_file(log, frames, ops=('boot',)):
     score = log.parent / 'score.json'
-    score.write_text(json.dumps(dict(esp32_sha256=sha(log), thao_tac=list(ops))))
+    score.write_text(json.dumps(dict(esp32_sha256=sha(log), frames_sha256=sha(Path(frames)), thao_tac=list(ops))))
     path = log.parent / 'gio.json'
     rc = G.main(['--frames', str(frames), '--esp32', str(log), '--score', str(score), '--task', 'O1-F02',
                  '--out', str(path)])
@@ -256,6 +256,9 @@ def test_x3v2_3_replays_judged_matches(tmp_path, change):
             if src['sha256'] == g['sha256']['frames']:
                 src['sha256'] = sha(frames)
         g['sha256']['frames'] = sha(frames)
+        score = tmp_path / 'score.json'
+        score.write_text(json.dumps(dict(esp32_sha256=sha(log), frames_sha256=sha(frames), thao_tac=['boot'])))
+        g['thao_tac_nguon']['sha256'] = sha(score)
     else:
         for ch in g['kenh_xet']:
             g['kenh'][ch]['window_log_s'][0] += 0.1
@@ -264,9 +267,10 @@ def test_x3v2_3_replays_judged_matches(tmp_path, change):
     row = dict(trajectory='O1-F02', run_uid='S:1', platform='HW', run_outcome='hong_he_do', fail_cause=rl.BOOT_FAIL,
                esp32_log=log.name, results_dir=str(tmp_path), c8b_gio_sha256=sha(clock), dem_truot_kiem_gio='true',
                gain_set_id='G01')
-    with pytest.raises(rl.LogError, match='M2'):
+    want = 'D1 slip' if change == 'frames' else 'M2'
+    with pytest.raises(rl.LogError, match=want):
         rl.check_c8b_rows([row])
-    with pytest.raises(rl.gate_c8.GateFileError, match='M2'):
+    with pytest.raises(rl.gate_c8.GateFileError, match=want):
         rl.gate_c8._m2(g, ['boot'], 'file_gio', root=str(tmp_path), log_path=str(log))
 
 

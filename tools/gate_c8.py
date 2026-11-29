@@ -1664,7 +1664,24 @@ def _m2_flags(fg: dict, ops: list, w: str) -> None:
                             'GC6-2)')
 
 
-def _m2(fg, ops, w, *, root=None, log_path=None, khoa_ref=None):
+def _khoa_gio_ref(kho, fg: dict, w: str) -> dict:
+    """The lock c8b_gio --khoa read for the time file fg, found under the C8 folder by the SHA the time file names:
+    the one source in its nguon that is not its frames, its ESP32 log, a sidecar of that log or an F clock file."""
+    sh = fg['sha256']
+    nguon = [n for n in fg.get('nguon') or [] if isinstance(n, dict)]
+    log = next((n.get('file') for n in nguon if n.get('sha256') == sh.get('esp32')), None)
+    f_src = fg['uoc_luong_gia_dinh'].get('nguon') if isinstance(fg.get('uoc_luong_gia_dinh'), dict) else None
+    known = {sh.get(k) for k in ('frames', 'esp32', 'boot_raw', 'boot_events')}
+    known |= {s.get('sha256') for s in f_src or [] if isinstance(s, dict)}
+    rest = [n for n in nguon if n.get('sha256') not in known
+            and n.get('file') not in (f'{log}.events.txt', f'{log}.raw.jsonl')]
+    if len(rest) != 1 or not isinstance(rest[0].get('file'), str):
+        raise GateFileError(f'{w}: M2 range check needs the C8 lock used for the time file, named once in its sources '
+                            '(c8b_gio --khoa)')
+    return kho.by(rest[0].get('sha256'), f'{w}: the lock of the time file', rest[0]['file'])
+
+
+def _m2(fg, ops, w, *, root=None, log_path=None):
     _m2_flags(fg, ops, w)
     if not fg['dem_truot_kiem_gio']:
         return
@@ -1683,12 +1700,15 @@ def _m2(fg, ops, w, *, root=None, log_path=None, khoa_ref=None):
             ref = kho.by(digest, w)
             return os.path.join(root, kho.ref(ref['duong_dan'])['duong_dan'])
 
+        src = _ref_of(kho, fg.get('thao_tac_nguon'), f'{w}: thao_tac_nguon')
+        score = None if src is None else _open_ref(root, src, f'{w}: thao_tac_nguon')
+        if score is None or score.get('esp32_sha256') != fg['sha256']['esp32']:
+            raise GateFileError(f'{w}: M2 needs the score.json of this ESP32 log the time file took its operations '
+                                'from (thao_tac_nguon)')
         khoa = None
         if fg['kiem_gio_d1'].get('trong_dai_c8') is not None:
-            if not khoa_ref or not any(s['sha256'] == khoa_ref['sha256'] for s in fg['nguon']):
-                raise GateFileError(f'{w}: M2 range check needs the C8 lock used for the time file')
-            khoa = _open_ref(root, khoa_ref, w)
-        gio.verify_preboot_slip(fg, log_path, root, find_input, khoa)
+            khoa = _open_ref(root, _khoa_gio_ref(kho, fg, w), f'{w}: the lock of the time file')
+        gio.verify_preboot_slip(fg, log_path, root, find_input, khoa, frames_sha=score.get('frames_sha256'))
     except (gio.GioError, gio.cu.InputError, OSError, ValueError, KeyError, IndexError, TypeError, csv.Error) as exc:
         raise GateFileError(f'{w}: M2: {exc}') from exc
 
@@ -2484,8 +2504,7 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt != tops:
                     raise GateFileError(f'{w}: the time file states the operations {tt}, score.json {tops} (score.json '
                                         'wins: the time file was made from another list; GC6-2)')
-                _m2(fg, tops, f'{w}: file_gio', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']),
-                    khoa_ref=d['khoa_c8b'])
+                _m2(fg, tops, f'{w}: file_gio', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']))
             # GC6-1 (rounds 3, 4): the log itself, hashed, named as thu_tu_clip.csv names the log of the clip, also on a
             # lost run without a time file
             lp = os.path.basename((row.get('log_pi') or '').strip().replace('\\', '/'))
@@ -2539,8 +2558,7 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt1 != tops or fg1['thao_tac_nguon']['sha256'] not in allowed:
                     raise GateFileError(f'{w}: the second time file states the operations {tt1} from another '
                                         f'source; the run has {tops} (GC6-2)')
-                _m2(fg1, tops, f'{w}: file_gio_h1', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']),
-                    khoa_ref=d['khoa_c8b'])
+                _m2(fg1, tops, f'{w}: file_gio_h1', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']))
             src = set()
             thieu = False
             for (fcx, ndx, _), fgx, ix in zip(scorings, (fg, fg1), idxs):
