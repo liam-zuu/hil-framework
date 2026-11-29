@@ -4594,7 +4594,8 @@ def test_v79_control_mode_and_inputs(tmp_path):
     assert got['s1_threshold'] is None and [p['nguon'] for p in got['screening']] == ['S1:1']
 
 
-@pytest.mark.parametrize('stop', ['no_candidate', 'wrong_dll', 'no_s03_meta', 'bad_lock', 'three_mu'])
+@pytest.mark.parametrize('stop', ['no_candidate', 'wrong_dll', 'no_s03_meta', 'bad_lock', 'three_mu',
+                                  'three_mu_snapshot'])
 def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_path, monkeypatch, stop):
     """X5S-1 (Written by Claude, X5 sua gom): retry_hil records lan_thu 1 failed before it searches, so
     tools/gain_send refuses lan_thu 1 even when the retry stops with no new candidate. Sol round 2: also
@@ -4654,11 +4655,20 @@ def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_
         (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
             post_trang_thai=s4.POST_DONE, lan_thu=dict(PID=1),
             cho_liam=[dict(controller='PID', check='three_mu', reasons=['r'], lan_thu=1)])), encoding='utf-8')
+    if stop == 'three_mu_snapshot':                # X5V4-1: post stopped after its finished snapshot, before
+        snap = out / 'post_checks' / 'lan_thu_PID_1'              # the root notes.json was replaced
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / 'notes.json').write_text(json.dumps(dict(
+            post_trang_thai=s4.POST_DONE, lan_thu=dict(PID=1),
+            cho_liam=[dict(controller='PID', check='three_mu', reasons=['r'], lan_thu=1)])), encoding='utf-8')
+        (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+            post_trang_thai='dang_chay', lan_thu=dict(PID=1), cho_liam=[])), encoding='utf-8')
     match = {'no_candidate': 'all feasible candidates', 'wrong_dll': 'differ from lock.yaml',
-             'no_s03_meta': 'meta.yaml missing', 'bad_lock': None, 'three_mu': 'B stops'}[stop]
+             'no_s03_meta': 'meta.yaml missing', 'bad_lock': None, 'three_mu': 'B stops',
+             'three_mu_snapshot': 'B stops'}[stop]
     with pytest.raises(ValueError if stop == 'bad_lock' else SystemExit, match=match):
         s4.main()
-    if stop == 'three_mu':                         # not a HIL or vehicle failure: nothing recorded, no row
+    if stop in ('three_mu', 'three_mu_snapshot'):  # not a HIL or vehicle failure: nothing recorded, no row
         assert not (out / 'hil_lan_thu_truot.json').exists()
         assert [r['lan_thu'] for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL'] == ['1']
         return

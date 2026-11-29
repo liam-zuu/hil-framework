@@ -866,23 +866,24 @@ def test_x5v2_2_bench_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_
         B.plan_gain_sources(ns(gain_s04_run=str(run), gain_nguon_per_run=['r2=tay:sua tay']), plan,
                             {'r1': str(f), 'r2': str(f)})
     got = B.plan_gain_sources(ns(gain_s04_run=str(run), gain_file=str(f),
-                                 gain_liam_da_quyet_per_run=['r1=Liam ok']), plan, {})
-    assert got == {'r1': ('s04', str(run), 'Liam ok'), 'r2': ('s04', str(run))}
-    assert B.gain_source_args(got['r1']) == ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok']
+                                 gain_liam_da_quyet_per_run=['r1=1:Liam ok']), plan, {})
+    assert got == {'r1': ('s04', str(run), 'Liam ok', '1'), 'r2': ('s04', str(run))}
+    assert B.gain_source_args(got['r1']) == ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok',
+                                             '--liam-da-quyet-lan', '1']
     assert B.gain_source_args(got['r2']) == ['--s04-run', str(run)]
     g = tmp_path / 'gain_A-PID_03.json'
     g.write_text(json.dumps(dict(ctrl='PID', id=3, gains={k: float(v) for k, v in PID.items()})))
-    for bad in (['r1=Liam ok', 'r1=again'], ['r3=Liam ok'], ['r1=  ']):
+    for bad in (['r1=1:Liam ok', 'r1=1:again'], ['r3=1:Liam ok'], ['r1=1:  '], ['r1=Liam ok']):
         with pytest.raises(ValueError):
             B.plan_gain_sources(ns(gain_s04_run=str(run), gain_file=str(f), gain_liam_da_quyet_per_run=bad), plan, {})
     with pytest.raises(ValueError, match='X5V3-3'):
-        B.plan_gain_sources(ns(gain_nguon_tay='x', gain_file=str(g), gain_liam_da_quyet_per_run=['r1=Liam ok']),
+        B.plan_gain_sources(ns(gain_nguon_tay='x', gain_file=str(g), gain_liam_da_quyet_per_run=['r1=1:Liam ok']),
                             plan, {})
     ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'b.txt'), run=_bench_runner(fake),
                      source=('tay', 'phien ban'))
     assert ack is None and fake.received == []
     ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'c.txt'), run=_bench_runner(fake),
-                     source=('s04', str(run), 'Liam ok'))           # three_mu: still a hard stop
+                     source=('s04', str(run), 'Liam ok', '1'))      # three_mu: still a hard stop
     assert ack is None and fake.received == []
 
 
@@ -900,9 +901,9 @@ def test_x5v3_3_bench_reason_reaches_only_its_run(fake, tmp_path):
     plan = [(k, [], None) for k in runs]
     a = SimpleNamespace(gain_s04_run=None, gain_nguon_tay=None, gain_file=None,
                         gain_nguon_per_run=[f'{k}=s04:{r}' for k, r in runs.items()],
-                        gain_liam_da_quyet_per_run=['A=Liam xem ban kinh pho'])
+                        gain_liam_da_quyet_per_run=['A=1:Liam xem ban kinh pho'])
     src = B.plan_gain_sources(a, plan, {k: str(f) for k, f in files.items()})
-    assert src['A'][2:] == ('Liam xem ban kinh pho',) and len(src['B']) == len(src['C']) == 2
+    assert src['A'][2:] == ('Liam xem ban kinh pho', '1') and len(src['B']) == len(src['C']) == 2
     sent = {}
     for k in runs:
         n0 = len(fake.received)
@@ -923,9 +924,9 @@ def test_x5v2_2_car_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_pa
     with pytest.raises(ValueError, match='X5V2-2'):
         ps.gain_source_flags(gain_s04_run=str(_s04_run(tmp_path / 'o')), gain_file=str(f))
     with pytest.raises(ValueError, match='X5V2-2'):
-        ps.gain_source_flags(gain_nguon_tay='xe', liam_da_quyet='Liam ok')
-    assert ps.gain_source_flags(gain_s04_run=str(run), gain_file=str(f), liam_da_quyet='Liam ok') == \
-        ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok']
+        ps.gain_source_flags(gain_nguon_tay='xe', liam_da_quyet='1:Liam ok')
+    assert ps.gain_source_flags(gain_s04_run=str(run), gain_file=str(f), liam_da_quyet='1:Liam ok') == \
+        ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok', '--liam-da-quyet-lan', '1']
     code = ps.gain_set_file('127.0.0.1', str(f), str(tmp_path / 'c.txt'), run=_bench_runner(fake),
                             source=['--nguon-gain-tay', 'xe'])
     assert code == 5 and fake.received == []
@@ -958,3 +959,54 @@ def test_rx5_20_negative_gain_refused_in_binary64():
     g['ki_xy'] = -1e-46
     out = gs.normalize('PID', g)
     assert out['ki_xy'] == 0.0 and gs.gain_table.check('PID', out)[0] == []
+
+
+def test_x5v4_2_liam_reason_is_bound_to_its_attempt(fake, tmp_path):
+    """X5V4-2 (Sol round 4): Liam approved the spectral_radius item of PID lan_thu 1; after retry_hil the
+    hand-over is lan_thu 2 with a determinism item nobody saw. The bench command reused as it was
+    (r1=1:<reason>) is refused (5, nothing sent); with 2:<reason> (Liam saw lan_thu 2) it sends. The car
+    wrapper the same; a reason without its lan_thu is a usage error in both wrappers."""
+    import hashlib
+    from types import SimpleNamespace
+    sys.path.insert(0, os.path.dirname(gs.__file__))
+    sys.path.insert(0, os.path.join(os.path.dirname(gs.__file__), '..', 'rpi5'))
+    import hil_bench_session as B
+    import pc_sender as ps
+    g1 = _gains('PID')
+    g2 = dict(g1, kp_xy=gs.f32(1.6))
+    run = _s04_run_attempts(tmp_path / 'a', [_sel_row('PID', lan_thu='1'),
+                                            _sel_row('PID', lan_thu='2', kp_xy=repr(g2['kp_xy']))], {'PID': 2})
+    notes = json.loads((run / 'post_checks' / 'notes.json').read_text(encoding='utf-8'))
+    notes['cho_liam'] = [dict(controller='PID', check='determinism', reasons=['r'], lan_thu=2)]
+    (run / 'post_checks' / 'notes.json').write_text(json.dumps(notes), encoding='utf-8')
+    f = tmp_path / 'gain_B-PID_06.json'
+    f.write_text(json.dumps(dict(ctrl='PID', id=6, s04_run=str(run),
+                                 gains={k: float(v) for k, v in g2.items()})), encoding='utf-8')
+    plan = [('r1', [], None)]
+
+    def ns(spec):
+        return SimpleNamespace(gain_s04_run=str(run), gain_nguon_tay=None, gain_nguon_per_run=[],
+                               gain_file=str(f), gain_liam_da_quyet_per_run=spec)
+    old = B.plan_gain_sources(ns(['r1=1:Liam xem ban kinh pho']), plan, {})
+    assert old['r1'][2:] == ('Liam xem ban kinh pho', '1')
+    ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'old.txt'), run=_bench_runner(fake), source=old['r1'])
+    assert ack is None and fake.received == []
+    assert 'X5V4-2' in (tmp_path / 'old.txt').read_text(encoding='utf-8')
+    new = B.plan_gain_sources(ns(['r1=2:Liam xem determinism']), plan, {})
+    ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'new.txt'), run=_bench_runner(fake), source=new['r1'])
+    assert ack is not None and fake.running['id'] == 6
+    assert 'liam_da_quyet_lan=2' in (tmp_path / 'new.txt').read_text(encoding='utf-8')
+    for bad in (['r1=Liam ok'], ['r1=0:Liam ok'], ['r1=x:Liam ok'], ['r1=2:  ']):
+        with pytest.raises(ValueError, match='X5V4-2'):
+            B.plan_gain_sources(ns(bad), plan, {})
+    n0 = len(fake.received)
+    code = ps.gain_set_file('127.0.0.1', str(f), str(tmp_path / 'car_old.txt'), run=_bench_runner(fake),
+                            source=ps.gain_source_flags(gain_s04_run=str(run), gain_file=str(f),
+                                                        liam_da_quyet='1:Liam xem ban kinh pho'))
+    assert code == 5 and len(fake.received) == n0
+    with pytest.raises(ValueError, match='X5V4-2'):
+        ps.gain_source_flags(gain_s04_run=str(run), gain_file=str(f), liam_da_quyet='Liam ok')
+    assert gs.s04_hand_over(str(run), 'PID', g2, 'Liam ok', 1)[0] == 5
+    assert gs.s04_hand_over(str(run), 'PID', g2, 'Liam ok', 2)[0] == 0
+    base = args(fake, '--file', str(f), '--s04-run', str(run))
+    assert gs.main(base + ['--liam-da-quyet-lan', '2']) == 1          # a lan_thu without a reason

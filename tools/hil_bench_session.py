@@ -322,9 +322,9 @@ def gain_source_args(source):
     """X5S-3 (S05 4.5, 4.6, 4.7; gain_send C3-8): the gain_send source flags of one gain setting. source is
     ('s04', <S04 run dir>) for a candidate from S04 (gain_send checks the S04 hand-over) or ('tay', <description>)
     for a manual or frozen set (gain_send logs the declared source). Anything else is refused."""
-    if (isinstance(source, tuple) and len(source) == 3 and source[0] == 's04'      # X5V2-2: with Liam's reason
-            and all(isinstance(x, str) and x.strip() for x in source[1:])):
-        return ['--s04-run', source[1], '--liam-da-quyet', source[2]]
+    if (isinstance(source, tuple) and len(source) == 4 and source[0] == 's04'      # X5V2-2: with Liam's reason
+            and all(isinstance(x, str) and x.strip() for x in source[1:])):     # X5V4-2: and its lan_thu
+        return ['--s04-run', source[1], '--liam-da-quyet', source[2], '--liam-da-quyet-lan', source[3]]
     if isinstance(source, tuple) and len(source) == 2 and isinstance(source[1], str) and source[1].strip():
         if source[0] == 's04':
             return ['--s04-run', source[1]]
@@ -400,19 +400,23 @@ def plan_gain_sources(a, plan, run_gains):
             if why:
                 raise ValueError(f'lượt {n!r}: {why}')
             out[n] = src
-    # X5V2-2, X5V3-3: Liam's reason for the open cho_liam items of the S04 hand-over of ONE run (TÊN=LÝ_DO); it
-    # never reaches another run, even one with the same S04 folder
+    # X5V2-2, X5V3-3: Liam's reason for the open cho_liam items of the S04 hand-over of ONE run; it never
+    # reaches another run, even one with the same S04 folder. X5V4-2: TÊN=LẦN:LÝ_DO, LẦN the lan_thu Liam saw
+    # (gain_send refuses a hand-over of another lan_thu), so a command reused for the next attempt is refused
     seen = set()
     for spec in getattr(a, 'gain_liam_da_quyet_per_run', None) or []:
-        name, sep, reason = spec.partition('=')
-        if not sep or name not in out or not reason.strip():
-            raise ValueError(f'--gain-liam-da-quyet-per-run {spec!r}: cần TÊN=LÝ_DO, TÊN là một lượt đặt gain (X5V3-3)')
+        name, sep, rest = spec.partition('=')
+        lan, sep2, reason = rest.partition(':')
+        if not sep or not sep2 or name not in out or not reason.strip() or not lan.strip().isdigit() \
+                or int(lan) < 1:
+            raise ValueError(f'--gain-liam-da-quyet-per-run {spec!r}: cần TÊN=LẦN:LÝ_DO, TÊN là một lượt đặt gain, '
+                             'LẦN là lan_thu Liam đã xem (X5V3-3, X5V4-2)')
         if name in seen:
             raise ValueError(f'lượt {name!r} có hai --gain-liam-da-quyet-per-run')
         if out[name][0] != 's04':
             raise ValueError(f'--gain-liam-da-quyet-per-run cho lượt {name!r} có nguồn tay: lý do chỉ đi với s04: (X5V3-3)')
         seen.add(name)
-        out[name] = out[name] + (reason,)
+        out[name] = out[name] + (reason, str(int(lan)))
     return out
 
 
@@ -1335,9 +1339,10 @@ def main(argv=None):
     ap.add_argument('--gain-nguon-tay', metavar='MÔ_TẢ',
                     help='X5S-3: mọi bộ gain của phiên là gain tay hay gain đóng băng (gain_send.py --nguon-gain-tay '
                          'MÔ_TẢ, ghi nguồn đã khai); không đi cùng --gain-s04-run')
-    ap.add_argument('--gain-liam-da-quyet-per-run', action='append', default=[], metavar='TÊN=LÝ_DO',
-                    help='X5V2-2, X5V3-3: lý do Liam cho các mục cho_liam được phép mở của bàn giao S04 của riêng lượt '
-                         'TÊN (gain_send.py --liam-da-quyet), lượt đó phải có nguồn s04:; không sang lượt khác; ba μ '
+    ap.add_argument('--gain-liam-da-quyet-per-run', action='append', default=[], metavar='TÊN=LẦN:LÝ_DO',
+                    help='X5V2-2, X5V3-3, X5V4-2: lý do Liam cho các mục cho_liam được phép mở của bàn giao S04 của '
+                         'riêng lượt TÊN, ở lần thử LẦN (gain_send.py --liam-da-quyet, --liam-da-quyet-lan; bàn giao '
+                         'ở lần khác thì từ chối), lượt đó phải có nguồn s04:; không sang lượt khác; ba μ '
                          '(three_mu) vẫn chặn cứng. File gain có "s04_run" là ứng viên B: chỉ gửi qua s04: của đúng '
                          'thư mục đó, nguồn tay bị từ chối')
     ap.add_argument('--gain-nguon-per-run', action='append', default=[], metavar='TÊN=s04:DIR|tay:MÔ_TẢ',

@@ -227,11 +227,17 @@ def gain_source_flags(gain_s04_run=None, gain_nguon_tay=None, *, gain_file=None,
     """X5S-3: the gain_send source flags of the car's gain set: --s04-run <S04 run> (candidate B, the S04
     hand-over is checked) or --nguon-gain-tay <description> (manual or frozen set). Exactly one is needed.
     X5V2-2: a gain_file with "s04_run" (a candidate B set) needs --s04-run of that folder, never a manual
-    source; liam_da_quyet (Liam's reason for the open cho_liam items) goes only with --s04-run."""
+    source; liam_da_quyet (Liam's reason for the open cho_liam items) goes only with --s04-run. X5V4-2:
+    liam_da_quyet is 'N:REASON', N the lan_thu Liam saw (gain_send --liam-da-quyet-lan N refuses a hand-over
+    of another lan_thu, so a command reused for the next attempt is refused)."""
     if bool(gain_s04_run) == bool(gain_nguon_tay and gain_nguon_tay.strip()):
         raise ValueError('a gain set needs exactly one source: --gain-s04-run DIR or --gain-nguon-tay TEXT (X5S-3)')
     if liam_da_quyet is not None and (not gain_s04_run or not liam_da_quyet.strip()):
         raise ValueError('--gain-liam-da-quyet needs --gain-s04-run and a non-empty reason (X5V2-2)')
+    if liam_da_quyet is not None:
+        lan, sep, reason = liam_da_quyet.partition(':')
+        if not sep or not lan.strip().isdigit() or int(lan) < 1 or not reason.strip():
+            raise ValueError('--gain-liam-da-quyet N:REASON, N the lan_thu Liam saw (X5V4-2)')
     if gain_file:
         tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools')
         if tools not in sys.path:
@@ -245,7 +251,8 @@ def gain_source_flags(gain_s04_run=None, gain_nguon_tay=None, *, gain_file=None,
         if why:
             raise ValueError(why)
     if gain_s04_run:
-        return ['--s04-run', gain_s04_run] + (['--liam-da-quyet', liam_da_quyet] if liam_da_quyet else [])
+        return ['--s04-run', gain_s04_run] + (['--liam-da-quyet', reason, '--liam-da-quyet-lan', str(int(lan))]
+                                              if liam_da_quyet is not None else [])
     return ['--nguon-gain-tay', gain_nguon_tay]
 
 
@@ -479,9 +486,10 @@ if __name__ == "__main__":
                         help="with --gain-file: a manual or frozen set, its declared source (gain_send "
                              "--nguon-gain-tay; X5S-3). A gain file with \"s04_run\" (candidate B) is refused with it "
                              "(X5V2-2)")
-    parser.add_argument("--gain-liam-da-quyet", default=None, metavar="REASON",
+    parser.add_argument("--gain-liam-da-quyet", default=None, metavar="N:REASON",
                         help="with --gain-s04-run: Liam's reason for the open cho_liam items of the S04 hand-over "
-                             "(gain_send --liam-da-quyet; three_mu still stops; X5V2-2)")
+                             "of lan_thu N (gain_send --liam-da-quyet, --liam-da-quyet-lan; another lan_thu is "
+                             "refused; three_mu still stops; X5V2-2, X5V4-2)")
     parser.add_argument("--pause-swa", action="store_true",
                         help="--o1 on the car: after the gain set and the question before, wait for SWA on + Enter, "
                              "ask the running set again (DIR/gain_query_swa.txt, must equal 'before'), then send "

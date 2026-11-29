@@ -49,6 +49,9 @@ bit as float32; a non-empty cho_liam refuses the send (exit 5) unless --liam-da-
 overrides it (every item is listed, the reason is logged on the '#ban_giao_s04' line, which also
 carries selected_sha256 of the sent file); a cho_liam item 'three_mu' of the controller sent is a
 hard stop (exit 5) that --liam-da-quyet cannot override (CQ-2, S05 4.5 step 5: case B stops).
+X5V4-2: --liam-da-quyet-lan N (the lan_thu Liam's reason was given for; both wrappers always pass it)
+refuses the send (exit 5) when the hand-over is of another lan_thu of the controller, so a reason never
+reaches a later candidate; it goes only with --liam-da-quyet.
 --liam-da-quyet without --s04-run, a blank reason, or a reason while cho_liam is empty: usage error
 (exit 1). Right before the '# send' line the spectral radius of the one-axis sub-model
 (tools/mo_hinh_con.ban_kinh_pho_va_trang_thai) is printed as an indicator: report only, it NEVER
@@ -382,7 +385,7 @@ def attempt_lock(run_dir):
     return _FileLock(os.path.join(run_dir, '.hil_attempt.lock'))
 
 
-def s04_hand_over(run_dir, ctrl, gains, reason):
+def s04_hand_over(run_dir, ctrl, gains, reason, reason_lan=None):
     """S04 section 6 hand-over check before one gain set goes to the board. Reads
     <run_dir>/post_checks/notes.json and <run_dir>/selected.csv (the latter ONCE, as bytes: hashed
     and parsed from the same bytes, C3-8). Returns (code, out_lines, err_lines):
@@ -465,6 +468,10 @@ def s04_hand_over(run_dir, ctrl, gains, reason):
     if not isinstance(posted, dict) or posted.get(ctrl) != top:
         return 5, [], [f'# error: {p}: the post checks ran on lan_thu {posted!r}, selected.csv has lan_thu {top} '
                        f'for {ctrl}: run post for the latest attempt first (S04 5b, 6)']
+    if reason is not None and reason_lan is not None and reason_lan != top:      # X5V4-2
+        return 5, [], [f"# error: Liam's reason (--liam-da-quyet-lan {reason_lan}) is for lan_thu {reason_lan} "
+                       f'of {ctrl}, the hand-over is lan_thu {top}: Liam sees the post checks of lan_thu {top} '
+                       'first, nothing sent (X5V4-2)']
     failed = _failed_attempts(run_dir)
     if failed is None:
         return 5, [], [f'# error: {os.path.join(run_dir, FAILED_FILE)} is not readable: no hand-over']
@@ -500,6 +507,7 @@ def s04_hand_over(run_dir, ctrl, gains, reason):
            + ',tool_check=' + json.dumps(notes.get('tool_check'))
            + f',cho_liam={len(cho)}'
            + ',liam_da_quyet=' + json.dumps(reason or '', ensure_ascii=True)
+           + ',liam_da_quyet_lan=' + json.dumps(reason_lan if reason is not None else '')
            + f',selected_sha256={hashlib.sha256(raw).hexdigest()}']
     for it in cho:
         out.append('# cho_liam: ' + json.dumps(it.get('controller'), ensure_ascii=True)
@@ -551,12 +559,19 @@ def main(argv=None):
     ap.add_argument('--liam-da-quyet', metavar='LY_DO',
                     help='the reason Liam gave for sending although the S04 post checks list cho_liam items '
                          '(logged on the #ban_giao_s04 line)')
+    ap.add_argument('--liam-da-quyet-lan', type=int, metavar='N',
+                    help='X5V4-2: the lan_thu the --liam-da-quyet reason is for; another lan_thu in the hand-over '
+                         'refuses the send (exit 5)')
     ap.add_argument('--timeout', type=float, default=1.0)
     ap.add_argument('--tries', type=int, default=3)
     a = ap.parse_args(argv)
 
     if a.liam_da_quyet is not None and (a.s04_run is None or not a.liam_da_quyet.strip()):
         print('error: --liam-da-quyet needs --s04-run and a non-empty reason', file=sys.stderr)
+        print('#ket_qua,ma=1')
+        return 1
+    if a.liam_da_quyet_lan is not None and (a.liam_da_quyet is None or a.liam_da_quyet_lan < 1):
+        print('error: --liam-da-quyet-lan needs --liam-da-quyet and a lan_thu >= 1 (X5V4-2)', file=sys.stderr)
         print('#ket_qua,ma=1')
         return 1
 
@@ -650,7 +665,8 @@ def main(argv=None):
     try:
         if a.s04_run is not None:                    # S04 section 6: the hand-over check before anything is sent
             try:
-                code, out_lines, err_lines = s04_hand_over(a.s04_run, ctrl, gains, a.liam_da_quyet)
+                code, out_lines, err_lines = s04_hand_over(a.s04_run, ctrl, gains, a.liam_da_quyet,
+                                                           a.liam_da_quyet_lan)
             except Exception as e:                   # noqa: BLE001  C3-8: a broken record never sends and never
                 code, out_lines, err_lines = 5, [], ['# error: the S04 hand-over check failed: ' +  # ends without #ket_qua
                                                      json.dumps(f'{type(e).__name__}: {e}', ensure_ascii=True)]
