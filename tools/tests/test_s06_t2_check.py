@@ -177,3 +177,18 @@ def test_s13_last_step_and_resolution(tmp_path):
     r = t2.check_run(write(tmp_path, near={300_000}, res_s=1e-6, name='n.csv'))
     assert r['status'] == 'inconclusive' and r['misses'] == 0 and r['near_deadline'] == 2   # done + end
     assert t2.main([write(tmp_path, near={300_000}, res_s=1e-6, name='n2.csv')]) == 3
+
+
+def test_s02_chain_min_total(tmp_path, capsys):
+    # Z9 lượt cấu hình S02 (THESIS 3899e4853): three block-1 runs of 210 s, 10 s dropped in each -> 600 s scored in
+    # total with --min-scored-s 0; --min-total-s 600 passes, 601 is too short (mã 3). Claude CODE_S06 29/11.
+    runs = [write(tmp_path, n=210_000, name=f'r{i}.csv') for i in range(3)]
+    out = tmp_path / 't2.json'
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '600', '--out', str(out)]) == 0
+    tot = json.load(open(out, encoding='utf-8'))['total']
+    assert tot['steps_scored'] == 3 * 200_000 and tot['scored_s'] == pytest.approx(600.0, abs=0.01)
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '601']) == 3
+    assert 'ly_do=khong_du_dieu_kien' in capsys.readouterr().out
+    # a miss in one run still fails the chain
+    bad = write(tmp_path, n=210_000, late={150_000}, name='bad.csv')
+    assert t2.main([runs[0], runs[1], bad, '--min-scored-s', '0', '--min-total-s', '600']) == 1

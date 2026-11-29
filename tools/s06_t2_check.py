@@ -194,6 +194,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Chấm T2 (S06 v3.4)')
     ap.add_argument('csv', nargs='+')
     ap.add_argument('--min-scored-s', type=float, default=MIN_SCORED_S)
+    # Lượt cấu hình S02 của T2 (Z9; THESIS 29/11 3899e4853, bản khóa v3.7): chuỗi bài khối 1 S02 P2-HIL lặp, mỗi bài
+    # một steps.csv (bỏ 10 s đầu từng bài, bộ đếm bước/tràn xét trong từng bài); chấm với --min-scored-s 0 và tổng
+    # thời lượng chấm của các bài được chấm ≥ --min-total-s (600). Thiếu → mã 3 khong_du_dieu_kien. Claude CODE_S06.
+    ap.add_argument('--min-total-s', type=float, default=None)
     ap.add_argument('--cluster-gap-steps', type=int, default=CLUSTER_GAP_STEPS)
     ap.add_argument('--out', default=None)
     a = ap.parse_args(argv)
@@ -203,13 +207,18 @@ def main(argv=None) -> int:
         print(f'lỗi đầu vào: {ex}', file=sys.stderr)
         return 2
     n_sc = sum(r['steps_scored'] for r in runs if r['status'] in ('pass', 'fail', 'inconclusive'))
+    s_sc = sum(r['scored_s'] for r in runs if r['status'] in ('pass', 'fail', 'inconclusive'))
     n_miss = sum(r['misses'] for r in runs if r['status'] in ('pass', 'fail', 'inconclusive'))
     # S14: the rule of three is an upper bound only when NO miss was seen; with misses report the rate
     total = dict(runs=len(runs), steps_scored=n_sc, misses=n_miss,
                  miss_rate_observed=(n_miss / n_sc) if n_sc else None,
                  rule_of_three_upper_95=(3.0 / n_sc) if (n_sc and n_miss == 0) else None,
                  status={s: sum(1 for r in runs if r['status'] == s)
-                         for s in ('pass', 'fail', 'fail_data_loss', 'too_short', 'inconclusive')})
+                         for s in ('pass', 'fail', 'fail_data_loss', 'too_short', 'inconclusive')},
+                 scored_s=s_sc, min_total_s=a.min_total_s,
+                 total_too_short=a.min_total_s is not None and s_sc < a.min_total_s)
+    if total['total_too_short']:
+        print(f"Tổng thời lượng chấm {s_sc:.1f} s < --min-total-s {a.min_total_s:g} s")
     for r in runs:
         print(f"{r['file']}: {r['status']}  chấm {r['steps_scored']} bước ({r['scored_s']:.1f} s), "
               f"lỡ hạn {r['misses']} ({r['miss_clusters']} cụm), t_end muộn {r['t_end_late']}, "
@@ -229,8 +238,9 @@ def main(argv=None) -> int:
     if st['fail'] or st['fail_data_loss']:
         print('#ket_qua,ma=1')
         return 1
-    if st['too_short'] or st['inconclusive']:
-        print('#ket_qua,ma=3,ly_do=' + ('khong_du_dieu_kien' if st['too_short'] else 'chua_ket_luan'))
+    if st['too_short'] or st['inconclusive'] or total['total_too_short']:
+        print('#ket_qua,ma=3,ly_do=' + ('khong_du_dieu_kien' if (st['too_short'] or total['total_too_short'])
+                                        else 'chua_ket_luan'))
         return 3
     print('#ket_qua,ma=0')
     return 0
