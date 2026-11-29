@@ -8,7 +8,9 @@ panel's run is running, meta.json source, token file rules."""
 import http.client
 import json
 import os
+import socket
 import stat
+import sys
 import threading
 import time
 
@@ -41,6 +43,10 @@ class Spy:
     def start(self, index, source='panel'):
         self.calls.append(('start', index, source))
         return pp.RES_OK
+
+    def start_run_no(self, index, source='panel'):
+        self.calls.append(('start', index, source))
+        return pp.RES_OK, 1
 
     def stop(self):
         self.calls.append('stop')
@@ -113,17 +119,116 @@ def test_stop_body_must_be_an_object_when_present(serve):
     w = serve(spy)
     assert call(w, 'POST', '/api/hil/stop', raw=b'[1]')[0] == 400
     assert call(w, 'POST', '/api/hil/stop', raw=b'{')[0] == 400
+    assert call(w, 'POST', '/api/hil/stop', raw=b'null')[0] == 400       # Sol WEB-7: null is not empty
     assert spy.calls == []
     assert call(w, 'POST', '/api/hil/stop', raw=b'') == (200, {'res': 'OK'})
     assert call(w, 'POST', '/api/hil/stop', {}) == (200, {'res': 'OK'})
     assert spy.calls == ['stop', 'stop']
 
 
-def test_too_big_body_is_refused_unread(serve):
+def raw_exchange(w, data, shut_write=False, wait_s=5.0):
+    """Send raw bytes, optionally close our sending side, return what the server sends back."""
+    s = socket.create_connection(('127.0.0.1', w.port), timeout=wait_s)
+    try:
+        s.sendall(data)
+        if shut_write:
+            s.shutdown(socket.SHUT_WR)
+        out = b''
+        while True:
+            try:
+                part = s.recv(4096)
+            except (ConnectionResetError, ConnectionAbortedError):
+                break
+            if not part:
+                break
+            out += part
+        return out
+    finally:
+        s.close()
+
+
+def head(token=TOKEN, method='POST', path='/api/hil/start', extra=''):
+    return (f'{method} {path} HTTP/1.0\r\nHost: x\r\nX-HIL-Token: {token}\r\n{extra}\r\n').encode()
+
+
+def test_too_big_body_is_refused_before_it_is_sent(serve):
+    # Sol WEB-15: only the header goes out; the 413 must come back without the body
     spy = Spy()
     w = serve(spy)
-    code, _ = call(w, 'POST', '/api/hil/start', raw=b'{"index": 0, "x": "' + b'a' * 5000 + b'"}')
-    assert code == 413 and spy.calls == []
+    out = raw_exchange(w, head(extra='Content-Length: 5000\r\n'), wait_s=3.0)
+    assert out.startswith(b'HTTP/1.0 413') and spy.calls == []
+
+
+@pytest.mark.parametrize('extra,body,why', [
+    ('Content-Length: 12\r\n', b'{"index":0}', 'body shorter than declared'),
+    ('Transfer-Encoding: chunked\r\n', b'b\r\n{"index":0}\r\n0\r\n\r\n', 'chunked'),
+    ('Content-Length: 11\r\nContent-Length: 11\r\n', b'{"index":0}', 'repeated length'),
+    ('Content-Length: +11\r\n', b'{"index":0}', 'signed length'),
+])
+def test_bad_http_framing_is_400_and_calls_nothing(serve, extra, body, why):
+    # Sol WEB-6
+    spy = Spy()
+    w = serve(spy)
+    out = raw_exchange(w, head(extra=extra) + body, shut_write=True)
+    assert out.startswith(b'HTTP/1.0 400'), why
+    assert spy.calls == []
+
+
+def test_get_with_a_body_is_400(serve):
+    spy = Spy()
+    w = serve(spy)
+    out = raw_exchange(w, head(method='GET', path='/api/hil/status', extra='Content-Length: 2\r\n') + b'{}',
+                       shut_write=True)
+    assert out.startswith(b'HTTP/1.0 400') and spy.calls == []
+
+
+@pytest.mark.parametrize('raw', [b'{"index": 0, "x": NaN}', b'{"index": 0, "x": Infinity}',
+                                 b'{"index": -Infinity}'])
+def test_json_constants_outside_json_are_400(serve, raw):
+    # Sol WEB-7
+    spy = Spy()
+    w = serve(spy)
+    assert call(w, 'POST', '/api/hil/start', raw=raw)[0] == 400 and spy.calls == []
+
+
+@pytest.mark.parametrize('method', ['PATCH', 'PUT', 'DELETE', 'OPTIONS', 'HEAD'])
+def test_other_methods_go_through_the_token_then_405(serve, method):
+    # Sol WEB-8
+    spy = Spy()
+    w = serve(spy)
+    assert raw_exchange(w, head(token='bad', method=method, path='/api/hil/status')).startswith(b'HTTP/1.0 401')
+    out = raw_exchange(w, head(method=method, path='/api/hil/status'))
+    assert out.startswith(b'HTTP/1.0 405') and b'Allow: GET' in out
+    assert spy.calls == []
+
+
+def test_connections_over_the_limit_are_closed_and_slots_come_back(serve):
+    # Sol WEB-4: idle connections cannot use up the daemon's threads
+    spy = Spy()
+    w = serve(spy)
+    idle = [socket.create_connection(('127.0.0.1', w.port), timeout=5) for _ in range(web_link.MAX_CONN)]
+    time.sleep(0.3)                                                   # all accepted, each holds a slot
+    extra = socket.create_connection(('127.0.0.1', w.port), timeout=5)
+    try:
+        extra.sendall(head(method='GET', path='/api/hil/status'))
+        try:
+            got = extra.recv(100)
+        except (ConnectionResetError, ConnectionAbortedError):
+            got = b''
+        assert got == b''                                             # closed at accept, no answer
+    finally:
+        extra.close()
+    for s in idle:
+        s.close()
+    t_end = time.monotonic() + 5
+    while time.monotonic() < t_end:
+        try:
+            if call(w, 'GET', '/api/hil/status')[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(0.05)
+    assert call(w, 'GET', '/api/hil/status')[0] == 200
 
 
 def test_unknown_path_and_wrong_method(serve):
@@ -184,6 +289,7 @@ def test_web_start_runs_with_source_web_and_panel_start_gets_busy(serve, tmp_pat
     monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
     monkeypatch.setenv('FAKE_RUN_S', '30')
     d = make(tmp_path)
+    d.h7_ok = True
     w = serve(d)
     code, out = call(w, 'POST', '/api/hil/start', {'index': 1})
     assert code == 200 and out == {'res': 'OK', 'run_no': 1}
@@ -202,6 +308,7 @@ def test_panel_start_has_source_panel_and_web_start_gets_busy(serve, tmp_path, m
     monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
     monkeypatch.setenv('FAKE_RUN_S', '30')
     d = make(tmp_path)
+    d.h7_ok = True
     w = serve(d)
     assert d.start(0) == pp.RES_OK                                   # PanelLink calls start(index)
     assert call(w, 'POST', '/api/hil/start', {'index': 1}) == (200, {'res': 'BUSY', 'run_no': 1})
@@ -224,6 +331,7 @@ def test_web_and_panel_press_start_at_the_same_moment_one_run_only(serve, tmp_pa
     monkeypatch.setenv('FAKE_RUN_S', '30')
     for k in range(5):
         d = make(tmp_path / f'r{k}')
+        d.h7_ok = True
         w = serve(d)
         gate = threading.Barrier(2)
         got = {}
@@ -251,6 +359,7 @@ def test_web_and_panel_press_start_at_the_same_moment_one_run_only(serve, tmp_pa
 def test_stop_in_error_acknowledges_from_the_web(serve, tmp_path, monkeypatch):
     monkeypatch.setenv('FAKE_RUN_HIL', 'crash')
     d = make(tmp_path)
+    d.h7_ok = True
     w = serve(d)
     assert call(w, 'POST', '/api/hil/start', {'index': 0})[1]['res'] == 'OK'
     wait_for(d, (pp.ST_ERROR,))
@@ -264,6 +373,7 @@ def test_web_requests_do_not_wait_for_the_run(serve, tmp_path, monkeypatch):
     monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
     monkeypatch.setenv('FAKE_RUN_S', '30')
     d = make(tmp_path)
+    d.h7_ok = True
     w = serve(d)
     t0 = time.monotonic()
     assert call(w, 'POST', '/api/hil/start', {'index': 0})[1]['res'] == 'OK'
@@ -316,3 +426,160 @@ def test_daemon_flags_web_port_and_token_file():
     a = hil_daemon.build_parser().parse_args([])
     assert a.web_port is None                                         # off unless asked
     assert a.web_token_file == os.path.expanduser('~/.hil_web_token')
+
+
+# ── review round 1 (Sol WEB-1, 2, 4, 9, 10, 11, 12, 15) ─────────────────
+
+def test_web_start_needs_the_h7_like_the_panel(serve, tmp_path, monkeypatch):
+    # Sol WEB-2: the panel's START button needs Pi + H7; so does the web's
+    monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
+    d = make(tmp_path / 'runs')
+    w = serve(d)
+    assert not d.h7_ok
+    assert call(w, 'POST', '/api/hil/start', {'index': 0}) == (200, {'res': 'BUSY', 'run_no': 0})
+    assert d.snapshot().run_state == pp.ST_IDLE and d.proc is None
+    assert not (tmp_path / 'runs').exists() or not os.listdir(tmp_path / 'runs')
+
+
+def test_start_being_read_when_the_daemon_stops_is_busy(serve, tmp_path, monkeypatch):
+    # Sol WEB-1: the handler already holds the request when the stop begins
+    monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
+    d = make(tmp_path / 'runs')
+    d.h7_ok = True
+    w = serve(d)
+    s = socket.create_connection(('127.0.0.1', w.port), timeout=5)
+    try:
+        body = b'{"index": 0}'
+        s.sendall(head(extra=f'Content-Length: {len(body)}\r\n'))     # header only: the handler waits
+        time.sleep(0.3)
+        d.begin_close()                                                # as main(): before web.close()
+        w.close()
+        s.sendall(body)
+        out = b''
+        while True:
+            part = s.recv(4096)
+            if not part:
+                break
+            out += part
+    finally:
+        s.close()
+    assert out.startswith(b'HTTP/1.0 200') and json.loads(out.split(b'\r\n\r\n', 1)[1])['res'] == 'BUSY'
+    assert d.snapshot().run_state == pp.ST_IDLE and d.proc is None
+
+
+def test_main_closes_the_daemon_before_the_web(monkeypatch, tmp_path):
+    # Sol WEB-1: order in main(): begin_close, then web.close, then shutdown
+    import types
+    import hil_daemon
+    order = []
+
+    class FakeWeb:
+        def close(self):
+            order.append('web.close')
+
+    def no_panel(*a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hil_daemon, 'start_web', lambda a, d: FakeWeb())
+    monkeypatch.setattr(hil_daemon, '_serve_panel', no_panel)
+    monkeypatch.setattr(hil_daemon.HilDaemon, 'begin_close', lambda self: order.append('begin_close'))
+    monkeypatch.setattr(hil_daemon.HilDaemon, 'shutdown', lambda self, *a, **k: order.append('shutdown') or True)
+    monkeypatch.setattr(hil_daemon.signal, 'signal', lambda *a: None)
+    monkeypatch.setitem(sys.modules, 'serial', types.ModuleType('serial'))
+    rc = hil_daemon.main(['--runs-dir', str(tmp_path / 'r'), '--epoch-file', str(tmp_path / 'ep'),
+                          '--lock-dir', str(tmp_path / 'lk'), '--web-port', '0'])
+    assert rc == 0 and order == ['begin_close', 'web.close', 'shutdown']
+
+
+def test_stop_still_signals_when_no_thread_can_be_made(tmp_path, monkeypatch):
+    # Sol WEB-4: STOP must not depend on creating the escalation thread
+    import hil_daemon
+    monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
+    monkeypatch.setenv('FAKE_RUN_S', '30')
+    d = make(tmp_path)
+    d.start(0)
+    wait_for(d, (pp.ST_RUN,))
+    real = hil_daemon.threading.Thread
+
+    class NoThread(real):
+        def start(self):
+            if self.name == 'stop-escalate':
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(hil_daemon.threading, 'Thread', NoThread)
+    assert d.stop() == pp.RES_OK
+    assert d._t_stop is None and 0 in d._meta.get('stop_signals', [])
+    monkeypatch.setattr(hil_daemon.threading, 'Thread', real)
+    s = wait_for(d, (pp.ST_END,))
+    assert s.outcome == pp.OUT_USER_STOP
+
+
+def test_panel_stop_over_the_uart_stops_a_web_run(serve, tmp_path, monkeypatch):
+    # Sol WEB-15: the panel side goes through PanelLink (reference panel client), not d.stop()
+    from test_panel_link import Wire
+    monkeypatch.setenv('FAKE_RUN_HIL', 'ok')
+    monkeypatch.setenv('FAKE_RUN_S', '30')
+    d = make(tmp_path)
+    d.h7_ok = True
+    w = serve(d)
+    wire = Wire(d)
+    wire.step(30)
+    assert call(w, 'POST', '/api/hil/start', {'index': 1})[1]['res'] == 'OK'
+    wait_for(d, (pp.ST_RUN,))
+    wire.step(5)
+    wire.press(pp.CMD_STOP, 0)
+    t_end = time.monotonic() + 10
+    while time.monotonic() < t_end and d.snapshot().run_state in pp.ST_ACTIVE:
+        wire.step(2)
+        time.sleep(0.01)
+    s = wait_for(d, (pp.ST_END,))
+    assert s.outcome == pp.OUT_USER_STOP and run_meta(d)['source'] == 'web'
+
+
+def test_start_reply_pairs_res_and_run_no_under_one_lock(tmp_path):
+    # Sol WEB-12: res and run_no come from the same call
+    d = make(tmp_path)
+    d.h7_ok = True
+    assert d.start_run_no(5, source='web') == (pp.RES_BAD_PROFILE, 0)
+
+
+@pytest.mark.parametrize('value,name', [('esp32-s3-devkitc-1', 'PID'), ('wheels_lifted', 'PID'), ('PID', 'PID'),
+                                        ('ladrc', 'LADRC'), ('LADRC', 'LADRC'), ('ladrc_wheels_lifted', 'LADRC'),
+                                        ('s06_load', ''), ('', ''), ('pid ', 'PID')])
+def test_ctrl_names_follow_the_contract(value, name):
+    # Sol WEB-10
+    assert web_link.ctrl_name(value) == name
+    assert web_link.status_json(RunSnapshot(ctrl=value))['ctrl'] == name
+
+
+def test_phase_s_is_not_rounded():
+    # Sol WEB-11
+    assert web_link.status_json(RunSnapshot(phase_s=0.00049))['phase_s'] == 0.00049
+
+
+@pytest.mark.parametrize('content', [b'abcdefabcdefabcd\nsecond\n', b'abcdefab\x00cdefabcdef\n', b'short\n',
+                                     b'abcdef abcdefabcdef\n', b'\n\nabcdefabcdefabcdef\n'])
+def test_token_file_must_be_one_clean_line(tmp_path, content):
+    # Sol WEB-9
+    p = tmp_path / 'tok'
+    p.write_bytes(content)
+    if os.name == 'posix':
+        os.chmod(p, 0o600)
+    with pytest.raises(web_link.TokenError):
+        web_link.load_token(str(p))
+
+
+def test_token_file_directory_is_refused(tmp_path):
+    with pytest.raises(web_link.TokenError):
+        web_link.load_token(str(tmp_path))
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFO: run on the Pi')
+def test_token_fifo_does_not_hang(tmp_path):
+    p = tmp_path / 'fifo'
+    os.mkfifo(p, 0o600)
+    t0 = time.monotonic()
+    with pytest.raises(web_link.TokenError):
+        web_link.load_token(str(p))
+    assert time.monotonic() - t0 < 1.0

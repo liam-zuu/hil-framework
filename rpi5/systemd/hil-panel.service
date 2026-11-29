@@ -29,6 +29,8 @@ WorkingDirectory=/home/liam-zuu/hil-framework/rpi5
 ExecStartPre=+/usr/local/bin/hil-prep.sh
 # python3 carries cap_sys_nice (Setup RPi5, Step 6), so run_hil.py gets SCHED_FIFO without sudo.
 # Optional ExecStart arguments: --dut-ip <DUT IPv4> --expect-dut <12 hex digits> --dut-reset-gpio 27
+# Panel web (web_link.py, contract web-hil-v1; off unless given): --web-port 8090, first time also
+# --create-web-token (makes ~/.hil_web_token, mode 600, never overwritten)
 # Use --dut-reset-gpio -1 on a bench without the DUT EN wire.
 ExecStart=/usr/bin/python3 -u hil_daemon.py --port /dev/ttyAMA0
 # SIGINT to the daemon only (KillMode=mixed; each run is its own session): the daemon STOPs the

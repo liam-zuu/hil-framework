@@ -417,67 +417,78 @@ class HilDaemon:
 
     def start(self, index: int, source: str = 'panel') -> int:
         """source: who pressed START, 'panel' (PanelLink) or 'web' (web_link.py); written to
-        meta.json only. One lock for both sides: whoever comes first runs, the other gets BUSY."""
+        meta.json. One lock for both sides: whoever comes first runs, the other gets BUSY."""
+        return self.start_run_no(index, source)[0]
+
+    def start_run_no(self, index: int, source: str = 'panel') -> Tuple[int, int]:
+        """start() and the run number seen under the same lock (Sol WEB-12: a reply never pairs
+        one side's result with the other side's run)."""
         with self._lock:
-            if not 0 <= index < len(self.tests):
-                return pp.RES_BUSY if self.state in pp.ST_ACTIVE else pp.RES_BAD_PROFILE
-            reason = self._busy_reason()
-            if reason:
-                if index == self.reset_index:
-                    self.note = 'DUT reset skipped: ' + reason
-                    self._note_at = self.clock()
-                return pp.RES_BUSY
+            return self._start_locked(index, source), self.run_no
+
+    def _start_locked(self, index: int, source: str) -> int:
+        if not 0 <= index < len(self.tests):
+            return pp.RES_BUSY if self.state in pp.ST_ACTIVE else pp.RES_BAD_PROFILE
+        reason = self._busy_reason()
+        if reason:
             if index == self.reset_index:
+                self.note = 'DUT reset skipped: ' + reason
                 self._note_at = self.clock()
-                return self._reset_dut()
-            try:
-                run_no = pp.next_run_no(self.run_no)
-            except OverflowError:                  # no number left: refuse, change nothing
-                return pp.RES_FAILED
-            if self.dut_ip:
-                # One bounded exchange in START so its ACK can report a refusal before spawning.
-                self._apply_ack(_query_dut(self.dut_ip))
-                if self.busy_check(None):          # a PC run could have started during the exchange
-                    return pp.RES_BUSY
-            if self.sha_state in (pp.SHA_DIRTY, pp.SHA_MISMATCH):
-                return pp.RES_BAD_PROFILE          # panel: START: BAD TEST, firmware reason in EXTRA
-            name, args = self.tests[index]
-            self.profile, self.run_no = index, run_no
-            self.outcome, self.error_code, self.error_text = pp.OUT_NONE, 0, ''
-            self.result, self.result_run = (), 0
-            self.tracks, self.check_code, self.check_text = {}, pp.CHK_NONE, ''
-            self._logger_thread = None
-            self._run_done.clear()
-            self.quality = pp.Q_DUT_UNCONF              # DUT READY is never checked in a panel run
-            self.loop_us = self.overruns = None
-            self._t_stop, self._stop_pending, self._seen_phase = None, False, False
-            self._fw_error = self.note = ''
-            self._fault_rows, self._run_ns = (), None
-            self.run_dir, self._meta = None, {}
-            try:
-                self._open_run_dir(name)
-                self._meta['source'] = source
-                args = [*args, '--finite-run', *self.extra_args]
-                args.extend(['--pose-log', os.path.join(self.run_dir, 'pose.csv'),
-                             '--frame-log', os.path.join(self.run_dir, 'frames.npz')])
-                if '--faults' in args:
-                    args.extend(['--step-log', os.path.join(self.run_dir, 'steps.csv')])
-                argv = self.child_cmd(args)
-                self._meta['argv'] = argv
-                self._meta['logger'] = dict(ready=False, reason='starting' if self.dut_ip else 'no --dut-ip')
-                self._write_meta()
-                if '--faults' in args:
-                    with open(args[args.index('--faults') + 1], encoding='utf-8') as f:
-                        self._fault_rows = sorted(fault_schedule.parse(f.read()), key=lambda r: r.end_ms)
-            except (OSError, ValueError) as exc:
-                return self._spawn_failed(exc)
-            self._enter(pp.ST_PREPARE)
-            if not self.dut_ip:
-                return self._spawn_run(argv)
-            self._logger_thread = threading.Thread(target=self._logged_run, args=(argv,), name='udp-logger',
-                                                   daemon=True)
-            self._logger_thread.start()
-            return pp.RES_OK
+            return pp.RES_BUSY
+        if index == self.reset_index:
+            self._note_at = self.clock()
+            return self._reset_dut()
+        if source == 'web' and not self.h7_ok:
+            return pp.RES_BUSY                     # Sol WEB-2: as the panel, START of a test needs the H7
+        try:
+            run_no = pp.next_run_no(self.run_no)
+        except OverflowError:                  # no number left: refuse, change nothing
+            return pp.RES_FAILED
+        if self.dut_ip:
+            # One bounded exchange in START so its ACK can report a refusal before spawning.
+            self._apply_ack(_query_dut(self.dut_ip))
+            if self.busy_check(None):          # a PC run could have started during the exchange
+                return pp.RES_BUSY
+        if self.sha_state in (pp.SHA_DIRTY, pp.SHA_MISMATCH):
+            return pp.RES_BAD_PROFILE          # panel: START: BAD TEST, firmware reason in EXTRA
+        name, args = self.tests[index]
+        self.profile, self.run_no = index, run_no
+        self.outcome, self.error_code, self.error_text = pp.OUT_NONE, 0, ''
+        self.result, self.result_run = (), 0
+        self.tracks, self.check_code, self.check_text = {}, pp.CHK_NONE, ''
+        self._logger_thread = None
+        self._run_done.clear()
+        self.quality = pp.Q_DUT_UNCONF              # DUT READY is never checked in a panel run
+        self.loop_us = self.overruns = None
+        self._t_stop, self._stop_pending, self._seen_phase = None, False, False
+        self._fw_error = self.note = ''
+        self._fault_rows, self._run_ns = (), None
+        self.run_dir, self._meta = None, {}
+        try:
+            self._open_run_dir(name)
+            self._meta['source'] = source
+            args = [*args, '--finite-run', *self.extra_args]
+            args.extend(['--pose-log', os.path.join(self.run_dir, 'pose.csv'),
+                         '--frame-log', os.path.join(self.run_dir, 'frames.npz')])
+            if '--faults' in args:
+                args.extend(['--step-log', os.path.join(self.run_dir, 'steps.csv')])
+            argv = self.child_cmd(args)
+            self._meta['argv'] = argv
+            self._meta['logger'] = dict(ready=False, reason='starting' if self.dut_ip else 'no --dut-ip')
+            self._write_meta()
+            if '--faults' in args:
+                with open(args[args.index('--faults') + 1], encoding='utf-8') as f:
+                    self._fault_rows = sorted(fault_schedule.parse(f.read()), key=lambda r: r.end_ms)
+        except (OSError, ValueError) as exc:
+            return self._spawn_failed(exc)
+        self._enter(pp.ST_PREPARE)
+        if not self.dut_ip:
+            return self._spawn_run(argv)
+        self._logger_thread = threading.Thread(target=self._logged_run, args=(argv,), name='udp-logger',
+                                               daemon=True)
+        self._logger_thread.start()
+        return pp.RES_OK
+
 
     def _spawn_failed(self, exc):
         self._fail(E_SPAWN, f'start: {exc}', f'start failed: {exc}')
@@ -647,7 +658,10 @@ class HilDaemon:
         if self._t_stop is not None:
             return pp.RES_OK                       # STOP again: the existing timer escalates
         self._t_stop = self.clock()
-        threading.Thread(target=self._escalate, args=(self.proc,), name='stop-escalate', daemon=True).start()
+        try:
+            threading.Thread(target=self._escalate, args=(self.proc,), name='stop-escalate', daemon=True).start()
+        except RuntimeError:                       # Sol WEB-4: no thread left: still send STOP now,
+            self._t_stop = None                    # and let the next STOP try the timer again
         if not self._seen_phase:
             self._stop_pending = True              # run_hil installs its STOP handler late: send at #phase
             return pp.RES_OK
@@ -890,6 +904,12 @@ class HilDaemon:
         with self._lock:
             if self.proc is proc:
                 self._finish(proc.returncode, acc.get('summary'), acc.get('miso'), acc.get('last'), False)
+
+    def begin_close(self) -> None:
+        """First step of the daemon stop, before the web side closes (Sol WEB-1): from now on every
+        START is BUSY ('end'), also one whose HTTP request was already being read."""
+        with self._lock:
+            self._closing = True
 
     def shutdown(self, wait_s: float = SHUTDOWN_S) -> bool:
         """Daemon stop (Ctrl+C, systemd SIGINT, a fatal error of the panel link; PPI-2, PPI-R2-2):
@@ -1198,8 +1218,9 @@ def main(argv=None) -> int:
             pp._FileLock(a.epoch_file + '.owner', timeout_s=0.5):
         daemon = HilDaemon(a.runs_dir, ctrl=a.ctrl, mock=a.mock, dut_reset_gpio=a.dut_reset_gpio,
                            dut_ip=a.dut_ip, expect_dut=a.expect_dut)
-        web = start_web(a, daemon)
+        web = None
         try:
+            web = start_web(a, daemon)             # inside the cleanup (Sol WEB-1: Ctrl+C at start-up)
             return _serve_panel(a, daemon, serial, PanelLink, nonblocking_writer, serve)
         except KeyboardInterrupt:
             pass
@@ -1207,8 +1228,9 @@ def main(argv=None) -> int:
             # PPI-2: one way out for Ctrl+C, systemd (KillSignal SIGINT, KillMode mixed: only the
             # daemon gets it, the run is in its own session) and errors: STOP the run, wait for it
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            daemon.begin_close()                   # Sol WEB-1: START refused before the web closes
             if web is not None:
-                web.close()                        # no new web START once the shutdown begins
+                web.close()
             if daemon.proc is not None or daemon._probing:
                 print('daemon stopping: STOP to the running run_hil.py, waiting for it ...', flush=True)
             ok = daemon.shutdown()
