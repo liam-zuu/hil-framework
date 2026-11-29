@@ -1160,6 +1160,18 @@ def seed_error_rates(evals, ctrl, seeds=None):
             for s, (a, n) in sorted(out.items())}
 
 
+def hill_error_rate(evals, ctrl):
+    """X5S-10 (S04 v6.11 3, 5b): the hill-climb runs (gen < 0, first attempt) reported apart from
+    the per-level GA seed error rates; same numerator and denominator rule as seed_error_rates."""
+    a = n = 0
+    for r in evals:
+        if r['controller'] != ctrl or int(r['gen']) >= 0 or int(r['attempt']) != 1                 or r.get('status') == 'ngoai_bang':
+            continue
+        n += 1
+        a += r['completed'] == 'inconclusive' or run_error_or_missing(r)
+    return dict(rate=a / n if n else None, n=n, over_10pct=n > 0 and a / n > SEED_ERR_LIMIT)
+
+
 def ngoai_bang_counts(history, ctrl):
     """S04 v6.8 section 2: {ga_seed: number of candidates with status 'ngoai_bang'} of one controller, for every
     seed in history (0 when it has none)."""
@@ -1643,7 +1655,8 @@ def post(a):
                 dst.write(src.read())
         os.replace(f.name, os.path.join(root, 'notes.json'))
     write_notes(POST_RUNNING)
-    log_phase(out, dict(phase='post', elapsed_s=round(time.time() - t0)))
+    # X5S-16: the lan_thu of each controller, so RSM reports lan_thu 1 apart from later attempts
+    log_phase(out, dict(phase='post', lan_thu=attempts, elapsed_s=round(time.time() - t0)))
     write_root_meta(out, a.dll, lock)
     if s3.sha256_file(sel_p) != sel_sha:                    # C3-8: the file gain_send would read changed
         sys.exit(f'{sel_p} changed while the post checks ran: post_checks/notes.json stays {POST_RUNNING!r}, '
@@ -2075,7 +2088,8 @@ def finish_main(a, fw, pymoo, run, deadline):
             print(f'[{ctrl}] {sel[-1]["hill_note"]}')
     finally:
         write_rows(os.path.join(a.out, f'leo_doi_{ctrl}.csv'), steps, HILL_COLS)
-    errs = seed_error_rates(ev.evals, ctrl, seeds)
+    errs = {level['budget_level']: level['seed_error_rates'] for level in run.levels}   # X5S-10
+    hill_errs = hill_error_rate(ev.evals, ctrl)
     n_ngoai = ngoai_bang_counts(history, ctrl)
     check_eval_keys(ev.evals)                                                   # S4C-13
     for name, rows, cols in ((f'history_{ctrl}.csv', history, None), (f'evals_{ctrl}.csv', ev.evals, EVAL_COLS),
@@ -2088,15 +2102,18 @@ def finish_main(a, fw, pymoo, run, deadline):
     write_meta(os.path.join(a.out, f'meta_{ctrl}.yaml'), a, fw, ctrl, dict(
         phase='main', elapsed_s=round(elapsed), seeds=seeds, n_gen=L['n_gen'], pop=L['pop'], eval_mu=L['eval_mu'],
         speeds=L['speeds'], selection=stats, seed_error_rates=errs, n_ngoai_bang_per_seed=n_ngoai,
-        seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']]), pymoo, L['eval_mu'])
+        seeds_over_10pct=[[lv, s] for lv, rates in errs.items() for s, e in rates.items() if e['over_10pct']],
+        hill_error_rate=hill_errs), pymoo, L['eval_mu'])
     log_phase(a.out, dict(phase='main', controller=ctrl, jobs=a.jobs, machine=a.machine, elapsed_s=elapsed, seeds=seeds,
                           budget_level=stats['budget_level'], hill_candidates=sum(int(r['gen']) < 0 for r in history)))
     send = sel[-1]
     print(f'[{ctrl}] main: level {stats["budget_level"]}, {stats["budget_note"]}, '
           f'{len(seeds)} seeds, {stats["n_feasible_seeds"]} feasible, {round(elapsed)} s; '
           f'send_to_HIL: {"f1 %.4f f2 %.3f" % (send["f1"], send["f2"]) if send["feasible"] else send["note"]}')
-    if any(e['over_10pct'] for e in errs.values()):
-        print('NOTE: a seed has more than 10 % inconclusive, run_error or flagged runs (S04 3)')
+    if any(e['over_10pct'] for rates in errs.values() for e in rates.values()):
+        print('NOTE: a seed of a budget level has more than 10 % inconclusive, run_error or flagged runs (S04 3)')
+    if hill_errs['over_10pct']:
+        print('NOTE: the hill climb has more than 10 % inconclusive, run_error or flagged runs (S04 3, 5b)')
     print(f'[{ctrl}] ngoai_bang candidates (outside the LADRC triangle, not run) per seed: {n_ngoai}')
     return 0 if send['feasible'] else 2
 
@@ -2297,6 +2314,9 @@ class ControllerBudget:
         selections, stats = summarise(ev.ctrl, dom, finals)
         for row in selections:
             row['budget_level'] = level
+        # X5S-10 (S04 v6.11 3, 4.3): the seed error rates of this level, fixed when the level ends,
+        # from the GA runs of this level only (gen >= 0)
+        errs = seed_error_rates([r for r in evals if int(r['gen']) >= 0], ev.ctrl, self.seeds)
         enough = level >= 1 and budget_sufficient(selections, generations, G, self.stats.get('union_pick'))
         end = time.monotonic()
         elapsed = end - level_start
@@ -2307,6 +2327,8 @@ class ControllerBudget:
                                 generations_per_seed=generations_per_seed, candidates_per_seed=candidates_per_seed,
                                 n_feasible_seeds=stats['n_feasible_seeds'], union_pick=stats['union_pick'],
                                 budget_sufficient=enough, estimated_s=estimate, elapsed_s=elapsed,
+                                seed_error_rates=errs,
+                                seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']],
                                 overrun_s=max(0., elapsed - estimate),
                                 t_ga_overrun_s=max(0., end - deadline)))
         stats.update(budget_level=level, pop=pop, generations=G, budget_sufficient=enough, levels=self.levels,
@@ -2511,7 +2533,13 @@ def control_inputs(out, s03_dir, ctrl, L, nodes, hashes):
         if thr is not None:
             s1_threshold = dict(f1_min=float(thr['f1_min']), tau=float(thr['tau']))
     screening = None
-    box = sl.w_box(nodes)
+    # X5S-12 (S04 v6.11 13.6 c): the DOE/RSM box [L, H] of the locked sealed/levels_sangloc.csv, not W;
+    # W (nodes) stays the box of the S3 sample and of the replay
+    raw_lv = s03_read(s03_dir, 'sealed/levels_sangloc.csv')
+    if raw_lv is not None:
+        hashes['s03:sealed/levels_sangloc.csv'] = hashlib.sha256(raw_lv).hexdigest()
+    box = {r['factor']: (_level(r, 'L', ctrl, r['factor']), _level(r, 'H', ctrl, r['factor']))
+           for r in _domain_rows(s03_dir, ctrl)}
     for sample in SCREEN_SETS:
         rel_p, rel_s = f'sealed/sangloc/points_{sample}.csv', f'sealed/sangloc/score_{sample}.csv'
         raw_p, raw_s = s03_read(s03_dir, rel_p), s03_read(s03_dir, rel_s)
@@ -2714,11 +2742,16 @@ def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.i
                if jobs > 1 else nullcontext())
     with workers as ordered:
         for step in itertools.count(1):
+            # X5S-11 (S04 v6.11 5b): the deadline is checked before a step is opened; a step opened
+            # after T_GA takes no neighbour, even one already in the cache
+            open_ok = time.monotonic() < deadline
             neighbors = list(hill_neighbors(names, nodes, current['x']))
             finished = _score_hill_neighbors(ev, dom, neighbors, cache, current['ga_seed'], last_gen - step,
                                              level, deadline, ordered, history)
             rows, options = [], [current]
             for cand, (factor, x) in enumerate(neighbors):
+                if not open_ok:
+                    break
                 key = gain_key(x)
                 rec = cache.get(key)
                 if rec is None:
@@ -2742,7 +2775,7 @@ def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.i
                 seen.add(gain_key(current['x']))
             stopped = ''
             note = ''
-            if count < len(neighbors):
+            if count < len(neighbors) or not open_ok:
                 stopped = 'T_GA'
                 note = (f'leo đồi dừng vì T_GA ({count}/{len(neighbors)} lân cận đã chấm); '
                         'x* được luật §5 chọn trên điểm đang đứng và các lân cận đã chấm của bước cuối; '

@@ -1374,7 +1374,9 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     assert 'screen_u' not in open(out / 'meta_PID.yaml', encoding='utf-8').read()   # C3-45: stale wording gone
     # S04 v6.8 2: the outside-triangle count of every seed (0 here: the domain lies inside the triangle)
     assert m_adrc['run']['n_ngoai_bang_per_seed'] == {'1': 0, '2': 0}
-    assert set(m_adrc['run']['seed_error_rates']) == {'1', '2'}                 # C3-10: one entry per seed run
+    rates = m_adrc['run']['seed_error_rates']                                   # X5S-10: per budget level
+    assert rates and all(set(r) == {'1', '2'} for r in rates.values())         # C3-10: one entry per seed run
+    assert m_adrc['run']['hill_error_rate']['n'] >= 0
     evals = list(csv.DictReader(open(out / 'evals.csv')))
     keys = [(e['controller'], e.get('budget_level'), e['ga_seed'], e['gen'], e['cand_id'], e['v'], e['mu'], e['attempt']) for e in evals]
     assert len(keys) == len(set(keys)) and {e['controller'] for e in evals} == set(s3.CONTROLLERS)   # S04 8
@@ -4437,8 +4439,10 @@ def test_v79_control_mode_and_inputs(tmp_path):
     s03 = _s03_dir(tmp_path)
     dom = s4.read_domain(str(s03), 'PID')
     W = {d['name']: [d['L'], d['H']] for d in dom}
-    lo, hi = [d['L'] for d in dom], [d['H'] for d in dom]
+    # X5S-12: the 13.6(c) box is [L, H] of sealed/levels_sangloc.csv (narrower than W here)
+    lv = {r['factor']: (float(r['L']), float(r['H'])) for r in s4._domain_rows(str(s03), 'PID')}
     names = list(W)
+    lo, hi = [lv[n][0] for n in names], [lv[n][1] for n in names]
     sl_dir = s03 / 'sealed' / 'sangloc'
     sl_dir.mkdir(parents=True, exist_ok=True)
     (sl_dir / 'khoa_S1.json').write_text(json.dumps(dict(PID=dict(nguong=dict(
@@ -4515,3 +4519,91 @@ def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_
         s4.main()
     assert json.loads((out / 'hil_lan_thu_truot.json').read_text(encoding='utf-8')) == {'PID': [1]}
     assert [r['lan_thu'] for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL'] == ['1']
+
+
+def test_x5s10_seed_error_rates_fixed_per_level_hill_apart(tmp_path, monkeypatch):
+    """X5S-10 (S04 v6.11 3, 4.3): Sol's counterexample. Level 0 seed 1 has 11 flagged runs of 100,
+    level 1 has 200 clean runs, the hill climb one clean run (gen -1). The report keeps 11/100 > 10 %
+    for level 0 instead of 11/301."""
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
+    out = tmp_path / 'out'
+    L = _c3_lock(out, s03, True, dll=dll)['controllers']['PID']
+    ev = GridEvaluator(lambda g: .05)
+
+    def row(level, gen, k, bad):
+        return dict(controller='PID', ga_seed=1, gen=gen, cand_id=k, v=.2, mu=.5, attempt=1,
+                    status='run_error' if bad else 'ok', completed='' if bad else 'true')
+
+    def fake_seed(ev_, dom, seed, pop, G, ref, visited, generations):
+        level = len(run.levels)
+        n, bad = (100, 11) if level == 0 else (200, 0)
+        ev_.evals.extend(row(level, 0, k, k < bad) for k in range(n))
+        return [], 1, False
+
+    monkeypatch.setattr(s4, 'run_seed', fake_seed)
+    monkeypatch.setattr(s4, 'summarise', lambda ctrl, dom, finals: (
+        [dict(feasible=False, note='none', f1=1., f2=1.)], dict(n_feasible_seeds=0, union_pick=None)))
+    run = s4.ControllerBudget(ev, L, [1])
+    run.run_level(0, 1., math.inf)
+    run.run_level(1, 1., math.inf)
+    ev.evals.append(dict(row(1, -1, 0, False), budget_level=1))
+    seen = {}
+    monkeypatch.setattr(s4, 'write_meta', lambda path, a, fw, ctrl, d, *rest: seen.update(d))
+    args = types.SimpleNamespace(out=str(out), jobs=1, machine={})
+    s4.finish_main(args, None, None, run, math.inf)
+    assert seen['seed_error_rates'][0][1] == dict(rate=.11, n=100, over_10pct=True)
+    assert seen['seed_error_rates'][1][1] == dict(rate=0., n=200, over_10pct=False)
+    assert seen['seeds_over_10pct'] == [[0, 1]]
+    assert seen['hill_error_rate'] == dict(rate=0., n=1, over_10pct=False)
+
+
+def test_x5s11_hill_climb_does_not_open_a_step_after_t_ga(monkeypatch):
+    """X5S-11 (S04 v6.11 5b): clock 10, deadline 9, every neighbour already in the history. The
+    climb must not walk on cached results after T_GA: it returns x* with hill_stop T_GA."""
+    names = s3.FACTORS['PID']
+    nodes = {n: [1., 2., 3.] for n in names}
+    x = [2.] * 7
+    start = P(.04, 1., x, seed=5)
+    history = []
+    k = 0
+    for i, n in enumerate(names):
+        for v in (1., 3.):
+            # every neighbour of x (and of the next points) is cached, better ones first
+            g = dict(zip(names, x))
+            g[n] = v
+            history.append(dict(g, gen=3, cand_id=k, ga_seed=1, budget_level=0, f1=.01 if i == 0 and v == 1. else .05,
+                                f2=1., **dict.fromkeys(('g1', 'g2', 'g3', 'g4', 'g5'), 0.)))
+            k += 1
+    ev = GridEvaluator(lambda g: pytest.fail('ran a new candidate after T_GA'))
+    monkeypatch.setattr(s4.time, 'monotonic', lambda: 10.)
+    trace = []
+    chosen = s4.hill_climb(ev, DOM_PID7, nodes, [start], history, trace, 0, deadline=9.)
+    assert chosen['x'] == x and chosen['hill_stop'] == 'T_GA'
+    assert [r['step'] for r in trace] == [1] and trace[0]['n_scored'] == 0 and trace[0]['stopped'] == 'T_GA'
+
+
+def test_x5s12_control_inputs_filter_by_lh_not_w(tmp_path):
+    """X5S-12 (S04 v6.11 13.6 c): two different boxes. W is wider than [L, H] on kp_xy; a feasible
+    screening set inside W but outside [L, H] is not a 13.6(c) set; one inside [L, H] is."""
+    s03 = _s03_dir(tmp_path)
+    dom = s4.read_domain(str(s03), 'PID')
+    lv = {r['factor']: (float(r['L']), float(r['H'])) for r in s4._domain_rows(str(s03), 'PID')}
+    names = [d['name'] for d in dom]
+    W = {n: [lv[n][0], lv[n][1]] for n in names}
+    W['kp_xy'] = [lv['kp_xy'][0], lv['kp_xy'][1] * 4]                      # W wider than [L, H]
+    inside = [lv[n][0] for n in names]
+    in_w_only = [lv['kp_xy'][1] * 2, *inside[1:]]
+    sl_dir = s03 / 'sealed' / 'sangloc'
+    sl_dir.mkdir(parents=True, exist_ok=True)
+    s4.write_rows(sl_dir / 'points_S1.csv', [dict(controller='PID', set='S1', row=r, **{
+        f'x{k + 1}': x[k] for k in range(7)}) for r, x in {1: inside, 2: in_w_only}.items()])
+    s4.write_rows(sl_dir / 'score_S1.csv', [
+        dict(controller='PID', set='S1', row=1, che_do='giua', kha_thi=True, f1=.04, f2=1.),
+        dict(controller='PID', set='S1', row=2, che_do='giua', kha_thi=True, f1=.01, f2=.5)])
+    out = tmp_path / 'run'
+    out.mkdir()
+    hashes = {}
+    got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='mid'), W, hashes)
+    assert [p['nguon'] for p in got['screening']] == ['S1:1']
+    assert 's03:sealed/levels_sangloc.csv' in hashes

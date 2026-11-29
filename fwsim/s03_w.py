@@ -232,6 +232,26 @@ class BudgetShortfall(s3.S03Stop):
     """The locked candidate budget cannot cover round zero in the worst case."""
 
 
+# S03 v8.9 3.1a (RX5-4): the fixed worst-case check before the W search, from public numbers
+# only: both controllers need XF, then 14 E each, at 480 candidates per search.
+W_MIN_CANDIDATES = SEARCH_COST * (2 + 2 * 14)
+W_SHORT_PUBLIC = 'dừng trước phép tìm W: N_W nhỏ hơn 14 400'
+
+
+class PublicBudgetStop(Exception):
+    """N_W < 14 400: S03 stops before the W search; the reason is public (S03 3.1a, 3.1b item 13)."""
+
+    def __init__(self, n_w):
+        self.n_w = n_w
+        super().__init__(f'{W_SHORT_PUBLIC} (N_W={n_w})')
+
+
+def check_public_budget(n_w):
+    """S03 v8.9 3.1a: run right after N_W is locked, before any start set or C12 witness is read."""
+    if n_w < W_MIN_CANDIDATES:
+        raise PublicBudgetStop(n_w)
+
+
 def outward_index(f32_nodes, value, side):
     e = s3.gain_table._f32(value)
     if not f32_nodes[0] <= e <= f32_nodes[-1]:

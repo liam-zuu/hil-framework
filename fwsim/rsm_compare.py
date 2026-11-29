@@ -1280,6 +1280,8 @@ def ga_points(inp, ctrl, betas):
         groups.setdefault((e.get('budget_level') or '0', e['ga_seed'], e['gen'], e['cand_id']), []).append(e)
     pts, why_none, seen, dups = [], {}, {}, []
     for key in sorted(groups, key=lambda k: tuple(int(x) for x in k)):
+        if int(key[2]) < 0:             # X5S-16: hill-climb runs are not GA visited points (12.6)
+            continue
         es = groups[key]
         use, reason = [], None
         for mu in mus:
@@ -1394,12 +1396,46 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
               for f in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv'))
     rows.append(dict(controller=ctrl, part='c', item='S04 post checks (runs)', n_runs_actual=npc, n_attempt2=0,
                      row_type='measured_total', source_file='post_checks/determinism.csv, sensitivity.csv, three_mu.csv'))
+    # X5S-16 (S04 v6.11 5b, 12.6): lan_thu 1 is the basis of the comparison; the retry_hil attempts
+    # (their hill runs in evals.csv only, their post checks in post_checks/lan_thu_*/) are reported apart
+    retry = [p for p in phases if p.get('phase') == 'retry_hil' and p.get('controller') == ctrl]
+    if retry:
+        n_all, n2_all = count_rows(os.path.join(inp.s04, 'evals.csv'), ctrl)
+        n_snap = sum(count_rows(os.path.join(d, f), ctrl)[0] for d in later_post_dirs(inp.s04)
+                     for f in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv'))
+        rows.append(dict(controller=ctrl, part='c', item='S04 retry_hil (lan_thu > 1, not in the comparison)',
+                         n_runs_actual=n_all - n, n_attempt2=n2_all - n2,
+                         machine_s=round(sum(float(p.get('elapsed_s', 0)) for p in retry), 1),
+                         machine_s_basis='measured', row_type='later_attempt',
+                         source_file='evals.csv minus evals_<controller>.csv, phases.json (retry_hil)'))
+        rows.append(dict(controller=ctrl, part='c', item='S04 post checks (runs), lan_thu > 1',
+                         n_runs_actual=n_snap, n_attempt2=0, row_type='later_attempt',
+                         source_file='post_checks/lan_thu_*/determinism.csv, sensitivity.csv, three_mu.csv'))
     return rows
+
+
+def first_post(i, p):
+    """X5S-16: a post phase of lan_thu 1 for every controller; an entry without lan_thu (older
+    script) is lan_thu 1 only when it is the first post phase."""
+    lt = p.get('lan_thu')
+    return all(int(v) == 1 for v in lt.values()) if isinstance(lt, dict) else i == 0
+
+
+def later_post_dirs(s04):
+    """The post_checks/lan_thu_* snapshot folders of attempts other than lan_thu 1 for all."""
+    root = os.path.join(s04, 'post_checks')
+    out = []
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else ():
+        parts = name.split('_')[2:] if name.startswith('lan_thu_') else []
+        if parts and any(int(n) != 1 for n in parts[1::2]):
+            out.append(os.path.join(root, name))
+    return out
 
 
 def shared_cost_rows(inp):
     notes = json.load(open(os.path.join(inp.s03, 'sealed', 'notes.json'), encoding='utf-8'))
     phases = json.load(open(os.path.join(inp.s04, 'phases.json'), encoding='utf-8'))
+    posts = [p for p in phases if p.get('phase') == 'post']
     shared = [dict(controller=p['controller'], part='a', item='S03 ' + p['pha'],
                    n_runs_actual=p['n_luot_tong'], machine_s=p['giay_may'], machine_s_basis='measured',
                    row_type='measured_total', source_file='S03 sealed/notes.json pha')
@@ -1408,8 +1444,14 @@ def shared_cost_rows(inp):
                  machine_s=notes.get('elapsed_s_main_design', ''), machine_s_basis='measured',
                  row_type='measured_total', source_file='S03 sealed/notes.json elapsed_s_main_design'),
             dict(controller='all', part='c', item='S04 post checks time',
-                 machine_s=sum(int(p.get('elapsed_s', 0)) for p in phases if p.get('phase') == 'post'),
-                 machine_s_basis='measured', row_type='measured_total', source_file='phases.json (phase post)')]
+                 machine_s=sum(int(p.get('elapsed_s', 0)) for i, p in enumerate(posts) if first_post(i, p)),
+                 machine_s_basis='measured', row_type='measured_total',
+                 source_file='phases.json (phase post, lan_thu 1)')] + ([
+            dict(controller='all', part='c', item='S04 post checks time, lan_thu > 1',
+                 machine_s=sum(int(p.get('elapsed_s', 0)) for i, p in enumerate(posts) if not first_post(i, p)),
+                 machine_s_basis='measured', row_type='later_attempt',
+                 source_file='phases.json (phase post, lan_thu > 1)')]
+            if any(not first_post(i, p) for i, p in enumerate(posts)) else [])
 
 
 def run_opt(inp, ctx, log=print):

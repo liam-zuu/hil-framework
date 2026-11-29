@@ -1021,20 +1021,36 @@ def test_w_budget_published_before_search_and_reused_on_rerun(tmp_path, monkeypa
 
 
 @needs_dll
-def test_w_budget_shortfall_is_a_sealed_stop_before_search(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('seconds,stops', [(3599.75, True), (3600., False)])
+def test_w_budget_fixed_check_is_public_and_runs_before_start_sets(tmp_path, monkeypatch, capsys,
+                                                                   seconds, stops):
+    """X5S-4 (S03 v8.9 3.1a, RX5-4): N_W < 14 400 stops before any x_p is scored or C12 witness
+    read; one fixed public sentence with N_W on the console and in meta.yaml, no sealed/stop.json."""
     import json
-    # 3599.75 s / (0.125 s/run x two gate speeds) = 14399. Two missing witnesses need 14400.
+    import yaml
+    import s03_w
+
+    # seconds / (0.125 s/run x two gate speeds) = 14399 or 14400
+    called = []
+    original = s03_w.build
+    monkeypatch.setattr(s03_w, 'build', lambda *a, **k: called.append(1) or original(*a, **k))
+    if stops:
+        monkeypatch.setattr(s03_w, 'prepare_start', lambda *a, **k: pytest.fail('scored a start set'))
     code, out, console, _, _ = _run_main(
         tmp_path, monkeypatch, capsys, sweep_clock=itertools.count(step=.125).__next__,
         argv=['--mu', '0.5', '--trial', '--gate-speeds', '0.2', '0.8',
-              '--t-w-hours', str(3599.75 / 3600)])
-    assert code == 2
-    stop = json.loads((out / 'sealed' / 'stop.json').read_bytes())
-    assert stop['pha'] == 'W' and 'N_W=14399 below required 14400' in stop['stop']
-    assert 'below required' not in console and not (out / 'sealed' / 'W' / 'W.json').exists()
+              '--t-w-hours', str(seconds / 3600)])
+    meta = yaml.safe_load((out / 'meta.yaml').read_text(encoding='utf-8'))
+    sentence = 'dừng trước phép tìm W: N_W nhỏ hơn 14 400'
+    if not stops:
+        assert called and meta['N_W'] == 14400 and sentence not in console
+        return
+    assert code == 2 and not called and meta['N_W'] == 14399
+    assert f'{sentence} (N_W=14399)' in console and meta['status'] == f'{sentence} (N_W=14399)'
+    assert not (out / 'sealed' / 'stop.json').exists() and not (out / 'sealed' / 'W').exists()
+    assert 'below required' not in console
     notes = json.loads((out / 'sealed' / 'notes.json').read_bytes())
-    phase = next(p for p in notes['pha'] if p['pha'] == 'W')
-    assert phase['phep_tim'] == [] and phase['n_luot_tong'] == 0
+    assert notes['stop'] is None and all(p['pha'] != 'W' for p in notes['pha'])
 
 
 @needs_dll

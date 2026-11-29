@@ -1302,6 +1302,7 @@ def main():
     stop_case = None                                  # S03 v8.4: '(i)' / '(ii)' when the sweep stopped there
     kiem_rows, kiem_sum = [], {}
     stop_before, stop_public, stop_sealed = None, None, None   # before the sweep / sweep / sealed window
+    stop_w_budget = None                              # S03 v8.9 3.1a: the public stop before the W search
     worker_tree_stopped = True
     stop_test, test_rows, test_notes, test_s = None, [], [], None
     t_sweep_end = None
@@ -1350,6 +1351,7 @@ def main():
     def final_status():
         return ('stopped before the sweep: ' + stop_before if stop_before else
                 'stopped in the sweep: ' + stop_public if stop_public else
+                f'{s03_w.W_SHORT_PUBLIC} (N_W={stop_w_budget})' if stop_w_budget is not None else
                 'stopped after the sweep (the reason is in sealed/stop.json)' if stop_sealed else
                 'stopped in the test set (the reason is in sealed_test/stop.json)'
                 if stop_test else 'ran to the end')
@@ -1371,10 +1373,11 @@ def main():
                           evaluator_at_import=EVAL_SHA_AT_IMPORT) if changed
                      else 'same at import, start and end of the run')
             meta_state['src_changed'] = changed
-            det = ('not run' if (stop_before or stop_public)
+            det = ('not run' if (stop_before or stop_public or stop_w_budget is not None)
                    else 'see sealed/ (S03 stopped after the sweep)' if stop_sealed
                    else 'passed (detail in sealed/determinism_check.csv)')
-            tset = ('not run (S03 stopped before it)' if (stop_before or stop_public or stop_sealed)
+            tset = ('not run (S03 stopped before it)' if (stop_before or stop_public or stop_sealed
+                                                          or stop_w_budget is not None)
                     else 'sealed in sealed_test/ (not looked at before the RSM coefficients are '
                     'saved, S03 v8 section 7)')
             stat = final_status()
@@ -1727,6 +1730,9 @@ files:
                     if not math.isfinite(s_c) or s_c <= 0:
                         raise S03Stop('W calibration needs a positive measured sweep duration')
                     n_w = math.floor(a.t_w_hours * 3600 / s_c)
+                # S03 v8.9 3.1a (RX5-4, X5S-4): the fixed check right after N_W is locked, before
+                # any x_p is scored and before the C12 witnesses are read
+                s03_w.check_public_budget(n_w)
                 write_meta(final=False, running=running)
                 # 4b 'sang_loc': the screening step of section 3.1b (fwsim/s03_sangloc.py)
                 pha_name = 'W'
@@ -1908,6 +1914,8 @@ files:
                         curv_rows += [r for r in c if r['v'] not in nc]
                         ver_rows += [r for r in vr if r['v'] not in nc]
                         fail_rows += f
+            except s03_w.PublicBudgetStop as exc:
+                stop_w_budget = exc.n_w                 # public (3.1b item 13 exception), no stop.json
             except S03Stop as exc:
                 pha_notes += getattr(exc, 'pha_notes', [])        # run_step's phase notes (C3-39)
                 stop_sealed = dict(pha=pha_name, ly_do=str(exc))
@@ -2039,7 +2047,7 @@ files:
     # so sealed/ does not depend on it; everything about it stays in sealed_test/
     sealed_test = os.path.join(a.out, 'sealed_test')
     work_test = os.path.join(sealed_test, '_work')
-    if stop_before is None and stop_public is None and stop_sealed is None:
+    if stop_before is None and stop_public is None and stop_sealed is None and stop_w_budget is None:
         test_logs = os.path.join(sealed_test, 'logs')
         t_test0 = time.time()
         # S3V8-2, R2-1: the whole phase (folder, runs, cleaning, every output of sealed_test/) is in
@@ -2129,6 +2137,7 @@ files:
         meta_state['status'] = 'failed to write final meta.yaml'
     print(f'S03 finished -> {a.out}; status: {meta_state["status"]}')
     return 0 if not (stop_before or stop_public or stop_sealed or stop_test or meta_failed
+                     or stop_w_budget is not None
                      or meta_state['src_changed']) else 2
 
 

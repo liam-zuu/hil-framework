@@ -2014,3 +2014,41 @@ def test_c3_44_rsm_main_mode_refuses_a_non_bool_trial(tmp_path, dummy_dll, monke
         rc.run_phase('fit', str(s04), dummy_dll)
     p = s04 / 'rsm' / 'attempts.csv'
     assert not p.exists() or all(r['kind'] != 'start' for r in att(s04))
+
+
+def test_x5s16_cost_of_lan_thu_1_apart_from_retry_and_ga_points_gen_ge_0(tmp_path, dummy_dll, fake_eval):
+    """X5S-16 (S04 v6.11 5b, 12.6): post lan_thu 1 took 33 s (fixture, no lan_thu: first post), post
+    after retry_hil 90 s in its snapshot; the lan_thu 1 row keeps 33 s and the retry is reported apart.
+    A hill-climb candidate (gen < 0) is not a GA visited point."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    phases = json.loads((s04 / 'phases.json').read_text())
+    phases += [dict(phase='retry_hil', controller='PID', lan_thu=2, elapsed_s=7.5),
+               dict(phase='post', lan_thu={'PID': 2}, elapsed_s=90)]
+    (s04 / 'phases.json').write_text(json.dumps(phases))
+    ev = list(csv.DictReader(open(s04 / 'evals_PID.csv')))
+    hist = list(csv.DictReader(open(s04 / 'history_PID.csv')))
+    h = dict(hist[-1], gen=-1, cand_id=9)
+    for d in s4.read_rsm_domain(str(s03), 'PID'):
+        h[d['name']] = repr(float(h[d['name']]) * 1.01)
+    hill = [dict(e, gen=-1, cand_id=9) for e in ev if e['cand_id'] == hist[-1]['cand_id']]
+    s3.write_csv(str(s04 / 'history_PID.csv'), hist + [h])
+    s3.write_csv(str(s04 / 'evals_PID.csv'), ev + hill)
+    retry_runs = [dict(e, gen=-2, cand_id=0) for e in ev[:3]]
+    s3.write_csv(str(s04 / 'evals.csv'), ev + hill + retry_runs)
+    snap = s04 / 'post_checks' / 'lan_thu_PID_2'
+    snap.mkdir()
+    s3.write_csv(str(snap / 'three_mu.csv'), [dict(controller='PID', v=.2, mu=.5)] * 2)
+    inp = rc.Inputs(str(s04), dummy_dll)
+    shared = {r['item']: r for r in rc.shared_cost_rows(inp)}
+    assert shared['S04 post checks time']['machine_s'] == 33
+    assert shared['S04 post checks time, lan_thu > 1']['machine_s'] == 90
+    assert shared['S04 post checks time, lan_thu > 1']['row_type'] == 'later_attempt'
+    rows = {r['item']: r for r in rc.cost_rows(inp, 'PID', [], {}, {})}
+    assert rows['S04 main']['n_runs_actual'] == len(ev) + len(hill)        # lan_thu 1 GA and hill climb
+    later = rows['S04 retry_hil (lan_thu > 1, not in the comparison)']
+    assert later['n_runs_actual'] == 3 and later['machine_s'] == 7.5 and later['row_type'] == 'later_attempt'
+    assert rows['S04 post checks (runs), lan_thu > 1']['n_runs_actual'] == 2
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    pts = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'ga_points.csv')))
+    assert pts and all(int(p['gen']) >= 0 for p in pts)
