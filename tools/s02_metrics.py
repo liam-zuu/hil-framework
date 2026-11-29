@@ -101,7 +101,8 @@ vx and vy by r/4 * Q_W = 0.0058 m/s and wz by r/(4 L) * Q_W = 0.024 rad/s.
   Metrics near qrms are measurement resolution, not control error. No pass/fail
   flag: deciding how close is "near" is left to the analysis.
 
-  python tools/s02_metrics.py <run_dir> [out_name]   # reads runs.csv, writes metrics.csv (or out_name) and
+  python tools/s02_metrics.py <run_dir> [out_name] [--den-khoi N]   # --den-khoi: after one session, rows without a
+  #   result are chua_chay / chua_dien, not scored (default out_name metrics_den_khoi<N>.csv); reads runs.csv, writes metrics.csv (or out_name) and
                                                      # <out_name stem>_columns.json
 """
 import csv
@@ -932,13 +933,35 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def run_dir_metrics(d, out_name='metrics.csv'):
-    """metrics.csv (one line per runs.csv row) and <stem>_columns.json of a run folder (module docstring)."""
+NOT_RUN = ('chua_chay', 'chua_dien')   # --den-khoi: a row not run yet (block after N), a row of 1..N not filled in
+
+
+def not_run_status(r, den_khoi):
+    """(status, reason) of a row whose result is empty in a score after one session (den_khoi = N; CODE 29/11, Devin
+    S02 (c) CAN QUYET 1): chua_chay for a planned block after N (not run yet), chua_dien for a block up to N (should
+    have a result: s02_plan.py check --den-khoi reports it); None when the row has a result or den_khoi is None."""
+    if den_khoi is None or (r.get('result') or '').strip():
+        return None
+    try:
+        b = int(str(r.get('block', '')).strip())
+    except ValueError:
+        return 'chua_dien', 'block not a number'
+    return ('chua_chay', f'block {b} after --den-khoi {den_khoi}') if b > den_khoi else ('chua_dien', 'no result')
+
+
+def run_dir_metrics(d, out_name='metrics.csv', den_khoi=None):
+    """metrics.csv (one line per runs.csv row) and <stem>_columns.json of a run folder (module docstring).
+    den_khoi: a score after one session, rows without a result get not_run_status and no metric (their log is not
+    read); None: every row is scored as before."""
     with open(os.path.join(d, 'runs.csv'), newline='') as f:
         runs = list(csv.DictReader(f))
     out = []
     for r in runs:
         ids = {k: r.get(k, '') for k in ID_FIELDS}
+        nr = not_run_status(r, den_khoi)
+        if nr is not None:
+            out.append(dict(ids, status=nr[0], status_reason=nr[1]))
+            continue
         st, why = run_status(r)
         if st != 'ok':
             out.append(dict(ids, status=st, status_reason=why))       # P2-5: never dropped silently
@@ -1028,8 +1051,9 @@ def cell_line(key, c, refused=None):
     'n_hoan_tat / 5'), the broken and aborted runs, the ok HIL runs whose map was refused, per reason (refused:
     {reason: n} of cell_map_refused; spec v1.16 S8), then the history rows (replaced, battery_rerun) apart."""
     tid, plat, ctrl = key
-    in_cell = [k for k in sorted(c) if k not in HISTORY and k != 'ok']
+    in_cell = [k for k in sorted(c) if k not in HISTORY and k not in NOT_RUN and k != 'ok']
     hist = [k for k in HISTORY if c.get(k)]
+    later = [k for k in NOT_RUN if c.get(k)]
     s = f'  {tid} {plat} {ctrl}: ok {c.get("ok", 0)} / {N_REP}'
     if refused:
         s += (f' (map refused {sum(refused.values())}: '
@@ -1037,18 +1061,31 @@ def cell_line(key, c, refused=None):
     s += ''.join(f', {k} {c[k]}' for k in in_cell)
     if hist:
         s += '; history: ' + ', '.join(f'{k} {c[k]}' for k in hist)
+    if later:
+        s += '; not scored (--den-khoi): ' + ', '.join(f'{k} {c[k]}' for k in later)
     return s
 
 
 if __name__ == '__main__':
-    if len(sys.argv) not in (2, 3):
+    args = sys.argv[1:]
+    den_khoi = None
+    if '--den-khoi' in args:                  # a score after one session (CODE 29/11): blocks 1..N only
+        k = args.index('--den-khoi')
+        try:
+            den_khoi = int(args[k + 1])
+        except (IndexError, ValueError):
+            sys.exit('--den-khoi needs a block number')
+        del args[k:k + 2]
+    if len(args) not in (1, 2):
         sys.exit(__doc__)
-    name = sys.argv[2] if len(sys.argv) == 3 else 'metrics.csv'
+    name = args[1] if len(args) == 2 else ('metrics.csv' if den_khoi is None else f'metrics_den_khoi{den_khoi}.csv')
     for nm in (name, os.path.splitext(name)[0] + '_columns.json'):
-        if os.path.exists(os.path.join(sys.argv[1], nm)):
-            sys.exit(f'{nm} already exists in {sys.argv[1]}: choose a new name (outputs are not overwritten).')
-    res = run_dir_metrics(sys.argv[1], name)
-    print(f'{len(res)} runs -> {os.path.join(sys.argv[1], name)}')
+        if os.path.exists(os.path.join(args[0], nm)):
+            sys.exit(f'{nm} already exists in {args[0]}: choose a new name (outputs are not overwritten).')
+    res = run_dir_metrics(args[0], name, den_khoi)
+    if den_khoi is not None:
+        print(f'#den_khoi={den_khoi}: blocks 1..{den_khoi} scored, a provisional score (the final score has no flag)')
+    print(f'{len(res)} runs -> {os.path.join(args[0], name)}')
     refused = cell_map_refused(res)
     for key, c in sorted(cell_counts(res).items()):
         print(cell_line(key, c, refused.get(key)))

@@ -102,6 +102,13 @@ def test_check_against_the_plan(tmp_path):
                                                   for r in rows6 if r['rep'] != 4], bad))
 
 
+
+def _lock(d):
+    """S2K-3: meta.yaml of the folder with the sha256 of s02_plan.json (the main numbers need it)."""
+    import hashlib
+    sha = hashlib.sha256((d / 's02_plan.json').read_bytes()).hexdigest()
+    (d / 'meta.yaml').write_text(f'spec: S02\ncau_hinh:\n  s02_plan_json_sha256: {sha}   # thu\n', encoding='utf-8')
+
 def _filled(rows):
     return [{k: str(x) for k, x in dict(r, result='completed', missing_pct='0', gen_pause_n='0').items()}
             for r in rows]
@@ -252,6 +259,7 @@ def test_every_cell_has_five_reps_and_the_manifest_is_its_plan(tmp_path):
     probs = sp.check(_filled(keep), cut, sp.REPS_MAIN)
     assert any("('A-L1', 'PID'): planned repetitions [1, 2, 3, 4]" in p for p in probs)
     assert sp.main(['plan', '--platform', 'hil', '--order-seed', '7', '--out', str(tmp_path)]) == 0
+    _lock(tmp_path)
     import json
     js = tmp_path / 's02_plan.json'
     pj = json.loads(js.read_text(encoding='utf-8'))
@@ -512,6 +520,7 @@ def test_cli_writes_v122_conditions_and_check_follows_them(tmp_path, platform):
     import json
     d = tmp_path / platform
     assert sp.main(['plan', '--platform', platform, '--order-seed', '9', '--out', str(d)]) == 0
+    _lock(d)
     js = d / 's02_plan.json'
     pj = json.loads(js.read_text(encoding='utf-8'))
     assert pj['conditions'] == 'lifted,floor'
@@ -572,6 +581,7 @@ def _real_plan_dir(tmp_path, name='r'):
     import json
     d = tmp_path / name
     assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--out', str(d)]) == 0
+    _lock(d)
     pj = json.loads((d / 's02_plan.json').read_text(encoding='utf-8'))
     with open(d / 'runs.csv', newline='') as f:
         rr = _filled_for('real', list(csv.DictReader(f)))
@@ -688,3 +698,136 @@ def test_s2k2_3_block_condition_of_another_type_is_reported_not_raised(tmp_path,
     for extra in ([], ['--trial']):
         assert sp.main(['check', str(d)] + extra) == 1
         assert 'not the plan of its own arguments' in capsys.readouterr().out
+
+
+# CODE 29/11 (Sol rounds 1, 2 deferred S2K-3, S2K2-1; Devin S02 (c) CAN QUYET 1): branch fix/s02-check-tung-buoi
+
+def test_s2k3_main_numbers_need_meta_yaml_with_the_manifest_sha(tmp_path, capsys):
+    import json
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    assert sp.main(['check', str(d)]) == 0
+    js = d / 's02_plan.json'
+    raw = js.read_bytes()
+    lf = raw.replace(b'\r\n', b'\n')
+    for body in (lf, lf.replace(b'\n', b'\r\n')):                  # the same manifest, LF or CRLF: passes
+        js.write_bytes(body)
+        assert sp.main(['check', str(d)]) == 0, body[:20]
+    js.write_bytes(raw)
+    js.write_text(json.dumps(dict(pj, trial=False, argv=['x'])), encoding='utf-8')   # edited (Sol S2K-3)
+    capsys.readouterr()
+    assert sp.main(['check', str(d)]) == 1
+    assert 'the manifest changed after it was planned' in capsys.readouterr().out
+    js.write_bytes(raw)
+    (d / 'meta.yaml').write_text('spec: S02\n', encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1
+    assert 'meta.yaml has no s02_plan_json_sha256' in capsys.readouterr().out
+    (d / 'meta.yaml').unlink()
+    assert sp.main(['check', str(d)]) == 1
+    assert 'no meta.yaml' in capsys.readouterr().out
+    assert sp.main(['check', str(d), '--trial']) == 0                   # a trial check does not need it
+
+
+def _rerun_rows(rr, order):
+    """Block 1 (lifted r1 PID) sagged 12.4 -> 12.0 V, run again as block 21 right after it, tests in `order`."""
+    b1 = [dict(r) for r in rr if r['block'] == '1']
+    old = [dict(r, block_status='battery_rerun') for r in b1]
+    old[-1]['v_batt_end'] = '12.0'
+    by = {r['test_id']: r for r in b1}
+    again = [dict(by[t], block='21', run_id=by[t]['run_id'] + '_b') for t in order]
+    again[0]['v_batt_start'], again[-1]['v_batt_end'] = '12.4', '12.3'
+    for r in again[1:]:
+        r['v_batt_start'] = ''
+    for r in again[:-1]:
+        r['v_batt_end'] = ''
+    return old + again + [dict(r) for r in rr if r['block'] != '1']
+
+
+def test_s2k2_1_a_battery_rerun_block_keeps_the_planned_test_order(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    plan_t = pj['blocks'][0]['tests']
+    ok = _rerun_rows(rr, plan_t)
+    assert sp.check(ok, pj['blocks'], sp.REPS_MAIN) == [], sp.check(ok, pj['blocks'], sp.REPS_MAIN)
+    bad = _rerun_rows(rr, plan_t[1:] + plan_t[:1])
+    p = sp.check(bad, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 21: ') and 'runs before' in x for x in p), p
+    # a later block of replacement runs (not a battery re-run) has no order rule (THESIS 29/11)
+    b1 = [k for k, r in enumerate(rr) if r['block'] == '1']
+    rep = [dict(r) for r in rr]
+    for k in b1[:2]:
+        rep[k] = dict(rep[k], result='replaced', cause_group='1', reason='camera_lost (gap)')
+    later = [dict(rr[b1[1]], block='21', run_id='x1'), dict(rr[b1[0]], block='21', run_id='x0')]
+    later[0]['v_batt_start'], later[-1]['v_batt_end'] = '12.4', '12.3'
+    k = max(b1) + 1
+    rep = rep[:k] + later + rep[k:]
+    assert sp.check(rep, pj['blocks'], sp.REPS_MAIN) == [], sp.check(rep, pj['blocks'], sp.REPS_MAIN)
+
+
+def _after(rr, n):
+    """runs.csv after the blocks 1..n ran: their rows filled, later rows as planned (empty)."""
+    out = []
+    for r in rr:
+        if int(r['block']) <= n:
+            out.append(dict(r))
+        else:
+            out.append({k: ('' if k in ('v_batt_start', 'v_batt_end', 'result', 'missing_pct', 'gen_pause_n') else v)
+                        for k, v in r.items()})
+    return out
+
+
+@pytest.mark.parametrize('n', [10, 14, 18])
+def test_partial_check_after_each_session(tmp_path, capsys, n):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    part = _after(rr, n)
+    _write(d / 'runs.csv', part)
+    capsys.readouterr()
+    assert sp.main(['check', str(d), '--den-khoi', str(n)]) == 0
+    assert f'#den_khoi={n}' in capsys.readouterr().out
+    assert sp.main(['check', str(d)]) == 1                               # the final check needs every block
+    filled = [dict(r) for r in part]
+    j = next(i for i, r in enumerate(filled) if int(r['block']) == n + 1)
+    filled[j]['result'] = 'completed'                                    # a block after N with a result
+    p = sp.check(filled, pj['blocks'], sp.REPS_MAIN, n)
+    assert any(f'is after --den-khoi {n} but has results' in x for x in p), p
+    blank = [dict(r) for r in part]
+    j = next(i for i, r in enumerate(blank) if int(r['block']) == n)
+    blank[j]['result'] = ''                                              # a row of 1..N not filled in
+    p = sp.check(blank, pj['blocks'], sp.REPS_MAIN, n)
+    assert any("result '' not in" in x for x in p), p
+    # a later block with the key of a block after N (run before its turn)
+    k_next = next(bl for bl in pj['blocks'] if bl['block'] == n + 1)
+    src = next(r for r in rr if int(r['block']) == n + 1)
+    early = part + [dict(src, block='21', run_id='early')]
+    p = sp.check(early, pj['blocks'], sp.REPS_MAIN, n)
+    assert any('of a block after --den-khoi' in x for x in p), (k_next, p)
+
+
+def test_partial_check_bounds_and_the_full_plan(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    assert sp.check(_after(rr, 10), None, sp.REPS_MAIN, 10) == ['--den-khoi needs s02_plan.json (the planned blocks)']
+    for bad in (0, 21, -3):
+        p = sp.check(_after(rr, 10), pj['blocks'], sp.REPS_MAIN, bad)
+        assert any('the plan has blocks 1..20' in x for x in p), (bad, p)
+    assert sp.check([dict(r) for r in rr], pj['blocks'], sp.REPS_MAIN, 20) == []   # N = last block: the full check
+    assert sp.check([dict(r) for r in rr], pj['blocks'], sp.REPS_MAIN) == []
+
+
+def test_metrics_den_khoi_does_not_score_rows_not_run(tmp_path):
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    part = _after(rr, 10)
+    for r in part:                                                       # blocks 1..10 broken: no log needed
+        if int(r['block']) <= 10:
+            r['result'], r['reason'] = 'broken', 'thu'
+    _write(d / 'runs.csv', part)
+    res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    st = {}
+    for o in res:
+        st[o['status']] = st.get(o['status'], 0) + 1
+    assert st == {'broken': 30, 'chua_chay': 60}, st
+    part[0]['result'] = ''
+    _write(d / 'runs.csv', part)
+    res = sm.run_dir_metrics(str(d), 'm2.csv', den_khoi=10)
+    assert res[0]['status'] == 'chua_dien'
+    line = sm.cell_line(('A-L1', 'real', 'PID'), {'chua_chay': 5})
+    assert 'not scored (--den-khoi): chua_chay 5' in line and 'ok 0 / 5' in line

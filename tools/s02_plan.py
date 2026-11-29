@@ -52,7 +52,9 @@ Prints the problems; exit 0 none, 1 some, 2 error.
 import argparse
 import csv
 import json
+import hashlib
 import os
+import re
 import sys
 from decimal import Decimal, InvalidOperation
 
@@ -241,10 +243,18 @@ def _block_problems(rows, blocks, planned):
     # S2M3-2 (Codex round 3 of v3): walk the block with a pointer to the next planned test: that test's row (even
     # one replaced later) moves the pointer; a test already passed is a re-run (replacement), allowed; a test not yet
     # due is allowed only as a replaced row (a wrong test run by mistake, P2-5 group 3), else the order is wrong
+    # S2K2-1 (Sol round 2; THESIS 29/11, reading of v1.22 P2-5): a later block with the key of a battery_rerun
+    # block is that block run again, so the same walk with the planned order of the original block; a later block
+    # of replacement runs only has to hold tests of its block (checked above), no order rule
+    rerun_keys = {key[b] for b, rs in blocks.items() if all(r['block_status'].strip() == 'battery_rerun' for r in rs)}
+    pkey_b = {k: b2 for b2, k in pkey.items() if all(isinstance(x, (str, int)) for x in k)}   # S2K2-3: hashable keys
     for b, rs in blocks.items():
-        if b not in pb:
+        if b in pb:
+            plan_t = list(pb[b]['tests'])
+        elif key[b] in rerun_keys and key[b] in pkey_b:
+            plan_t = list(pb[pkey_b[key[b]]]['tests'])
+        else:
             continue
-        plan_t = list(pb[b]['tests'])
         i = 0
         for r in rs:
             t = r['test_id'].strip()
@@ -291,16 +301,55 @@ def _sync_fail_streaks(rows):
     return out
 
 
-def check(rows, planned=None, n_reps=None):
+def _partial(rows, planned, den_khoi):
+    """(rows to check, planned blocks to check, problems) of a check after one session (den_khoi = N): the
+    planned blocks 1..N have run (with their later blocks: battery re-run, replacements), the planned blocks after N
+    not yet: their rows have nothing filled in, and no later block has the key of one of them (CODE 29/11, Devin S02
+    (c) CAN QUYET 1: check and score after each session, only the blocks that ran)."""
+    out = []
+    pb = {str(bl['block']).strip(): bl for bl in planned}
+    top = max(int(bl['block']) for bl in planned)
+    if not 1 <= den_khoi <= top:
+        return rows, planned, [f'--den-khoi {den_khoi}: the plan has blocks 1..{top}']
+    late = {b for b, bl in pb.items() if int(bl['block']) > den_khoi}
+    late_keys = {(pb[b]['controller'], pb[b]['condition'], int(pb[b]['rep'])) for b in late}
+    keep = []
+    filled = ('v_batt_start', 'v_batt_end', 'block_status', 'aborted', 'result', 'reason', 'cause_group',
+              'missing_pct', 'gen_pause_n')
+    for i, r in enumerate(rows, start=2):
+        b = r['block'].strip()
+        if b in late:
+            if any((r.get(c) or '').strip() for c in filled):
+                out.append(f'line {i} {r["run_id"]}: block {b} is after --den-khoi {den_khoi} but has results')
+            continue
+        v = _num(r['rep'])
+        k = (r['controller'].strip(), r['condition'].strip(), int(v) if v is not None and v == int(v) else None)
+        if b not in pb and k in late_keys:
+            out.append(f'line {i} {r["run_id"]}: block {b} has the key {k} of a block after --den-khoi {den_khoi}')
+            continue
+        keep.append(r)
+    return keep, [bl for bl in planned if str(bl['block']).strip() not in late], out
+
+
+def check(rows, planned=None, n_reps=None, den_khoi=None):
     """Problems of a filled-in runs.csv (module docstring). planned: the s02_plan.json block list, when the
     folder has it: the exact set of cells (test x controller x repetition) the session must cover. n_reps: the
-    planned repetitions must be exactly 1..n_reps (main numbers: REPS_MAIN; None for a declared trial)."""
+    planned repetitions must be exactly 1..n_reps (main numbers: REPS_MAIN; None for a declared trial).
+    den_khoi: check after one session, only the planned blocks 1..den_khoi (_partial); None: the whole plan."""
     out = []
     if not rows:
         return ['runs.csv has no row']
     miss = [c for c in COLUMNS if c not in rows[0]]
     if miss:
         return [f'runs.csv lacks columns {miss}']
+    full = planned
+    if den_khoi is not None:
+        if planned is None:
+            return ['--den-khoi needs s02_plan.json (the planned blocks)']
+        rows, planned, part = _partial(rows, planned, den_khoi)
+        out += part
+        if not rows:
+            return out + [f'no row of the blocks 1..{den_khoi}']
     # repetitions as numbers (S2P1-8: "1" and "01" are one cell)
     for i, r in enumerate(rows, start=2):
         v = _num(r['rep'])
@@ -401,7 +450,7 @@ def check(rows, planned=None, n_reps=None):
             out.append(f'cell {c}: planned, no completed or broken run (P2-4)')
         for c in sorted(set(done) - want, key=str):
             out.append(f'cell {c}: not in s02_plan.json')
-        reps = {int(bl['rep']) for bl in planned}
+        reps = {int(bl['rep']) for bl in full}
         if reps != set(range(1, max(reps) + 1)):
             out.append(f'planned repetitions {sorted(reps)} are not 1..N')
         elif n_reps is not None and reps != set(range(1, n_reps + 1)):
@@ -409,13 +458,35 @@ def check(rows, planned=None, n_reps=None):
         if n_reps is not None:
             # S2P3-6 (Codex round 3): every planned (test, controller) has exactly the repetitions 1..n_reps
             per = {}
-            for bl in planned:
+            for bl in full:
                 for t in bl['tests']:
                     per.setdefault((t, bl['controller']), []).append(int(bl['rep']))
             for tc, rr in sorted(per.items()):
                 if sorted(rr) != list(range(1, n_reps + 1)):
                     out.append(f'{tc}: planned repetitions {sorted(rr)}, not 1..{n_reps} (P2-4)')
     return out
+
+
+META_SHA = re.compile(r'^\s*s02_plan_json_sha256:\s*([0-9a-fA-F]{64})\b', re.M)
+
+
+def _manifest_lock(run_dir, js):
+    """S2K-3 (Sol rounds 1, 2): the main numbers need meta.yaml of the folder with s02_plan_json_sha256, equal to the
+    sha256 of s02_plan.json as written (CRLF on the Windows laptop), or of the same bytes with LF or CRLF line ends (a
+    checkout elsewhere); the manifest alone is not tamper-proof (trial flag, arguments)."""
+    mp = os.path.join(run_dir, 'meta.yaml')
+    if not os.path.isfile(mp):
+        return ['no meta.yaml: the main numbers need it, with s02_plan_json_sha256 of s02_plan.json (S2K-3)']
+    m = META_SHA.search(open(mp, encoding='utf-8', errors='replace').read())
+    if not m:
+        return ['meta.yaml has no s02_plan_json_sha256 (64 hex): the main numbers need it (S2K-3)']
+    raw = open(js, 'rb').read()
+    lf = raw.replace(b'\r\n', b'\n')
+    shas = {hashlib.sha256(x).hexdigest() for x in (raw, lf, lf.replace(b'\n', b'\r\n'))}
+    if m.group(1).lower() not in shas:
+        return [f'meta.yaml s02_plan_json_sha256 {m.group(1)[:12]}... is not the sha256 of s02_plan.json '
+                f'({hashlib.sha256(raw).hexdigest()[:12]}...): the manifest changed after it was planned (S2K-3)']
+    return []
 
 
 def main(argv=None) -> int:
@@ -433,6 +504,8 @@ def main(argv=None) -> int:
     c = sub.add_parser('check')
     c.add_argument('run_dir')
     c.add_argument('--trial', action='store_true', help='check a trial folder (no plan, or a trial plan, accepted)')
+    c.add_argument('--den-khoi', type=int, default=None,
+                   help='check after one session: only the planned blocks 1..N (a provisional check, not the final one)')
     a = ap.parse_args(argv)
     if a.cmd == 'plan':
         path = os.path.join(a.out, 'runs.csv')
@@ -503,7 +576,11 @@ def main(argv=None) -> int:
     else:
         # S2P1-8 (Codex round 2): the main numbers need the plan, or a missing cell passes
         pre.append('no s02_plan.json: the planned cells cannot be checked; main numbers need it (P2-4)')
-    probs = pre + check(rows, planned, None if a.trial else REPS_MAIN)
+    if not a.trial and planned is not None:
+        pre += _manifest_lock(a.run_dir, js)
+    probs = pre + check(rows, planned, None if a.trial else REPS_MAIN, a.den_khoi)
+    if a.den_khoi is not None:
+        print(f'#den_khoi={a.den_khoi}: blocks 1..{a.den_khoi} only, a provisional check (the final check has no flag)')
     for x in probs:
         print(x)
     print(f'#ket_qua,ma={1 if probs else 0}')
