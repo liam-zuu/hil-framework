@@ -104,12 +104,13 @@ static void frame_cb(void *ctx, const uint8_t *frame, size_t len)
     pp_client_on_frame(&g_c, frame, len, *(const uint32_t *)ctx);     /* the pass's now (P4) */
 }
 
-/* LINK LED dimmed by PWM (Liam 29/11 at CODE_PANEL: "độ sáng giảm còn 60% hiện tại đi"): duty
- * 60 % of the full-on level it had (digitalWrite HIGH). LEDC channel 0 = timer 0; the buzzer
+/* LINK LED dimmed by PWM (Liam 29/11 at CODE_PANEL: "độ sáng giảm còn 60% hiện tại đi", then
+ * "cho đèn link tối miếng nữa đi, bằng 50% hiện tại xem sao"): duty 30 % of the full-on level it
+ * had (digitalWrite HIGH). LEDC channel 0 = timer 0; the buzzer
  * has channel 6 (timer 3), nothing else uses LEDC. 5 kHz: no visible flicker. */
 #define LINK_CH      0
 #define LINK_BITS    8
-#define LINK_DUTY  ((60u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 153 of 255 */
+#define LINK_DUTY  ((30u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 77 of 255 */
 
 static void leds(uint32_t now)
 {
