@@ -1843,6 +1843,8 @@ def so_h(ds: str, run_uid: str, score_final: str, drift_file='') -> dict:
     if drift_file and not isinstance(drift, dict):
         raise LogError('--drift: expected a JSON object')
     final, flags, cd = check_score_final(r, score_final, ds, drift, new=True)
+    if final == 'hong_he_do' and cd['outcome_h0'] != 'hong_he_do':
+        _h1_clock_count(r, cd, ds)                 # X3V5-6: the H1 count is read before the row is written
     o0, vuot = cd['outcome_h0'], cd['vuot']
     row = dict(run_uid=run_uid, outcome_tam=o0, outcome_sau=final, flags=','.join(flags),
                vuot='true' if vuot else 'false', D_H_mm=_num(cd.get('D_H_mm')),
@@ -1952,8 +1954,17 @@ def _h1_clock_count(r: dict, cd: dict, ds: str) -> Optional[bool]:
             return have[sha][0]
         raise gio.GioError(f'missing clock input with SHA {sha!r} under the run folder')
 
+    if r.get('esp32_log'):
+        capture = esp32_path(r, rd)
+    else:                          # X3V5-6: a row without --esp32-log: the capture of the time file under the run folder
+        found = [p for p in have.get(g['sha256']['esp32'], [])
+                 if all(os.path.isfile(p + s) for s in ('.events.txt', '.raw.jsonl'))]
+        if len(found) != 1:
+            raise LogError(f'run {uid}: H1 clock loss: {len(found)} captures of the H1 time file with their sidecars under '
+                           'the run folder (one expected; log the run with --esp32-log)')
+        capture, = found
     try:
-        res = gio.kiem_lai_luot(g, esp32_path(r, rd), rd, find_input,
+        res = gio.kiem_lai_luot(g, capture, rd, find_input,
                                 boot_queries=(r.get('boot_before'), r.get('boot_after')))
         gio.doi_chieu(g, res)
     except (gio.GioError, gio.cu.InputError, OSError, ValueError, KeyError, IndexError, TypeError, csv.Error) as exc:

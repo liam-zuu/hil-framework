@@ -1077,6 +1077,26 @@ THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lo
 GIOI_HAN_M2 = 'bo dem truot kiem gio chong nham file va loi cong cu (cong cu luan van, tac gia van hanh; Liam 29/11)'
 
 
+def _raw_holds_csv(log_path):
+    """X3V5-4: the first data line of the CSV is a packet of the raw file next to it (agv_logger writes every data
+    datagram to both); False for the raw file of another run."""
+    first = None
+    with open(log_path, encoding='utf-8-sig', newline='') as f:
+        header = None
+        for line in f:
+            if line.startswith('#'):
+                continue
+            if header is None:
+                header = line
+                continue
+            first = line.rstrip('\r\n')
+            break
+    if first is None:
+        return False
+    raw_path = Path(log_path + '.raw.jsonl')
+    return any(line == first for _, line in _raw_packets(raw_path, raw_path.read_bytes()))
+
+
 def thao_tac_capture(log_path, boot_queries=None):
     """M2R-1, M2R-3 (Liam 29/11, direction (i)): (operations, reasons) of the run from its own capture, never from a
     self-declared field: c7_score.thao_tac_of on the CSV and its '#' events (boot, khoa_sieu_am, loi_nap_gain), plus a
@@ -1099,14 +1119,22 @@ def thao_tac_capture(log_path, boot_queries=None):
     if boundary is not None:
         kinds.add('boot')
         why.append('boot: doi ma boot trong .raw.jsonl')
+    elif not _raw_holds_csv(log_path):
+        raise GioError(f'X3V5-4: {log_path}.raw.jsonl does not hold the data lines of this CSV (the raw file of '
+                       'another run?)')
     if boot_queries is not None:
         before, after = ((x or '').strip().lower() for x in boot_queries)
+        ids = {b for b in (_boot_id(e) for e in events) if b is not None}
         if not before or not after:
             kinds.add('boot')
             why.append('boot: thieu cau truy van boot truoc hay sau luot (M2R-5)')
         elif before != after:
             kinds.add('boot')
             why.append(f'boot: truy van truoc {before} khac sau {after}')
+        elif ids and int(before, 16) not in ids:
+            # X3V5-5: the two answers of another run (another boot ID than the capture's)
+            kinds.add('boot')
+            why.append(f'boot: truy van {before} khong phai ma boot cua capture')
     return sorted(kinds), why
 
 
@@ -1139,7 +1167,10 @@ def kiem_lai_luot(clock, log_path, root, find_input, *, score_path=None, boot_qu
         if sorted(set(sops)) != ops:
             raise GioError(f'M2R-3: the score.json states the operations {sorted(set(sops))}, the capture gives {ops}')
         with open(score_path, encoding='utf-8') as f:
-            score_frames_sha = json.load(f).get('frames_sha256', score_frames_sha)
+            score_frames_sha = json.load(f).get('frames_sha256') or ''
+    if score_frames_sha is not None and not (isinstance(score_frames_sha, str)
+                                             and re.fullmatch(r'[0-9a-f]{64}', score_frames_sha)):
+        raise GioError('X3V5-3: the score.json names no frames_sha256: the frames of the run cannot be told')
     if score_frames_sha is not None and score_frames_sha != sh['frames']:
         raise GioError('X3V3-3: the frames of the time file are not the frames of the scoring source of the run '
                        '(score.json frames_sha256)')
@@ -1288,6 +1319,13 @@ def main(argv=None):
             with open(a.khoa, encoding='utf-8') as f:
                 khoa = json.load(f)
         thao, tt_src = score_thao_tac(a.score, a.esp32) if a.score else ((), None)
+        if all(os.path.isfile(a.esp32 + s) for s in ('.events.txt', '.raw.jsonl')):
+            # X3V5-1: the operations the capture shows are always written (a boot never counts, P-A); a score.json
+            # stating fewer is refused by the counters (M2R-3)
+            try:
+                thao = tuple(sorted(set(thao) | set(thao_tac_capture(a.esp32)[0])))
+            except GioError:
+                pass               # a capture not readable in receive order: the counters refuse it (kiem_lai_luot)
         if a.so_bo and not a.score:
             raise GioError('the final clock file (--so-bo) needs --score: the operator kinds of the run come from the '
                            "scorer's score.json only (CODE 19/11)")

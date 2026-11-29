@@ -75,9 +75,10 @@ def make_log(d):
               f'#us_end,boot={fake.BOOT},on=0,swb=0,changes=0,blk_ticks=0,cut_ticks=0,'
               f'ticks={last-first+1},last_data_seq={last},line_drop=0']
     (d / 'esp32.csv.events.txt').write_text('\n'.join(fake.stamp(events, '2026-11-20T10:00:00')), encoding='utf-8')
-    # M2R-4: agv_logger also writes the raw receive-order file next to the CSV (here the event datagrams)
+    # M2R-4, X3V5-4: agv_logger also writes the raw receive-order file next to the CSV (events and data datagrams)
+    data = [ln for ln in p.read_text(encoding='utf-8').splitlines()[1:] if ln and not ln.startswith('#')]
     (d / 'esp32.csv.raw.jsonl').write_text(''.join(json.dumps(dict(t_mono_ns=i, ip='192.0.2.1', b64=base64.b64encode(
-        (e + '\n').encode()).decode())) + '\n' for i, e in enumerate(events)), encoding='utf-8')
+        (e + '\n').encode()).decode())) + '\n' for i, e in enumerate(events[:1] + data + events[1:])), encoding='utf-8')
 
 
 def camera_inputs(d, root, session):

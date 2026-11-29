@@ -1654,8 +1654,9 @@ def _m2(fg, ops, w, *, root=None, log_path=None, score=None):
     k1 = fg['kiem_gio_d1']
     if not isinstance(fg.get('dem_truot_kiem_gio'), bool):
         raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}: true / false (F11, M2)')
-    if k1.get('trang_thai') != 'truot' and fg['dem_truot_kiem_gio'] is not True:
-        return
+    startup = (fg.get('khoi_dong') or {}).get('ket_qua') if isinstance(fg.get('khoi_dong'), dict) else None
+    if k1.get('trang_thai') != 'truot' and fg['dem_truot_kiem_gio'] is not True and startup != 'khong_nhat_quan':
+        return                     # X3V5-2: a start-up mismatch (an older writer kept it dat / false) is recomputed
     if root is None or log_path is None:
         raise GateFileError(f'{w}: M2 needs the run capture for a time file with a D1 slip')
     import c8b_gio as gio
@@ -1666,8 +1667,8 @@ def _m2(fg, ops, w, *, root=None, log_path=None, score=None):
             ref = kho.by(digest, w)
             return os.path.join(root, kho.ref(ref['duong_dan'])['duong_dan'])
 
-        res = gio.kiem_lai_luot(fg, log_path, root, find_input,
-                                score_frames_sha=score.get('frames_sha256') if isinstance(score, dict) else None)
+        frames_sha = (score.get('frames_sha256') or '') if isinstance(score, dict) else None   # X3V5-3: required
+        res = gio.kiem_lai_luot(fg, log_path, root, find_input, score_frames_sha=frames_sha)
         gio.doi_chieu(fg, res)
         if res['thao_tac'] != sorted(set(ops)):
             raise GateFileError(f'{w}: score.json states the operations {sorted(set(ops))}, the capture gives '

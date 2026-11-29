@@ -266,7 +266,9 @@ def test_x3v2_4_plain_d1_cannot_bypass_boot(tmp_path, score_kind):
             clock.write_text(json.dumps(g), encoding='utf-8')
             for suffix in ('.raw.jsonl', '.events.txt'):
                 sidecar(log, suffix).unlink()  # the score's foreign ESP32 SHA alone must be refused
-    assert g['dem_truot_kiem_gio'] and not g['kiem_gio_d1']['truoc_boot']['co_boot']
+    # X3V5-1: the CLI writes the boot of the capture whatever the score says: never a counted slip (P-A); the
+    # logged run is refused all the same (sidecars removed after, a foreign score, no boot queries)
+    assert not g['dem_truot_kiem_gio'] and g['kiem_gio_d1']['truoc_boot']['co_boot']
     ds = str(tmp_path / 'ds')
     Path(ds).mkdir()
     rl.migrate(ds)

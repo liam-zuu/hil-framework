@@ -129,11 +129,12 @@ def test_m2r2_gate_same(tmp_path):
 @requires_c8
 def test_m2r3_ops_from_capture(tmp_path):
     log = TB.copied(tmp_path)
+    clock, g = TB.clock_file(log, TB.slipped_frames(tmp_path), ops=())   # score.json states no operation
+    assert g['dem_truot_kiem_gio'] is True
+    # the capture of the run has an ultrasonic change line the time file (of another capture version) did not see
     events = TB.sidecar(log, '.events.txt')
     events.write_text(events.read_text(encoding='utf-8')
                       + f'2026-11-20T21:02:00.000000 #us,ev=change,boot={OLD_BOOT},on=1\n', encoding='utf-8')
-    clock, g = TB.clock_file(log, TB.slipped_frames(tmp_path), ops=())   # score.json states no operation
-    assert g['dem_truot_kiem_gio'] is True
     ds = ledger(tmp_path)
     with pytest.raises(rl.LogError, match='M2R-3'):
         end_slip(ds, tmp_path, clock, log)
@@ -324,3 +325,81 @@ def test_m2r_limit_sentence():
     assert 'chong nham file va loi cong cu' in G.GIOI_HAN_M2 and 'co y' not in G.GIOI_HAN_M2
     assert 'wrong file and tool faults' in rl._clock_slip.__doc__ and 'wrong file and tool faults' in GC._m2.__doc__
 
+
+
+# ── Sol round 5 (X3V5-n), narrow fixes (CODE 30/11: fix narrow, stop) ────────────────────────────────────────────────
+
+@requires_c8
+def test_x3v5_1_cli_without_score_takes_the_boot_of_the_capture(tmp_path):
+    log, _, _ = TB.joined(tmp_path, 100)
+    clock = tmp_path / 'no_score.json'
+    assert G.main(['--frames', str(TB.slipped_frames(tmp_path)), '--esp32', str(log), '--task', 'O1-F02',
+                   '--out', str(clock)]) == 0
+    g = json.loads(clock.read_bytes())
+    assert g['kiem_gio_d1']['trang_thai'] == 'truot' and g['dem_truot_kiem_gio'] is False
+    assert 'boot' in g['kiem_gio_d1']['truoc_boot']['thao_tac']
+
+
+@requires_c8
+def test_x3v5_2_gate_recomputes_a_startup_mismatch_kept_dat(tmp_path, monkeypatch):
+    log, _, clock, g = plain(tmp_path, slip=False)
+    real = G.startup
+
+    def far(*a, **k):
+        st = real(*a, **k)
+        st.update(lo_s=1e9, hi_s=1e9)
+        return st
+
+    monkeypatch.setattr(G, 'startup', far)
+    # the file of an older writer: the start-up mismatch recorded, the run kept dat / false
+    old = dict(g, khoi_dong=dict(g['khoi_dong'], ket_qua='khong_nhat_quan'))
+    with pytest.raises(GC.GateFileError, match='M2R-2'):
+        GC._m2(old, [], 'file_gio', root=str(tmp_path), log_path=str(log))
+
+
+@requires_c8
+def test_x3v5_3_score_without_frames_sha_refused(tmp_path):
+    log, _, clock, g = plain(tmp_path)
+    score = tmp_path / 'score.json'
+    body = json.loads(score.read_bytes())
+    del body['frames_sha256']
+    write(score, body)
+    write(clock, dict(g, thao_tac_nguon=dict(g['thao_tac_nguon'], sha256=sha(score))))
+    ds = ledger(tmp_path)
+    with pytest.raises(rl.LogError, match='X3V5-3'):
+        end_slip(ds, tmp_path, clock, log)
+    with pytest.raises(GC.GateFileError, match='X3V5-3'):
+        GC._m2(g, [], 'file_gio', root=str(tmp_path), log_path=str(log), score=body)
+
+
+@requires_c8
+def test_x3v5_4_raw_of_another_run_refused(tmp_path):
+    log, _, clock, g = plain(tmp_path)
+    TB.sidecar(log, '.raw.jsonl').write_bytes(TB.sidecar(TB.NEW, '.raw.jsonl').read_bytes())
+    with pytest.raises(GC.GateFileError, match='X3V5-4'):
+        GC._m2(g, [], 'file_gio', root=str(tmp_path), log_path=str(log))
+
+
+@requires_c8
+def test_x3v5_5_queries_of_another_boot_not_counted(tmp_path):
+    log, _, clock, _ = plain(tmp_path)
+    ds = ledger(tmp_path)
+    qb, qa = rl.fake_queries(boot=NEW_BOOT)                              # one boot, but not the capture's
+    # read as a boot: the score.json (no operation) then differs from the capture (M2R-3): refused, not counted
+    with pytest.raises(rl.LogError, match="M2R-3.*capture gives \['boot'\]"):
+        rl.end(ds, 'hong_he_do', completed=1, results_dir=str(tmp_path), fail_cause=rl.C8B_GIO_FAIL,
+               c8b_gio=str(clock), esp32_log=log.name, queries=(qb, qa))
+
+
+@requires_c8
+def test_x3v5_6_h1_count_finds_the_capture_of_a_row_without_its_name(tmp_path):
+    log, _, clock, g = plain(tmp_path)
+    for suffix in ('', '.events.txt', '.raw.jsonl', '.segments.csv'):
+        src = TB.sidecar(log, suffix)
+        if src.exists():
+            src.rename(tmp_path / ('C8-L-F02-1.csv' + suffix))
+    qb, qa = rl.fake_queries(boot=OLD_BOOT)
+    r = dict(run_uid='S:1', trajectory='O1-F02', platform='HW', results_dir=str(tmp_path),
+             boot_before=qb['boot'], boot_after=qa['boot'])
+    cd = dict(h1_score=dict(trang_thai_luot='hong_he_do', nguon_nut=[], gio_sha256=sha(clock)))
+    assert rl._h1_clock_count(r, cd, str(tmp_path)) is True
