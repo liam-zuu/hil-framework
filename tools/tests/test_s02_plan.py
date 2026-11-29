@@ -660,3 +660,31 @@ def test_s2k7_test_order_inside_a_floor_block():
     sw[ix[0]], sw[ix[2]] = sw[ix[2]], sw[ix[0]]
     p = sp.check(sw, blocks, sp.REPS_MAIN)
     assert any(x.startswith(f'block {F}: ') and 'runs before' in x for x in p), p
+
+
+# Sol round 2 (S2K2-2, -3): 03_CODE/docs/review/raw/2026-11-29_Sol_s02_plan_ke_banh_truoc_vong2/tra_loi.md
+
+def test_s2k2_2_no_platform_column_is_reported_not_raised(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    cols = [c for c in sp.COLUMNS if c != 'platform']
+    with open(d / 'runs.csv', 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rr)
+    capsys.readouterr()
+    for extra in ([], ['--trial']):
+        assert sp.main(['check', str(d)] + extra) == 1
+        assert 'lacks columns' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('bad', [['lifted'], None, 3])
+def test_s2k2_3_block_condition_of_another_type_is_reported_not_raised(tmp_path, capsys, bad):
+    import json
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    pj['blocks'][0]['condition'] = bad
+    (d / 's02_plan.json').write_text(json.dumps(pj), encoding='utf-8')
+    capsys.readouterr()
+    for extra in ([], ['--trial']):
+        assert sp.main(['check', str(d)] + extra) == 1
+        assert 'not the plan of its own arguments' in capsys.readouterr().out

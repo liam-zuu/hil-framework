@@ -225,7 +225,8 @@ def _block_problems(rows, blocks, planned):
     # S2K-2 (Sol round 1): every block, a later one too (battery re-run, replacements), keeps the condition order of
     # the plan: no block of the first condition after a block of the second (P2-2 "Thu tu": every lifted block
     # first, then every floor block; P2-5: remaining blocks in the planned order)
-    corder = list(dict.fromkeys(bl['condition'] for bl in planned))
+    corder = list(dict.fromkeys(c for c in (bl.get('condition') for bl in planned) if isinstance(c, str)))
+    # S2K2-3 (Sol round 2): a condition of another type in the manifest is not an order (reported elsewhere)
     last = None
     for b in dict.fromkeys(r['block'].strip() for r in rows):
         c = key[b][1]
@@ -485,7 +486,9 @@ def main(argv=None) -> int:
         # S2K-4 (Sol round 1): every row has the platform of the plan (a block relabelled hil on a REAL plan would
         # skip the battery check)
         plat = str(pj.get('platform', '')).strip().lower()
-        bad = [(i, r['run_id']) for i, r in enumerate(rows, start=2) if (r['platform'] or '').strip().lower() != plat]
+        # S2K2-2 (Sol round 2): a runs.csv without the column is reported by check ("lacks columns"), not here
+        bad = [(i, r.get('run_id')) for i, r in enumerate(rows, start=2)
+               if 'platform' in r and (r['platform'] or '').strip().lower() != plat]
         if bad:
             pre.append(f'runs.csv: {len(bad)} rows not on the platform {plat!r} of s02_plan.json (first: line '
                        f'{bad[0][0]} {bad[0][1]})')
