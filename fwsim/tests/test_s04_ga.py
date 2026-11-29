@@ -4607,3 +4607,21 @@ def test_x5s12_control_inputs_filter_by_lh_not_w(tmp_path):
     got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='mid'), W, hashes)
     assert [p['nguon'] for p in got['screening']] == ['S1:1']
     assert 's03:sealed/levels_sangloc.csv' in hashes
+
+
+def test_cq1_lexicographic_tie_is_on_float32_everywhere():
+    """CQ-1 (THESIS 29/11): two points tie on f1, f2. Gain 1 differs in binary64 but not in float32,
+    gain 2 has the reverse order. The float32 order picks b, with or without an incumbent, so the GA
+    pick, the hill start and the retry_hil start give the same firmware gains."""
+    one = float(np.float32(1.))
+    a = dict(f1=.02, f2=1., x=[one, 3.] + [1.] * 5, ga_seed=1)
+    b = dict(f1=.02, f2=1., x=[float(np.nextafter(one, 2.)), 2.] + [1.] * 5, ga_seed=1)
+    assert s4.gain_key(a['x'])[0] == s4.gain_key(b['x'])[0] and a['x'][0] < b['x'][0]
+    assert s4.select([a, b]) is b and s4.select([b, a]) is b
+    assert s4.select([a, b], f32=True) is b
+    names = s3.FACTORS['PID']
+    nodes = {n: [v] for n, v in zip(names, b['x'])}        # one node per axis: no neighbour, the start stays
+    trace = []
+    chosen = s4.hill_climb(GridEvaluator(lambda g: .05), DOM_PID7, nodes,
+                           [P(.02, 1., a['x']), P(.02, 1., b['x'])], [], trace, 0)
+    assert chosen['x'] == b['x']

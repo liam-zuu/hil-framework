@@ -329,16 +329,17 @@ def gain_key(x):
 
 def select(points, incumbent=None, f32=False):
     """Section 5 on a list of feasible points (dicts f1, f2, x (gain list), ga_seed): the chosen one,
-    after a non-dominated filter, or None. With an incumbent (5b, §13 item 4) it comes first on ties and the
-    gain vector is compared in float32; f32=True compares the float32 vector without an incumbent (§13 item 6)."""
+    after a non-dominated filter, or None. With an incumbent (5b, §13 item 4) it comes first on ties.
+    CQ-1 (THESIS 29/11, X5 fix round): f1, f2, the 0.01 m band and every tie on them are binary64,
+    bit-exact, no epsilon; the lexicographic order of the gains is always on the float32 vector (its
+    values converted exactly to binary64), for the GA pick, the hill climb, the retry_hil start and the
+    replays alike. f32 is kept for callers; it no longer changes the order."""
     nd = nondominated(points)
     if not nd:
         return None
     f1s = min(p['f1'] for p in nd)
     keep = [p for p in nd if p['f1'] <= f1s + F1_TOL]
-    as_f32 = incumbent is not None or f32
-    return min(keep, key=lambda p: (p['f2'], p['f1'], p is not incumbent,
-                                    gain_key(p['x']) if as_f32 else tuple(p['x']), p['ga_seed']))
+    return min(keep, key=lambda p: (p['f2'], p['f1'], p is not incumbent, gain_key(p['x']), p['ga_seed']))
 
 
 def hil_rows(rows, attempt=None):

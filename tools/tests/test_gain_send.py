@@ -460,6 +460,8 @@ def test_s04_hand_over_cho_liam_blocks_and_overrides(tmp_path):
     assert code == 0 and err == [] and len(out) == 1
     assert out[0].startswith('#ban_giao_s04,run=') and 'tool_check=false' in out[0]   # C3-47: never a tool check
     assert 'cho_liam=0' in out[0] and 'liam_da_quyet=""' in out[0]
+    # CQ-2: the PID three_mu item is a hard stop for PID; with the item on ADRC the reason overrides
+    items = [items[0], dict(items[1], controller='ADRC')]
     code, out, err = gs.s04_hand_over(str(_s04_run(tmp_path / 'c', cho=items)), 'PID', g,
                                       'Liam đã xem và duyệt')
     assert code == 0 and 'cho_liam=2' in out[0] and 'đã' not in out[0] and '\\u0111' in out[0]
@@ -804,3 +806,16 @@ def test_x5s3_car_gain_set_reaches_the_board_with_its_source(fake, tmp_path):
           if 'source' in inspect.signature(ps.gain_set_file).parameters else {})
     assert ps.gain_set_file('127.0.0.1', str(f1), str(tmp_path / 'c.txt'), run=_bench_runner(fake), **kw) == 0
     assert fake.running['id'] == 4
+
+
+def test_cq2_three_mu_of_the_controller_is_never_overridden(fake, tmp_path, capsys):
+    """CQ-2 (THESIS 29/11, S05 4.5 step 5): a cho_liam 'three_mu' item of the controller sent refuses
+    the send (5) even with --liam-da-quyet; nothing reaches the board."""
+    g = _gains('PID')
+    items = [dict(controller='PID', check='three_mu', reasons=['r'])]
+    run = _s04_run(tmp_path / 'a', cho=items)
+    code, out, err = gs.s04_hand_over(str(run), 'PID', g, 'Liam checked')
+    assert code == 5 and out == [] and any('three_mu' in l and 'CQ-2' in l for l in err)
+    base = args(fake, '--ctrl', 'PID', '--id', '3', '--gains', gains_arg(PID), '--s04-run', str(run))
+    assert gs.main(base + ['--liam-da-quyet', 'Liam checked']) == 5
+    assert capsys.readouterr().out.rstrip().endswith('#ket_qua,ma=5') and fake.received == []

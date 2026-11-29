@@ -42,7 +42,8 @@ post and the send is refused), and selected.csv must hold exactly one send_to_HI
 controller with feasible 'true' whose 7 gains are the sent ones bit for
 bit as float32; a non-empty cho_liam refuses the send (exit 5) unless --liam-da-quyet "<reason>"
 overrides it (every item is listed, the reason is logged on the '#ban_giao_s04' line, which also
-carries selected_sha256 of the sent file).
+carries selected_sha256 of the sent file); a cho_liam item 'three_mu' of the controller sent is a
+hard stop (exit 5) that --liam-da-quyet cannot override (CQ-2, S05 4.5 step 5: case B stops).
 --liam-da-quyet without --s04-run, a blank reason, or a reason while cho_liam is empty: usage error
 (exit 1). Right before the '# send' line the spectral radius of the one-axis sub-model
 (tools/mo_hinh_con.ban_kinh_pho_va_trang_thai) is printed as an indicator: report only, it NEVER
@@ -349,7 +350,8 @@ def s04_hand_over(run_dir, ctrl, gains, reason):
          missing, not UTF-8 or without exactly one row kind=send_to_HIL of controller ctrl with
          feasible 'true'; the 7 sent gains differ bit for bit as float32 from that row; or cho_liam
          is non-empty and reason is None (ANY item blocks, whatever its controller; each item is
-         listed: controller, check, number of reasons)
+         listed: controller, check, number of reasons); or cho_liam holds a 'three_mu' item of
+         ctrl, whatever the reason (CQ-2: never overridable)
       1  usage error: a reason is given but cho_liam is empty (nothing to override)
       0  send; out_lines: '#ban_giao_s04,run=<json abs path>,tool_check=<json>,cho_liam=<n>,
          liam_da_quyet=<json reason or "">,selected_sha256=<hex of the raw bytes>' plus one
@@ -442,6 +444,10 @@ def s04_hand_over(run_dir, ctrl, gains, reason):
             err.append(f'# cho_liam: controller={it.get("controller")} check={it.get("check")} '
                        f'reasons={len(it.get("reasons") or [])}')
         return 5, [], err
+    hard = [it for it in cho if it.get('check') == 'three_mu' and it.get('controller') == ctrl]
+    if hard:                                    # CQ-2 (THESIS 29/11): a hard stop, --liam-da-quyet cannot open it
+        return 5, [], [f'# error: the three-mu check of {ctrl} did not pass (cho_liam three_mu): case B '
+                       'stops (S05 4.5 step 5); --liam-da-quyet does not override it (CQ-2)']
     if reason is not None and not cho:
         return 1, [], ['# error: --liam-da-quyet given but cho_liam of ' + p + ' is empty: nothing to '
                        'override (usage error)']
