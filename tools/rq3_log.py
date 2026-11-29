@@ -1550,6 +1550,14 @@ def _check_run_fields(run, source, what, keys=('task', 't0_log_us', 'esp32_sha25
 
 def _grid_run_fields(score, block, base, lan, rd):
     run = block['luot']
+    if (lan == 'H1' and score.get('trang_thai_luot') == 'hong_he_do'
+            and score.get('nguon_nut') == [] and written_scoring_id(block)):
+        from c8b_luoi import checked_clock_loss
+        try:
+            inputs, track = checked_clock_loss(score, base)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise LogError(f'H1 clock loss: {exc}') from exc
+        return _check_run_fields(run, inputs, lan) | _check_run_fields(run, track, lan)
     refs = {role: _scoring_ref(block, role, lan) for role in ('gio', 'session', 'track')}
     gio_sha = score.get('gio_sha256')
     if refs['gio']:

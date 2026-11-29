@@ -591,6 +591,84 @@ def campaign_grid(nodes, res, out_dir, masked, gate_file):
     return block
 
 
+def clock_loss_identity(a, gio, gio_sha):
+    """Identify the H1 run from the failed clock, logged start edge and planned closing calibration."""
+    import c7_score as cs
+    import c7_kiem_cheo as kc
+    import rq3_log
+    if (not isinstance(gio, dict) or gio.get('format') != 'c8b_gio_v1'
+            or gio.get('ok') is not False or gio.get('ket_luan') != 'hong_he_do'
+            or gio.get('task') != a.task or a.lan_cham != 'H1' or a.cung_buoi_12b not in ('true', 'false')
+            or not a.luot_id or not a.doan_buoi or not a.u_so):
+        raise ValueError('H1 clock loss needs the failed time file and planned campaign scoring inputs')
+    track_path = os.path.join(os.path.dirname(a.frames), 'track.json')
+    track, track_sha = kc.load_json_sha(track_path)
+    if not isinstance(track, dict) or not isinstance(gio.get('sha256'), dict):
+        raise ValueError('H1 clock loss needs a track and time-file input hashes')
+    if 'session_sha256' in gio and gio['session_sha256'] != track['session_sha256']:
+        raise ValueError('H1 time file differs from the tracked session')
+    rows, _, _, _ = cs.read_esp32(a.esp32)
+    edge, _, problems = cs.ocp.find_edge(rows)
+    if edge is None:
+        raise ValueError(f'H1 clock loss needs the start edge of the ESP32 log: {problems}')
+    t0 = rows[edge]['_t']
+    if 't0_log_s' in gio and (type(gio['t0_log_s']) not in (int, float)
+                              or not math.isclose(gio['t0_log_s'], t0 / 1e6, rel_tol=0, abs_tol=1e-9)):
+        raise ValueError('H1 time file differs from the logged start edge')
+    hs = cs.load_hang_so(a.hang_so)
+    events = a.events or (a.esp32 + '.events.txt')
+    inputs = dict(task=a.task, version=cs.VERSION, outcome='hong_he_do', offset_s=None, t0_log_us=t0,
+                  hang_so={k: hs[k] for k in ('file', 'sha256', 'trang_thai', 'nguon')},
+                  thresholds={k: hs[k] for k in cs.THRESH_KEYS},
+                  k_start=list(cs.Fig8Task(a.task).start) if a.task in cs.FIG8 else [0., 0., 0.],
+                  frames_sha256=gio['sha256']['frames'], esp32_sha256=gio['sha256']['esp32'],
+                  sender_sha256=cu.sha256(a.sender) if a.sender else None, events_sha256=cu.sha256(events))
+    block = dict(nguon={}, gio_sha256=gio_sha)
+    # campaign_node checks the named source files, the plan's track and the closing session without using any node.
+    try:
+        cs.campaign_node(a, dict(inputs, khung_tuong_doi_v1=block), track, events, track_sha)
+    except kc.KCError as exc:
+        raise ValueError(str(exc)) from exc
+    block['nguon'] = block.pop('nguon_chien_dich')
+    block['luot']['luot_id'] = a.luot_id
+    block.update(schema='khung_tuong_doi_v1',
+                 mien_phai_phu=dict(nut=[], o_luoi=[], id_khung=rq3_log.canonical_sha256([])))
+    block['lan_cham_id'] = rq3_log._scoring_id(block)
+    if not block['lan_cham_id']:
+        raise ValueError('incomplete H1 clock-loss identity')
+    return block, inputs, track
+
+
+def checked_clock_loss(grid, base):
+    """Rebuild the zero-node identity from its files for gop and the ledger."""
+    import c7_kiem_cheo as kc
+    import rq3_log
+    block = grid['khung_tuong_doi_v1']
+    run = block['luot']
+    if (not rq3_log.written_scoring_id(block) or grid.get('nguon_nut') != [] or grid.get('nodes_ok') != []
+            or grid.get('n_nodes') != 0 or grid.get('nut_tam') is not None
+            or rq3_log.check_luoi_dict(grid, 'H1 clock loss') != 'hong_he_do'):
+        raise ValueError('H1 clock loss needs an identified lost grid without scored nodes')
+    refs = [dict(r, duong_dan=os.path.abspath(os.path.join(base, r['duong_dan'])))
+            for r in sorted(block['nguon'], key=lambda r: r['vai_tro'])]
+    paths = {r['vai_tro']: r['duong_dan'] for r in refs}
+    gio, digest = kc.load_json_sha(paths['gio'])
+    a = argparse.Namespace(task=grid['task'], lan_cham='H1', gio_c8b=paths['gio'], frames=paths['frames'],
+                           esp32=paths['esp32'], sender=paths.get('sender'), events=paths['esp32_events'],
+                           hang_so=paths['cau_hinh_cham'], u_so=paths['u_so'], tap_moc=paths['tap_moc'],
+                           luot_id=run['luot_id'], cung_buoi_12b='true' if run['cung_buoi_12b'] else 'false',
+                           doan_buoi=(paths['kiem_cheo'], paths['tung_khung']))
+    expected, inputs, track = clock_loss_identity(a, gio, digest)
+    if (grid['gio_sha256'] != digest or grid.get('nodes_s') != gio.get('nodes_s', [])
+            or dict(block, nguon=refs) != expected):
+        raise ValueError('H1 clock-loss identity differs from its source files')
+    rq3_log._check_run_fields(run, grid, 'H1 clock loss')
+    clip = grid.get('clip')
+    if clip is not None and (not isinstance(clip, dict) or clip.get('clip_sha256') != track['video_sha256']):
+        raise ValueError('H1 clock-loss clip differs from its track')
+    return inputs, track
+
+
 def gio_loai_hong(gio):
     """Lost-run kinds the clock file itself gives: thao_tac (truoc_boot.thao_tac, from the scorer's score.json, one
     source). A clock not bounded with a measurement-system loss gives he_do through the run outcome (main)."""
@@ -679,8 +757,10 @@ def main(argv=None):
     try:
         for p in (a.gio, a.out_dir):
             cu.check_path(p)
-        with open(a.gio, encoding='utf-8') as f:
-            gio = json.load(f)
+        with open(a.gio, 'rb') as f:
+            raw_gio = f.read()
+        gio = json.loads(raw_gio.decode('utf-8'))
+        gio_sha = hashlib.sha256(raw_gio).hexdigest()
         if gio.get('format') != 'c8b_gio_v1':
             raise LuoiError(f'{a.gio}: not a c8b_gio_v1 file')
         task = a.task or gio['task']
@@ -719,7 +799,7 @@ def main(argv=None):
                     khong_che = _clean(dict(states=r0['states'], nodes_ok=r0['nodes_ok']))
                     nodes, mn_d2 = md2.ap_dung(nodes, a.out_dir, md2.doc_mat_na(a.mat_na_d2, a.luot),
                                                _state_from_numbers, KEY_DEC)
-            prov = node_provenance(gio, cu.sha256(a.gio), a.out_dir)
+            prov = node_provenance(gio, gio_sha, a.out_dir)
             commits = {x.get('commit') for x in prov}
             prov_scorer = dict(commit=commits.pop() if len(commits) == 1 else '',
                                dirty=not (len({x.get('commit') for x in prov}) == 1
@@ -746,7 +826,7 @@ def main(argv=None):
                 if bad:
                     raise LuoiError(f'combined numbers do not give the grid state for {bad} (C8BS-9): not written')
                 res['trang_thai_luot'] = 'cham'
-                res['gate_v3'] = gate_block(nodes, res, gio, cu.sha256(a.gio), task, gsha)
+                res['gate_v3'] = gate_block(nodes, res, gio, gio_sha, task, gsha)
         import c8b_gio
         ut = [x for x in res.get('u_t_nodes') or [] if isinstance(x, (int, float)) and not isinstance(x, bool)]
         # F17 (GATE v6_C8 section 6): the largest node U_t (rule 2b takes h_s of the clock file + u_max_s)
@@ -762,12 +842,24 @@ def main(argv=None):
         res.update(chain_files(a))
         if a.mat_na_d2:
             res['mat_na_d2'] = mn_d2                     # None when the clock file is not bounded (no node used)
-        res.update(version=VERSION, task=task, nodes_s=gio.get('nodes_s', []), gio_sha256=cu.sha256(a.gio),
+        res.update(version=VERSION, task=task, nodes_s=gio.get('nodes_s', []), gio_sha256=gio_sha,
                    gate_file_sha256=gsha, script=c8b_gio.repo_state(), scorer=prov_scorer)
         if res.get('n_nut_cham'):
             block = campaign_grid(nodes, res, a.out_dir, a.mat_na_d2, a.gate_file)
             if block is not None:
                 res['khung_tuong_doi_v1'] = block
+        elif (not gio.get('ok') and res['outcome'] == 'hong_he_do'
+              and any(v.split('=')[0] == '--lan-cham' for v in a.scorer_arg or [])):
+            import c7_score
+            if not all((a.frames, a.esp32, a.hang_so)):
+                raise LuoiError('campaign clock loss needs --frames, --esp32 and --hang-so')
+            args = c7_score.scoring_parser().parse_args(
+                ['--frames', a.frames, '--esp32', a.esp32, '--task', task, '--hang-so', a.hang_so,
+                 '--gio-c8b', a.gio, *(['--sender', a.sender] if a.sender else []), *a.scorer_arg])
+            if args.lan_cham == 'H1' and not args.khung_nhieu:
+                if not args.tuong_doi or args.k_start or args.gio_c8b != a.gio:
+                    raise LuoiError('H1 campaign clock loss needs relative scoring with this time file')
+                res['khung_tuong_doi_v1'], _, _ = clock_loss_identity(args, gio, res['gio_sha256'])
         if a.mat_na_d2:
             # Codex D2-1, D2-2 (C8B 24/11 khuya): the masked grid against luoi.json of the same folder: the same chain
             # fields, and no conclusion made by the mask; luoi.json named with its sha

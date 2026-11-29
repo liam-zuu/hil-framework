@@ -2909,10 +2909,7 @@ def campaign_node(a, score, track, events, track_sha):
                                kappa=ses['kappa'], phien_ban=ses['car_pose_version']))
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else list(argv)
-    if argv and argv[0] in ('cua-so', 'tham-chieu'):
-        return main_rel(argv)
+def scoring_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--frames', required=True)
     ap.add_argument('--esp32', required=True, help='agv_logger CSV of the run (segments file beside it)')
@@ -2948,7 +2945,14 @@ def main(argv=None):
     ap.add_argument('--cung-buoi-12b', choices=('true', 'false'), help='whether 12b was in the session of the run')
     ap.add_argument('--u-so', help='u_so.json used to track the campaign frames')
     ap.add_argument('--tap-moc', help='defaults to tap_moc.json beside the final schedule')
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ('cua-so', 'tham-chieu'):
+        return main_rel(argv)
+    a = scoring_parser().parse_args(argv)
     try:
         if a.doan_buoi and not a.luot_id:
             raise ValueError('--doan-buoi needs --luot-id')

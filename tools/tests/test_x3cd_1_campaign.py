@@ -18,6 +18,7 @@ import c7_chuoi_khung as chain
 import c7_kiem_cheo as kc
 import c7_score
 import c7_u_moc as um
+import c8b_gio
 import c8b_luoi
 import gate_c8
 import rq3_log as log
@@ -51,9 +52,14 @@ def cli(module, *args):
 def make_log(d):
     p = d / 'esp32.csv'
     camera.make_log(p, TASK, cmd_real=True)
-    def motor_edge(rows, edge):
+    def capture_columns(rows, edge):
         rows[0]['motor_on'] = '0'
-    relative.latch_cols(str(p), motor_edge)
+        # Straight wheel motion during the figure eight makes the H1 clock match fail.
+        count = 0
+        for row in rows:
+            count += 10 * int(row['run_active'])
+            row.update(fl_count=count, fr_count=count, rl_count=count, rr_count=count, gz_fused=row['gz'])
+    relative.latch_cols(str(p), capture_columns)
     # agv_logger writes the CSV header first and puts events in the sidecar.
     header, body = p.read_bytes().split(b'\n', 1)
     assert header.startswith(b'# synthetic log')
@@ -247,7 +253,7 @@ def ledger_result(ds, luoi, u_files, final, so, td):
         ledger('u-moc', '--run-uid', uid, '--lan', lan, '--file', u, '--gate-file', d / 'gate.json')
     ledger('tien-de', '--session', 'S1', '--file', td)
     row, = log.apply_after(log.live_rows(log.read_rows(str(ds / log.TUNING))), str(ds))
-    return row['run_outcome'], row['moc_flags']
+    return row
 
 
 def test_x3cd_1_cli_chain(campaign, h0, td):
@@ -265,7 +271,8 @@ def test_x3cd_1_cli_chain(campaign, h0, td):
     final = d / 'score_final.json'
     so = put(d / 'drift.json', dict(DRIFT_OK, s0_session_sha256=sha(d / 'H_a.json'), s1_session_sha256=sha(d / 'H_z.json')))
     assert cli(drift, 'gop', '--drift', so, '--s0-score', luoi, '--s0-track', d / 'H0/track.json', '--out', final) == 0
-    assert ledger_result(d / 'ledger', luoi, {'H0': u}, final, so, td) == (read(luoi)['outcome'], '')
+    row = ledger_result(d / 'ledger', luoi, {'H0': u}, final, so, td)
+    assert (row['run_outcome'], row['moc_flags']) == (read(luoi)['outcome'], '')
     bad, bad_u = d / 'incomplete.json', d / 'incomplete_u.json'
     assert cli(um, *args, '--out', bad, '--u-out', bad_u) == 3
     assert read(bad_u)['ok'] is False and read(bad_u)['ly_do'] == read(bad)['ly_do'] != []
@@ -296,15 +303,69 @@ def test_x3v2_1_cli_h0_h1_dat(campaign, h0, h1, td):
     for score in (grid0, grid1):
         assert read(score)['khung_tuong_doi_v1']['luot']['doan_buoi'] == segment
     assert not read(td)['h1_ho_tro']
-    assert ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td) == (
-        'chua_ket_luan', 'tien_de_khong_phu_h1')
+    row = ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td)
+    assert (row['run_outcome'], row['moc_flags']) == ('chua_ket_luan', 'tien_de_khong_phu_h1')
     both = premise(d, 'tien_de_h1.json', man, h0[1])
     data = read(both)
     assert data['h1_ho_tro'] is True
     assert data['sha256']['luot']['R1@H1'] == dict(lan_cham='H1', lan_cham_id=read(man)['lan_cham_id'],
             track=sha(d / 'H1/track.json'), frames=sha(d / 'H1/frames.csv'), kiem_cheo_khung=sha(d / 'H1/kiem_cheo_khung.csv'))
     assert data['sha256']['luot']['R1@H1']['frames'] != data['sha256']['luot']['R1']['frames']
-    assert ledger_result(d / 'ledger_both', grid0, {'H0': u0, 'H1': u}, final, so, both) == ('dat', '')
+    row = ledger_result(d / 'ledger_both', grid0, {'H0': u0, 'H1': u}, final, so, both)
+    assert (row['run_outcome'], row['moc_flags']) == ('dat', '')
+
+
+def test_x3v3_1_cli_h1_clock_loss(campaign, h0, td):
+    d = campaign
+    h = d / 'lost_H1'
+    args = camera_inputs(h, d, d / 'H_z.json')
+    clock = h / 'lost.json'
+    assert cli(c8b_gio, '--frames', h / 'frames.csv', '--esp32', d / 'esp32.csv', '--task', TASK, '--out', clock) == 0
+    assert read(clock)['ket_luan'] == 'hong_he_do'
+    args += ['--lan-cham', 'H1', '--cung-buoi-12b', 'true', '--u-so', d / 'u_so.json',
+             '--doan-buoi', d / 'kiem_cheo.json', d / 'tung_khung.json']
+    assert cli(c8b_luoi, '--gio', clock, '--frames', h / 'frames.csv', '--esp32', d / 'esp32.csv',
+               '--sender', d / 'esp32.csv_sender.txt', '--hang-so', h / 'hang_so.json', '--gate-file', d / 'gate.json',
+               '--out-dir', h / 'grid', *(f'--scorer-arg={v}' for v in args)) == 0
+    grid = h / 'grid/luoi.json'
+    lost = read(grid)
+    assert lost['outcome'] == 'hong_he_do' and lost['n_nut_cham'] == 0 and lost['nguon_nut'] == []
+    so = put(h / 'over.json', dict(DRIFT_OVER, s0_session_sha256=sha(d / 'H_a.json'),
+                                   s1_session_sha256=sha(d / 'H_z.json')))
+    final = h / 'final.json'
+
+    def gop(h1_grid, out):
+        return cli(drift, 'gop', '--drift', so, '--s0-score', h0[0], '--s0-track', d / 'H0/track.json',
+                   '--s1-score', h1_grid, '--s1-track', h / 'track.json', '--out', out)
+
+    assert read(h0[0])['outcome'] == 'dat' and gop(grid, final) == 0
+    block = lost['khung_tuong_doi_v1']
+    assert block['lan_cham_id'] == log.written_scoring_id(block)
+    cd = read(final)['calib_drift']
+    assert cd['h1_score'] == lost and cd['h1_score_sha256'] == sha(grid)
+    assert cd['offset_s_h1'] is None and cd['offset_s_h0'] == camera.OFFSET
+    ds = d / 'ledger_lost'
+    replay = ledger_result(ds, h0[0], {'H0': h0[2]}, final, so, td)
+    assert (replay['run_outcome'], replay['fail_cause'], replay[log.SO_H_LOST]) == ('hong_he_do', log.FAIL_SO_H, '1')
+    row, = log.read_rows(str(ds / log.SO_H))
+    assert (row['outcome_tam'], row['vuot'], row['outcome_sau'], row['flags']) == (
+        'dat', 'true', 'hong_he_do', 'calib_drift')
+
+    refused = h / 'refused.json'
+    assert gop(put(h / 'anonymous.json', {k: v for k, v in lost.items() if k != 'khung_tuong_doi_v1'}), refused) == 2
+    # A new digest of a different clock is internally consistent, but that clock did not report a loss.
+    good_clock = h / 'gio.json'
+    next(r for r in block['nguon'] if r['vai_tro'] == 'gio').update(ref(good_clock))
+    lost['gio_sha256'] = sha(good_clock)
+    block['gio_sha256'] = sha(good_clock)
+    del block['lan_cham_id']
+    block['lan_cham_id'] = log._scoring_id(block)
+    assert gop(put(h / 'wrong_clock.json', lost), refused) == 2
+    assert not refused.exists()
+    with clock.open('ab') as f:
+        f.write(b'\n')
+    with pytest.raises(log.LogError, match='H1 clock loss'):
+        log.apply_so_h(log.live_rows(log.read_rows(str(ds / log.TUNING))), str(ds))
 
 
 @pytest.mark.parametrize('fault', ['segment', 'missing-segment', 'session-path', 'frames-path', 'opening-track',

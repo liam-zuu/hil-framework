@@ -493,9 +493,9 @@ def check_score(sc, tr, frames_sha, session_sha, drift, name):
 
 
 def checked_scoring(sc, tr, frames_sha, drift, name, base):
-    """Check the scored inputs of gop, retaining the grid verdict and the grid's own middle-node offset."""
+    """Check the scoring inputs of gop. A clock loss has no node offset."""
     session = drift['s0_session_sha256' if name == 'H0' else 's1_session_sha256']
-    if not isinstance(sc, dict) or 'nguon_nut' not in sc:
+    if not isinstance(sc, dict) or ('nguon_nut' not in sc and 'trang_thai_luot' not in sc):
         check_score(sc, tr, frames_sha, session, drift, name)
         return sc
     import gate_c8
@@ -510,6 +510,17 @@ def checked_scoring(sc, tr, frames_sha, drift, name, base):
             or run['video_sha256'] != tr.get('video_sha256') or sources.get('session') != session
             or sc.get('outcome') not in OUTCOMES):
         raise ValueError(f'{name}: grid differs from the tracked run')
+    if name == 'H1' and sc.get('trang_thai_luot') == 'hong_he_do' and sc['nguon_nut'] == []:
+        from c8b_luoi import checked_clock_loss
+        from rq3_log import LogError
+        try:
+            inputs, track = checked_clock_loss(sc, base)
+        except LogError as exc:
+            raise ValueError(str(exc)) from exc
+        if track != tr:
+            raise ValueError('H1 clock loss differs from --s1-track')
+        check_score(inputs, tr, frames_sha, session, drift, name)
+        return inputs
     _, _, nodes = gate_c8._node_scores(base, sc, name, {'muc': run['task']}, None)
     mid = sc.get('nut_tam')
     if type(mid) is not int or not 0 <= mid < len(nodes) or not sc['nodes_ok'][mid]:

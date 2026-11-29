@@ -451,6 +451,13 @@ def over(o0, o1, **k1):
     return cd.combine(DRIFT_OVER, sc(o0), tr('s0'), 'f0', sc(o1, frames='f1', **k1), tr('s1', frames='f1'), 'f1')
 
 
+def test_x3v3_1_gop_requires_identity_on_lost_grid_without_node_list():
+    h1 = dict(sc('hong_he_do', frames='f1'), trang_thai_luot='hong_he_do', n_nut_cham=0, gate_v3=None,
+              gio_sha256='a' * 64)
+    with pytest.raises(ValueError, match='H1: grid needs the written identity'):
+        cd.combine(DRIFT_OVER, sc('dat'), tr('s0'), 'f0', h1, tr('s1', frames='f1'), 'f1')
+
+
 def expected(o0, o1):
     if 'hong_he_do' in (o0, o1):
         return 'hong_he_do'
