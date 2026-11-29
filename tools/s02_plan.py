@@ -47,6 +47,15 @@ S02 v1.17 P2-5 (Liam 17/11, CODE_S02 "Nhanh nho sau khi gop", "Them kiem nhom 1"
 copies the s02_metrics r_reason into reason; a run replaced for clock_sync_failed or camera_lost (measuring system
 fault) needs cause_group 1; 3 runs in a row of one test and one controller replaced for clock_sync_failed -> stop
 that test and tell Liam.
+S02 v1.24 P2-5, P2-6 (Liam 29/11 at CODE, "lai lai ca khoi di"; Sol S2C-5, S2C2-7): a block stopped part way that
+cannot finish in its session (incident, out of time, charging) has block_status interrupted on every row and is run
+again whole in a later session; the runs it made stay as history (not counted), its runs not started keep an empty
+result after its last run with a result, and its rest voltage before is needed (after: when measured). A re-run
+block (of a battery_rerun or interrupted block) writes the number of the block it runs again in rerun_of_block;
+planned blocks and replacement blocks leave it empty. Each battery_rerun or interrupted block has exactly one re-run
+block, after it, with its key and every test of it; a re-run keeps the test order of the block it runs again (the
+planned order; a re-run of a replacement block: that block's order), a replacement block has no order rule. A
+runs.csv planned before v1.24 has no rerun_of_block column: read as empty (a re-run then needs the column).
 Prints the problems; exit 0 none, 1 some, 2 error.
 """
 import argparse
@@ -71,9 +80,13 @@ ENV = {('PID', 'floor'): 'esp32-s3-devkitc-1', ('LADRC', 'floor'): 'ladrc',
 COLUMNS = ['run_id', 'block', 'order_in_block', 'platform', 'controller', 'condition', 'test_id', 'speed_mps',
            'rep', 'seed', 'noise_seed', 'env', 'command', 'file',
            'v_batt_start', 'v_batt_end', 'block_status', 'aborted', 'result', 'reason', 'cause_group',
-           'missing_pct', 'gen_pause_n']          # S2P1-14: P2-6 missing_pct, generation pauses
+           'missing_pct', 'gen_pause_n',          # S2P1-14: P2-6 missing_pct, generation pauses
+           'rerun_of_block']                      # S02 v1.24 P2-6: the block a re-run block runs again
+RERUN_COL = 'rerun_of_block'
+OPTIONAL_COLUMNS = (RERUN_COL,)                # a runs.csv planned before v1.24 (S02/2026-11-30_run01): read as empty
 RESULTS = ('completed', 'broken', 'replaced')
-BLOCK_STATUS = ('', 'ok', 'battery_rerun')     # S2P1-9: a block whose battery sagged > 0.3 V (P2-5)
+BLOCK_STATUS = ('', 'ok', 'battery_rerun', 'interrupted')   # S2P1-9: battery sagged > 0.3 V; v1.24: stopped part way
+HIST_STATUS = ('battery_rerun', 'interrupted')              # blocks run again whole, their rows history (P2-5)
 SAG_MAX_V = Decimal('0.3')                     # P2-5; compared as decimals of the written values (S2P2-4)
 REPS_MAIN = 5                                  # P2-4: 5 runs per cell; another N only as a declared trial (S2P1-8)
 HIL_ARGS = '--ground traction --mu 0.436 --imu-noise 20'     # S02 P2-2: traction, mu_hd 0.436, IMU 20 Hz
@@ -140,7 +153,7 @@ def plan(platform, controllers, reps, order_seed, with_strafe=False, prep_s=3.0,
                              command=command(platform, tid, run_id, rep, prep_s),
                              file=('pi/' if platform == 'hil' else 'logs/') + f'{run_id}.csv',
                              v_batt_start='', v_batt_end='', block_status='', aborted='', result='', reason='',
-                             cause_group='', missing_pct='', gen_pause_n=''))
+                             cause_group='', missing_pct='', gen_pause_n='', rerun_of_block=''))
     return rows, blist
 
 
@@ -167,12 +180,13 @@ def _volts(rs):
     return v0, v1
 
 
-def _block_problems(rows, blocks, planned):
+def _block_problems(rows, blocks, planned, rer=None):
     """S2M1-6 (Codex round 1 of v3; S2P3-4): a block is one platform x one controller x one condition x one
     repetition on every row, not only the first (P2-5 "Khoi"); its rows are together in runs.csv; each test belongs
     to the row's condition; with s02_plan.json, a planned block keeps its controller, condition, repetition and a row
     for every planned test of it (a test moved to another block is refused), and a block not in the plan (a later
-    block: battery re-run, replacement runs) has the key of a planned block and only its tests."""
+    block: battery re-run, replacement runs) has the key of a planned block and only its tests. rer: {re-run block:
+    the block it runs again} (_rerun_map, S02 v1.24 P2-6)."""
     out = []
     cond_tests = {'floor': set(FLOOR) | set(STRAFE), 'lifted': set(LIFTED_TESTS)}
     idx = {}
@@ -246,20 +260,23 @@ def _block_problems(rows, blocks, planned):
     # S2K2-1 (Sol round 2; THESIS 29/11, reading of v1.22 P2-5): a later block with the key of a battery_rerun
     # block is that block run again, so the same walk with the planned order of the original block; a later block
     # of replacement runs only has to hold tests of its block (checked above), no order rule
-    # S2C-3 (Sol round 1 of this branch): the re-run of a battery_rerun block X is the first block after X with its
-    # key (_reruns); it keeps the planned order when X is a planned block or itself a re-run; any other later block
-    # of the key is a replacement block (no order rule)
-    pkey_b = {k: b2 for b2, k in pkey.items() if all(isinstance(x, (str, int)) for x in k)}   # S2K2-3: hashable keys
-    rr = _reruns(blocks, key)
-    walked = set()
-    for x in blocks:                                  # file order: a chain X -> R(X) -> R(R(X)) in order
-        if x in rr and (x in pb or x in walked):
-            walked.add(rr[x])
+    # S02 v1.24 P2-6 (S2C2-7, replaces the S2C-3 guess by key): a re-run block names the block it runs again
+    # (rerun_of_block) and keeps its test order: the planned order of a planned block, through a chain of re-runs,
+    # or the order of a replacement block; a replacement block (the column empty) has no order rule
+    rer = rer or {}
+
+    def order_of(x):
+        if x in pb:
+            return list(pb[x]['tests'])
+        if x in rer:
+            return order_of(rer[x])
+        return list(dict.fromkeys(r['test_id'].strip() for r in blocks[x]))
+
     for b, rs in blocks.items():
         if b in pb:
             plan_t = list(pb[b]['tests'])
-        elif b in walked and key[b] in pkey_b:
-            plan_t = list(pb[pkey_b[key[b]]]['tests'])
+        elif b in rer:
+            plan_t = order_of(rer[b])
         else:
             continue
         i = 0
@@ -308,17 +325,38 @@ def _sync_fail_streaks(rows):
     return out
 
 
-def _reruns(blocks, key):
-    """{battery_rerun block X: its re-run, the first block after X (file order) with the key of X} (S2C-3). blocks:
-    block -> rows in file order; key: block -> (controller, condition, rep)."""
-    names = list(blocks)
-    out = {}
-    for j, x in enumerate(names):
-        if all(r['block_status'].strip() == 'battery_rerun' for r in blocks[x]):
-            nxt = next((y for y in names[j + 1:] if key.get(y) == key.get(x)), None)
-            if nxt is not None:
-                out[x] = nxt
-    return out
+def _rerun_map(blocks, key, planned):
+    """S02 v1.24 P2-6 (S2C2-7): (rer {re-run block R: the block X it runs again}, by_origin {X: [R, ...]},
+    problems) from rerun_of_block. R is a later block (not planned) with one value on every row; X a block before R
+    with the key of R whose rows are all battery_rerun or all interrupted. blocks: block -> rows in file order; key:
+    block -> (controller, condition, rep); planned: the s02_plan.json blocks or None."""
+    pb = {str(bl.get('block')).strip() for bl in planned} if planned is not None else set()
+    pos = {b: k for k, b in enumerate(blocks)}
+    rer, by, out = {}, {}, []
+    for b, rs in blocks.items():
+        vals = {(r.get(RERUN_COL) or '').strip() for r in rs}
+        if len(vals) > 1:
+            out.append(f'block {b}: {RERUN_COL} {sorted(vals)} differs between its rows (one value per block, P2-6)')
+            continue
+        x = vals.pop()
+        if not x:
+            continue
+        if b in pb:
+            out.append(f'block {b}: a planned block with {RERUN_COL} {x} (only a re-run block writes it, P2-6)')
+        elif x not in blocks or pos[x] >= pos[b]:
+            out.append(f'block {b}: {RERUN_COL} {x} is not a block before it in runs.csv (P2-6)')
+        elif key[x] != key[b]:
+            out.append(f'block {b}: {RERUN_COL} {x}, but block {x} is {key[x]}, this block {key[b]} (same key, P2-5)')
+        elif {r['block_status'].strip() for r in blocks[x]} not in ({'battery_rerun'}, {'interrupted'}):
+            out.append(f'block {b}: {RERUN_COL} {x}, but block {x} is not battery_rerun or interrupted: only such a '
+                       'block is run again (P2-5); a replacement block leaves the column empty')
+        else:
+            rer[b] = x
+            by.setdefault(x, []).append(b)
+    for x, rs in by.items():
+        if len(rs) > 1:
+            out.append(f'block {x}: run again by {len(rs)} blocks {rs}: one whole block (P2-5)')
+    return rer, by, out
 
 
 def _hashable(k):
@@ -370,7 +408,7 @@ def _partial(rows, planned, den_khoi):
     late = {b for b, bl in pb.items() if int(bl['block']) > den_khoi}
     keep = []
     filled = ('v_batt_start', 'v_batt_end', 'block_status', 'aborted', 'result', 'reason', 'cause_group',
-              'missing_pct', 'gen_pause_n')
+              'missing_pct', 'gen_pause_n', RERUN_COL)
     for i, (r, sc) in enumerate(zip(rows, pham_vi(rows, planned, den_khoi)), start=2):
         b = r['block'].strip()
         if sc == 'sau':
@@ -390,7 +428,8 @@ def _late_ran(rows, blocks, bkey, planned, full):
     its re-run): a planned block after its own (a later block: after the planned block of its key) has a result, or a
     block of a later condition has one; a replaced run waiting for its later run (battery False): a block of a later
     condition has a result (replacement blocks of one condition have no order rule). rows, blocks, bkey: as in check;
-    planned: the planned blocks 1..N; full: the whole plan (its condition order)."""
+    planned: the planned blocks 1..N; full: the whole plan (its condition order). A later block is placed by its key
+    (a v1.24 re-run has the key of the block it runs again, so the same planned block)."""
     ppos = {str(bl.get('block')).strip(): k for k, bl in enumerate(planned)}
     origin = {}
     for bl in planned:
@@ -432,7 +471,7 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
     pend = pending if pending is not None else []
     if not rows:
         return ['runs.csv has no row']
-    miss = [c for c in COLUMNS if c not in rows[0]]
+    miss = [c for c in COLUMNS if c not in rows[0] and c not in OPTIONAL_COLUMNS]
     if miss:
         return [f'runs.csv lacks columns {miss}']
     full = planned
@@ -456,47 +495,56 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
     blocks = {}
     for r in rows:
         blocks.setdefault(r['block'].strip(), []).append(r)
-    out += _block_problems(rows, blocks, planned)
     bkey = {b: (rs[0]['controller'].strip(), rs[0]['condition'].strip(), rs[0]['_rep']) for b, rs in blocks.items()}
-    reruns = _reruns(blocks, bkey)
+    rer, by_origin, rp = _rerun_map(blocks, bkey, planned)
+    out += rp
+    out += _block_problems(rows, blocks, planned, rer)
     pend_cells = set()
     late_ran = _late_ran(rows, blocks, bkey, planned, full) if den_khoi is not None else None
     for b, rs in blocks.items():
         st = {r['block_status'].strip() for r in rs}
-        if 'battery_rerun' in st and st != {'battery_rerun'}:
-            out.append(f'block {b}: battery_rerun on some rows only {sorted(st)}')
+        for hs in HIST_STATUS:
+            if hs in st and st != {hs}:
+                out.append(f'block {b}: {hs} on some rows only {sorted(st)}')
         real = rs[0]['platform'].strip().lower() == 'real'
         v0, v1 = _volts(rs) if real else (None, None)
         sagged = v0 is not None and v1 is not None and v0 - v1 > SAG_MAX_V
-        if st == {'battery_rerun'}:
-            # S2P2-3 (Codex round 2): only a block whose own rest voltages sagged > 0.3 V may be set aside, and the
-            # later block of the same condition, repetition and controller runs every test of it again
-            if not sagged:
-                why = 'not a REAL block' if not real else f'{v0} -> {v1} V'
-                out.append(f'block {b}: battery_rerun without its own sag > {SAG_MAX_V} V ({why}; P2-5)')
+        if st == {'battery_rerun'} and not sagged:
+            # S2P2-3 (Codex round 2): only a block whose own rest voltages sagged > 0.3 V may be set aside
+            why = 'not a REAL block' if not real else f'{v0} -> {v1} V'
+            out.append(f'block {b}: battery_rerun without its own sag > {SAG_MAX_V} V ({why}; P2-5)')
+        if st in ({'battery_rerun'}, {'interrupted'}):
+            hs = next(iter(st))
             key = (rs[0]['condition'], rs[0]['_rep'], rs[0]['controller'])
             tests = {r['test_id'] for r in rs}
-            # S2C-3: the re-run is the first later block of the key and runs every test of b again (S2P3-4: one whole
-            # block, its own battery checked as a block, so small blocks cannot cover the tests); later blocks of the
-            # key after it are replacement blocks
-            rb = reruns.get(b)
-            if rb is None:
+            # S2P2-3, S2P3-4: one whole later block of the key runs every test of b again (its own battery checked as
+            # a block, so small blocks cannot cover the tests); S02 v1.24 P2-6: the block naming b in rerun_of_block
+            rbs = by_origin.get(b, [])
+            if not rbs:
                 why = late_ran(b, True) if den_khoi is not None else None
                 if why:
                     # S2C2-2 (Sol round 2 of this branch): a later block already ran, so the re-run can no longer run
                     # in the planned order (P2-2, P2-5): not work left for a later session
-                    out.append(f'block {b}: battery_rerun, its re-run of {key} is still due but {why} (P2-2, P2-5)')
+                    out.append(f'block {b}: {hs}, its re-run of {key} is still due but {why} (P2-2, P2-5)')
                 elif den_khoi is not None:
-                    pend.append(f'block {b}: battery_rerun, its re-run of {key} is due in a later session (P2-5)')
+                    pend.append(f'block {b}: {hs}, its re-run of {key} is due in a later session (P2-5)')
                     pend_cells |= {(t, rs[0]['controller'], rs[0]['_rep']) for t in tests}
                 else:
-                    out.append(f'block {b}: battery_rerun but no later block of {key}')
+                    out.append(f'block {b}: {hs} but no later block of {key} with {RERUN_COL} {b} (P2-5, P2-6)')
             else:
-                again = {x['test_id'] for x in blocks[rb]}
+                again = {x['test_id'] for x in blocks[rbs[0]]}
                 if not tests <= again:
-                    out.append(f'block {b}: the re-run block {rb} of {key} does not run again '
+                    out.append(f'block {b}: the re-run block {rbs[0]} of {key} does not run again '
                                f'{sorted(tests - again)} (one whole block, P2-5)')
         if not real:
+            continue
+        if st == {'interrupted'}:
+            # S02 v1.24 P2-5: stopped part way, the rest voltage after may not have been measured
+            if v0 is None:
+                out.append(f'block {b}: rest voltage before the block missing (P2-5)')
+            elif not V_START[0] <= v0 <= V_START[1]:
+                out.append(f'block {b}: rest voltage {v0} V before the block, outside {V_START[0]}..{V_START[1]} V '
+                           '(P2-5)')
             continue
         if v0 is None or v1 is None:
             out.append(f'block {b}: rest voltage before / after the block missing (P2-5)')
@@ -508,7 +556,7 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
                        'and run it again (P2-5)')
     # runs (P2-4, P2-5): outside battery_rerun blocks, each cell exactly one completed or broken run
     done = {}
-    live = [r for r in rows if r['block_status'].strip() != 'battery_rerun']
+    live = [r for r in rows if r['block_status'].strip() not in HIST_STATUS]
     for j, r in enumerate(live):
         i = rows.index(r) + 2
         cell = (r['test_id'], r['controller'], r['_rep'])
@@ -544,11 +592,19 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
         if cell in done:
             out.append(f'line {i} {r["run_id"]}: {cell} already has a {done[cell]} run (5 fixed runs, P2-4)')
         done[cell] = res
-    # S2C-1 (Sol rounds 1, 2 of this branch): a battery_rerun history row is a run too, its result filled in
+    # S2C-1 (Sol rounds 1, 2 of this branch): a battery_rerun history row is a run too, its result filled in;
+    # S02 v1.24: an interrupted block's runs not started have an empty result, only after its last run with one
+    last = {b: max((k for k, r in enumerate(rs) if (r['result'] or '').strip()), default=-1)
+            for b, rs in blocks.items()}
     for i, r in enumerate(rows, start=2):
-        if r['block_status'].strip() == 'battery_rerun' and (r['result'] or '').strip() not in RESULTS:
-            out.append(f'line {i} {r["run_id"]}: result {(r["result"] or "").strip()!r} not in {RESULTS} '
-                       '(a battery_rerun history row, P2-5)')
+        hs = r['block_status'].strip()
+        if hs not in HIST_STATUS:
+            continue
+        res = (r['result'] or '').strip()
+        b = r['block'].strip()
+        if res in RESULTS or (hs == 'interrupted' and not res and blocks[b].index(r) > last[b]):
+            continue
+        out.append(f'line {i} {r["run_id"]}: result {res!r} not in {RESULTS} (a {hs} history row, P2-5)')
     # S02 v1.17 P2-5: a run replaced for a measuring system fault is group 1, on every row (S2C1-1, Codex round 1:
     # a battery_rerun block's history included); an empty or unknown group of a counted row is reported above
     # S2C2-1 (Codex round 2): cause_group read only on such a row, None (a short CSV line) as empty
@@ -556,7 +612,7 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
         if r['result'].strip() != 'replaced' or not _system_fault(r):
             continue
         g = (r['cause_group'] or '').strip()
-        hist = r['block_status'].strip() == 'battery_rerun'
+        hist = r['block_status'].strip() in HIST_STATUS
         if g != '1' and (hist or g in ('2', '3')):
             out.append(f'line {i} {r["run_id"]}: replaced for {_system_fault(r)} needs cause_group 1 '
                        '(measuring system fault, S02 v1.17 P2-5)')

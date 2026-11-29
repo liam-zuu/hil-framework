@@ -56,10 +56,10 @@ bo phat (Recommended)", "Duyet, code sau gop (Recommended)"); spec S02 v1.13 P2-
   Loss (P2-5): missing_pct over the motor-on tick stream (1 - distinct ticks / tick span), gen_pause_n (lines one
     tick apart but > 2 ticks apart on the DUT clock), missing_over (> 1 %); missing_seq_pct the older log_seq
     number. Runs not completed (runs.csv aborted != 0, result aborted, broken or replaced, block_status
-    battery_rerun): one metrics.csv line with status and status_reason, no metric, the log is not read.
+    battery_rerun or interrupted (S02 v1.24)): one metrics.csv line with status and status_reason, no metric, the log is not read.
     A completed run with missing_over = 1 or run_bad = 1 is broken too (S2M1-1): status broken, no metric, its loss
     and reset columns kept. Other completed runs have status ok. The printed cell line is ok / 5 (P2-4) with
-    broken, aborted, and the history rows (replaced, battery_rerun) apart. Next to metrics.csv: metrics_columns.json (unit, family, source per column).
+    broken, aborted, and the history rows (replaced, battery_rerun, interrupted) apart. Next to metrics.csv: metrics_columns.json (unit, family, source per column).
   age_pre_a_ms, age_pre_b_ms: largest traj_age_ms in the 100 ms before each kept anchor line (design 25, THESIS
     15/11 hint); flags age_pre_a_over / age_pre_b_over past AGE_PRE_MAX_MS [ĐỀ XUẤT 40 ms]: a lost first
     non-zero packet (anchor a) or lost first tail zeros (anchor b) make the DUT hold the older packet longer.
@@ -813,8 +813,9 @@ def run_status(r):
     """(status, reason) of a runs.csv row: ok, or a run that is not completed (module docstring)."""
     res = (r.get('result') or '').strip().lower()
     why = (r.get('reason') or '').strip()
-    if (r.get('block_status') or '').strip() == 'battery_rerun':
-        return 'battery_rerun', why
+    hs = (r.get('block_status') or '').strip()
+    if hs in ('battery_rerun', 'interrupted'):         # S02 v1.24: an interrupted block is history too (P2-5)
+        return hs, why
     if res == 'replaced':
         return 'replaced', why
     if (r.get('aborted') or '').strip() not in ('', '0') or res == 'aborted':
@@ -956,8 +957,8 @@ def not_run_status(r, den_khoi, scope=None):
         return 'chua_chay', f'block {b} after --den-khoi {den_khoi}'
     if scope == 'ngoai_plan':
         return 'ngoai_plan', f'block {b}: key not in s02_plan.json'
-    if (r.get('result') or '').strip():
-        return None
+    if (r.get('result') or '').strip() or (r.get('block_status') or '').strip() == 'interrupted':
+        return None                                    # v1.24: a run not started of an interrupted block is history
     return 'chua_dien', 'no result'
 
 
@@ -1043,7 +1044,7 @@ def cell_counts(out):
     return cells
 
 
-HISTORY = ('replaced', 'battery_rerun')     # kept in the history, outside the 5 runs of the cell (P2-4, P2-5)
+HISTORY = ('replaced', 'battery_rerun', 'interrupted')     # kept in the history, outside the 5 runs of the cell (P2-4, P2-5)
 
 
 def map_refused_reason(o):
@@ -1075,7 +1076,8 @@ def cell_map_refused(out):
 def cell_line(key, c, refused=None):
     """Printed line of one cell (S2M1-9, Codex round 1 of v3): completed runs over the fixed N_REP (P2-4, P2-5:
     'n_hoan_tat / 5'), the broken and aborted runs, the ok HIL runs whose map was refused, per reason (refused:
-    {reason: n} of cell_map_refused; spec v1.16 S8), then the history rows (replaced, battery_rerun) apart."""
+    {reason: n} of cell_map_refused; spec v1.16 S8), then the history rows (replaced, battery_rerun, interrupted)
+    apart."""
     tid, plat, ctrl = key
     in_cell = [k for k in sorted(c) if k not in HISTORY and k not in NOT_RUN and k != 'ok']
     hist = [k for k in HISTORY if c.get(k)]

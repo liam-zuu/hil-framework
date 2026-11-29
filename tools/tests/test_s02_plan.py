@@ -58,12 +58,12 @@ def test_refuses_sim_and_other_controllers():
         sp.plan('hil', ['PID'], 5, 1)
 
 
-def _rows(*specs, platform='real', block='1', v=('12.4', '12.3')):
+def _rows(*specs, platform='real', block='1', v=('12.4', '12.3'), rerun_of=''):
     base = next(r for r in sp.plan(platform, ['PID', 'LADRC'], 1, 3, trial=True)[0] if r['condition'] == 'floor')
     out = []
     for tid, rep, res, cause, reason in specs:
         r = dict(base, test_id=tid, rep=str(rep), result=res, cause_group=cause, reason=reason, block=block,
-                 missing_pct='0.1', gen_pause_n='0')
+                 missing_pct='0.1', gen_pause_n='0', rerun_of_block=rerun_of)
         out.append({k: str(x) for k, x in r.items()})
     out[0]['v_batt_start'], out[-1]['v_batt_end'] = v
     return out
@@ -171,7 +171,7 @@ def test_check_battery_block():
     assert any('battery sagged' in p for p in sp.check(sag))
     old = [dict(r, block_status='battery_rerun') for r in sag]
     assert any('no later block' in p for p in sp.check([dict(r) for r in old]))
-    new = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2')
+    new = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2', rerun_of='1')
     assert sp.check([dict(r) for r in old] + new) == []
     assert any('rest voltage' in p for p in sp.check(_rows(('A-L1', 1, 'completed', '', ''), v=('', ''))))
 
@@ -181,14 +181,14 @@ def test_battery_rerun_needs_its_own_sag():
     set aside as battery_rerun; nor a HIL block; the later block must run every test of it again."""
     keep = _rows(('A-L1', 1, 'broken', '', 'controller'), ('A-L2', 1, 'completed', '', ''), v=('12.4', '12.3'))
     old = [dict(r, block_status='battery_rerun') for r in keep]
-    new = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2')
+    new = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2', rerun_of='1')
     assert any('without its own sag' in p for p in sp.check(old + new))
     hil = [dict(r, block_status='battery_rerun') for r in _rows(('A-L1', 1, 'completed', '', ''), platform='hil')]
-    hil_new = _rows(('A-L1', 1, 'completed', '', ''), platform='hil', block='2')
+    hil_new = _rows(('A-L1', 1, 'completed', '', ''), platform='hil', block='2', rerun_of='1')
     assert any('not a REAL block' in p for p in sp.check(hil + hil_new))
     sag = [dict(r, block_status='battery_rerun') for r in
            _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), v=('12.4', '12.0'))]
-    part = _rows(('A-L1', 1, 'completed', '', ''), block='2')
+    part = _rows(('A-L1', 1, 'completed', '', ''), block='2', rerun_of='1')
     assert any('does not run again' in p for p in sp.check(sag + part))
 
 
@@ -234,11 +234,12 @@ def test_battery_rerun_needs_one_whole_block():
     passes each sag rule but not the whole-block rule."""
     old = [dict(r, block_status='battery_rerun') for r in
            _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), v=('12.4', '12.0'))]
-    b = _rows(('A-L1', 1, 'completed', '', ''), block='2', v=('12.4', '12.2'))
+    b = _rows(('A-L1', 1, 'completed', '', ''), block='2', v=('12.4', '12.2'), rerun_of='1')
     c = _rows(('A-L2', 1, 'completed', '', ''), block='3', v=('12.2', '12.0'))
-    # S2C-3: the re-run is the first later block of the key and must run the whole block again
+    # v1.24: the re-run (rerun_of_block 1) must run the whole block again; block 3 is a replacement block
     assert any("the re-run block 2 of" in p and "does not run again ['A-L2']" in p for p in sp.check(old + b + c))
-    whole = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2', v=('12.4', '12.2'))
+    whole = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2', v=('12.4', '12.2'),
+                  rerun_of='1')
     assert sp.check(old + whole) == []
 
 
@@ -424,7 +425,7 @@ def test_streaks_across_repetitions_and_battery_history():
            _rows(('A-L1', 1, 'replaced', '1', CSF), ('A-L1', 1, 'replaced', '1', CSF), ('A-L2', 1, 'completed', '', ''),
                  v=('12.4', '12.0'))]
     new = _rows(('A-L1', 1, 'replaced', '1', CSF), ('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''),
-                block='2')
+                block='2', rerun_of='1')
     p = sp.check(old + new)
     assert len(p) == 1 and 'stop' in p[0] and 'lines [2, 3, 5]' in p[0], p
 
@@ -444,7 +445,7 @@ def test_group_1_also_in_a_battery_rerun_history(why, group):
     still needs cause_group 1."""
     old = [dict(r, block_status='battery_rerun') for r in
            _rows(('A-L1', 1, 'replaced', group, why), ('A-L1', 1, 'completed', '', ''), v=('12.4', '12.0'))]
-    new = _rows(('A-L1', 1, 'completed', '', ''), block='2')
+    new = _rows(('A-L1', 1, 'completed', '', ''), block='2', rerun_of='1')
     p = sp.check(old + new)
     assert len(p) == 1 and 'cause_group 1' in p[0] and p[0].startswith('line 2 '), p
     old[0]['cause_group'] = '1'
@@ -461,7 +462,7 @@ def test_a_short_csv_line_of_a_broken_run_still_checks():
     old = [dict(r, block_status='battery_rerun') for r in
            _rows(('A-L1', 1, 'replaced', '1', 'camera_lost'), ('A-L1', 1, 'completed', '', ''), v=('12.4', '12.0'))]
     old[0]['cause_group'] = None
-    p = sp.check(old + _rows(('A-L1', 1, 'completed', '', ''), block='2'))
+    p = sp.check(old + _rows(('A-L1', 1, 'completed', '', ''), block='2', rerun_of='1'))
     assert len(p) == 1 and 'cause_group 1' in p[0], p
     assert sp.check(short) == []
 
@@ -600,7 +601,7 @@ def test_s2k2_a_later_block_keeps_the_condition_order(tmp_path):
     assert b1[0]['condition'] == 'lifted'
     rerun = [dict(r, block_status='battery_rerun') for r in b1]
     rerun[-1]['v_batt_end'] = '12.0'                                       # 12.4 -> 12.0 V: sagged
-    again = [dict(r, block='21', run_id=r['run_id'] + '_b') for r in b1]  # the whole block once more
+    again = [dict(r, block='21', run_id=r['run_id'] + '_b', rerun_of_block='1') for r in b1]   # the whole block
     rest = [dict(r) for r in rr if r['block'] != '1']
     first_floor = next(i for i, r in enumerate(rest) if r['condition'] == 'floor')
     ok = rerun + rest[:first_floor] + again + rest[first_floor:]           # re-run before the floor blocks
@@ -739,7 +740,7 @@ def _rerun_rows(rr, order):
     old = [dict(r, block_status='battery_rerun') for r in b1]
     old[-1]['v_batt_end'] = '12.0'
     by = {r['test_id']: r for r in b1}
-    again = [dict(by[t], block='21', run_id=by[t]['run_id'] + '_b') for t in order]
+    again = [dict(by[t], block='21', run_id=by[t]['run_id'] + '_b', rerun_of_block='1') for t in order]
     again[0]['v_batt_start'], again[-1]['v_batt_end'] = '12.4', '12.3'
     for r in again[1:]:
         r['v_batt_start'] = ''
@@ -876,8 +877,8 @@ def test_s2c3_rerun_then_replacements_and_a_sagged_replacement(tmp_path):
     for i in j21[:2]:
         rows[i] = dict(rows[i], result='replaced', cause_group='1', reason='camera_lost (gap)')
     by = {rows[i]['test_id']: rows[i] for i in j21}
-    rep = [dict(by[plan_t[1]], block='22', run_id='y1', result='completed', cause_group='', reason=''),
-           dict(by[plan_t[0]], block='22', run_id='y0', result='completed', cause_group='', reason='')]
+    rep = [dict(by[plan_t[1]], block='22', run_id='y1', result='completed', cause_group='', reason='', rerun_of_block=''),
+           dict(by[plan_t[0]], block='22', run_id='y0', result='completed', cause_group='', reason='', rerun_of_block='')]
     for r in rep:
         r['v_batt_start'] = r['v_batt_end'] = ''
     rep[0]['v_batt_start'], rep[-1]['v_batt_end'] = '12.4', '12.3'
@@ -887,13 +888,17 @@ def test_s2c3_rerun_then_replacements_and_a_sagged_replacement(tmp_path):
     sag = [dict(r, block_status='battery_rerun') if r['block'] == '22' else dict(r) for r in ok]
     i22 = [i for i, r in enumerate(sag) if r['block'] == '22']
     sag[i22[-1]]['v_batt_end'] = '12.0'                   # the replacement block sagged: run it again as block 23
-    again = [dict(sag[i], block='23', block_status='', run_id=sag[i]['run_id'] + '_c') for i in reversed(i22)]
-    for r in again:
-        r['v_batt_start'] = r['v_batt_end'] = ''
-    again[0]['v_batt_start'], again[-1]['v_batt_end'] = '12.4', '12.3'
-    k = i22[-1] + 1
-    chain = sag[:k] + again + sag[k:]
-    assert sp.check(chain, pj['blocks'], sp.REPS_MAIN) == [], sp.check(chain, pj['blocks'], sp.REPS_MAIN)
+    # v1.24 P2-6: block 23 re-runs block 22 (rerun_of_block 22) in the order of block 22
+    for order, ok in ((i22, True), (list(reversed(i22)), False)):
+        again = [dict(sag[i], block='23', block_status='', run_id=sag[i]['run_id'] + '_c', rerun_of_block='22')
+                 for i in order]
+        for r in again:
+            r['v_batt_start'] = r['v_batt_end'] = ''
+        again[0]['v_batt_start'], again[-1]['v_batt_end'] = '12.4', '12.3'
+        k = i22[-1] + 1
+        chain = sag[:k] + again + sag[k:]
+        p = sp.check(chain, pj['blocks'], sp.REPS_MAIN)
+        assert (p == []) if ok else any(x.startswith('block 23: ') and 'runs before' in x for x in p), (ok, p)
 
 
 def test_s2c4_the_meta_field_itself(tmp_path):
@@ -1098,3 +1103,111 @@ def test_s2c2_6_metrics_den_khoi_reports_a_missing_manifest_or_column(tmp_path):
         st[o['status']] = st.get(o['status'], 0) + 1
     # block 21 cannot be matched to a planned key without its condition: not scored (check: "lacks columns")
     assert st == {'battery_rerun': 3, 'broken': 27, 'ngoai_plan': 3, 'chua_chay': 60}, st
+
+
+# S02 v1.24 P2-5, P2-6 (Liam 29/11 at CODE "lai lai ca khoi di"; THESIS a90ef8202): Sol S2C-5, S2C2-7
+
+def _blk(src, block, run_id, v=('12.4', '12.3'), **kw):
+    """Rows of a later block from the rows src (dicts), voltages on its first and last row."""
+    out = [dict(r, block=block, run_id=f'{run_id}{k}', v_batt_start='', v_batt_end='', **kw) for k, r in enumerate(src)]
+    out[0]['v_batt_start'], out[-1]['v_batt_end'] = v
+    return out
+
+
+def _s2c2_7_rows(rr, r23='21'):
+    """Block 14 (floor): tests A, B replaced (camera_lost); block 21 replaces A and sags; block 22 replaces B;
+    block 23 runs block 21 again (rerun_of_block r23)."""
+    rows = [dict(r) for r in rr]
+    i14 = [i for i, r in enumerate(rows) if r['block'] == '14']
+    a, b = rows[i14[0]], rows[i14[1]]
+    for i in i14[:2]:
+        rows[i] = dict(rows[i], result='replaced', cause_group='1', reason='camera_lost (gap)')
+    b21 = _blk([a], '21', 'a21_', v=('12.4', '12.0'), block_status='battery_rerun')
+    b22 = _blk([b], '22', 'b22_')
+    b23 = _blk([a], '23', 'a23_', rerun_of_block=r23)
+    k = i14[-1] + 1
+    return rows[:k] + b21 + b22 + b23 + rows[k:]
+
+
+def test_v124_s2c2_7_a_replacement_block_and_a_rerun_of_one_key(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    ok = _s2c2_7_rows(rr)
+    assert sp.check([dict(r) for r in ok], pj['blocks'], sp.REPS_MAIN) == []       # 2882d99: 22 taken as the re-run
+    for r23, want in (('', 'battery_rerun but no later block'), ('22', 'block 22 is not battery_rerun or interrupted'),
+                      ('25', 'rerun_of_block 25 is not a block before it')):
+        p = sp.check([dict(r) for r in _s2c2_7_rows(rr, r23)], pj['blocks'], sp.REPS_MAIN)
+        assert any(want in x for x in p), (r23, p)
+    rep = next(r['rep'] for r in ok if r['block'] == '21')
+    other = [dict(r, rep='1' if rep != '1' else '2') if r['block'] == '23' else dict(r) for r in ok]   # another key
+    p = sp.check(other, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 23: rerun_of_block 21, but block 21 is') for x in p), p
+    fwd = [dict(r, rerun_of_block='23') if r['block'] == '22' else dict(r) for r in ok]     # a block after it
+    p = sp.check(fwd, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 22: rerun_of_block 23 is not a block before it') for x in p), p
+    two = [dict(r, rerun_of_block='21') if r['block'] == '22' else dict(r) for r in ok]
+    p = sp.check(two, pj['blocks'], sp.REPS_MAIN)
+    assert any("block 21: run again by 2 blocks ['22', '23']" in x for x in p), p
+    plan15 = [dict(r, rerun_of_block='14') if r['block'] == '15' else dict(r) for r in ok]
+    p = sp.check(plan15, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 15: a planned block with rerun_of_block 14') for x in p), p
+    mixed = [dict(r) for r in ok]
+    mixed.insert(next(i for i, r in enumerate(mixed) if r['block'] == '23') + 1,
+                 dict(next(r for r in mixed if r['block'] == '23'), run_id='m', rerun_of_block=''))
+    p = sp.check(mixed, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 23: rerun_of_block') and 'differs between its rows' in x for x in p), p
+
+
+def _interrupted(rows, b, ran=1):
+    """Block b stopped after its first `ran` runs: every row interrupted, the runs not started empty."""
+    ix = [i for i, r in enumerate(rows) if r['block'] == b]
+    for k, i in enumerate(ix):
+        rows[i]['block_status'] = 'interrupted'
+        if k >= ran:
+            rows[i].update(result='', missing_pct='', gen_pause_n='')
+    rows[ix[-1]]['v_batt_end'] = ''
+    return ix
+
+
+def test_v124_s2c5_an_interrupted_block_waits_then_runs_again_whole(tmp_path, capsys):
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _broken_upto(_after(rr, 10), 10)
+    ix = _interrupted(rows, '10')                        # K stops after the first run of block 10
+    _write(d / 'runs.csv', rows)
+    capsys.readouterr()
+    assert sp.main(['check', str(d), '--den-khoi', '10']) == 0      # 2882d99: N=10 refused (empty rows)
+    assert '#cho block 10: interrupted' in capsys.readouterr().out
+    res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    assert {res[i]['status'] for i in ix} == {'interrupted'}, [res[i] for i in ix]
+    gap = [dict(r) for r in rows]
+    gap[ix[0]].update(result='')
+    gap[ix[1]].update(result='completed', missing_pct='0', gen_pause_n='0')   # an empty run before a run made
+    p = sp.check(gap, pj['blocks'], sp.REPS_MAIN, 10)
+    assert any(x.startswith(f'line {ix[0] + 2} ') and "result '' not in" in x for x in p), p
+    nov = [dict(r) for r in rows]
+    nov[ix[0]]['v_batt_start'] = ''
+    p = sp.check(nov, pj['blocks'], sp.REPS_MAIN, 10)
+    assert any(x == 'block 10: rest voltage before the block missing (P2-5)' for x in p), p
+    # the next session: block 21 runs block 10 again whole, in the planned order, before block 11
+    full = [dict(r) for r in rr]
+    _interrupted(full, '10')
+    b10 = [dict(r) for r in rr if r['block'] == '10']
+    for order, ok in ((b10, True), (b10[::-1], False)):
+        k = max(i for i, r in enumerate(full) if r['block'] == '10') + 1
+        again = full[:k] + _blk(order, '21', 'r21_', rerun_of_block='10') + full[k:]
+        p = sp.check(again, pj['blocks'], sp.REPS_MAIN)
+        assert (p == []) if ok else any(x.startswith('block 21: ') and 'runs before' in x for x in p), (ok, p)
+    p = sp.check(full, pj['blocks'], sp.REPS_MAIN)
+    assert any(x.startswith('block 10: interrupted but no later block') for x in p), p
+
+
+def test_v124_a_runs_csv_planned_before_v124_has_no_column(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    assert sp.COLUMNS[-1] == 'rerun_of_block' and all('rerun_of_block' in r for r in rr)
+    cols = [c for c in sp.COLUMNS if c != 'rerun_of_block']
+    with open(d / 'runs.csv', 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rr)
+    capsys.readouterr()
+    assert sp.main(['check', str(d)]) == 0, capsys.readouterr().out
