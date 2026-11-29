@@ -1091,7 +1091,8 @@ def test_scorer_cli_esp_log_errors(tmp_path):
 
 # full AGV SHAs of FW_COUNTS_AT_TICK (the #fw line prints 12 characters; the repo check needs the commit itself)
 AGV_FULL_SHA = {'16702ff0e688': '16702ff0e6884d776c3fcc4d563d5ab8bd6d084e',
-                '5bde4c55bf3a': '5bde4c55bf3a645bad3ad84b90aca5d872204b64'}
+                '5bde4c55bf3a': '5bde4c55bf3a645bad3ad84b90aca5d872204b64',
+                '58b08be22e7c': '58b08be22e7c10670b36cc8cb491948c12da95b0'}   # campaign binary (CODE 29/11)
 AGV_DEFAULT = r'D:/CLAUDE_THESIS/03_CODE/AGV_FIRMWARE'
 
 
@@ -1107,6 +1108,14 @@ def test_fw_check_lists_and_refusals():
                      ([], 'no #fw'), (None, 'no events file')):
         assert word in M.fw_check(fw), fw
     assert set(AGV_FULL_SHA) == {s[:12] for s in M.FW_COUNTS_AT_TICK} and M.FW_COUNTS_BASE in AGV_FULL_SHA
+
+
+def test_x5_campaign_binary_58b08be_is_accepted():
+    """X5 fix round (Written by Claude; CODE 29/11: campaign AGV binary 58b08be): the mapper accepts its #fw line,
+    12 characters exactly; a shorter prefix stays refused."""
+    assert M.fw_check([dict(sha='58b08be22e7c', dirty='0', env='esp32-s3-devkitc-1')]) == ''
+    assert M.fw_check([dict(sha='58b08be22e7c', dirty='0', env='ladrc')]) == ''
+    assert '58b08be' in M.fw_check([dict(sha='58b08be', dirty='0')])
 
 
 def _git(agv, *args):
