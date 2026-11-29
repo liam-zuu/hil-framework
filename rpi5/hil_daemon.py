@@ -1286,14 +1286,14 @@ def _serve_panel(a, daemon, serial, PanelLink, nonblocking_writer, serve) -> int
         threading.Thread(target=reprobe_loop, name='idle-probes', daemon=True).start()
     port = open_uart_when_ready(serial, a.port, a.baud)
     with port:
-        epoch = pp.next_daemon_epoch(a.epoch_file, create=a.create_epoch)   # only once the UART is up
-        link = PanelLink(epoch, daemon, nonblocking_writer(port), baud=a.baud)
-        print(f'hil_daemon on {a.port}, epoch {epoch}, {len(daemon.tests)} tests, runs in {a.runs_dir}; '
-              'Ctrl+C to quit', flush=True)
-        try:
+        try:                                       # Sol WEB-1, WEB3-2: START refused before the UART closes,
+            epoch = pp.next_daemon_epoch(a.epoch_file, create=a.create_epoch)   # whatever ends this block
+            link = PanelLink(epoch, daemon, nonblocking_writer(port), baud=a.baud)
+            print(f'hil_daemon on {a.port}, epoch {epoch}, {len(daemon.tests)} tests, runs in {a.runs_dir}; '
+                  'Ctrl+C to quit', flush=True)
             serve(port, link)
         finally:
-            daemon.begin_close()                   # Sol WEB-1: START refused before the UART closes
+            daemon.begin_close()
     return 0
 
 

@@ -165,8 +165,6 @@ def test_too_big_body_is_refused_before_it_is_sent(serve):
     ('Content-Length: 11\r\nContent-Length: 11\r\n', b'{"index":0}', 'repeated length'),
     ('Content-Length: +11\r\n', b'{"index":0}', 'signed length'),
     ('Content-Length: \xb2\r\n', b'{', 'non-ASCII digit (Sol WEB2-3)'),
-    ('Content-Length: 0000011\r\n', b'{"index":0}', 'over 6 digits (Sol WEB2-3)'),
-    ('Content-Length: ' + '9' * 4400 + '\r\n', b'', 'huge number (Sol WEB2-3)'),
 ])
 def test_bad_http_framing_is_400_and_calls_nothing(serve, extra, body, why):
     # Sol WEB-6, WEB2-3, WEB2-5; the answer is the JSON 400, not a dropped connection
@@ -632,4 +630,109 @@ def test_serve_panel_closes_start_before_the_uart_closes(monkeypatch, tmp_path):
                            epoch_file=str(tmp_path / 'e'), create_epoch=False, runs_dir=str(tmp_path))
     with pytest.raises(KeyboardInterrupt):
         hil_daemon._serve_panel(a, FakeDaemon(), None, lambda *x, **k: object(), lambda p: None, ctrl_c)
+    assert order == ['begin_close', 'port closed']
+
+
+# ── review round 3 (Sol WEB3-1 … WEB3-4) ─────────────────────────────────
+
+def test_content_length_leading_zeros_and_big_numbers(serve):
+    # Sol WEB3-4: 0000011 is 11; seven or more digits after the zeros is over MAX_BODY (413)
+    spy = Spy()
+    w = serve(spy)
+    out = raw_exchange(w, head(extra='Content-Length: 0000012\r\n') + b'{"index": 0}', shut_write=True)
+    assert out.startswith(b'HTTP/1.0 200') and spy.calls == [('start', 0, 'web')]
+    out = raw_exchange(w, head(extra='Content-Length: 1000000\r\n'), wait_s=3.0)
+    assert out.startswith(b'HTTP/1.0 413')
+    out = raw_exchange(w, head(extra='Content-Length: 00000000000000005000\r\n'), wait_s=3.0)
+    assert out.startswith(b'HTTP/1.0 413')                             # many zeros, then over MAX_BODY
+    out = raw_exchange(w, head(extra='Content-Length: ' + '9' * 4400 + '\r\n'), wait_s=3.0)
+    assert out.startswith(b'HTTP/1.0 413') and b'"error"' in out       # Sol WEB2-3: no int() of it
+    assert spy.calls == [('start', 0, 'web')]
+
+
+def test_refused_request_does_not_hold_its_slot(serve):
+    # Sol WEB3-3: a wrong token with a body announced but never sent is answered in about DRAIN_S
+    spy = Spy()
+    w = serve(spy)
+    t0 = time.monotonic()
+    s_ = socket.create_connection(('127.0.0.1', w.port), timeout=5)
+    try:
+        s_.sendall(head(token='bad', extra='Content-Length: 2\r\n'))   # no body follows
+        got = s_.recv(100)
+    finally:
+        s_.close()
+    assert got.startswith(b'HTTP/1.0 401') and time.monotonic() - t0 < 2.0
+    assert spy.calls == []
+
+
+def test_close_never_hangs_when_the_web_thread_did_not_start(monkeypatch):
+    # Sol WEB3-1: Thread.start fails (or Ctrl+C) after _thread is set: close() must return
+    spy = Spy()
+    w = web_link.WebLink(spy, TOKEN, host='127.0.0.1', port=0)
+    real = web_link.threading.Thread
+
+    class Broken(real):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(web_link.threading, 'Thread', Broken)
+    with pytest.raises(RuntimeError):
+        w.start()
+    monkeypatch.setattr(web_link.threading, 'Thread', real)
+    done = threading.Event()
+    t = threading.Thread(target=lambda: (w.close(), done.set()), daemon=True)
+    t.start()
+    assert done.wait(3.0), 'close() hung'
+
+
+def test_close_before_the_thread_serves_then_it_never_serves(monkeypatch):
+    # Sol WEB3-1: close() wins the race: the late thread returns without serve_forever
+    spy = Spy()
+    w = web_link.WebLink(spy, TOKEN, host='127.0.0.1', port=0)
+    gate = threading.Event()
+    served = []
+    real_off = web_link._off_plant_core
+    monkeypatch.setattr(web_link, '_off_plant_core', lambda: (gate.wait(5), real_off()))
+    monkeypatch.setattr(w._server, 'serve_forever', lambda *a, **k: served.append(1))
+    w.start()
+    done = threading.Event()
+    threading.Thread(target=lambda: (w.close(), done.set()), daemon=True).start()
+    assert done.wait(3.0), 'close() hung'
+    gate.set()
+    w._thread.join(3)
+    assert not w._thread.is_alive() and served == []
+
+
+def test_epoch_error_still_closes_start_before_the_uart(monkeypatch, tmp_path):
+    # Sol WEB3-2: an epoch file error inside the UART block: begin_close runs before the port closes
+    import argparse
+    import hil_daemon
+    order = []
+
+    class FakePort:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            order.append('port closed')
+            return False
+
+    class FakeDaemon:
+        tests = []
+        dut_ip = None
+        h7_ok = False
+
+        def begin_close(self):
+            order.append('begin_close')
+
+    def bad_epoch(*a, **k):
+        raise OSError('no epoch file')
+
+    monkeypatch.setattr(hil_daemon, 'open_uart_when_ready', lambda *a, **k: FakePort())
+    monkeypatch.setattr(hil_daemon.pp, 'next_daemon_epoch', bad_epoch)
+    a = argparse.Namespace(panel_reset_gpio=-1, mock=True, no_probe=True, port='p', baud=1,
+                           epoch_file=str(tmp_path / 'e'), create_epoch=False, runs_dir=str(tmp_path))
+    with pytest.raises(OSError):
+        hil_daemon._serve_panel(a, FakeDaemon(), None, lambda *x, **k: object(), lambda p: None,
+                                lambda port, link: None)
     assert order == ['begin_close', 'port closed']

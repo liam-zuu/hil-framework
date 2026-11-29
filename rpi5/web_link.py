@@ -57,6 +57,7 @@ DEFAULT_PORT = 8090
 MAX_BODY = 4096          # a request body is {"index": n}; anything big is refused unread
 MAX_CONN = 8             # connections handled at once; more are closed at accept (Sol WEB-4)
 SOCKET_TIMEOUT_S = 5.0   # per socket operation: a stalled client releases its slot
+DRAIN_S = 0.2            # reading the unused body of a refused request (401, 404, 405)
 PLANT_CORE = 0           # hil_node.HilConfig.cpu_core: the web threads stay off it
 TOKEN_MIN = 16
 TOKEN_FILE_MAX = 4096
@@ -210,9 +211,10 @@ def _make_handler(daemon, token: str):
             if not values:
                 return 0
             v = values[0].strip(' \t')
-            if not v or len(v) > 6 or any(c not in '0123456789' for c in v):   # Sol WEB2-3: ASCII only
+            if not v or any(c not in '0123456789' for c in v):                 # Sol WEB2-3: ASCII only
                 raise _BadRequest(400, 'bad Content-Length')
-            n = int(v)
+            v = v.lstrip('0') or '0'                                           # Sol WEB3-4: 0011 = 11
+            n = int(v) if len(v) <= 6 else MAX_BODY + 1                        # never int() a long string
             if n > MAX_BODY:
                 self.close_connection = True       # the body is not read
                 raise _BadRequest(413, f'body over {MAX_BODY} bytes')
@@ -245,10 +247,12 @@ def _make_handler(daemon, token: str):
         def _drain(self) -> None:
             """Before a refusal: read and drop a small declared body, so closing the socket does not
             reset the connection under the client's feet (Windows RST: the reply would be lost).
-            Anything odd or over MAX_BODY is left unread."""
+            Anything odd or over MAX_BODY is left unread; at most DRAIN_S of waiting, so a refused
+            request never holds its slot long (Sol WEB3-3)."""
             try:
                 n = self._length()
                 if n:
+                    self.connection.settimeout(DRAIN_S)
                     self.rfile.read(n)
             except (_BadRequest, OSError):
                 pass
@@ -338,9 +342,16 @@ class WebLink:
         self._server = _Server((host, port), _make_handler(daemon, token))
         self.port = self._server.server_address[1]
         self._thread: Optional[threading.Thread] = None
+        self._state = threading.Lock()
+        self._serving = False             # serve_forever is (about to be) running: shutdown() can wait
+        self._closed = False
 
     def _serve(self) -> None:
         _off_plant_core()
+        with self._state:
+            if self._closed:                  # close() came first: never serve
+                return
+            self._serving = True
         self._server.serve_forever()
 
     def start(self) -> 'WebLink':
@@ -350,8 +361,15 @@ class WebLink:
 
     def close(self) -> None:
         """Stops accepting; a request already being handled may still finish (its START is BUSY
-        once HilDaemon.begin_close has run, as main() does first)."""
-        if self._thread is not None:
+        once HilDaemon.begin_close has run, as main() does first). Never hangs (Sol WEB3-1):
+        socketserver's shutdown() waits for serve_forever to report its end, so it is called only
+        once the serving thread got that far (a shutdown request made just before serve_forever
+        starts is still seen by it); a start that failed or was interrupted is just closed."""
+        with self._state:
+            self._closed = True
+            serving = self._serving
+        if serving:
             self._server.shutdown()
-            self._thread.join(5)
-        self._server.server_close()
+            if self._thread is not None:
+                self._thread.join(5)
+        self._server.server_close()           # a thread not serving yet returns on _closed
