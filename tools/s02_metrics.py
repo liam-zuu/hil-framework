@@ -52,7 +52,10 @@ bo phat (Recommended)", "Duyet, code sau gop (Recommended)"); spec S02 v1.13 P2-
     (spec line 155, Liam 17/11 "0,5 s truoc t = 0", "Tinh tren khung camera"; no frame or a gap over t_miss there ->
     no_rest_pose); a window line with cam_lost = 1 -> no family R, r_reason camera_lost (P2-5: measuring system
     failed); the json must match the log, plant and camera files by SHA-256 (else video_mismatch (what)). The car
-    on stands (A-K) has no family R (real_lifted).
+    on stands (A-K) has no family R (real_lifted). With the vehicle pose of s02_video_metrics --truc-xe/--xoay/--a6,
+    a window line with a6_lost = 1 -> no family R, r_reason a6_ngoai_mien; r_reason no_truc_xe / truc_xe_sai_cho /
+    no_tu_the_xe comes from the json. r_nhan, a_k_deg, truc_xe_trang_thai and truc_xe_sha256 are labels of that
+    conversion; chan_doan means the F7 is not khoa and the family R is for the appendix only.
   Loss (P2-5): missing_pct over the motor-on tick stream (1 - distinct ticks / tick span), gen_pause_n (lines one
     tick apart but > 2 ticks apart on the DUT clock), missing_over (> 1 %); missing_seq_pct the older log_seq
     number. Runs not completed (runs.csv aborted != 0, result aborted, broken or replaced, block_status
@@ -470,6 +473,7 @@ NAN = float('nan')
 E_METRICS = ('e_vx', 'e_vy', 'e_wz', 'rms_w_err', 'e_yaw_imu', 'pwm_tv', 'sat_pct')
 R_FLOOR = ('e_vx_true', 'e_vy_true', 'e_wz_true', 'e_p_rms', 'e_p_max', 'e_psi_rms', 'e_psi_max',
            'e_est_p_rms', 'e_est_p_max', 'e_est_psi_rms', 'e_est_psi_max')
+R_THEO_A = ('e_p_rms', 'e_p_max', 'e_est_p_rms', 'e_est_p_max')   # family R numbers that depend on a
 R_LIFTED = ('rms_w_err_true',)
 
 
@@ -640,10 +644,19 @@ def _family_r(log, test_id, t, win, plant, prep_flags, platform='', t0_us=NAN):
     m['e_est_reason'] = ''
     real = platform == 'real'
     if real:
+        tx = plant.get('_truc_xe') or {}
+        m['r_nhan'] = str(tx.get('r_nhan') or '')
+        v = tx.get('a_k_deg')
+        m['a_k_deg'] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else NAN
+        m['truc_xe_trang_thai'] = str(tx.get('truc_xe_trang_thai') or '')
+        m['truc_xe_sha256'] = str(tx.get('truc_xe_sha256') or '')
         # the car: pose only (spec P2-3 table); a window line in a camera gap longer than t_miss: the measuring
         # system failed (P2-5), no family R
         if np.any(_plant_series(plant, prow, 'cam_lost')[win] == 1):
             m['e_est_reason'] = m['r_reason'] = 'camera_lost'
+            return m
+        if np.any(_plant_series(plant, prow, 'a6_lost')[win] == 1):
+            m['e_est_reason'] = m['r_reason'] = 'a6_ngoai_mien'
             return m
     else:
         V = _plant_cols(plant, prow, ['vx_b', 'vy_b', 'wz'], win)
@@ -841,6 +854,10 @@ COLUMN_INFO = {
     'e_est_psi_rms': ('R', 'rad', 'RMS wrap(firmware heading - plant heading)'),
     'e_est_psi_max': ('R', 'rad', 'max of the same'),
     'rms_w_err_true': ('R', 'rad/s', 'mean over wheels of RMS IK(r) - plant wheel speed (A-K)'),
+    'r_nhan': ('info', '', 'vehicle-pose label of s02_video_metrics (chan_doan: the F7 is not khoa)'),
+    'a_k_deg': ('info', 'deg', 'tag-to-body angle a of the F7 truc_xe_v1 used for the vehicle pose'),
+    'truc_xe_trang_thai': ('info', '', 'trang_thai of the F7 truc_xe_v1'),
+    'truc_xe_sha256': ('info', '', 'SHA-256 of the F7 truc_xe_v1 file'),
     'cmd_age_max_ms': ('cmd', 'ms', 'largest traj_age_ms in the schedule window: LOWER BOUND, not the absolute delay, '
                                     'loss, duplicates or reordering of packets (P2-2b)'),
     'cmd_gap_n': ('cmd', 'count', 'runs of lines with traj_age_ms > 200 ms: LOWER BOUND (P2-2b)'),
@@ -918,6 +935,8 @@ def _plant_inputs(d, r, path, platform):
         cam = load_plant(cp)
         cam['t_miss_s'] = float(vi['t_miss_s'])
         plant['_cam'] = cam
+        tx = vi.get('tu_the_xe')
+        plant['_truc_xe'] = tx if isinstance(tx, dict) else None
         return plant, preason, sender, sreason
     if not os.path.isfile(pp):
         return None, 'no_plant_file', sender, sreason
