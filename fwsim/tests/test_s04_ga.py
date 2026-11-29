@@ -1123,10 +1123,50 @@ def test_v610_budget_conditions(hv, spread, f1, f2, enough):
     assert s4.budget_sufficient(selections, trace, 40, dict(pick, f1=.03, f2=10)) == enough
 
 
-def test_extended_trial_equals_a_straight_run(monkeypatch):
-    """S4C-16: the trial that goes on to gen_max is the same NSGA-II run as one of gen_max generations."""
+@pytest.mark.parametrize('initial, quarter, last, enough', [
+    (99., 101., 100., True), (98., 101., 100., False),
+    (99., 101.01, 100., False), (0., 0., 0., False)])
+def test_v77_budget_early_hv_per_seed(initial, quarter, last, enough):
+    picks = [dict(ga_seed=i, feasible=True, f1=.03, f2=2.) for i in (1, 2, 3)]
+    trace = [dict(ga_seed=seed, gen=g, hv=h) for seed, pairs in enumerate((
+        [(0, initial), (1, last)], [(3, 0), (4, quarter), (5, 0), (6, last)],
+        [(15, last), (20, last)]), start=1) for g, h in pairs]
+    assert s4.budget_sufficient([*picks, picks[0]], trace, 20, picks[0]) == enough
+
+
+def test_v77_run_seed_no_offspring_uses_initial_population(monkeypatch):
+    from pymoo.core.mating import Mating
+    from pymoo.core.population import Population
+    monkeypatch.setattr(Mating, 'do', lambda *args, **kwargs: Population.empty())
+    ev, history, hv = FakeEv(), [], []
+    ref = (s4.D, s4.HV_REF_F2)
+    final, generations, _ = s4.run_seed(ev, DOM2, 1, 4, 20, ref, history, hv)
+    assert generations == 1 and len(history) == len(ev.calls) == 4
+    expected, _ = s4.hypervolume([p for p in final if p['feasible']], ref)
+    assert expected > 0 and [(r['gen'], r['hv']) for r in hv] == [(0, expected), (1, expected)]
+
+
+@pytest.mark.parametrize('f1, f2, old_f2, enough', [
+    (.02, 8., 10., True), (.04, 12., 10., True), (.0199, 10., 10., False),
+    (.0401, 10., 10., False), (.03, 7.99, 10., False), (.03, 12.01, 10., False),
+    (.03, 0., 0., True), (.03, .00001, 0., False)])
+def test_v77_budget_r2_two_sided_and_zero(f1, f2, old_f2, enough):
+    row = dict(ga_seed=1, feasible=True, f1=f1, f2=f2)
+    trace = [dict(ga_seed=1, gen=g, hv=10.) for g in (3, 4)]
+    assert s4.budget_sufficient([row, row], trace, 4, dict(row, f1=.03, f2=old_f2)) == enough
+
+
+def test_v77_budget_majority_infeasible():
+    points = {i: [P(.03, 1., x=(1.5, 2.), seed=i, feasible=i <= 2)] for i in s4.SEEDS}
+    picks, _ = s4.summarise('PID', DOM2, points)
+    assert not picks[-1]['feasible']
+    assert not s4.budget_sufficient(picks, [], 4, picks[0])
+
+
+def test_fixed_trial_budget_is_repeatable(monkeypatch):
+    """A rising HV leaves the trial at its planned generation count."""
     n = iter(range(1, 100))
-    monkeypatch.setattr(s4, 'hypervolume', lambda feas, ref: (float(next(n)), 0))     # rising HV: extends
+    monkeypatch.setattr(s4, 'hypervolume', lambda feas, ref: (float(next(n)), 0))
     ev1, ev2 = FakeEv(), FakeEv()
     h1, h2 = [], []
     f1, g1, e1 = s4.run_seed(ev1, DOM2, 3, 6, 5, (s4.D, 1e9), h1, [], log=lambda *_: None)
@@ -1326,10 +1366,9 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     for ctrl in s3.CONTROLLERS:                                              # S04 v6.8 4.2: no default-gains run
         tr = list(csv.DictReader(open(out / 'trial' / ctrl / 'evals.csv')))
         assert tr and all(e['ga_seed'] != '0' for e in tr)
-    for ctrl in s3.CONTROLLERS:
-        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--tool-check', '--controller', ctrl,
-                                          '--s03', str(d), '--seeds', '1', '2', '--dll', _DLL, '--out', str(out)])
-        s4.main()
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--tool-check',
+                                      '--s03', str(d), '--seeds', '1', '2', '--dll', _DLL, '--out', str(out)])
+    s4.main()
     m_adrc = yaml.safe_load(open(out / 'meta_ADRC.yaml', encoding='utf-8'))
     assert m_adrc['jobs'] == 1
     assert 'screen_u' not in open(out / 'meta_PID.yaml', encoding='utf-8').read()   # C3-45: stale wording gone
@@ -1423,8 +1462,8 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
         assert [r['baseline'] for r in mine] == ['true', 'false', 'false']
         assert all(r[f'{c_}_state'] in s4.og.STATES for r in mine for c_ in s4.og.CONDS)
         send = next(s for s in sel if s['controller'] == c and s['kind'] == 'send_to_HIL')
-        e = next(x for x in evals if (x['controller'], x['ga_seed'], x['gen'], x['cand_id'], x['attempt'])
-                 == (c, send['ga_seed'], send['gen'], send['cand_id'], '1'))
+        e = next(x for x in evals if x['attempt'] == '1' and all(
+            x[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
         assert float(mine[0]['e_perp_max']) == float(e['e_perp_max'])    # io_delay_ms 0 = the GA condition
     n = json.load(open(out / 'sens_after' / 'notes.json'))
     assert n['report_only'] is True and n['io_delay_ms_run'] == [1, 2] and n['measured_io_delay_ms'] is None
@@ -1444,8 +1483,8 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
         assert all(r['baseline'] == 'false' and r['tv_duty'] != '' for r in mine[1:])
         assert all(r[f'{c_}_state'] in s4.og.STATES for r in mine for c_ in s4.og.CONDS)
         send = next(s for s in sel if s['controller'] == c and s['kind'] == 'send_to_HIL')
-        e = next(x for x in evals if (x['controller'], x['ga_seed'], x['gen'], x['cand_id'], x['attempt'])
-                 == (c, send['ga_seed'], send['gen'], send['cand_id'], '1'))
+        e = next(x for x in evals if x['attempt'] == '1' and all(
+            x[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
         assert float(mine[0]['e_perp_max']) == float(e['e_perp_max'])    # baseline = the GA condition
         changed = {r['variant']: json.loads(r['plant_changed']) for r in mine[1:]}
         assert changed['R0.82_only'] == ['motor_R'] and changed['Vbatt11.1'] == ['V_batt']
@@ -1627,7 +1666,7 @@ class InfeasibleEv(FakeEv):
 @pytest.mark.parametrize('bad', ['g3', 'g4', 'g5'])
 def test_one_constraint_alone_leaves_no_feasible_point_and_no_send(bad):
     """R134C-13: candidates that break only G3, G4 or G5, evaluated through run_seed: no feasible point,
-    HV 0 every generation, the trial goes on to gen_max (HV_base = 0), and summarise sends nothing."""
+    HV 0 through the planned generations, and summarise sends nothing."""
     hist, hv_rows = [], []
     pts, n_gen, ext = s4.run_seed(InfeasibleEv(bad), DOM2, 1, 6, 5, (s4.D, 50.0), hist, hv_rows,
                                   log=lambda *_: None)
@@ -2239,13 +2278,13 @@ def _c3_lock(out, s03, tool_check, ctrl='PID', dll=None):
     fp = s4.fingerprint(str(dll), str(s03), unsealed=not tool_check)
     dom = s4.read_domain(str(s03), ctrl)
     src = dict(nguon_mien='W', ly_do=s4.gain_table.TABLE_VERSION)
-    lock = dict(common=dict(tool_check=tool_check, s03_run=os.path.abspath(str(s03)), fingerprint=fp,
+    lock = dict(common=dict(tool_check=tool_check, s03_run=os.path.abspath(str(s03)), fingerprint=fp, T_GA=1,
                             s03_mu_levels=[0.4, 0.5, 0.6], unsealed=not tool_check, s03_source_diff=[]),
                 s03_mu_levels=[0.4, 0.5, 0.6], rule=s4.SELECTION_RULE, pymoo='0',
                 controllers={ctrl: dict(tool_check=tool_check, domain=dom,
                                         s03_run=os.path.abspath(str(s03)), speeds=list(s3.SPEEDS),
                                         eval_mu=[0.5], mu_decision='mid', mu_rule_report={}, trial_elapsed_s=1, T_GA=1,
-                                        pop=(4 if tool_check else s4.POP), n_gen=1,
+                                        pop=(4 if tool_check else s4.POP), n_gen=(1 if tool_check else s4.GEN_BASE),
                                         gen_rule=(dict(base=1, max=1) if tool_check else
                                                   dict(base=s4.GEN_BASE, max=s4.GEN_MAX)),
                                         seeds=([1] if tool_check else list(s4.SEEDS)),
@@ -3903,12 +3942,113 @@ def test_v610_budget_alternates_population_and_generations(tmp_path, monkeypatch
     lock = dict(pop=24, n_gen=20, T_GA=hours, trial_elapsed_s=1)
     seeds = list(s4.SEEDS)
     _, rows, stats = s4.budget_levels(ev, [dict(name='a', L=1., H=2., scale='log')],
-                                      lock, seeds, (1, 800), [], [], str(tmp_path))
+                                      lock, seeds, (s4.D, s4.HV_REF_F2), [], [], str(tmp_path))
     assert calls == [(24 * 2**((k+1)//2), 20 * 2**(k//2), seed) for k in range(expected + 1) for seed in seeds]
     assert rows[-1]['budget_level'] == stats['budget_level'] == expected
     assert stats['budget_sufficient'] is True
     with pytest.raises(s3.S03Stop, match='levels 0 and 1'):
-        s4.budget_levels(ev, [], dict(lock, T_GA=.001), seeds, (1, 800), [], [], str(tmp_path))
+        s4.budget_levels(ev, [], dict(lock, T_GA=.001), seeds, (s4.D, s4.HV_REF_F2), [], [], str(tmp_path))
+
+
+@pytest.mark.parametrize('seconds, delay_level, both_active, last_levels', [
+    (29, None, False, None),       # two controller trials predict 30 s for levels 0 + 1
+    (30, 0, False, (1, 1)),        # level 0 alone exhausts T_GA
+    (49, None, False, (1, 1)),     # 19 s left, ADRC needs 20 s
+    (50, None, False, (1, 2)),     # 20 s left, exactly enough for ADRC
+    (50, None, True, (1, 1)),      # 20 s left, both need another level
+    (70, 2, True, (2, 2)),         # PID overruns at level 2, ADRC still finishes it
+])
+def test_v77_main_shared_budget(tmp_path, monkeypatch, seconds, delay_level, both_active, last_levels):
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    hours = seconds / 3600
+    lock['common']['T_GA'] = hours
+    pid = lock['controllers']['PID']
+    pid.update(T_GA=hours, speeds=[.2], pop=2, n_gen=4, gen_rule=dict(base=4, multiplier=2),
+               seeds=list(s4.SEEDS), trial_elapsed_s=1, trial_runs=8)
+    lock['controllers']['ADRC'] = dict(pid, domain=s4.read_domain(str(s03), 'ADRC'))
+    (out / 'lock.yaml').write_text(json.dumps(lock), encoding='utf-8')
+    fw = types.SimpleNamespace(kep_cols=7, build_info={'esp32': {'dirty': False}})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: fw)
+
+    now, calls, hills = 0., [], []
+    monkeypatch.setattr(s4.time, 'monotonic', lambda: now)
+
+    def run_seed(ev, dom, seed, pop, G, ref, history, hv):
+        nonlocal now
+        k = {(2, 4): 0, (4, 4): 1, (4, 8): 2}[pop, G]
+        assert ref == (s4.D, 800.)
+        calls.append((k, ev.ctrl, seed))
+        short = k == 1 and ev.ctrl == 'PID' and seed == 1 and not both_active
+        actual = 1 if short else G
+        lo, hi = s4.ga_bounds(dom)
+        xga = (lo + hi) / 2
+        gains = s4.decode(dom, xga)
+        f2 = 15. if k >= 1 and (ev.ctrl == 'ADRC' or both_active) else 10.
+        for gen in range(1, actual + 1):
+            for cand in range(pop):
+                key = dict(controller=ev.ctrl, ga_seed=seed, gen=gen, cand_id=cand)
+                history.append(dict(key, **gains, f1=.03, f2=f2, status='ok'))
+                ev.evals.append(dict(key, v=.2, mu=.5, attempt=1, completed='true', status='ok'))
+        # A level-0 PID with just two feasible seeds still has a union winner for the next comparison.
+        feasible = k != 0 or ev.ctrl != 'PID' or both_active or seed <= 2
+        hv.extend(dict(controller=ev.ctrl, ga_seed=seed, gen=g, hv=10. if feasible else 0.)
+                  for g in range(actual + 1))
+        now += pop * G / 8
+        if k == delay_level and ev.ctrl == 'PID' and seed == 1:
+            now += 80
+        point = P(.03, f2, x=list(gains.values()), seed=seed, feasible=feasible)
+        return [dict(point, xga=xga.tolist())], actual, False
+
+    def hill(ev, dom, nodes, pareto, history, steps, level, deadline):
+        nonlocal now
+        hills.append((ev.ctrl, level, deadline))
+        now += 1
+        return s4.select(pareto)
+
+    monkeypatch.setattr(s4, 'run_seed', run_seed)
+    monkeypatch.setattr(s4, 'hill_climb', hill)
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--controller', 'PID', '--tool-check',
+                                      '--s03', str(s03), '--dll', str(dll), '--out', str(out)])
+    if last_levels is None:
+        with pytest.raises(SystemExit, match='levels 0 and 1'):
+            s4.main()
+        assert calls == [] and hills == []
+        return
+    assert s4.main() == 0
+    assert calls == [(k, ctrl, seed) for k in range(max(last_levels) + 1)
+                     for ctrl, last in zip(s3.CONTROLLERS, last_levels) if k <= last for seed in s4.SEEDS]
+    assert hills == [(ctrl, last, seconds) for ctrl, last in zip(s3.CONTROLLERS, last_levels)]
+    for ctrl, last in zip(s3.CONTROLLERS, last_levels):
+        stats = s4.meta_value((out / f'meta_{ctrl}.yaml').read_text(encoding='utf-8'), 'run')['selection']
+        enough = last == 2 or (ctrl == 'PID' and not both_active)
+        assert stats['budget_level'] == last and stats['budget_sufficient'] == enough
+        assert stats['budget_note'] == ('đủ' if enough else 'ngân sách chưa đủ theo luật')
+        selected = s4.read_csv(out / f'selected_{ctrl}.csv')
+        assert {int(r['budget_level']) for r in selected} == {last}
+        assert [r['nominal_candidates'] for r in stats['levels']] == [40 * 2**k for k in range(last + 1)]
+        level = stats['levels'][1]
+        short = ctrl == 'PID' and not both_active
+        assert level['actual_candidates'] == (68 if short else 80)
+        assert level['candidates_per_seed']['1'] == (4 if short else 16)
+        assert level['generations_per_seed']['1'] == (1 if short else 4)
+        if delay_level is not None and ctrl == 'PID':
+            assert stats['levels'][delay_level]['overrun_s'] == pytest.approx(80)
+
+
+@pytest.mark.parametrize('change, message', [
+    (dict(T_GA=2), 'T_GA'), (dict(hv_ref=[s4.D, 80.]), 'HV reference'),
+    (dict(trial_runs=1), 'levels 0 and 1')])
+def test_v77_main_checks_second_trial_before_first_seed(tmp_path, monkeypatch, change, message):
+    s03, tool_check = _s03_for_mode(tmp_path, 'mm_main')
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, tool_check, dll=tmp_path / 'fake.dll')
+    lock['controllers']['ADRC'].update(change)
+    (out / 'lock.yaml').write_text(json.dumps(lock), encoding='utf-8')
+    with pytest.raises(SystemExit, match=message):
+        _run_main(monkeypatch, tmp_path, s03, 'main', 'PID', tool_check)
 
 
 class GridEvaluator:

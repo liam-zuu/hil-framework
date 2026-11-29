@@ -1,9 +1,9 @@
 """
-s04_ga.py: spec S04 v5 (CLAUDE_THESIS 06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md), NSGA-II
+s04_ga.py: spec S04 (CLAUDE_THESIS 06_SPECS/2026-11-05_Spec_S04_GA_chon_gain.md), NSGA-II
 (pymoo) on fwsim choosing the 7 gains of one controller, objective B of L54 on the figure 8 of
 O1 v7 (o1_feasibility.evaluate_v7 on the true plant pose, the same runs as S03: s03_doe.run_one).
 
-Section numbers below are those of S04 v5.
+Section numbers refer to S04.
   2   variables: the 7 S03 factors of the controller (s03_doe.FACTORS); fixed parameters as
       S03 2.1 (s03_doe.sim_kwargs: kd = 0, limits, b0, out_limit from the firmware). Domain =
       the S03 levels [L, H] (S04 v6.7 section 9 item 6: sealed/levels_sangloc.csv of the S03
@@ -30,11 +30,10 @@ Section numbers below are those of S04 v5.
   4.2 GA seeds 1-5, plant seed 1 (s03_doe.SEED). Hypervolume per generation on the feasible
       non-dominated set of that generation's population, reference (D; 800 1/s) (v6.8),
       points on or beyond the reference counted, HV 0 when none.
-  4.3 --phase trial: one seed, full budget (pop 24, 20 generations); when
-      (HV20 - HV15) / HV20 > 1 % or HV20 = 0 the same run goes on to 40 generations, and the
-      main runs use 40; lock.yaml holds the domain, the mu decision, the budget, the seeds,
-      the selection rule, the HV reference and the preconditions of 4.3 with where checked.
-      --phase main: the locked seeds and budget, every run of every seed.
+  4.3 (v6.10) Each controller's trial times one level-0 seed. One main invocation runs
+      PID then LADRC at each level against the shared T_GA. Levels 0 and 1 are mandatory
+      after preflight. Later levels double the nominal candidates for controllers still
+      unconverged. The hill climbs use the time left on the same deadline.
   5   selection, on a feasible non-dominated set: f1* = min f1; keep f1 <= f1* + 0.01 m;
       smallest f2, then smaller f1, then the gain vector in lexicographic order (then the
       smaller seed). per_seed rows on each seed's final feasible non-dominated set;
@@ -66,12 +65,14 @@ item 6: the domain and the S03 design come from the sealed files of the S03 v8.5
 any budget and seeds, no preconditions.
 
   python fwsim/s04_ga.py --phase trial --controller PID --s03 <S03 run> --s03-unsealed \\
-      --preconditions <json> --out 05_DATA/results/S04/<date>_runNN
-  python fwsim/s04_ga.py --phase main --controller PID --s03 <S03 run> --s03-unsealed --out <same dir>
+      --preconditions <json> --t-ga-hours <hours> --t-s3-hours <hours> --out <dir>
+  python fwsim/s04_ga.py --phase trial --controller ADRC --s03 <S03 run> --s03-unsealed \\
+      --preconditions <json> --out <same dir>
+  python fwsim/s04_ga.py --phase main --s03 <S03 run> --s03-unsealed --out <same dir>
   python fwsim/s04_ga.py --phase post --out <same dir>
   python fwsim/s04_ga.py --phase sens_after --out <same dir> [--io-delay-ms <measured ms>]
   python fwsim/s04_ga.py --tool-check --phase trial --controller PID --s03 <S03 trial run> \\
-      --pop 6 --gen-base 4 --gen-max 6 --out <dir>
+      --pop 6 --gen-base 4 --gen-max 6 --t-ga-hours <hours> --out <dir>
 Interpretations of this script, not written in S04 v5, are in meta.yaml 'interpretations'.
 """
 from __future__ import annotations
@@ -1023,8 +1024,10 @@ def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, log=print):
     workers = s03_jobs.pool(jobs, s03_jobs.init_sim, (ev.dll,)) if jobs > 1 else nullcontext()
     with workers as ordered:
         while alg.has_next():
-            state['gen'] += 1
             infills = alg.ask()
+            if infills is None or len(infills) == 0:
+                break
+            state['gen'] += 1
             todo = [ind for ind in infills if not (ind.evaluated and 'F' in ind.evaluated)]
             state['ids'] = []
             alg.evaluator.eval(problem, infills)
@@ -1036,8 +1039,11 @@ def run_seed(ev, dom, ga_seed, pop, n_gen, ref, history, hv_rows, log=print):
             pts = points_of(alg.pop, dom, ga_seed, seen)
             feas = [p for p in pts if p['feasible']]
             hv, n_out = hypervolume(feas, ref)
-            hv_rows.append(dict(controller=ev.ctrl, ga_seed=ga_seed, gen=state['gen'], hv=hv, n_feasible=len(feas),
-                                n_nd_feasible=len(nondominated(feas)), n_nd_on_or_beyond_ref=n_out))
+            row = dict(controller=ev.ctrl, ga_seed=ga_seed, gen=state['gen'], hv=hv, n_feasible=len(feas),
+                       n_nd_feasible=len(nondominated(feas)), n_nd_on_or_beyond_ref=n_out)
+            if state['gen'] == 1:   # pymoo's first completed generation is the evaluated initial population
+                hv_rows.append(dict(row, gen=0))
+            hv_rows.append(row)
             log(f'[{ev.ctrl} seed {ga_seed}] gen {state["gen"]}: feasible {len(feas)}/{len(pts)}, HV {hv:.6g}')
     return points_of(alg.pop, dom, ga_seed, seen), state['gen'], False
 
@@ -1097,15 +1103,16 @@ def summarise(ctrl, dom, finals):
         for k in ('f1', 'f2'):
             v = np.array([p[k] for p in per])
             stats[k] = dict(median=float(np.median(v)), q1=float(np.percentile(v, 25)), q3=float(np.percentile(v, 75)))
+    ch = select(feas_sets)
+    union_pick = {k: ch[k] for k in ('ga_seed', 'gen', 'cand_id', 'f1', 'f2', 'feasible')} if ch else None
     if n_feas * 2 < n_seeds or not per:
         rows.append(dict(kind='send_to_HIL', controller=ctrl, feasible=False,
                          note=f'stop: {n_seeds - n_feas} of {n_seeds} seeds infeasible: tell Liam (S04 5)'))
     else:
-        ch = select(feas_sets)
         rows.append(dict(kind='send_to_HIL', controller=ctrl, ga_seed=ch['ga_seed'], feasible=True, gen=ch['gen'],
                          cand_id=ch['cand_id'], f1=ch['f1'], f2=ch['f2'], **edge_report(dom, ch['xga']),
                          **gain_cols(dom, ch)))
-    return rows, dict(n_seeds=n_seeds, n_feasible_seeds=n_feas, per_seed_selected=stats)
+    return rows, dict(n_seeds=n_seeds, n_feasible_seeds=n_feas, per_seed_selected=stats, union_pick=union_pick)
 
 
 def seed_error_rates(evals, ctrl, seeds=None):
@@ -1135,7 +1142,7 @@ def ngoai_bang_counts(history, ctrl):
     return dict(sorted(out.items()))
 
 
-POP_COLS = ['controller', 'ga_seed', 'gen', 'cand_id', 'feasible', 'nondominated_feasible', 'nondominated_in_group',
+POP_COLS = ['controller', 'budget_level', 'ga_seed', 'gen', 'cand_id', 'feasible', 'nondominated_feasible', 'nondominated_in_group',
             'f1', 'f2', 'g1', 'g2', 'g3', 'g4', 'g5', 'id_note', 'gains']
 
 
@@ -1154,7 +1161,8 @@ def population_rows(ctrl, finals, nd_only=False):
         for p in pts:
             if nd_only and id(p) not in nd_g:
                 continue
-            rows.append(dict(controller=ctrl, ga_seed=seed, gen=p['gen'], cand_id=p['cand_id'], feasible=p['feasible'],
+            rows.append(dict(controller=ctrl, budget_level=p.get('budget_level', ''), ga_seed=seed,
+                             gen=p['gen'], cand_id=p['cand_id'], feasible=p['feasible'],
                              nondominated_feasible=id(p) in nd_f, nondominated_in_group=id(p) in nd_g, f1=p['f1'],
                              f2=p['f2'], **{f'g{i}': p[f'g{i}'] for i in range(1, N_CONSTR + 1)},
                              id_note=p.get('id_note', ''),
@@ -1737,16 +1745,17 @@ def sens_after(a):
 
 def stop_clamp(a, reason, elapsed_s=0, lock=None):
     """Record the clamp failure under sealed/ and close the GA phase without a selection."""
-    rel = f'sealed/{a.phase}/{a.controller}/stop.json'
+    ctrl = 'PID'  # check_attempt_clamp and the missing-channel guard both concern PID
+    rel = f'sealed/{a.phase}/{ctrl}/stop.json'
     path = os.path.join(a.out, *rel.split('/'))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
-        json.dump(dict(phase=a.phase, controller=a.controller, stop=str(reason)), f, indent=1)
-    log_phase(a.out, dict(phase=a.phase, controller=a.controller, jobs=a.jobs, machine=a.machine, status='stopped',
+        json.dump(dict(phase=a.phase, controller=ctrl, stop=str(reason)), f, indent=1)
+    log_phase(a.out, dict(phase=a.phase, controller=ctrl, jobs=a.jobs, machine=a.machine, status='stopped',
                           elapsed_s=elapsed_s, stop_file=rel))
     if lock is not None:
         write_root_meta(a.out, a.dll, lock)
-    print(f'STOP: {a.controller} clamp check failed during {a.phase}; see {rel}')
+    print(f'STOP: {ctrl} clamp check failed during {a.phase}; see {rel}')
     return 2
 
 
@@ -1754,7 +1763,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--phase', required=True, choices=('trial', 'main', 'post', 'sens_after', 'doi_chung_s3'))
     ap.add_argument('--out', required=True)
-    ap.add_argument('--controller', choices=s3.CONTROLLERS)
+    ap.add_argument('--controller', choices=s3.CONTROLLERS,
+                    help='controller for the trial. Main runs all locked controllers in PID, ADRC order')
     ap.add_argument('--s03', help='S03 run folder (meta.yaml, levels.csv, sealed/levels_sangloc.csv, '
                                   'sealed/design.csv, sealed/runs.csv)')
     ap.add_argument('--s03-unsealed', action='store_true',
@@ -1787,8 +1797,8 @@ def main():
         return post(a)
     if a.phase == 'sens_after':
         return sens_after(a)
-    if not a.controller or not a.s03:
-        sys.exit('--controller and --s03 are needed for the trial and main phases')
+    if not a.s03 or (a.phase == 'trial' and not a.controller):
+        sys.exit('--s03 is required for trial and main, and --controller for trial')
     if not a.tool_check and (a.pop, a.gen_base, a.gen_max) != (POP, GEN_BASE, GEN_MAX):
         sys.exit(f'budget is locked by S04 4.3 (pop {POP}, {GEN_BASE} / {GEN_MAX} generations); --tool-check to change it')
     if not a.tool_check and a.seeds not in (None, list(SEEDS)):
@@ -1800,7 +1810,6 @@ def main():
                  '(--gate-speeds only with --tool-check)')
     if a.gen_base > a.gen_max or a.gen_base < 1:
         sys.exit('--gen-base must be in 1 .. --gen-max')
-    ctrl = a.controller
     s03_meta = s03_text(a.s03, 'meta.yaml')                     # C3-44: the guarded reader
     if s03_meta is None:
         sys.exit(f'{a.s03}/meta.yaml missing')
@@ -1826,12 +1835,23 @@ def main():
         require_classify()                    # C3-25: nothing is simulated without classify(); before read_domain,
     except s3.S03Stop as e:                   # which reads the W nodes through gain_table (S04 v6.10 2)
         sys.exit(str(e))
-    dom = read_domain(a.s03, ctrl)
     mu_mid = s03_mu[len(s03_mu) // 2]
     lock_path = os.path.join(a.out, 'lock.yaml')
+    controllers = [a.controller]
+    if a.phase == 'main':
+        if not os.path.isfile(lock_path):
+            sys.exit(f'{lock_path} missing: run --phase trial first (S04 4.3)')
+        with open(lock_path, encoding='utf-8') as f:
+            lock = json.load(f)
+        controllers = [c for c in s3.CONTROLLERS if c in lock['controllers']]
+        if a.controller and a.controller not in controllers:
+            sys.exit(f'{lock_path} does not lock {a.controller}: run its trial first')
+        if not controllers:
+            sys.exit(f'{lock_path} holds no controller trial')
+    domains = {ctrl: read_domain(a.s03, ctrl) for ctrl in controllers}
     a.machine = s03_jobs.machine_info(a.jobs)
     fw = fwsim.FirmwareSim(a.dll)
-    if ctrl == 'PID' and not getattr(fw, 'kep_cols', 0):
+    if 'PID' in controllers and not getattr(fw, 'kep_cols', 0):
         return stop_clamp(a, 'the DLL has no kep channel (fwsim_kep_cols = 0): a DLL without the clamp export '
                              'of S03 v8.6 section 11 item 6 (c) cannot run S04; rebuild it')
     if fw.build_info.get('esp32', {}).get('dirty', True):
@@ -1842,11 +1862,13 @@ def main():
     unsealed = a.s03_unsealed and not a.tool_check
     fp = fingerprint(a.dll, a.s03, unsealed=unsealed)
     check_s03_sealed(fp, a.tool_check)            # S04 v6.7 section 8
-    check_s03_ket_qua(a.s03, [ctrl] if a.tool_check else list(s3.CONTROLLERS))   # C3-41 (main: both, S03 3.1b item 11)
+    check_s03_ket_qua(a.s03, controllers if a.tool_check else list(s3.CONTROLLERS))
     check_s03_manifest(a.s03, fp)                                                # C3-41
     src_diff = check_s03_source(s03_meta, fp, a.dll, a.tool_check)   # S4C-2: the source the S03 run used
 
     if a.phase == 'trial':
+        ctrl = a.controller
+        dom = domains[ctrl]
         tdir = os.path.join(a.out, 'trial', ctrl)
         if os.path.isdir(tdir) and os.listdir(tdir):
             sys.exit(f'{tdir} already holds data: use a new folder')
@@ -1892,7 +1914,7 @@ def main():
         os.makedirs(tdir, exist_ok=True)
         L_new = dict(tool_check=a.tool_check, domain=dom, s03_run=os.path.abspath(a.s03), speeds=gate, eval_mu=eval_mu,
                      mu_decision=decision, mu_rule_report=report, pop=a.pop, gen_rule=dict(base=a.gen_base, multiplier=2), T_GA=hours,
-                     seeds=list(a.seeds or SEEDS), preconditions=pre, n_gen='set by this trial (S04 4.3)',
+                     seeds=list(a.seeds or SEEDS), preconditions=pre, n_gen=a.gen_base,
                      nguon_mien='W', ly_do=gain_table.TABLE_VERSION)                # nguon_mien, ly_do (S04 v6.7 9.6)
         # S4C-12: the root meta.yaml holds the locked items and the pymoo reading before the GA runs
         write_root_meta(a.out, a.dll, dict(lock, controllers=dict(lock['controllers'], **{ctrl: L_new})),
@@ -1901,13 +1923,13 @@ def main():
         ref = (D, HV_REF_F2)                    # S04 v6.8 section 4.2: fixed reference, the default gains do not run
         ev = Evaluator(fw, a.dll, ctrl, gate, eval_mu, work, jobs=a.jobs)
         history, hv_rows = [], []
+        trial_start = time.monotonic()
         try:
-            final, n_gen, extended = run_seed(ev, dom, SEEDS[0], a.pop, a.gen_base, ref, history, hv_rows)
+            final, n_gen, _ = run_seed(ev, dom, SEEDS[0], a.pop, a.gen_base, ref, history, hv_rows)
         except ClampStop as e:
             return stop_clamp(a, e, round(time.time() - t0), lock)
+        trial_s = time.monotonic() - trial_start
         feasible_final = any(p['feasible'] for p in final)
-        locked_gen = a.gen_base
-        stop = False
         check_eval_keys(ev.evals)                                             # S4C-13
         write_rows(os.path.join(tdir, 'history.csv'), history)
         write_rows(os.path.join(tdir, 'evals.csv'), ev.evals, EVAL_COLS)
@@ -1915,45 +1937,66 @@ def main():
         write_rows(os.path.join(tdir, 'pareto.csv'), pareto_rows(ctrl, {SEEDS[0]: final}), POP_COLS)
         write_rows(os.path.join(tdir, 'final_population.csv'), population_rows(ctrl, {SEEDS[0]: final}), POP_COLS)
         elapsed = time.time() - t0
-        L_new.update(n_gen=locked_gen, hv_ref=list(ref), trial_elapsed_s=elapsed,
-                     trial_generations=n_gen, trial_feasible_final=feasible_final, stop=None)
+        L_new.update(hv_ref=list(ref), trial_elapsed_s=trial_s, trial_runs=sum(r['attempt'] == 1 for r in ev.evals),
+                     trial_generations=n_gen, trial_candidates=len(history), trial_feasible_final=feasible_final, stop=None)
         lock['controllers'][ctrl] = L_new
         lock.update(s03_mu_levels=s03_mu, rule=SELECTION_RULE, pymoo=pymoo.__version__)
         with open(lock_path, 'w', encoding='utf-8') as f:
             json.dump(lock, f, indent=1, default=str)
         write_meta(os.path.join(tdir, 'meta.yaml'), a, fw, ctrl, dict(
-            phase='trial', elapsed_s=round(elapsed), generations=n_gen, extended=extended, locked_n_gen=locked_gen,
+            phase='trial', elapsed_s=round(elapsed), generations=n_gen, extended=False, locked_n_gen=a.gen_base,
             mu_decision=decision, eval_mu=eval_mu, speeds=gate, pop=a.pop, seeds_locked=L_new['seeds'],
             gen_rule=L_new['gen_rule'], hv_ref=list(ref), preconditions=pre,
             n_ngoai_bang=ngoai_bang_counts(history, ctrl).get(SEEDS[0], 0)), pymoo, eval_mu)
         log_phase(a.out, dict(phase='trial', controller=ctrl, jobs=a.jobs, machine=a.machine, elapsed_s=round(elapsed)))
         write_root_meta(a.out, a.dll, lock)
-        print(f'[{ctrl}] trial: {n_gen} generations, extended {extended}, feasible at the end {feasible_final}; '
-              f'locked n_gen {locked_gen}; {round(elapsed)} s -> {tdir}')
-        if stop:
-            print('STOP: no feasible point after the extended trial: tell Liam (S04 4.3)')
-            return 2
+        print(f'[{ctrl}] trial: {n_gen} generations, {len(history)} candidates, feasible at the end {feasible_final}; '
+              f'locked n_gen {a.gen_base}; {round(elapsed)} s -> {tdir}')
         return 0
 
     # main phase
-    if not os.path.isfile(lock_path):
-        sys.exit(f'{lock_path} missing: run --phase trial first (S04 4.3)')
-    lock = json.load(open(lock_path, encoding='utf-8'))
-    L = lock['controllers'].get(ctrl)
-    if L is None:
-        sys.exit(f'{lock_path} does not lock {ctrl}: run its trial first')
-    if L.get('stop'):
-        sys.exit(f'{ctrl}: the trial stopped ({L["stop"]})')
     common = lock.get('common')
     if not common:
         sys.exit(f'{lock_path} has no common block (older script version): use a new folder')
-    if common['tool_check'] != a.tool_check or L.get('tool_check') != a.tool_check:          # S4C-1
+    if common['tool_check'] != a.tool_check:
         sys.exit('the lock and this run differ in --tool-check')
-    check_fingerprint(common, fp, 'main')                                                      # S4C-2
+    check_fingerprint(common, fp, 'main')
+    for ctrl in controllers:
+        check_main_lock(a, ctrl, lock['controllers'][ctrl], domains[ctrl], gate)
+    if not a.tool_check and set(controllers) != set(s3.CONTROLLERS):
+        sys.exit('B4: both controller trials are required to estimate levels 0 and 1 before the campaign')
+    hours = common.get('T_GA')
+    if not hours or not math.isfinite(hours) or hours <= 0 or any(
+            lock['controllers'][ctrl].get('T_GA', hours) != hours for ctrl in controllers):
+        sys.exit('T_GA must match the finite positive shared campaign lock')
+    runs = []
+    for ctrl in controllers:
+        L = lock['controllers'][ctrl]
+        ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], os.path.join(a.out, '_work'), jobs=a.jobs)
+        runs.append(ControllerBudget(ev, L, a.seeds or L['seeds']))
+    try:
+        deadline = run_budget_campaign(runs, hours, a.out)
+        results = [finish_main(a, fw, pymoo, run, deadline) for run in runs]
+    except ClampStop as e:
+        return stop_clamp(a, e, round(time.time() - t0), lock)
+    except s3.S03Stop as exc:
+        sys.exit(str(exc))
+    write_root_meta(a.out, a.dll, lock)
+    w = os.path.join(a.out, '_work')
+    if os.path.isdir(w) and not os.listdir(w):
+        os.rmdir(w)
+    return max(results)
+
+
+def check_main_lock(a, ctrl, L, dom, gate):
+    if L.get('stop'):
+        sys.exit(f'{ctrl}: the trial stopped ({L["stop"]})')
+    if L.get('tool_check') != a.tool_check:
+        sys.exit('the lock and this run differ in --tool-check')
     if not a.tool_check:                        # S4C-1: the controller's own trial had the full lock
         miss = [k for k in PRECONDITIONS if not (isinstance(L['preconditions'].get(k), str)
                                                  and L['preconditions'][k].strip())]
-        if miss or (L['pop'], L['gen_rule']['base']) != (POP, GEN_BASE) \
+        if miss or (L['pop'], L['gen_rule']['base'], L['n_gen']) != (POP, GEN_BASE, GEN_BASE) \
                 or L['seeds'] != list(SEEDS):
             sys.exit(f'{ctrl}: lock.yaml does not hold the S04 4.2-4.3 budget, seeds and preconditions '
                      f'(missing {miss}): not a main-run lock')
@@ -1961,38 +2004,32 @@ def main():
             or (L.get('nguon_mien'), L.get('ly_do')) != ('W', gain_table.TABLE_VERSION):
         sys.exit('the domain, its source, gate speeds or S03 run differ from lock.yaml (S04 7: locked before '
                  'the main runs)')
-    seeds = list(a.seeds or L['seeds'])
-    if not a.tool_check and seeds != L['seeds']:
-        sys.exit('seeds differ from lock.yaml')
+    if L['hv_ref'] != [D, HV_REF_F2]:
+        sys.exit(f'{ctrl}: lock.yaml must use the S04 4.2 HV reference (D, {HV_REF_F2:g})')
     if os.path.isfile(os.path.join(a.out, f'history_{ctrl}.csv')):
         sys.exit(f'{a.out} already holds the main runs of {ctrl}')
-    ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], os.path.join(a.out, '_work'), jobs=a.jobs)
-    history, hv_rows, finals = [], [], {}
-    ref = tuple(L['hv_ref'])
-    finished = {p['controller'] for p in _completed_phases(a.out) if p['phase'] == 'main'}
-    if not a.tool_check and set(lock['controllers']) != set(s3.CONTROLLERS):
-        sys.exit('B4: both controller trials are required to estimate levels 0 and 1 before the campaign')
-    reserve_s = sum(3 * other['trial_elapsed_s'] * len(other['seeds'])
-                    for c, other in lock['controllers'].items() if c != ctrl and c not in finished)
-    try:
-        finals, sel, stats = budget_levels(ev, dom, L, seeds, ref, history, hv_rows, a.out, reserve_s)
-        if sel[-1]['feasible']:
-            nodes = {axis['name']: axis['nodes'] for axis in dom}
-            pareto = nondominated([p for pts in finals.values() for p in pts if p['feasible']])
-            steps = []
-            try:
-                ch = hill_climb(ev, dom, nodes, pareto, history, steps, stats['budget_level'],
-                                time.monotonic() + stats['remaining_s'])
-                stats['hill_stop'] = ch.get('hill_stop', 'local')
-            finally:
-                write_rows(os.path.join(a.out, f'leo_doi_{ctrl}.csv'), steps)
-                merge_controllers(a.out)
-            sel[-1].update(budget_level=ch.get('budget_level', stats['budget_level']), ga_seed=ch['ga_seed'], gen=ch['gen'], cand_id=ch['cand_id'],
-                           f1=ch['f1'], f2=ch['f2'], **edge_report(dom, ch['xga']), **gain_cols(dom, ch))
-    except ClampStop as e:
-        return stop_clamp(a, e, round(time.time() - t0), lock)
-    except s3.S03Stop as exc:
-        sys.exit(str(exc))
+
+
+def finish_main(a, fw, pymoo, run, deadline):
+    ev, L, seeds = run.ev, run.lock, run.seeds
+    dom, ctrl = L['domain'], ev.ctrl
+    history, hv_rows = run.history, run.hv_rows
+    finals, sel, stats = run.finals, run.selections, run.stats
+    start = time.monotonic()
+    stats['remaining_s'] = deadline - start
+    steps = []
+    if sel[-1]['feasible']:
+        nodes = {axis['name']: axis['nodes'] for axis in dom}
+        pareto = nondominated([p for pts in finals.values() for p in pts if p['feasible']])
+        try:
+            ch = hill_climb(ev, dom, nodes, pareto, history, steps, stats['budget_level'], deadline)
+            stats['hill_stop'] = ch.get('hill_stop', 'local')
+        finally:
+            write_rows(os.path.join(a.out, f'leo_doi_{ctrl}.csv'), steps)
+            merge_controllers(a.out)
+        sel[-1].update(budget_level=ch.get('budget_level', stats['budget_level']), ga_seed=ch['ga_seed'],
+                       gen=ch['gen'], cand_id=ch['cand_id'], f1=ch['f1'], f2=ch['f2'],
+                       **edge_report(dom, ch['xga']), **gain_cols(dom, ch))
     errs = seed_error_rates(ev.evals, ctrl, seeds)
     n_ngoai = ngoai_bang_counts(history, ctrl)
     check_eval_keys(ev.evals)                                                   # S4C-13
@@ -2002,19 +2039,16 @@ def main():
                              (f'selected_{ctrl}.csv', sel, None)):
         write_rows(os.path.join(a.out, name), rows, cols)
     merge_controllers(a.out)
-    elapsed = time.time() - t0
+    elapsed = sum(level['elapsed_s'] for level in run.levels) + (time.monotonic() - start)
     write_meta(os.path.join(a.out, f'meta_{ctrl}.yaml'), a, fw, ctrl, dict(
         phase='main', elapsed_s=round(elapsed), seeds=seeds, n_gen=L['n_gen'], pop=L['pop'], eval_mu=L['eval_mu'],
         speeds=L['speeds'], selection=stats, seed_error_rates=errs, n_ngoai_bang_per_seed=n_ngoai,
         seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']]), pymoo, L['eval_mu'])
     log_phase(a.out, dict(phase='main', controller=ctrl, jobs=a.jobs, machine=a.machine, elapsed_s=elapsed, seeds=seeds,
-                          budget_level=stats['budget_level'], hill_candidates=sum(r['origin'] == 'chay_moi' for r in steps) if sel[-1]['feasible'] else 0))
-    write_root_meta(a.out, a.dll, lock)
-    w = os.path.join(a.out, '_work')
-    if os.path.isdir(w) and not os.listdir(w):
-        os.rmdir(w)
+                          budget_level=stats['budget_level'], hill_candidates=sum(r['origin'] == 'chay_moi' for r in steps)))
     send = sel[-1]
-    print(f'[{ctrl}] main: {len(seeds)} seeds, {stats["n_feasible_seeds"]} feasible, {round(elapsed)} s; '
+    print(f'[{ctrl}] main: level {stats["budget_level"]}, {stats["budget_note"]}, '
+          f'{len(seeds)} seeds, {stats["n_feasible_seeds"]} feasible, {round(elapsed)} s; '
           f'send_to_HIL: {"f1 %.4f f2 %.3f" % (send["f1"], send["f2"]) if send["feasible"] else send["note"]}')
     if any(e['over_10pct'] for e in errs.values()):
         print('NOTE: a seed has more than 10 % inconclusive, run_error or flagged runs (S04 3)')
@@ -2026,18 +2060,23 @@ SELECTION_RULE = ('section 5: f1* = min f1; keep f1 <= f1* + 0.01 m; min f2, the
                   'then seed; send_to_HIL on the union of the feasible non-dominated sets of the feasible seeds')
 
 
-# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 7 (4.3: HV_G is the HV of the last generation that ran)): v4 definition, may change; do not build more on it
 def budget_sufficient(selections, hv_rows, G, previous):
-    """B4. Compare selections within a level and the union winner across levels."""
+    """S04 §4.3 conditions 1–3 on one controller's completed level."""
     chosen = selections[-1]
-    seeds = [r for r in selections[:-1] if r['feasible']]
-    if not previous or not previous['feasible'] or not chosen['feasible'] or not seeds or len(seeds) != len(selections)-1:
+    seeds = selections[:-1]
+    if not seeds or not all(r['feasible'] for r in seeds) or not chosen['feasible'] or not previous or not previous['feasible']:
         return False
-    hv = {(r['ga_seed'], r['gen']): r['hv'] for r in hv_rows}
+    traces = {}
+    for row in hv_rows:
+        traces.setdefault(row['ga_seed'], {})[row['gen']] = row['hv']
     for r in seeds:
-        last = hv[r['ga_seed'], G]
-        # A zero denominator cannot establish condition 1.
-        if last <= 0 or abs(last - hv[r['ga_seed'], max(1, 3 * G // 4)]) / last > HV_EXT_REL:
+        trace = traces.get(r['ga_seed'], {})
+        ran = max(trace, default=0)
+        quarter = 3 * ran // 4
+        if not 1 <= ran <= G or quarter not in trace or trace[ran] <= 0:
+            return False
+        last = s3.exact(trace[ran])
+        if abs(last - s3.exact(trace[quarter])) > s3.exact(HV_EXT_REL) * last:
             return False
     f1 = [s3.exact(r['f1']) for r in seeds]
     tol = s3.exact(F1_TOL)
@@ -2048,49 +2087,100 @@ def budget_sufficient(selections, hv_rows, G, previous):
             and delta_f2 <= s3.exact(0.2) * s3.exact(previous['f2']))
 
 
-# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 7 (4.3: level 1 always runs; the T_GA check only from level 2)): v4 definition, may change; do not build more on it
-def budget_levels(ev, dom, lock, seeds, ref, history, hv_rows, out, reserve_s=0):
-    previous = None
-    level = 0
-    start = time.monotonic()
-    spent_before = sum(p['elapsed_s'] for p in _completed_phases(out) if p['phase'] == 'main')
-    deadline = start + 3600 * lock['T_GA'] - spent_before - reserve_s
-    # Use the trial and every finished level to estimate seconds per scheduled candidate.
-    measured_seconds = lock['trial_elapsed_s']
-    measured_candidates = lock['pop'] * lock['n_gen']
-    base_count = measured_candidates * len(seeds)
-    if 3 * len(seeds) * measured_seconds > deadline - start:
-        raise s3.S03Stop('T_GA cannot cover levels 0 and 1: report to THESIS and Liam')
-    while True:
+class ControllerBudget:
+    """Measurements, GA evidence and latest completed selection for one controller."""
+
+    def __init__(self, ev, lock, seeds):
+        self.ev, self.lock, self.seeds = ev, lock, seeds
+        self.history, self.hv_rows, self.levels = [], [], []
+        self.finals, self.selections, self.stats = {}, [], {}
+        self.measured_s = lock['trial_elapsed_s']
+        gates_per_candidate = len(lock['speeds']) * len(lock['eval_mu'])
+        self.base_runs = lock['pop'] * lock['n_gen'] * gates_per_candidate
+        self.measured_runs = lock.get('trial_runs', self.base_runs)
+
+    def estimate(self, level):
+        # When every candidate was rejected before simulation, only elapsed time
+        # per scheduled evaluation is available for the projection.
+        runs = self.measured_runs or self.base_runs * (1 + len(self.seeds) * (2**level - 1))
+        return self.measured_s / runs * self.base_runs * len(self.seeds) * 2**level
+
+    def run_level(self, level, estimate, deadline):
+        ev, lock = self.ev, self.lock
+        dom, ref = lock['domain'], tuple(lock['hv_ref'])
         pop = lock['pop'] * 2 ** ((level + 1) // 2)
         G = lock['n_gen'] * 2 ** (level // 2)
         level_start = time.monotonic()
         finals, generations, visited = {}, [], []
         first_eval = len(ev.evals)
-        for seed in seeds:
-            finals[seed], _, _ = run_seed(ev, dom, seed, pop, G, ref, visited, generations)
-        for rows in (ev.evals[first_eval:], generations, visited):
+        generations_per_seed, candidates_per_seed = {}, {}
+        for seed in self.seeds:
+            before = len(visited)
+            finals[seed], generations_per_seed[seed], _ = run_seed(ev, dom, seed, pop, G, ref, visited, generations)
+            candidates_per_seed[seed] = len(visited) - before
+        evals = ev.evals[first_eval:]
+        for rows in (evals, generations, visited, *finals.values()):
             for row in rows:
                 row['budget_level'] = level
-        history.extend(visited)
-        hv_rows.extend(generations)
+        self.history.extend(visited)
+        self.hv_rows.extend(generations)
         selections, stats = summarise(ev.ctrl, dom, finals)
         for row in selections:
             row['budget_level'] = level
-        enough = level >= 1 and budget_sufficient(selections, generations, G, previous)
-        measured_seconds += time.monotonic() - level_start
-        measured_candidates += pop * G * len(seeds)
-        next_seconds = measured_seconds / measured_candidates * base_count * 2 ** (level + 1)
-        remaining = deadline - time.monotonic()
-        if level == 0 and next_seconds > remaining:
-            raise s3.S03Stop('T_GA overrun after level 0: insufficient time for mandatory level 1')
-        if enough or (level >= 1 and next_seconds > remaining):
-            stats.update(budget_level=level, pop=pop, generations=G, budget_sufficient=enough,
-                         next_level_estimated_s=next_seconds, remaining_s=remaining,
-                         budget_note='đủ' if enough else 'ngân sách chưa đủ theo luật')
-            return finals, selections, stats
-        previous = selections[-1]
-        level += 1
+        enough = level >= 1 and budget_sufficient(selections, generations, G, self.stats.get('union_pick'))
+        end = time.monotonic()
+        elapsed = end - level_start
+        self.measured_s += elapsed
+        self.measured_runs += sum(row['attempt'] == 1 for row in evals)
+        self.levels.append(dict(budget_level=level, pop=pop, generations=G,
+                                nominal_candidates=pop * G * len(self.seeds), actual_candidates=len(visited),
+                                generations_per_seed=generations_per_seed, candidates_per_seed=candidates_per_seed,
+                                n_feasible_seeds=stats['n_feasible_seeds'], union_pick=stats['union_pick'],
+                                budget_sufficient=enough, estimated_s=estimate, elapsed_s=elapsed,
+                                overrun_s=max(0., elapsed - estimate),
+                                t_ga_overrun_s=max(0., end - deadline)))
+        stats.update(budget_level=level, pop=pop, generations=G, budget_sufficient=enough, levels=self.levels,
+                     budget_note='đủ' if enough else 'ngân sách chưa đủ theo luật')
+        self.finals, self.selections, self.stats = finals, selections, stats
+        return enough
+
+
+def run_budget_campaign(runs, hours, out, reserve_s=0):
+    """Run complete levels in controller order. Return the shared deadline for §5b."""
+    spent_s = sum(p['elapsed_s'] for p in _completed_phases(out) if p['phase'] == 'main')
+    remaining = hours * 3600 - spent_s - reserve_s
+    if 3 * sum(run.estimate(0) for run in runs) > remaining:
+        raise s3.S03Stop('T_GA cannot cover levels 0 and 1: report to THESIS and Liam')
+    deadline = time.monotonic() + remaining
+    active = list(runs)
+    for level in itertools.count():
+        estimates = [run.estimate(level) for run in active]
+        total = sum(estimates)
+        if level >= 2 and total > deadline - time.monotonic():
+            for run in active:
+                run.stats['next_level_estimated_s'] = total
+            break
+        continuing = []
+        for run, estimate in zip(active, estimates):
+            if not run.run_level(level, estimate, deadline):
+                continuing.append(run)
+        if not continuing:
+            break
+        active = continuing
+    return deadline
+
+
+def budget_levels(ev, dom, lock, seeds, ref, history, hv_rows, out, reserve_s=0):
+    """Single-controller entry point sharing the campaign level and admission rules."""
+    inputs = dict(lock, domain=dom, hv_ref=ref)
+    # Candidate-only evaluators have one timing unit per candidate.
+    inputs.setdefault('speeds', getattr(ev, 'speeds', (None,)))
+    inputs.setdefault('eval_mu', getattr(ev, 'mus', (None,)))
+    run = ControllerBudget(ev, inputs, seeds)
+    run.history, run.hv_rows = history, hv_rows
+    deadline = run_budget_campaign([run], lock['T_GA'], out, reserve_s)
+    run.stats['remaining_s'] = deadline - time.monotonic()
+    return run.finals, run.selections, run.stats
 
 
 def control_size(remaining_s, seconds_per_set):
@@ -2672,7 +2762,7 @@ interpretations:   # of this script, not written in S04 v5; Liam or THESIS corre
   - "S04 v6.6 (Liam 17/11 THESIS_SLIDE; script: Liam 17/11 CODE_FEAS 'Code + Codex 2 vong'): the GA domain is [L, H] of the original S03 grid (S03 v8.4: the extension only for the out-of-range check); levels of S03 v8.3 (H_nguon 'het luoi noi' or H above b) are refused; edge_limit names the grid ends 'het luoi', 'het luoi duoi' (limit 'vung ngoai bien chua khao sat bang GA') with the S03 kiem_ngoai_mien.csv result on that side (? without the file)"
   - "S04 v6.8 section 2 (C3-7): a flagged bound whose source is 'tran bang chan' (H = T, the range-table ceiling) adds to edge_limit the limit 'vung ngoai bang chan khong thuoc thi nghiem (DUT tu choi gain do)' with factor:side (written with its accents in the file); the two kinds of limit are joined by ' | '; no flag, no limit"
   - "mu rule (S04 v6.10 section 3): first attempts at every gate speed of middle-feasible sets in S1, S2 and S2b. A missing run, a non-ok status, a penalty flag or inconclusive Y1 fails the rule. Compare Y1 and the recorded g3_state, g4_state, g5_state at the three mu. Low and high mu must each be within 0.01 m of middle mu for Y2 and 0.4 1/s for Y3, using the inclusive S03 decimal comparison. An empty set of middle-feasible gains selects all three mu."
-  - "HV: exact 2-D staircase on the feasible non-dominated points of the population after each generation's survival, strictly inside the reference (S04 v6.8 4.2: (D; 800 1/s), fixed; a point with f1 >= D or f2 >= 800 adds 0 and is counted in hv.csv n_nd_on_or_beyond_ref); the trial rule compares generation gen_base with gen_base - 5 (15 and 20); with --tool-check and gen_base < 6 with generation 1"
+  - "HV uses the feasible non-dominated population after survival and the fixed reference (D, 800 1/s). n_nd_on_or_beyond_ref counts excluded boundary and outside points. Main compares the last completed generation with floor(3/4 of its number) for each seed. Generation 0 records the initial population evaluated in pymoo generation 1."
   - "pareto.csv: per seed's final population, the non-dominated points among the feasible points and, separately, among the infeasible points (column feasible; nondominated_feasible true only for the first group, nondominated_in_group true for both); always written with its header, also when empty; final_population.csv: every point of it with both flags (S04 8)"
   - "S04 v6.8 4.2: the HV reference no longer comes from the default gains; the trial does not run them (no evals.csv row with ga_seed 0, no default_f2 in lock.yaml)"
   - "per seed set (section 5): the feasible non-dominated points of the final population (pymoo algorithm.pop after the last generation)"
