@@ -17,8 +17,11 @@
 #define PIN_TFT_CS     10
 #define PIN_TFT_DC      9
 #define PIN_TFT_RST     8
-#define PIN_TFT_BL      7      /* driven HIGH; the wiring guide ties the module's LED pin to
-                                  3V3 instead (backlight current not taken from a GPIO) */
+/* GPIO7: NOT WIRED. The display's BL (backlight) pin goes to 3V3, never to GPIO7 (wiring guide
+ * section 2). The firmware holds GPIO7 LOW (Liam 29/11 at CODE_PANEL: "cho chân GPIO7 về mức
+ * thấp, tao vừa tháo chân đó ra rồi"; it was named PIN_TFT_BL and driven HIGH before, which read
+ * like "BL goes to GPIO7"). */
+#define PIN_GPIO7_UNUSED  7
 
 /* buttons: to GND when pressed, internal pull-up (+ 10-100 nF to GND per button) */
 #define PIN_BTN_NAV     4

@@ -604,8 +604,8 @@ const char *ui_profile_name(const pp_client_t *c, int i)
 
 const char *ui_begin(void)
 {
-    pinMode(PIN_TFT_BL, OUTPUT);
-    digitalWrite(PIN_TFT_BL, HIGH);
+    pinMode(PIN_GPIO7_UNUSED, OUTPUT);         /* not wired; held LOW (pins.h) */
+    digitalWrite(PIN_GPIO7_UNUSED, LOW);
     g_tft.init();
     g_tft.setRotation(3);                       /* landscape 480x320, turned 180 deg (Liam 29/11: screen upside down as mounted) */
     g_tft.fillScreen(BG);
