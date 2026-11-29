@@ -15,8 +15,7 @@ it writes is under the sealed folder it is given (section 3.1b item 13).
       classifiable, never-feasible set that is not run).
   5   scoring: every set first at the middle mu (g gate speeds); when feasible there
       (g1 = 0, g2..g5 <= 0 of s04_ga.score) 2g more runs at the low and high mu. Modes 'giua'
-      and 'ba_mu'; a run_error run makes the set unclassifiable in the mode; a run with tv_duty
-      missing or not finite arrives as run_error through s04_ga.tv_duty_run_error. Scores always
+      and 'ba_mu'; a run_error or any run with a penalty flag makes the set unclassifiable in the mode. Scores always
       on the first-attempt rows; the diagnosis rerun (attempt 2) never replaces a run.
   6-7 thresholds f1_min + F1_TOL per mode on S1; B_j the smallest box on the nodes of W holding
       the C_j sets of S1; B1 = hull(B_giua, B_ba_mu); a mode without a threshold (S1 had no
@@ -39,7 +38,7 @@ it writes is under the sealed folder it is given (section 3.1b item 13).
   11  sealed/sangloc/ket_qua.json is always written when the step ends: branch, reasons,
       thresholds, boxes, the per-mode per-set counts, the outermost-layer count, the feasible
       share inside the final domain and the float32 duplicate count.
-  12  determinism: the first DET_ROWS rows of S1 without a run_error (and not ngoai_bang) run
+  12  determinism: the first DET_ROWS rows of S1 without a run_error or penalty flag (and not ngoai_bang) run
       again in new processes through the same scoring path; log SHA-256 and every field from
       'status' on must be equal bit for bit.
 
@@ -95,7 +94,7 @@ CHUNK = 20                      # gain sets per worker job
 DET_ROWS = 5                    # item 12: rows of S1 run again
 BRANCH_PRIORITY = ('khong_chay_sang_loc', 'du_phong_khong_nguong', 'du_phong_loi_chay', 'du_phong_kiem')
 LEVEL_SL_COLS = s3.LEVEL_COLS + ['nguon_mien', 'ly_do']        # sealed/levels_sangloc.csv (section 7)
-EVAL_SL_COLS = ['controller', 'set', 'row'] + s4.EVAL_COLS[1:] + [c + '_state' for c in s4.MU_RULE_GATE]  # evals_<set>.csv; ga_seed, gen, cand_id stay empty
+EVAL_SL_COLS = ['controller', 'set', 'row'] + s4.EVAL_COLS[1:]  # ga_seed, gen, cand_id stay empty
 POINTS_COLS = (['controller', 'set', 'row'] + [f'u{k}' for k in range(1, 8)]
                + [f'x{k}' for k in range(1, 8)] + [f'x{k}_f32' for k in range(1, 8)] + ['ngoai_bang'])
 SCORE_KEYS = ['f1', 'f2', 'g1', 'g2', 'g3', 'g4', 'g5', 'status', 'n_runs', 'n_false', 'n_inconclusive',
@@ -333,7 +332,7 @@ def score_modes(rows, flag, speeds, mu_levels):
     ba_mu = all 3g runs (only when the set is feasible at the middle mu; else it is not feasible
     at three mu and step b was not run). rows = the eval rows of the set (empty for flag
     'ngoai_bang'); record keys phan_loai_duoc, kha_thi, buoc_b, ngoai_bang and the keys of
-    s4.score (None when not computed). A run_error makes the set unclassifiable in the mode.
+    s4.score (None when not computed). A run_error or flagged run makes the set unclassifiable in the mode.
     Check the planned keys, then score the attempted rows and omit not_run placeholders."""
     g = len(speeds)
     mu_mid = mu_levels[len(mu_levels) // 2]
@@ -350,7 +349,7 @@ def score_modes(rows, flag, speeds, mu_levels):
         raise s3.S03Stop(f'the middle-mu runs of a gain set are {len(mid)}, not {g} '
                          '(S03 3.1b item 5: tool error)')
     s_mid = s4.score([(r['mu'], r['v'], r) for r in mid if _ran(r)], False)
-    ok_mid = not any(r['status'] == 'run_error' for r in mid)
+    ok_mid = s_mid['n_run_error'] == 0
     feas_mid = feasible(s_mid)
     rec = {'giua': dict(s_mid, phan_loai_duoc=ok_mid, kha_thi=feas_mid, buoc_b=feas_mid,
                         ngoai_bang=False)}
@@ -360,7 +359,7 @@ def score_modes(rows, flag, speeds, mu_levels):
             raise s3.S03Stop('a gain set feasible at the middle mu lacks its 2g step-b runs '
                              '(S03 3.1b item 5: tool error)')
         s_all = s4.score([(r['mu'], r['v'], r) for r in first if _ran(r)], False)
-        rec['ba_mu'] = dict(s_all, phan_loai_duoc=not any(r['status'] == 'run_error' for r in first),
+        rec['ba_mu'] = dict(s_all, phan_loai_duoc=s_all['n_run_error'] == 0,
                             kha_thi=feasible(s_all), buoc_b=True, ngoai_bang=False)
     else:
         if rest:
@@ -542,10 +541,10 @@ def _diagnose(job, g, v, mu, row_no, timeout=None):
         again = s3.run_in_new_process(job['dll'], [(ctrl, g, v, mu)], job['work'],
                                       timeout=timeout)[0]
         digest = s4.digest_sha(again['digest']) if again.get('digest') else ''
-        return _eval_rec(ctrl, row_no, v, mu, 2, again['row'], digest)
+        return _eval_rec(ctrl, row_no, v, mu, 2, s4.apply_run_penalties(again['row']), digest)
     except Exception as exc:                     # a failed diagnosis is recorded
-        return _eval_rec(ctrl, row_no, v, mu, 2, dict(status='diagnosis_failed',
-                                                    error=f'{type(exc).__name__}: {exc}'))
+        row = dict(status='diagnosis_failed', error=f'{type(exc).__name__}: {exc}')
+        return _eval_rec(ctrl, row_no, v, mu, 2, s4.apply_run_penalties(row))
 
 
 def do_job(job, bao=None):
@@ -665,11 +664,10 @@ def _read_part(path, resume=None):
 
 
 def _eval_rec(ctrl, row_no, v, mu, attempt, row, log_sha256=''):
-    """Build an S04-shaped eval record with the shared penalty flags."""
+    """Project the attempt row onto the screening CSV columns."""
     r = {k: row.get(k, '') for k in EVAL_SL_COLS if k in row}
     r.update(controller=ctrl, ga_seed='', gen='', cand_id=row_no, v=v, mu=mu, attempt=attempt,
              log_sha256=log_sha256, cause='')
-    r.update(s4.run_values(row)[1])
     return r
 
 
@@ -679,12 +677,13 @@ def _crashed_rows(job, rows, active, why, diagnose):
     row_no, v, mu, attempt = active
     out = list(rows)
     if attempt == 1:
-        out.append(_eval_rec(ctrl, row_no, v, mu, 1,
-                             dict(status='run_error', completed='', error=why)))
+        error_row = s4.apply_run_penalties(dict(status='run_error', completed='', error=why))
+        out.append(_eval_rec(ctrl, row_no, v, mu, 1, error_row))
         out.append(diagnose(job, dict(job['rows'])[row_no], v, mu, row_no))
     else:
         # The first result already recorded the error, and its fresh-process rerun was interrupted.
-        out.append(_eval_rec(ctrl, row_no, v, mu, 2, dict(status='diagnosis_failed', error=why)))
+        error_row = s4.apply_run_penalties(dict(status='diagnosis_failed', error=why))
+        out.append(_eval_rec(ctrl, row_no, v, mu, 2, error_row))
     mu_mid = job['mu_levels'][len(job['mu_levels']) // 2]
     levels = [mu_mid] if mu == mu_mid else [m for m in job['mu_levels'] if m != mu_mid]
     planned = [(speed, level) for level in levels for speed in job['speeds']]
@@ -1037,12 +1036,12 @@ def eval_csv_rows(set_name, records, evals):
 def determinism_check(set_name, rows_by_ctrl, evals_by_ctrl, dll, speeds, mu_levels, work, n_proc,
                       log_path):
     """Item 12: per controller the first DET_ROWS rows of the set (row order) that are not
-    ngoai_bang and have no first-attempt run with status 'run_error' (fewer: all of them; none:
+    ngoai_bang and have no first-attempt run with an error or penalty flag (fewer: all of them; none:
     skipped and recorded) run again through run_jobs — new processes, the same job format and
-    the same scoring path (safe_run_gate + the tv_duty conversion, NOT s3.run_in_new_process).
+    the same safe_run_gate and penalty path.
     For every first-attempt run (v, mu) of the first pass the rerun must have the same set of
     (v, mu) runs, the same log_sha256 and every column of EVAL_SL_COLS from 'status' on equal
-    bit for bit; a rerun row with status run_error counts as different. Returns (CSV rows:
+    bit for bit; a rerun row with an error or penalty flag counts as different. Returns (CSV rows:
     controller, set, row, v, mu, log_arrays_equal, fields_equal; {ctrl: [row numbers chosen]})."""
     t0 = _clock()
     chosen, jobs = {}, []
@@ -1051,7 +1050,7 @@ def determinism_check(set_name, rows_by_ctrl, evals_by_ctrl, dll, speeds, mu_lev
         for r in records:
             if r['flag'] != 'ok' or len(todo) >= DET_ROWS:
                 continue
-            if any(e.get('attempt') == 1 and e.get('status') == 'run_error'
+            if any(e.get('attempt') == 1 and s4.run_error_or_missing(e)
                    for e in evals_by_ctrl.get(ctrl, {}).get(r['row'], [])):
                 continue
             todo.append(r)
@@ -1076,7 +1075,7 @@ def determinism_check(set_name, rows_by_ctrl, evals_by_ctrl, dll, speeds, mu_lev
             for e1 in first:
                 e2 = back.get((e1['v'], e1['mu']))
                 eq_log = e2 is not None and e2.get('log_sha256') == e1.get('log_sha256')
-                eq_fields = (e2 is not None and e2.get('status') != 'run_error' and same_set
+                eq_fields = (e2 is not None and not s4.run_error_or_missing(e2) and same_set
                              and all(s3._bits(e2.get(k)) == s3._bits(e1.get(k)) for k in DET_FIELDS))
                 rows.append(dict(controller=ctrl, set=set_name, row=row_no, v=e1['v'], mu=e1['mu'],
                                  log_arrays_equal=eq_log, fields_equal=eq_fields))
@@ -1187,8 +1186,9 @@ def loi_s0_doc(controllers, records, evals, dem):
     for ctrl in controllers:
         for r in records[ctrl]:
             for e in evals[ctrl].get(r['row'], []):
-                if e.get('attempt') == 1 and e.get('status') == 'run_error':
-                    doc['luot_loi'].append(dict(controller=ctrl, pha='lan_1', ma_loi='run_error'))
+                if e.get('attempt') == 1 and _ran(e) and s4.run_error_or_missing(e):
+                    code = 'run_error' if e['status'] == 'run_error' else 'thieu_so'
+                    doc['luot_loi'].append(dict(controller=ctrl, pha='lan_1', ma_loi=code))
                 elif e.get('attempt') == 2:
                     code = {'run_error': 'run_error', 'diagnosis_failed': 'diagnosis_failed'}.get(
                         e.get('status'), 'diagnosis_completed')

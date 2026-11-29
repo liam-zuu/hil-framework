@@ -252,14 +252,17 @@ def test_score_modes_run_error():
         sl.score_modes([], 'ok', [0.5], MU)
 
 
-def test_score_modes_tv_duty_and_ngoai_bang():
-    """item 5: tv_duty missing or not finite arrives as run_error through s4.tv_duty_run_error
-    (unclassifiable); ngoai_bang is classifiable, never feasible, scores g1 = g and 3g."""
-    for bad in (float('nan'), '', None):
-        r = s4.tv_duty_run_error(dict(status='ok', completed='true', tv_duty=bad))
-        assert r['status'] == 'run_error'
-    rec = sl.score_modes([dict(_erow(0.5, MU_MID), status='run_error')], 'ok', [0.5], MU)
-    assert not rec['giua']['phan_loai_duoc']
+def test_v76_score_modes_penalty_only_at_outer_mu():
+    rows = _rows()
+    rows[-1].update(pen_e_theta_cmd_max_deg='1', pen_e_perp_max='1')
+    rec = sl.score_modes(rows, 'ok', [0.5], MU)
+    assert rec['giua']['phan_loai_duoc'] and rec['giua']['kha_thi']
+    assert not rec['ba_mu']['phan_loai_duoc'] and not rec['ba_mu']['kha_thi']
+    assert (rec['ba_mu']['status'], rec['ba_mu']['n_run_error']) == ('ok', 1)
+
+
+def test_score_modes_ngoai_bang():
+    """A gain set outside the triangle is classifiable and has g1 = g or 3g."""
     rec = sl.score_modes([], 'ngoai_bang', [0.5], MU)
     for mode, n in (('giua', 1), ('ba_mu', 3)):
         r = rec[mode]
@@ -404,8 +407,7 @@ def test_sample_size_tool_check():
 def _fake_gate(e_mid=0.05, e_rest=None, bad=None, second_e=None, second_err=False, tv_nan=None):
     """A deterministic safe_run_gate: a feasible 'ok' row (every scored field below its bound)
     with e_perp_max = e_mid at the middle mu (e_rest elsewhere), or a 'run_error' row when
-    bad(g, v, mu) holds, or an 'ok' row with tv_duty NaN when tv_nan(g, v, mu) holds (the
-    evaluator turns it into a run_error, S04 tv_duty_run_error). gate.second flags the
+    bad(g, v, mu) holds, or an 'ok' row with tv_duty NaN when tv_nan(g, v, mu) holds. gate.second flags the
     determinism rerun (item 12 tests)."""
     def gate(fw, path, ctrl, g, v, mu):
         if gate.second and second_err:
@@ -420,7 +422,8 @@ def _fake_gate(e_mid=0.05, e_rest=None, bad=None, second_e=None, second_err=Fals
             if ctrl == 'PID' else dict(kep_frac_vx='', kep_frac_vy='', kep_frac_wz='', kep_note='')
         return dict(status='ok', completed='true', e_perp_max=e, tv_duty=tv, sat_frac=0.0,
                     t_end=1.0, e_theta_lane_max_deg=0.5, e_theta_cmd_max_deg=0.5, ds_absmax=1.0,
-                    e_trk_max=0.05, e_bao_max=0.02, **kep), {'t': np.arange(3.0)}  # C3-48
+                    e_trk_max=0.05, e_bao_max=0.02, g3_state='dat', g4_state='chua_ket_luan',
+                    g5_state='khong_dat', **kep), {'t': np.arange(3.0)}
     gate.second = False
     return gate
 
@@ -749,30 +752,35 @@ def test_run_step_determinism_rows_skip(tmp_path, monkeypatch):
     assert {r['row'] for r in det if r['controller'] == 'PID'} == {'1', '2', '3', '5', '6'}
 
 
-def test_run_step_tv_duty_real_path(tmp_path, monkeypatch):
-    """item 5: an 'ok' run with tv_duty NaN becomes a run_error through s4.tv_duty_run_error at
-    the run level (attempt 1 'run_error' with the tv_duty reason, the diagnosis rerun exists as
-    attempt 2), the set is unclassifiable in both modes and counted in the 10 % numerator."""
+def test_v76_run_step_counts_flagged_sets_s0_s1(tmp_path, monkeypatch):
+    u_s0 = np.full((40, 7), 0.5)
+    u_s0[:3] = 0.9
     u_s1 = np.full((100, 7), 0.5)
     u_s1[:5] = 0.9                            # pos_kp ~91: the tv_nan rows
-    res, W = _run(tmp_path, monkeypatch, _screen(40, 100, dict(S1=u_s1, S2=0.5, S2b=0.5)),
-                  _fake_gate(tv_nan=lambda g, v, mu: 60.0 < g['pos_kp'] < 100.0))
-    evals = _read_csv(tmp_path / 'sangloc' / 'evals_S1.csv')
-    err = [r for r in evals
-           if r['controller'] == 'PID' and r['row'] == '1' and r['attempt'] == '1']
-    assert len(err) == 1 and err[0]['status'] == 'run_error' and 'tv_duty' in err[0]['error']
-    assert any(r['controller'] == 'PID' and r['row'] == '1' and r['attempt'] == '2'
-               for r in evals)
+    res, _ = _run(tmp_path, monkeypatch, _screen(40, 100, dict(S0=u_s0, S1=u_s1, S2=0.5, S2b=0.5)),
+                  _fake_gate(tv_nan=lambda g, v, mu: 60.0 < g['pos_kp'] < 100.0), speeds=(.2, .5))
+    for folder, sample in [('sangloc_thu', 'S0'), ('sangloc', 'S1')]:
+        evals = _read_csv(tmp_path / folder / f'evals_{sample}.csv')
+        first = [r for r in evals if r['controller'] == 'PID' and r['row'] == '1']
+        assert len(first) == 2
+        for r in first:
+            assert (r['status'], r['attempt'], r['pen_tv_duty'], float(r['tv_duty'])) == ('ok', '1', '1', 1e6)
+            assert [r[f'g{i}_state'] for i in (3, 4, 5)] == ['dat', 'chua_ket_luan', 'khong_dat']
+    errors = json.loads((tmp_path / 'sangloc_thu' / 'loi_S0.json').read_text(encoding='utf-8'))
+    assert errors['n_bo_khong_phan_loai']['PID'] == dict(giua=3, ba_mu=3)
+    assert [e['ma_loi'] for e in errors['luot_loi']
+            if e['controller'] == 'PID' and e['pha'] == 'lan_1'] == ['thieu_so'] * 6
     scores = _read_csv(tmp_path / 'sangloc' / 'score_S1.csv')
-    for r in scores:
-        if r['controller'] == 'PID' and r['row'] == '1':
-            assert r['phan_loai_duoc'] == 'false'
+    flagged = [r for r in scores if r['controller'] == 'PID' and r['row'] == '1']
+    assert {r['che_do'] for r in flagged} == set(sl.MODES)
+    assert all(r['phan_loai_duoc'] == r['kha_thi'] == 'false' for r in flagged)
     doc = _ket_qua(tmp_path)
     for m in sl.MODES:
         t = doc['PID']['che_do'][m]['tap']['S1']
         assert t['n_bo_gain'] - t['n_phan_loai_duoc'] == 5   # in the 10 % numerator
     pha = {p['pha']: p for p in res['pha']}
-    assert pha['S1']['n_chay_lai_chan_doan'] > 0
+    assert pha['S0']['n_chay_lai_chan_doan'] == pha['S1']['n_chay_lai_chan_doan'] == 0
+    assert doc['PID']['kiem_tat_dinh']['dong'] == [6, 7, 8, 9, 10]
 
 
 def test_run_step_error_limit_boundary(tmp_path, monkeypatch):
@@ -1085,14 +1093,14 @@ def test_c3_55_clamp_stop_precedes_tv_and_later_evaluations(tmp_path, monkeypatc
             row.update(kep_note='kep_lech set', tv_duty=tv_duty)
         return row, log
 
-    convert_tv = s4.tv_duty_run_error
+    prepare = s4.apply_run_penalties
 
     def convert(row):
         tv_checks.append(row)
-        return convert_tv(row)
+        return prepare(row)
 
     monkeypatch.setattr(s4, 'safe_run_gate', gate)
-    monkeypatch.setattr(s4, 'tv_duty_run_error', convert)
+    monkeypatch.setattr(s4, 'apply_run_penalties', convert)
     monkeypatch.setattr(sl, '_firmware', lambda _: None)
     job = _job_pid('J', tmp_path, _five_rows(1), speeds=(0.2, 0.5))
     with pytest.raises(s4.ClampStop, match='kep_lech set'):
@@ -1326,6 +1334,8 @@ def test_c3_40_diagnosis_fails(tmp_path, monkeypatch):
     assert rows[0]['status'] == 'run_error' and 'worker process died' in rows[0]['error']
     assert rows[1]['attempt'] == 2 and rows[1]['status'] == 'diagnosis_failed'
     assert 'child process failed (9)' in rows[1]['error']
+    for r in rows[:2]:
+        assert [r[k] for k in ('g3_state', 'g4_state', 'g5_state')] == ['chua_ket_luan'] * 3
 
 
 def test_c3_40_exit_at_start_is_a_tool_error(tmp_path, monkeypatch):

@@ -1087,9 +1087,13 @@ def test_c2b_cli_rejects_nonpositive_jobs(monkeypatch, capsys):
     assert '--jobs must be >= 1' in capsys.readouterr().err
 
 
-def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch):
+@pytest.mark.parametrize('first, expected', [
+    (R(status='run_error', completed=''), [(1, 'run_error'), (2, 'ok')]),
+    (R(tv=None), [(1, 'ok')]),
+], ids=['run_error', 'missing_tv_duty'])
+def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch, first, expected):
     def gate(fw, path, ctrl, g, v, mu):
-        return (R(tv=None) if v == .2 else dict(R(), kep_note='kep_lech')), None
+        return (first if v == .2 else dict(R(), kep_note='kep_lech')), None
 
     def diagnose(dll, runs, work):
         assert runs == [('PID', G_PID, .2, .5)]
@@ -1102,7 +1106,7 @@ def test_c2b_diagnosis_precedes_later_clamp_stop(monkeypatch):
     ev = s4.Evaluator(None, 'x.dll', 'PID', [.2, .5], [.5], 'w')
     with pytest.raises(s4.ClampStop, match='kep_lech'):
         ev.generation([G_PID], 1, 1, lambda worker, tasks: map(worker, reversed(list(tasks))))
-    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(.2, 1, 'run_error'), (.2, 2, 'ok')]
+    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(.2, a, s) for a, s in expected]
 
 
 @pytest.mark.parametrize('hv, spread, f1, f2, enough', [
@@ -1119,10 +1123,50 @@ def test_v610_budget_conditions(hv, spread, f1, f2, enough):
     assert s4.budget_sufficient(selections, trace, 40, dict(pick, f1=.03, f2=10)) == enough
 
 
-def test_extended_trial_equals_a_straight_run(monkeypatch):
-    """S4C-16: the trial that goes on to gen_max is the same NSGA-II run as one of gen_max generations."""
+@pytest.mark.parametrize('initial, quarter, last, enough', [
+    (99., 101., 100., True), (98., 101., 100., False),
+    (99., 101.01, 100., False), (0., 0., 0., False)])
+def test_v77_budget_early_hv_per_seed(initial, quarter, last, enough):
+    picks = [dict(ga_seed=i, feasible=True, f1=.03, f2=2.) for i in (1, 2, 3)]
+    trace = [dict(ga_seed=seed, gen=g, hv=h) for seed, pairs in enumerate((
+        [(0, initial), (1, last)], [(3, 0), (4, quarter), (5, 0), (6, last)],
+        [(15, last), (20, last)]), start=1) for g, h in pairs]
+    assert s4.budget_sufficient([*picks, picks[0]], trace, 20, picks[0]) == enough
+
+
+def test_v77_run_seed_no_offspring_uses_initial_population(monkeypatch):
+    from pymoo.core.mating import Mating
+    from pymoo.core.population import Population
+    monkeypatch.setattr(Mating, 'do', lambda *args, **kwargs: Population.empty())
+    ev, history, hv = FakeEv(), [], []
+    ref = (s4.D, s4.HV_REF_F2)
+    final, generations, _ = s4.run_seed(ev, DOM2, 1, 4, 20, ref, history, hv)
+    assert generations == 1 and len(history) == len(ev.calls) == 4
+    expected, _ = s4.hypervolume([p for p in final if p['feasible']], ref)
+    assert expected > 0 and [(r['gen'], r['hv']) for r in hv] == [(0, expected), (1, expected)]
+
+
+@pytest.mark.parametrize('f1, f2, old_f2, enough', [
+    (.02, 8., 10., True), (.04, 12., 10., True), (.0199, 10., 10., False),
+    (.0401, 10., 10., False), (.03, 7.99, 10., False), (.03, 12.01, 10., False),
+    (.03, 0., 0., True), (.03, .00001, 0., False)])
+def test_v77_budget_r2_two_sided_and_zero(f1, f2, old_f2, enough):
+    row = dict(ga_seed=1, feasible=True, f1=f1, f2=f2)
+    trace = [dict(ga_seed=1, gen=g, hv=10.) for g in (3, 4)]
+    assert s4.budget_sufficient([row, row], trace, 4, dict(row, f1=.03, f2=old_f2)) == enough
+
+
+def test_v77_budget_majority_infeasible():
+    points = {i: [P(.03, 1., x=(1.5, 2.), seed=i, feasible=i <= 2)] for i in s4.SEEDS}
+    picks, _ = s4.summarise('PID', DOM2, points)
+    assert not picks[-1]['feasible']
+    assert not s4.budget_sufficient(picks, [], 4, picks[0])
+
+
+def test_fixed_trial_budget_is_repeatable(monkeypatch):
+    """A rising HV leaves the trial at its planned generation count."""
     n = iter(range(1, 100))
-    monkeypatch.setattr(s4, 'hypervolume', lambda feas, ref: (float(next(n)), 0))     # rising HV: extends
+    monkeypatch.setattr(s4, 'hypervolume', lambda feas, ref: (float(next(n)), 0))
     ev1, ev2 = FakeEv(), FakeEv()
     h1, h2 = [], []
     f1, g1, e1 = s4.run_seed(ev1, DOM2, 3, 6, 5, (s4.D, 1e9), h1, [], log=lambda *_: None)
@@ -1193,9 +1237,9 @@ def test_default_gains_must_give_a_valid_reference(monkeypatch):
     monkeypatch.setattr(s3, 'defaults', lambda fw, c: dict(G_PID))   # v6.8 2: candidate() checks the gain set
     assert s4.default_f2(None, 'x.dll', 'PID', [0.2], 0.5, 'w')[3] is False
     for tv in (0.0, -3.0, float('nan'), float('inf')):                 # f2 not finite or not > 0
-        rows = iter([(dict(status='ok', completed='true', e_perp_max=0.02, tv_duty=tv), None)])
+        rows = iter([(R(tv=tv), None)])
         assert s4.default_f2(None, 'x.dll', 'PID', [0.2], 0.5, 'w')[3] is False, tv
-    rows = iter([(dict(status='ok', completed='true', e_perp_max=0.02, tv_duty=3.0), None)])
+    rows = iter([(R(tv=3.0), None)])
     assert s4.default_f2(None, 'x.dll', 'PID', [0.2], 0.5, 'w')[3] is True
 
 
@@ -1322,10 +1366,9 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     for ctrl in s3.CONTROLLERS:                                              # S04 v6.8 4.2: no default-gains run
         tr = list(csv.DictReader(open(out / 'trial' / ctrl / 'evals.csv')))
         assert tr and all(e['ga_seed'] != '0' for e in tr)
-    for ctrl in s3.CONTROLLERS:
-        monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--tool-check', '--controller', ctrl,
-                                          '--s03', str(d), '--seeds', '1', '2', '--dll', _DLL, '--out', str(out)])
-        s4.main()
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--tool-check',
+                                      '--s03', str(d), '--seeds', '1', '2', '--dll', _DLL, '--out', str(out)])
+    s4.main()
     m_adrc = yaml.safe_load(open(out / 'meta_ADRC.yaml', encoding='utf-8'))
     assert m_adrc['jobs'] == 1
     assert 'screen_u' not in open(out / 'meta_PID.yaml', encoding='utf-8').read()   # C3-45: stale wording gone
@@ -1346,7 +1389,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
             assert e['kep_note'] == ''
         else:
             assert all(e[k] == '' or math.isfinite(float(e[k])) for k in s4.KEP_FRAC_COLS)
-    sel = list(csv.DictReader(open(out / 'selected.csv')))
+    sel = list(csv.DictReader(open(out / 'selected.csv', encoding='utf-8')))   # V7-8: hill_note is Vietnamese
     hist = list(csv.DictReader(open(out / 'history.csv')))
     for send in (r for r in sel if r['kind'] == 'send_to_HIL'):
         h = next(r for r in hist if all(r[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
@@ -1419,8 +1462,8 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
         assert [r['baseline'] for r in mine] == ['true', 'false', 'false']
         assert all(r[f'{c_}_state'] in s4.og.STATES for r in mine for c_ in s4.og.CONDS)
         send = next(s for s in sel if s['controller'] == c and s['kind'] == 'send_to_HIL')
-        e = next(x for x in evals if (x['controller'], x['ga_seed'], x['gen'], x['cand_id'], x['attempt'])
-                 == (c, send['ga_seed'], send['gen'], send['cand_id'], '1'))
+        e = next(x for x in evals if x['attempt'] == '1' and all(
+            x[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
         assert float(mine[0]['e_perp_max']) == float(e['e_perp_max'])    # io_delay_ms 0 = the GA condition
     n = json.load(open(out / 'sens_after' / 'notes.json'))
     assert n['report_only'] is True and n['io_delay_ms_run'] == [1, 2] and n['measured_io_delay_ms'] is None
@@ -1440,8 +1483,8 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
         assert all(r['baseline'] == 'false' and r['tv_duty'] != '' for r in mine[1:])
         assert all(r[f'{c_}_state'] in s4.og.STATES for r in mine for c_ in s4.og.CONDS)
         send = next(s for s in sel if s['controller'] == c and s['kind'] == 'send_to_HIL')
-        e = next(x for x in evals if (x['controller'], x['ga_seed'], x['gen'], x['cand_id'], x['attempt'])
-                 == (c, send['ga_seed'], send['gen'], send['cand_id'], '1'))
+        e = next(x for x in evals if x['attempt'] == '1' and all(
+            x[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
         assert float(mine[0]['e_perp_max']) == float(e['e_perp_max'])    # baseline = the GA condition
         changed = {r['variant']: json.loads(r['plant_changed']) for r in mine[1:]}
         assert changed['R0.82_only'] == ['motor_R'] and changed['Vbatt11.1'] == ['V_batt']
@@ -1476,7 +1519,7 @@ def test_score_g3_g4_g5_are_maxima_over_runs():
     assert (s['pen_f1'], s['n_pen_runs']) == (0, 0)
 
 
-@pytest.mark.parametrize('key', s4.PEN_KEYS)
+@pytest.mark.parametrize('key', ['e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg'])
 @pytest.mark.parametrize('bad', [None, '', 'nan', float('nan'), float('inf'), 'x'])
 def test_missing_or_non_finite_quantity_is_penalised_and_flagged(key, bad):
     row = R()
@@ -1484,10 +1527,14 @@ def test_missing_or_non_finite_quantity_is_penalised_and_flagged(key, bad):
         del row[key]
     else:
         row[key] = bad
-    vals, flags = s4.run_values(row)
+    prepared = s4.validate_attempt_one('ADRC', row)
+    assert prepared[key] == 1e6 and prepared['pen_' + key] == 1 and prepared['status'] == 'ok'
+    vals, flags = s4.run_values(prepared)
     assert vals[key] == s4.PENALTY and flags['pen_' + key] == 1
     assert all(flags['pen_' + k] == 0 and vals[k] == float(R()[k]) for k in s4.PEN_KEYS if k != key)
     s = s4.score([(0.5, 0.2, row), (0.5, 0.5, R())], False)
+    assert s4.score([(0.5, 0.2, prepared), (0.5, 0.5, R())], False) == s
+    assert (s['n_run_error'], s['g1'], s['f2']) == (1, 0, 5.0)
     gi = {'e_perp_max': 'g2', 'e_trk_max': 'g3', 'e_bao_max': 'g4', 'e_theta_cmd_max_deg': 'g5'}[key]
     lim = s4.THETA_MAX_DEG if key == 'e_theta_cmd_max_deg' else s4.D
     assert s[gi] == pytest.approx((s4.PENALTY - lim) / lim) and s['n_pen_runs'] == 1
@@ -1506,9 +1553,9 @@ def test_run_error_flags_every_quantity_and_penalises_every_constraint():
 
 
 def test_score_refuses_a_constraint_that_is_not_finite(monkeypatch):
-    """S04 v6.2 section 3: G is checked finite before the optimiser (forced through run_values)."""
-    monkeypatch.setattr(s4, 'run_values', lambda row: ({k: float('inf') for k in s4.PEN_KEYS},
-                                                       {'pen_' + k: 0 for k in s4.PEN_KEYS}))
+    """G is checked before the optimiser even if preparation returns an infinite value."""
+    monkeypatch.setattr(s4, 'apply_run_penalties', lambda row: dict(row, e_perp_max=float('inf'),
+                                                                    **dict.fromkeys(s4.PEN_COLS, 0)))
     with pytest.raises(RuntimeError, match='not finite'):
         s4.score([(0.5, 0.2, R())], False)
 
@@ -1619,7 +1666,7 @@ class InfeasibleEv(FakeEv):
 @pytest.mark.parametrize('bad', ['g3', 'g4', 'g5'])
 def test_one_constraint_alone_leaves_no_feasible_point_and_no_send(bad):
     """R134C-13: candidates that break only G3, G4 or G5, evaluated through run_seed: no feasible point,
-    HV 0 every generation, the trial goes on to gen_max (HV_base = 0), and summarise sends nothing."""
+    HV 0 through the planned generations, and summarise sends nothing."""
     hist, hv_rows = [], []
     pts, n_gen, ext = s4.run_seed(InfeasibleEv(bad), DOM2, 1, 6, 5, (s4.D, 50.0), hist, hv_rows,
                                   log=lambda *_: None)
@@ -1918,78 +1965,124 @@ def test_seed_with_only_ngoai_bang_candidates_is_reported(monkeypatch):
     assert s4.seed_error_rates(ev.evals, 'ADRC', [1]) == {1: dict(rate=None, n=0, over_10pct=False)}
 
 
-@pytest.mark.parametrize('bad', [None, '', float('nan'), float('inf'), 'x'])
-def test_tv_duty_missing_or_not_finite_is_a_run_error_row(monkeypatch, bad):
-    """S04 v6.7 section 3 (9.7): a run that is not a run_error but whose tv_duty is missing or not
-    finite is recorded with status run_error at the run level (the other fields kept), before the
-    diagnosis rerun decision, and then treated as any run_error."""
-    bad_row = R()
-    if bad is None:
-        del bad_row['tv_duty']
-    else:
-        bad_row['tv_duty'] = bad
-    calls = iter([(R(), None), (bad_row, None)])
-    monkeypatch.setattr(s4, 'safe_run_gate', lambda *a, **k: next(calls))
-    monkeypatch.setattr(s3, 'run_in_new_process', lambda dll, jobs, work: [dict(row=R(), digest=None)])
-    ev = s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w')
-    s = ev.candidate(G_PID, 1, 1, 0)
-    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(0.2, 1, 'ok'), (0.5, 1, 'run_error'),
-                                                                       (0.5, 2, 'ok')]   # diagnosis ran
-    conv = ev.evals[1]
-    assert 'tv_duty' in conv['error'] and conv['completed'] == 'true'
-    assert all(conv['pen_' + k] == 1 for k in s4.PEN_KEYS)
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-    r = s4.seed_error_rates(ev.evals, 'PID')[1]
-    assert r['n'] == 2 and r['rate'] == 0.5
-
-
-def test_score_counts_a_missing_tv_duty_as_run_error():
-    """S04 v6.7 section 3: score() counts a missing / not finite tv_duty as a run_error also when the
-    caller did not convert the row."""
-    row = R()
-    del row['tv_duty']
-    s = s4.score([(0.5, 0.2, R()), (0.5, 0.5, row)], False)
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-    s = s4.score([(0.5, 0.2, R()), (0.5, 0.5, R(tv=float('nan')))], False)
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-
-
 @pytest.mark.parametrize('bad', [None, '', float('nan'), float('inf'), float('-inf'), 'x'])
-def test_score_fallback_uses_the_converted_row(bad):
-    """C3-9: score() converts every row itself (tv_duty_run_error): the SAME converted row gives the
-    score, the penalty flags and the counts, also when the caller did not convert (the fallback path)."""
-    bad_row = R()
+def test_v76_tv_penalty_before_score(monkeypatch, bad):
+    clean = R()
+    missing = R(tv=bad)
     if bad is None:
-        del bad_row['tv_duty']
-    else:
-        bad_row['tv_duty'] = bad
-    raw = [(0.5, 0.2, R()), (0.5, 0.5, bad_row)]
-    s = s4.score(raw, False)
-    ref = s4.score([(mu, v, s4.tv_duty_run_error(r)) for mu, v, r in raw], True)
-    assert s == ref
-    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('run_error', s4.PENALTY, s4.PENALTY, 2.0)
-    assert s['n_run_error'] == 1 and s['n_pen_runs'] == 1 and s['pen_f1'] == 1   # old code: 0, 0
-    assert s['g3'] == s['g4'] == (s4.PENALTY - s4.D) / s4.D
-    assert bad_row.get('status') == 'ok'                                       # the input row not mutated
+        del missing['tv_duty']
+    rows = iter([clean, missing])
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: (next(rows), None))
+    monkeypatch.setattr(s3, 'run_in_new_process', lambda *args: pytest.fail('unexpected diagnosis'))
+    score = s4.score
 
+    def check_score(runs, error):
+        first, second = [r for _, _, r in runs]
+        assert first['pen_tv_duty'] == 0
+        assert (second['status'], second['tv_duty'], second['pen_tv_duty']) == ('ok', 1e6, 1)
+        return score(runs, error)
 
-@pytest.mark.parametrize('bad', ['', float('nan'), float('inf'), float('-inf')])
-def test_tv_duty_error_then_successful_diagnosis_keeps_the_penalty(monkeypatch, bad):
-    """S04 v6.7 section 3 / C3-9: a run whose tv_duty is missing or not finite is a run_error at the
-    run level; the diagnosis rerun may succeed, but the candidate keeps the penalty, and the fallback
-    path of score (the row not converted) agrees with the converted main path."""
-    bad_row = R(tv=bad)
-    calls = iter([(R(), None), (bad_row, None)])
-    monkeypatch.setattr(s4, 'safe_run_gate', lambda *a, **k: next(calls))
-    monkeypatch.setattr(s3, 'run_in_new_process', lambda dll, jobs, work: [dict(row=R(), digest=None)])
-    ev = s4.Evaluator(None, 'x.dll', 'PID', [0.2, 0.5], [0.5], 'w')
+    monkeypatch.setattr(s4, 'score', check_score)
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2, .5], [.5], 'w')
     s = ev.candidate(G_PID, 1, 1, 0)
-    assert [(e['v'], e['attempt'], e['status']) for e in ev.evals] == [(0.2, 1, 'ok'), (0.5, 1, 'run_error'),
-                                                                       (0.5, 2, 'ok')]
-    assert (s['status'], s['n_run_error'], s['n_pen_runs'], s['pen_f1'], s['g1']) == \
-        ('run_error', 1, 1, 1, 2.0)
-    # the main path (candidate converts the row) and the fallback path (score converts it) agree
-    assert s == s4.score([(0.5, 0.2, R()), (0.5, 0.5, bad_row)], False)
+    assert [r['attempt'] for r in ev.evals] == [1, 1]
+    assert s == score([(.5, .2, clean), (.5, .5, missing)], False)
+    assert (s['status'], s['f1'], s['f2'], s['g1']) == ('ok', clean['e_perp_max'], 1e6, 1)
+    assert all(s[f'g{i}'] <= 0 for i in range(2, 6))
+    assert (s['n_run_error'], s['n_pen_runs'], s['pen_f1']) == (1, 1, 0)
+    assert (ev.evals[1]['tv_duty'], ev.evals[1]['pen_tv_duty']) == (1e6, 1)
+    assert all(ev.evals[1]['pen_' + k] == 0 for k in s4.PEN_KEYS if k != 'tv_duty')
+
+
+def test_v76_penalty_flags_count_once_per_first_attempt():
+    base = dict(R(), controller='PID', ga_seed='1', attempt='1', pen_tv_duty='0')
+    flagged = dict(base, pen_tv_duty='1', pen_e_bao_max='1', status='track_err')
+    rows = [base, flagged, dict(flagged, completed='inconclusive'), dict(base, status='run_error'),
+            dict(flagged, attempt='2')]
+    assert s4.seed_error_rates(rows, 'PID')[1] == dict(n=4, rate=.75, over_10pct=True)
+    s = s4.score([(.5, .2, base), (.5, .5, flagged)], False)
+    assert (s['g1'], s['f2'], s['n_pen_runs'], s['n_run_error']) == (1, 1e6, 1, 1)
+    assert s['g4'] == (1e6 - s4.D) / s4.D
+
+
+def test_v76_mu_rule_rejects_flagged_screening_run(tmp_path):
+    def mod(r):
+        r['pen_e_trk_max'] = int((r['point_id'], r['v'], r['mu']) == (1, .5, .6))
+    d = _s03_dir(tmp_path, _runs(mod))
+    decision, report = s4.mu_rule(str(d), 'PID', list(s3.SPEEDS), [.4, .5, .6])
+    assert decision == 'all' and report['points_failing'] == 1
+    assert (report['first'][0]['point_id'], report['first'][0]['v']) == ('1', .5)
+
+
+def test_v76_s3_counts_classifiable_sets(monkeypatch):
+    rows = iter([R(), R(bao=None)])
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: (next(rows), None))
+    ev = s4.Evaluator(None, 'x.dll', 'ADRC', [.2], [.5], 'w')
+    nodes = {k: [v, v] for k, v in G_ADRC.items()}
+    nodes['omega_c_xy'] = [G_ADRC['omega_c_xy'], 150.]
+    p = P(.02, 5., x=list(G_ADRC.values()))
+    points, report = s4.control_comparison(ev, nodes, np.array([[0.] * 7, [.1] * 7, [1.] * 7]), [p], p['x'])
+    assert [r['classifiable'] for r in points] == [True, False, True]
+    assert (report['n3'], report['n_unclassified'], report['n_outside_triangle']) == (2, 1, 1)
+
+
+def test_v76_clean_score_and_csv(tmp_path, monkeypatch):
+    states = dict(g3_state='dat', g4_state='chua_ket_luan', g5_state='khong_dat')
+    row = dict(R(), **states)
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: (row, None))
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2], [.5], 'w')
+    s = ev.candidate(G_PID, 1, 1, 0)
+    assert s == dict(f1=.02, f2=5., g1=0., g2=(.02-.1)/.1, g3=(.03-.1)/.1,
+                     g4=(.04-.1)/.1, g5=(2.-7.5)/7.5, status='ok', n_runs=1, n_false=0,
+                     n_inconclusive=0, n_track_err=0, n_run_error=0, pen_f1=0, n_pen_runs=0)
+    path = tmp_path / 'evals.csv'
+    s4.write_rows(path, ev.evals, s4.EVAL_COLS)
+    [saved] = s4.read_csv(path)
+    expected = dict(controller='PID', ga_seed='1', gen='1', cand_id='0', attempt='1', v='0.2', mu='0.5',
+                    **{k: str(v) for k, v in row.items()}, **dict.fromkeys(s4.PEN_COLS, '0'))
+    assert saved == {k: expected.get(k, '') for k in s4.EVAL_COLS}
+    assert {k: saved[k] for k in states} == states
+
+
+def test_v76_failed_gate_states_reach_evals(tmp_path, monkeypatch):
+    def fail(*args):
+        raise RuntimeError('no scored frames')
+
+    monkeypatch.setattr(s4, 'run_gate', fail)
+    monkeypatch.setattr(s3, 'run_in_new_process', fail)
+    ev = s4.Evaluator(None, 'x.dll', 'PID', [.2], [.5], str(tmp_path))
+    raw, log = s4.safe_run_gate(None, ev.path, 'PID', G_PID, .2, .5)
+    keys = ('g3_state', 'g4_state', 'g5_state')
+    assert raw['status'] == 'run_error' and log is None
+    assert [raw[k] for k in keys] == ['chua_ket_luan'] * 3
+    score = ev.candidate(G_PID, 1, 1, 0)
+    assert score['n_run_error'] == 1
+    path = tmp_path / 'evals.csv'
+    s4.write_rows(path, ev.evals, s4.EVAL_COLS)
+    rows = s4.read_csv(path)
+    assert [(r['attempt'], r['status']) for r in rows] == [('1', 'run_error'), ('2', 'diagnosis_failed')]
+    for r in rows:
+        assert [r[k] for k in keys] == ['chua_ket_luan'] * 3
+        assert all(r[k] == '1' for k in s4.PEN_COLS)
+
+
+@needs_dll
+def test_v76_missing_gate_maximum_keeps_frame_state(monkeypatch):
+    evaluate = s4.oge.evaluate_fig8
+
+    def without_maximum(*args, **kwargs):
+        summary, samples, frames = evaluate(*args, **kwargs)
+        del summary['e_bao_max']
+        return summary, samples, frames
+
+    monkeypatch.setattr(s4.oge, 'evaluate_fig8', without_maximum)
+    fw = fwsim.FirmwareSim(_DLL)
+    row, log = s4.safe_run_gate(fw, s4.o1.Path8(), 'PID', s3.defaults(fw, 'PID'), .2, .5)
+    assert row['status'] == 'ok' and log is not None
+    prepared = s4.apply_run_penalties(row)
+    assert (prepared['e_bao_max'], prepared['pen_e_bao_max'], prepared['g4_state']) == (1e6, 1, 'dat')
+    score = s4.score([(.5, .2, prepared)], False)
+    assert score['g4'] > 0 and score['g1'] == 0 and score['n_run_error'] == 1
 
 
 def test_hypervolume_reference_d_800():
@@ -2185,13 +2278,13 @@ def _c3_lock(out, s03, tool_check, ctrl='PID', dll=None):
     fp = s4.fingerprint(str(dll), str(s03), unsealed=not tool_check)
     dom = s4.read_domain(str(s03), ctrl)
     src = dict(nguon_mien='W', ly_do=s4.gain_table.TABLE_VERSION)
-    lock = dict(common=dict(tool_check=tool_check, s03_run=os.path.abspath(str(s03)), fingerprint=fp,
+    lock = dict(common=dict(tool_check=tool_check, s03_run=os.path.abspath(str(s03)), fingerprint=fp, T_GA=1,
                             s03_mu_levels=[0.4, 0.5, 0.6], unsealed=not tool_check, s03_source_diff=[]),
                 s03_mu_levels=[0.4, 0.5, 0.6], rule=s4.SELECTION_RULE, pymoo='0',
                 controllers={ctrl: dict(tool_check=tool_check, domain=dom,
                                         s03_run=os.path.abspath(str(s03)), speeds=list(s3.SPEEDS),
                                         eval_mu=[0.5], mu_decision='mid', mu_rule_report={}, trial_elapsed_s=1, T_GA=1,
-                                        pop=(4 if tool_check else s4.POP), n_gen=1,
+                                        pop=(4 if tool_check else s4.POP), n_gen=(1 if tool_check else s4.GEN_BASE),
                                         gen_rule=(dict(base=1, max=1) if tool_check else
                                                   dict(base=s4.GEN_BASE, max=s4.GEN_MAX)),
                                         seeds=([1] if tool_check else list(s4.SEEDS)),
@@ -2260,7 +2353,7 @@ def test_post_three_mu_findings_wait_for_liam(tmp_path, monkeypatch, case):
             tmp_path / 'a', monkeypatch,
             mu3_mod=lambda r, v, mu: r.update(g4_state='khong_dat') if (mu, v) == (0.4, 0.2) else None)
         assert rc == 2                                                  # Codex C3-8 (old code: 0)
-        assert notes['cho_liam'] == [dict(controller='PID', check='three_mu',
+        assert notes['cho_liam'] == [dict(controller='PID', check='three_mu', lan_thu=1,      # V7-8: post_checks carry lan_thu
                                         reasons=notes['notes']['PID three_mu']['findings'])]
         assert len(notes['cho_liam'][0]['reasons']) == 1
         assert 'mu=0.4' in notes['cho_liam'][0]['reasons'][0]
@@ -3510,7 +3603,7 @@ def test_c3_46_determinism_launch_failure_waits_for_liam(tmp_path, monkeypatch, 
     check = notes['notes']['PID determinism']
     assert check['all_equal'] is False and check['n_runs'] == 2
     assert check['reasons'][0] == f'PID: determinism worker failed ({error_type})'
-    assert notes['cho_liam'] == [dict(controller='PID', check='determinism', reasons=check['reasons'])]
+    assert notes['cho_liam'] == [dict(controller='PID', check='determinism', lan_thu=1, reasons=check['reasons'])]
     with (out / 'post_checks' / 'determinism.csv').open(encoding='utf-8') as f:
         det = list(csv.DictReader(f))
     assert len(det) == 2 and all(r['equal'] == 'false' for r in det)
@@ -3849,12 +3942,113 @@ def test_v610_budget_alternates_population_and_generations(tmp_path, monkeypatch
     lock = dict(pop=24, n_gen=20, T_GA=hours, trial_elapsed_s=1)
     seeds = list(s4.SEEDS)
     _, rows, stats = s4.budget_levels(ev, [dict(name='a', L=1., H=2., scale='log')],
-                                      lock, seeds, (1, 800), [], [], str(tmp_path))
+                                      lock, seeds, (s4.D, s4.HV_REF_F2), [], [], str(tmp_path))
     assert calls == [(24 * 2**((k+1)//2), 20 * 2**(k//2), seed) for k in range(expected + 1) for seed in seeds]
     assert rows[-1]['budget_level'] == stats['budget_level'] == expected
     assert stats['budget_sufficient'] is True
     with pytest.raises(s3.S03Stop, match='levels 0 and 1'):
-        s4.budget_levels(ev, [], dict(lock, T_GA=.001), seeds, (1, 800), [], [], str(tmp_path))
+        s4.budget_levels(ev, [], dict(lock, T_GA=.001), seeds, (s4.D, s4.HV_REF_F2), [], [], str(tmp_path))
+
+
+@pytest.mark.parametrize('seconds, delay_level, both_active, last_levels', [
+    (29, None, False, None),       # two controller trials predict 30 s for levels 0 + 1
+    (30, 0, False, (1, 1)),        # level 0 alone exhausts T_GA
+    (49, None, False, (1, 1)),     # 19 s left, ADRC needs 20 s
+    (50, None, False, (1, 2)),     # 20 s left, exactly enough for ADRC
+    (50, None, True, (1, 1)),      # 20 s left, both need another level
+    (70, 2, True, (2, 2)),         # PID overruns at level 2, ADRC still finishes it
+])
+def test_v77_main_shared_budget(tmp_path, monkeypatch, seconds, delay_level, both_active, last_levels):
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    hours = seconds / 3600
+    lock['common']['T_GA'] = hours
+    pid = lock['controllers']['PID']
+    pid.update(T_GA=hours, speeds=[.2], pop=2, n_gen=4, gen_rule=dict(base=4, multiplier=2),
+               seeds=list(s4.SEEDS), trial_elapsed_s=1, trial_runs=8)
+    lock['controllers']['ADRC'] = dict(pid, domain=s4.read_domain(str(s03), 'ADRC'))
+    (out / 'lock.yaml').write_text(json.dumps(lock), encoding='utf-8')
+    fw = types.SimpleNamespace(kep_cols=7, build_info={'esp32': {'dirty': False}})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: fw)
+
+    now, calls, hills = 0., [], []
+    monkeypatch.setattr(s4.time, 'monotonic', lambda: now)
+
+    def run_seed(ev, dom, seed, pop, G, ref, history, hv):
+        nonlocal now
+        k = {(2, 4): 0, (4, 4): 1, (4, 8): 2}[pop, G]
+        assert ref == (s4.D, 800.)
+        calls.append((k, ev.ctrl, seed))
+        short = k == 1 and ev.ctrl == 'PID' and seed == 1 and not both_active
+        actual = 1 if short else G
+        lo, hi = s4.ga_bounds(dom)
+        xga = (lo + hi) / 2
+        gains = s4.decode(dom, xga)
+        f2 = 15. if k >= 1 and (ev.ctrl == 'ADRC' or both_active) else 10.
+        for gen in range(1, actual + 1):
+            for cand in range(pop):
+                key = dict(controller=ev.ctrl, ga_seed=seed, gen=gen, cand_id=cand)
+                history.append(dict(key, **gains, f1=.03, f2=f2, status='ok'))
+                ev.evals.append(dict(key, v=.2, mu=.5, attempt=1, completed='true', status='ok'))
+        # A level-0 PID with just two feasible seeds still has a union winner for the next comparison.
+        feasible = k != 0 or ev.ctrl != 'PID' or both_active or seed <= 2
+        hv.extend(dict(controller=ev.ctrl, ga_seed=seed, gen=g, hv=10. if feasible else 0.)
+                  for g in range(actual + 1))
+        now += pop * G / 8
+        if k == delay_level and ev.ctrl == 'PID' and seed == 1:
+            now += 80
+        point = P(.03, f2, x=list(gains.values()), seed=seed, feasible=feasible)
+        return [dict(point, xga=xga.tolist())], actual, False
+
+    def hill(ev, dom, nodes, pareto, history, steps, level, deadline):
+        nonlocal now
+        hills.append((ev.ctrl, level, deadline))
+        now += 1
+        return s4.select(pareto)
+
+    monkeypatch.setattr(s4, 'run_seed', run_seed)
+    monkeypatch.setattr(s4, 'hill_climb', hill)
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--controller', 'PID', '--tool-check',
+                                      '--s03', str(s03), '--dll', str(dll), '--out', str(out)])
+    if last_levels is None:
+        with pytest.raises(SystemExit, match='levels 0 and 1'):
+            s4.main()
+        assert calls == [] and hills == []
+        return
+    assert s4.main() == 0
+    assert calls == [(k, ctrl, seed) for k in range(max(last_levels) + 1)
+                     for ctrl, last in zip(s3.CONTROLLERS, last_levels) if k <= last for seed in s4.SEEDS]
+    assert hills == [(ctrl, last, seconds) for ctrl, last in zip(s3.CONTROLLERS, last_levels)]
+    for ctrl, last in zip(s3.CONTROLLERS, last_levels):
+        stats = s4.meta_value((out / f'meta_{ctrl}.yaml').read_text(encoding='utf-8'), 'run')['selection']
+        enough = last == 2 or (ctrl == 'PID' and not both_active)
+        assert stats['budget_level'] == last and stats['budget_sufficient'] == enough
+        assert stats['budget_note'] == ('đủ' if enough else 'ngân sách chưa đủ theo luật')
+        selected = s4.read_csv(out / f'selected_{ctrl}.csv')
+        assert {int(r['budget_level']) for r in selected} == {last}
+        assert [r['nominal_candidates'] for r in stats['levels']] == [40 * 2**k for k in range(last + 1)]
+        level = stats['levels'][1]
+        short = ctrl == 'PID' and not both_active
+        assert level['actual_candidates'] == (68 if short else 80)
+        assert level['candidates_per_seed']['1'] == (4 if short else 16)
+        assert level['generations_per_seed']['1'] == (1 if short else 4)
+        if delay_level is not None and ctrl == 'PID':
+            assert stats['levels'][delay_level]['overrun_s'] == pytest.approx(80)
+
+
+@pytest.mark.parametrize('change, message', [
+    (dict(T_GA=2), 'T_GA'), (dict(hv_ref=[s4.D, 80.]), 'HV reference'),
+    (dict(trial_runs=1), 'levels 0 and 1')])
+def test_v77_main_checks_second_trial_before_first_seed(tmp_path, monkeypatch, change, message):
+    s03, tool_check = _s03_for_mode(tmp_path, 'mm_main')
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, tool_check, dll=tmp_path / 'fake.dll')
+    lock['controllers']['ADRC'].update(change)
+    (out / 'lock.yaml').write_text(json.dumps(lock), encoding='utf-8')
+    with pytest.raises(SystemExit, match=message):
+        _run_main(monkeypatch, tmp_path, s03, 'main', 'PID', tool_check)
 
 
 class GridEvaluator:
@@ -3863,8 +4057,231 @@ class GridEvaluator:
         self.objective = objective
         self.evals = []
     def candidate(self, gains, seed, gen, cand):
-        return dict(f1=self.objective(gains), f2=1., status='ok', **dict.fromkeys(
+        return dict(f1=self.objective(gains), f2=1., status='ok', n_run_error=0, **dict.fromkeys(
                     ('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
+
+
+def test_v78_hill_order_float32_cache_and_incumbent_tie():
+    names = s3.FACTORS['PID']
+    nodes = {n: [1., 2., 3.] for n in reversed(names)}
+    x = [2. + 1e-9, 2.5, 1., 3., 2., 2., 2.]
+    start = P(.04, 1., x, seed=5)
+    cached = dict(zip(names, [1. + 1e-9, *x[1:]]))
+    history = [dict(cached, gen=7, cand_id=9, ga_seed=1, budget_level=0,
+                    f1=.04, f2=1., **dict.fromkeys(('g1', 'g2', 'g3', 'g4', 'g5'), 0.))]
+    calls = []
+    ev = GridEvaluator(lambda g: calls.append(g) or .04)
+    trace = []
+    chosen = s4.hill_climb(ev, DOM_PID7, nodes, [start], history, trace, 1)
+    assert chosen['x'] == x
+    expected = [[1., 3.], [2., 3.], [2.], [2.], [1., 3.], [1., 3.], [1., 3.]]
+    assert [(r['factor'], float(np.float32(r[r['factor']]))) for r in trace] == [
+        (name, v) for name, ns in zip(names, expected) for v in ns]
+    assert trace[0]['origin'] == 'GA' and trace[0]['budget_level'] == 0 and len(calls) == len(trace) - 1
+    assert all(r['stopped'] == 'theo_luat' and r['lan_thu'] == 1 for r in trace)
+    assert 'không lân cận nào chưa thăm' in chosen['hill_note']
+
+
+def test_v78_hill_adrc_triangle_never_runs(monkeypatch):
+    g = dict(G_ADRC, omega_c_xy=100., omega_o_xy=48.)
+    nodes = {n: [g[n]] for n in s3.FACTORS['ADRC']}
+    nodes['omega_c_xy'].append(104.)
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: pytest.fail('outside triangle was simulated'))
+    ev = s4.Evaluator(None, '', 'ADRC', [.2], [.5], '')
+    trace = []
+    s4.hill_climb(ev, DOM_ADRC7, nodes, [P(.01, 1., g.values())], [], trace, 0)
+    assert [(r['status'], r['feasible'], r['stopped']) for r in trace] == [('ngoai_bang', False, 'theo_luat')]
+    assert not ev.evals
+
+
+def test_v78_hill_keeps_new_incumbent_on_second_step_tie():
+    names = s3.FACTORS['PID']
+    nodes = dict.fromkeys(names, [1., 2., 3.])
+    x = [2.] * 7
+    y = [2., 3., *x[2:]]
+    ev = GridEvaluator(lambda g: .01 if g[names[1]] == 3. else .04)
+    trace = []
+    winner = s4.hill_climb(ev, DOM_PID7, nodes, [P(.04, 1., x)], [], trace, 0)
+    assert winner['x'] == y and max(r['step'] for r in trace) == 2
+    assert len([r for r in trace if r['step'] == 1]) == 14
+    assert not any(r['chosen'] for r in trace if r['step'] == 2)
+
+
+@pytest.mark.parametrize('prefix', [0, 1])
+def test_v78_hill_T_GA_selects_only_finished_prefix(monkeypatch, prefix):
+    names = s3.FACTORS['PID']
+    nodes = {n: [1., 2., 3.] for n in names}
+    x = [2.] * 7
+    clock = [0.]
+    monkeypatch.setattr(s4.time, 'monotonic', lambda: clock[0])
+    def score(g):
+        clock[0] += 2.
+        return .01 if g[names[0]] == 1. else .001
+    ev = GridEvaluator(score)
+    trace = []
+    winner = s4.hill_climb(ev, DOM_PID7, nodes, [P(.04, 1., x)], [], trace, 1, deadline=1 + 2 * prefix)
+    assert winner['x'] == ([1., *x[1:]] if prefix else x)
+    assert winner['hill_stop'] == 'T_GA' and trace[-1]['n_scored'] == prefix
+    assert all(r['stopped'] == 'T_GA' and json.loads(r['winner']) == winner['x'] for r in trace)
+    assert 'leo đồi dừng vì T_GA' in winner['hill_note'] and 'chưa chấm đủ lân cận' in winner['hill_note']
+
+
+def test_v78_control_comparison_replays_lan_thu_1_prefix():
+    names = s3.FACTORS['PID']
+    x = [2.] * 7
+    p = P(.04, 1., x)
+    y = [1., *x[1:]]
+    row = dict(zip(names, y), step=1, start=json.dumps(x), f1=.02, f2=2., ga_seed=2,
+               chosen=True, feasible=True, stopped='T_GA', lan_thu=1)
+    later = dict(row, lan_thu=2, start='[]')
+    nodes = {n: [1., 2., 3.] for n in names}
+    s4.control_comparison(GridEvaluator(None), nodes, [], [p], y, [later, row])
+
+
+def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
+    s4.write_rows(out / 'selected.csv', [dict(first, lan_thu=2, kp_xy=2.), first])
+    s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
+                                           gains=json.dumps(list(G_PID.values())))])
+    s4.write_rows(out / 'leo_doi.csv', [], ['controller', 'lan_thu', 'step'])
+    (out / 'post_checks').mkdir()
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'))))
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': []})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    assert s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll))) == 0
+    report = json.loads((out / 'doi_chung_s3' / 'notes.json').read_text(encoding='utf-8'))
+    assert report['PID']['union_selected']['x'] == list(G_PID.values())
+
+
+class _TimedHillGrid(GridEvaluator):
+    def __init__(self, work, jobs):
+        super().__init__(None)
+        self.work, self.jobs = str(work), jobs
+        self.dll, self.speeds, self.mus = '', [.2], [.5]
+        self.now = 0.
+
+    def candidate(self, gains, seed, gen, cand):
+        import time
+        if self.jobs == 2 and cand == 1:
+            limit = time.perf_counter() + 10
+            while not (Path(self.work) / 'done_2').exists():
+                assert time.perf_counter() < limit, 'third neighbour never ran ahead of the second'
+                time.sleep(.01)
+        (Path(self.work) / f'done_{cand}').touch()
+        self.now = 11. if cand == 1 else 2.
+        self.objective = lambda g: .01 if cand == 0 else .001
+        return super().candidate(gains, seed, gen, cand)
+
+
+def _init_timed_hill(dll, ctrl, speeds, mus, work):
+    ev = _TimedHillGrid(work, 2)
+    s4._hill_ev = ev
+    s4.time = types.SimpleNamespace(monotonic=lambda: ev.now)
+
+
+@pytest.mark.parametrize('jobs', [1, 2])
+def test_v78_hill_T_GA_workers_finish_out_of_order(tmp_path, monkeypatch, jobs):
+    names = s3.FACTORS['PID']
+    ev = _TimedHillGrid(tmp_path, jobs)
+    monkeypatch.setattr(s4, 'time', types.SimpleNamespace(monotonic=lambda: ev.now))
+    monkeypatch.setattr(s4, '_init_hill_worker', _init_timed_hill, raising=False)
+    trace, history = [], []
+    x = [2.] * 7
+    chosen = s4.hill_climb(ev, DOM_PID7, dict.fromkeys(names, [1., 2., 3.]), [P(.04, 1., x)],
+                           history, trace, 0, deadline=10.)
+    assert (tmp_path / 'done_2').exists() == (jobs == 2)
+    assert [r['cand_id'] for r in trace] == [0] and trace[0]['n_scored'] == 1
+    assert [r['cand_id'] for r in history if r['hill_accepted']] == [0] and chosen['x'] == [1., *x[1:]]
+
+
+def test_v78_lan_thu_retry_after_failed_hil(tmp_path, monkeypatch):
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    L = lock['controllers']['PID']
+    dom = L['domain']
+    names = s3.FACTORS['PID']
+    x = [d['nodes'][0] for d in dom]
+    y = [dom[0]['nodes'][1], *x[1:]]
+    z = [x[0], dom[1]['nodes'][1], *x[2:]]
+    def objective(g):
+        coords = list(g.values())
+        return .01 if coords == y else .02 if coords == z else .03 if coords == x else .05
+    start = dict(P(.03, 1., x), xga=list(map(math.log, x)), budget_level=1)
+    ev = GridEvaluator(objective)
+    run = s4.ControllerBudget(ev, L, [1])
+    run.finals = {1: [start]}
+    run.selections, run.stats = s4.summarise('PID', dom, run.finals)
+    run.stats.update(budget_level=1, budget_note='đủ')
+    run.history.append(dict(zip(names, x), **{k: start[k] for k in
+                            ('ga_seed', 'gen', 'cand_id', 'budget_level', 'f1', 'f2', 'g1', 'g2', 'g3', 'g4', 'g5')},
+                            controller='PID'))
+    args = types.SimpleNamespace(out=str(out), jobs=1, machine={})
+    monkeypatch.setattr(s4, 'write_meta', lambda *a: None)
+    assert s4.finish_main(args, None, None, run, math.inf) == 0
+    p = out / 'selected.csv'
+    rows1 = s4.read_csv(p)
+    first = rows1[-1]
+    assert first['lan_thu'] == '1' and [float(first[n]) for n in names] == y
+    # Same DUT vector, different binary64 spelling in the HIL record.
+    first[names[0]] = repr(math.nextafter(y[0], math.inf))
+    s4.write_rows(p, rows1)
+    original = p.read_bytes().replace(b'\r\n', b'\n')
+    p.write_bytes(original)
+    trace_path = out / 'leo_doi.csv'
+    original_trace = trace_path.read_bytes().replace(b'\r\n', b'\n')
+    trace_path.write_bytes(original_trace)
+    before = s4.read_csv(out / 'leo_doi.csv')
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    monkeypatch.setattr(s4, 'Evaluator', lambda *args, **kw: GridEvaluator(objective))
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'retry_hil', '--failed-attempt', '1',
+                                      '--controller', 'PID', '--out', str(out), '--dll', str(dll)])
+    assert s4.main() == 0
+    assert p.read_bytes().startswith(original)
+    assert trace_path.read_bytes().startswith(original_trace)
+    sends = [r for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL']
+    assert [r['lan_thu'] for r in sends] == ['1', '2'] and sends[0] == first
+    assert [float(sends[1][n]) for n in names] == z
+    after = s4.read_csv(out / 'leo_doi.csv')
+    assert [r for r in after if r['lan_thu'] == '1'] == before
+    second = [r for r in after if r['lan_thu'] == '2']
+    assert json.loads(second[0]['start']) == z and second[-1]['stopped'] == 'theo_luat'
+    assert any(r['origin'] == 'leo_doi' for r in second)
+    assert all(r['chosen'] == 'false' for r in second)
+    assert next(r for r in second if [float(r[n]) for n in names] == x)['visited'] == 'true'
+    saved = p.read_bytes()
+    with pytest.raises(SystemExit, match='lan_thu'):
+        s4.main()
+    assert p.read_bytes() == saved
+
+
+def test_v78_lan_thu_post_preserves_first_checks(tmp_path, monkeypatch):
+    rc, first, out, _ = _fake_post(tmp_path, monkeypatch)
+    assert rc == 0 and first['lan_thu'] == {'PID': 1}
+    path = out / 'selected.csv'
+    row, = s4.read_csv(path)
+    s4.write_rows(path, [dict(row, lan_thu=1), dict(row, lan_thu=2, kp_xy=1.6)])
+    pc = out / 'post_checks'
+    before = (pc / 'three_mu.csv').read_bytes()
+    assert s4.main() == 0
+    latest = json.loads((pc / 'notes.json').read_text(encoding='utf-8'))
+    assert latest['lan_thu'] == {'PID': 2} and latest['selected_sha256'] == s3.sha256_file(path)
+    assert (pc / 'three_mu.csv').read_bytes() == before
+    snapshots = [json.loads(p.read_text(encoding='utf-8')) for p in pc.glob('*/notes.json')]
+    assert first in snapshots and latest in snapshots
+    assert {r['lan_thu'] for p in pc.rglob('determinism.csv') for r in s4.read_csv(p)} == {'1', '2'}
 
 
 def test_v610_hill_climb_off_node_boundaries_and_selected_gain(tmp_path):
@@ -3899,3 +4316,150 @@ def test_v610_control_uniform_on_W_and_cost(tmp_path):
     assert notes['k3'] == 3 and notes['upper95'] is None
     assert s4.control_size(6000, 2) == 3000 and s4.control_size(20000, 2) == 10000
     assert s4.control_size(5999, 2) == 3000
+
+
+# ── V7-9: S04 v6.10 §13 random control (Claude, 29/11) ────────────────────────────────
+
+def _v79_box(tmp_path):
+    dom = s4.read_domain(str(_s03_dir(tmp_path)), 'PID')
+    W = {d['name']: [d['L'], d['H']] for d in dom}
+    return W, [d['L'] for d in dom], [d['H'] for d in dom]
+
+
+def test_v79_event_keeps_x_star_first_on_ties(tmp_path):
+    """§13 item 4: on a tie at every step of the section 5 rule x* comes first, so a set with a smaller
+    float32 vector does not count as changing the choice (on 50252a9 it counted, k3 = 1)."""
+    W, lo, hi = _v79_box(tmp_path)
+    U = np.zeros((1, 7))                       # every gain at its lower bound: a smaller vector than x*
+    rows, notes = s4.control_comparison(GridEvaluator(lambda g: .05), W, U, [P(.05, 1., x=hi)], hi)
+    assert (notes['n3'], notes['k3']) == (1, 0) and not rows[0]['event']
+    assert rows[0]['feasible'] and notes['upper95'] == pytest.approx(.95)
+
+
+def test_v79_union_drops_duplicates_and_reports_source(tmp_path):
+    """§13 item 6 (a): a new set with the float32 values of a point of P is dropped, coinciding new sets
+    are kept once; S3 duplicates still count once each in n3 (item 3); the chosen set is reported as a
+    new S3 point, with 'GA bo sot' only when history.csv never held it."""
+    W, lo, hi = _v79_box(tmp_path)
+    U = np.array([[0.] * 7, [0.] * 7, [1.] * 7])
+    ev = GridEvaluator(lambda g: .01 if all(g[n] == W[n][0] for n in W) else .05)
+    key_lo = s4.gain_key(lo)
+    rows, notes = s4.control_comparison(ev, W, U, [P(.05, 1., x=hi)], hi, ga_keys={key_lo})
+    assert (notes['n3'], notes['k3'], notes['n_feasible']) == (3, 2, 3)
+    assert [e['row'] for e in notes['events']] == [1, 2]
+    a = notes['union_6a']
+    assert a['n_dropped_duplicates'] == 2 and a['n_points'] == 2
+    assert a['nguon'] == 'S3' and a['diem_moi'] and a['khac_x_star']
+    assert a['ga_da_danh_gia'] and not a['ga_bo_sot']
+    assert notes['union_selected']['x'] == list(rows[0][n] for n in W)
+    _, notes = s4.control_comparison(ev, W, U, [P(.05, 1., x=hi)], hi, ga_keys=set())
+    assert notes['union_6a']['ga_bo_sot'] and 'k3 = 2' in notes['statement']
+
+
+def test_v79_union_keeps_point_of_P(tmp_path):
+    """§13 item 6 (a): when no new set is better the chosen set is the point of P (x*), not a new point."""
+    W, lo, hi = _v79_box(tmp_path)
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((2, 7)), [P(.05, 1., x=hi)], hi,
+                                     ga_keys=set())
+    a = notes['union_6a']
+    assert a['nguon'] == 'P' and not a['diem_moi'] and not a['khac_x_star'] and 'ga_bo_sot' not in a
+    assert notes['k3'] == 0 and 'với độ tin 95 %' in notes['statement']
+
+
+@pytest.mark.parametrize('f1_min, inside', [(.03, False), (.05, True)])
+def test_v79_threshold_of_S1_item_6b(tmp_path, f1_min, inside):
+    """§13 item 6 (b): f1 min of P against f1_min,j of S1 and whether x* belongs to C_j (f1 <= f1_min + 0.01)."""
+    W, lo, hi = _v79_box(tmp_path)
+    thr = dict(f1_min=f1_min, tau=f1_min + s4.F1_TOL)
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((1, 7)),
+                                     [P(.05, 1., x=hi), P(.07, .5, x=lo)], hi, s1_threshold=thr)
+    b = notes['s1_6b']
+    assert b['f1_min_P'] == .05 and b['f1_min_P_minus_S1'] == pytest.approx(.05 - f1_min)
+    assert b['x_star_in_C'] is inside
+
+
+def test_v79_screening_comparison_item_6c(tmp_path):
+    """§13 item 6 (c), [DE XUAT]: P plus the feasible screening sets of the locked mode inside [L, H]; a
+    screening set equal to a point of P is dropped."""
+    W, lo, hi = _v79_box(tmp_path)
+    mid = [(a * b) ** .5 for a, b in zip(lo, hi)]
+    screening = [dict(x=list(hi), f1=.001, f2=.1, nguon='S1:1'), dict(x=mid, f1=.02, f2=.5, nguon='S2:4')]
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((1, 7)), [P(.05, 1., x=hi)], hi,
+                                     screening=screening)
+    c = notes['sangloc_6c']
+    assert c['de_xuat'] and c['n_screening_feasible_in_LH'] == 2 and c['n_dropped_duplicates'] == 1
+    assert c['nguon'] == 'S2:4' and c['diem_moi'] and c['chosen']['x'] == mid
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((1, 7)), [P(.05, 1., x=hi)], hi)
+    assert notes['sangloc_6c'] is None and notes['s1_6b'] is None
+
+
+def test_v79_every_controller_replayed_before_first_S3_set(tmp_path, monkeypatch):
+    """§13 item 1: the leo_doi.csv replay of every controller passes before the first gain set of S3 runs
+    (on 50252a9 PID ran its S3 sets before the ADRC replay failed)."""
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    lock['controllers']['ADRC'] = dict(lock['controllers']['PID'], domain=s4.read_domain(str(s03), 'ADRC'))
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    sends = [dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID),
+             dict(kind='send_to_HIL', controller='ADRC', feasible=True, lan_thu=1, **G_ADRC)]
+    s4.write_rows(out / 'selected.csv', sends)
+    s4.write_rows(out / 'pareto.csv', [
+        dict(controller=c, feasible=True, f1=.03, f2=1., ga_seed=1, gains=json.dumps(list(g.values())))
+        for c, g in (('PID', G_PID), ('ADRC', G_ADRC))])
+    bad = dict(controller='ADRC', lan_thu=1, step=1, start=json.dumps([9.] * 7), feasible=True, chosen=True,
+               ga_seed=1, f1=.02, f2=1., **G_ADRC)
+    s4.write_rows(out / 'leo_doi.csv', [bad], list(bad))
+    (out / 'post_checks').mkdir()
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'))))
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': np.full((1, 7), .5)})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    ran = []
+    monkeypatch.setattr(s4.Evaluator, 'candidate', lambda self, *args: ran.append(self.ctrl) or 1 / 0)
+    with pytest.raises(SystemExit, match='ADRC: hill replay: inconsistent incumbent'):
+        s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll)))
+    assert ran == [] and not (out / 'doi_chung_s3').exists()
+
+
+def test_v79_control_mode_and_inputs(tmp_path):
+    """§13 item 6 inputs: the locked mu mode, khoa_S1.json threshold of that mode, the feasible screening
+    sets of that mode inside [L, H], and the GA float32 vectors of history.csv (gen >= 0 only)."""
+    assert s4.control_mode(dict(mu_decision='mid')) == 'giua'
+    assert s4.control_mode(dict(mu_decision='all')) == 'ba_mu'
+    assert s4.control_mode(dict(eval_mu=[.4, .5, .6])) == 'ba_mu'
+    s03 = _s03_dir(tmp_path)
+    dom = s4.read_domain(str(s03), 'PID')
+    W = {d['name']: [d['L'], d['H']] for d in dom}
+    lo, hi = [d['L'] for d in dom], [d['H'] for d in dom]
+    names = list(W)
+    sl_dir = s03 / 'sealed' / 'sangloc'
+    sl_dir.mkdir(parents=True, exist_ok=True)
+    (sl_dir / 'khoa_S1.json').write_text(json.dumps(dict(PID=dict(nguong=dict(
+        giua=dict(f1_min=.04, tau=.05), ba_mu=None)))), encoding='utf-8')
+    xs = {1: lo, 2: [h * 2 for h in hi], 3: hi}
+    s4.write_rows(sl_dir / 'points_S1.csv', [dict(controller='PID', set='S1', row=r, **{
+        f'x{k + 1}': x[k] for k in range(7)}) for r, x in xs.items()])
+    s4.write_rows(sl_dir / 'score_S1.csv', [
+        dict(controller='PID', set='S1', row=1, che_do='giua', kha_thi=True, f1=.04, f2=1.),
+        dict(controller='PID', set='S1', row=2, che_do='giua', kha_thi=True, f1=.01, f2=1.),   # outside [L, H]
+        dict(controller='PID', set='S1', row=3, che_do='giua', kha_thi=False, f1=.01, f2=1.),
+        dict(controller='PID', set='S1', row=1, che_do='ba_mu', kha_thi=True, f1=.04, f2=1.)])
+    out = tmp_path / 'run'
+    out.mkdir()
+    s4.write_rows(out / 'history_PID.csv', [dict(gen=1, **dict(zip(names, lo))), dict(gen=-1, **dict(zip(names, hi)))])
+    hashes = {}
+    got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='mid'), W, hashes)
+    assert got['s1_threshold'] == dict(f1_min=.04, tau=.05)
+    assert [p['nguon'] for p in got['screening']] == ['S1:1'] and got['screening'][0]['x'] == lo
+    assert got['ga_keys'] == {s4.gain_key(lo)}
+    assert {'history_PID.csv', 's03:sealed/sangloc/khoa_S1.json', 's03:sealed/sangloc/points_S1.csv',
+            's03:sealed/sangloc/score_S1.csv'} <= set(hashes)
+    got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='all'), W, {})
+    assert got['s1_threshold'] is None and [p['nguon'] for p in got['screening']] == ['S1:1']

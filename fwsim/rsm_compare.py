@@ -617,14 +617,14 @@ def check_inputs(inp):
                              'rsm')
     except SystemExit as e:
         raise Stop(str(e)) from None
-    sel = read_csv(os.path.join(inp.s04, 'selected.csv'))
+    sel = s4.hil_rows(read_csv(os.path.join(inp.s04, 'selected.csv')), 1)
     phases = json.load(open(os.path.join(inp.s04, 'phases.json'), encoding='utf-8'))
     if not any(p.get('phase') == 'post' for p in phases):
         raise Stop('S04 post checks (section 6) not done: RSM runs after them (12.7)')
     for c in inp.ctrls:
         if not any(p.get('phase') == 'main' and p.get('controller') == c for p in phases):
             raise Stop(f'S04 main runs of {c} not done')
-        send = [r for r in sel if r['kind'] == 'send_to_HIL' and r['controller'] == c]
+        send = [r for r in sel if r['controller'] == c]
         if len(send) != 1 or send[0].get('feasible') != 'true':
             raise Stop(f'S04 {c}: no feasible send_to_HIL row (x_GA); 12.5 is not defined without it')
         for n in (f'history_{c}.csv', f'evals_{c}.csv'):
@@ -1242,7 +1242,7 @@ def ga_mu_label(inp, ctrl, low_high):
     speeds = [float(v) for v in inp.ctrl_lock(ctrl)['speeds']]
     by, lines = {}, []
     for i, r in enumerate(rows):
-        if r.get('controller') != ctrl:
+        if r.get('controller') != ctrl or int(r.get('lan_thu', 1)) != 1:
             continue
         mu = next((m for m in low_high if math.isclose(float(r['mu']), m)), None)
         if mu is None:
@@ -1454,7 +1454,7 @@ def run_opt(inp, ctx, log=print):
     fixed = ['controller', 'cand_id', 'code'] + [f'X{k}' for k in range(1, 8)] + \
         ['f1_hat', 'f2_hat', 'neg_f1_hat', 'neg_f2_hat', 'edge', 'edge_side', 'edge_src', 'edge_limit']
     write_csv(cand_path, cand_rows, fixed + [c for c in dict.fromkeys(k for r in cand_rows for k in r) if c not in fixed])
-    sel = read_csv(os.path.join(inp.s04, 'selected.csv'))
+    sel = s4.hil_rows(read_csv(os.path.join(inp.s04, 'selected.csv')), 1)
     for ctrl in inp.ctrls:
         pc = per_ctrl[ctrl]
         L = inp.ctrl_lock(ctrl)
@@ -1467,7 +1467,7 @@ def run_opt(inp, ctx, log=print):
         evals_rsm += ev
         tried_rows += tried
         times = dict(confirm=t_conf)
-        send = next(r for r in sel if r['kind'] == 'send_to_HIL' and r['controller'] == ctrl)
+        send = next(r for r in sel if r['controller'] == ctrl)
         x_ga = dict(f1=float(send['f1']), f2=float(send['f2']), x=[float(send[n]) for n in s3.FACTORS[ctrl]],
                     ga_seed=int(send['ga_seed']), who='GA')
         ga_sums = triangle_sums(ctrl, dict(zip(s3.FACTORS[ctrl], x_ga['x'])))   # S04 v6.8 12.3: x_GA in the band
