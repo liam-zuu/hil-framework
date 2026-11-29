@@ -114,6 +114,36 @@ static void leds(uint32_t now)
     digitalWrite(PIN_LED_LINK, app_link_led(&g_app, now) ? HIGH : LOW);
 }
 
+/* "Alive" rainbow on the on-board WS2812 (pins.h PIN_LED_RGB, Liam 29/11). Driven from the link
+ * task, so the colours stop moving if that task stops. neopixelWrite (core 2.0.17,
+ * esp32-hal-rgb-led.c) sends 24 bits over RMT and blocks ~30 us; once per RGB_STEP_MS. */
+#define RGB_STEP_MS      20u
+#define RGB_CYCLE_MS   6000u      /* one full turn of the colour wheel */
+#define RGB_MAX          24u      /* ~10 % of 255: visible, not dazzling */
+
+static void rgb_alive(uint32_t now)
+{
+    static uint32_t t_last = 0;
+    static bool first = true;
+    if (!first && now - t_last < RGB_STEP_MS)
+        return;
+    first = false;
+    t_last = now;
+    uint32_t h = (now % RGB_CYCLE_MS) * 1536u / RGB_CYCLE_MS;     /* 6 sectors x 256 */
+    uint32_t f = h & 0xFFu;
+    uint32_t r, g, b;
+    switch (h >> 8) {
+    case 0:  r = 255;     g = f;       b = 0;       break;
+    case 1:  r = 255 - f; g = 255;     b = 0;       break;
+    case 2:  r = 0;       g = 255;     b = f;       break;
+    case 3:  r = 0;       g = 255 - f; b = 255;     break;
+    case 4:  r = f;       g = 0;       b = 255;     break;
+    default: r = 255;     g = 0;       b = 255 - f; break;
+    }
+    neopixelWrite(PIN_LED_RGB, (uint8_t)(r * RGB_MAX / 255u), (uint8_t)(g * RGB_MAX / 255u),
+                  (uint8_t)(b * RGB_MAX / 255u));
+}
+
 static void link_task(void *)
 {
     uint8_t buf[256];
@@ -146,6 +176,7 @@ static void link_task(void *)
         pb_watch(&g_buzz, g_c.sid, lk, g_c.st.run_state, g_c.st.run_no, g_c.st.outcome, now);
         xSemaphoreGive(g_bmx);
         xSemaphoreGive(g_mx);
+        rgb_alive(now);                         /* outside g_mx: the RMT send blocks ~30 us */
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(LINK_PERIOD_MS));     /* FreeRTOS tick 1 kHz */
     }
 }
