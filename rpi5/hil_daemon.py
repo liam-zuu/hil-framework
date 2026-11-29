@@ -415,7 +415,9 @@ class HilDaemon:
             self.profile = index
             return pp.RES_OK
 
-    def start(self, index: int) -> int:
+    def start(self, index: int, source: str = 'panel') -> int:
+        """source: who pressed START, 'panel' (PanelLink) or 'web' (web_link.py); written to
+        meta.json only. One lock for both sides: whoever comes first runs, the other gets BUSY."""
         with self._lock:
             if not 0 <= index < len(self.tests):
                 return pp.RES_BUSY if self.state in pp.ST_ACTIVE else pp.RES_BAD_PROFILE
@@ -454,6 +456,7 @@ class HilDaemon:
             self.run_dir, self._meta = None, {}
             try:
                 self._open_run_dir(name)
+                self._meta['source'] = source
                 args = [*args, '--finite-run', *self.extra_args]
                 args.extend(['--pose-log', os.path.join(self.run_dir, 'pose.csv'),
                              '--frame-log', os.path.join(self.run_dir, 'frames.npz')])
@@ -1135,7 +1138,7 @@ class HilDaemon:
             self._checking = False
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description='Panel run manager (stage E, reduced, L79)')
     ap.add_argument('--port', default='/dev/ttyAMA0', help='panel UART')
     ap.add_argument('--baud', type=int, default=115200)
@@ -1154,7 +1157,35 @@ def main(argv=None) -> int:
     ap.add_argument('--expect-dut', type=_expected_sha, help='expected DUT firmware SHA (12 hex digits)')
     ap.add_argument('--lock-dir', default=os.path.expanduser('~/.hil_panel_locks'),
                     help='lock folder: one daemon per account and folder (never change it in use)')
-    a = ap.parse_args(argv)
+    # panel web (contract web-hil-v1, web_link.py): off unless --web-port is given
+    ap.add_argument('--web-port', type=int, default=None,
+                    help='serve the panel web contract on this TCP port (LAN; 8090 in the contract)')
+    ap.add_argument('--web-token-file', default=os.path.expanduser('~/.hil_web_token'),
+                    help='X-HIL-Token file (one line, mode 600); see --create-web-token')
+    ap.add_argument('--create-web-token', action='store_true',
+                    help='create the token file if it does not exist, then go on')
+    return ap
+
+
+def start_web(a, daemon):
+    """WebLink for --web-port, or None. A bad token file stops the daemon before anything
+    touches the panel or the H7 (no half-open web side)."""
+    if a.web_port is None:
+        return None
+    import web_link
+    if a.create_web_token and web_link.create_token(a.web_token_file):
+        print(f'web token created: {a.web_token_file} (copy it to the laptop config)', flush=True)
+    try:
+        token = web_link.load_token(a.web_token_file)
+        link = web_link.WebLink(daemon, token, port=a.web_port).start()
+    except (web_link.TokenError, OSError) as exc:  # bad token file, port in use
+        raise SystemExit(f'web: {exc}') from None
+    print(f'web: contract {web_link.CONTRACT} on port {link.port}', flush=True)
+    return link
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
     os.makedirs(a.runs_dir, exist_ok=True)
     import serial  # pyserial
     from panel_link import PanelLink, nonblocking_writer, serve
@@ -1167,6 +1198,7 @@ def main(argv=None) -> int:
             pp._FileLock(a.epoch_file + '.owner', timeout_s=0.5):
         daemon = HilDaemon(a.runs_dir, ctrl=a.ctrl, mock=a.mock, dut_reset_gpio=a.dut_reset_gpio,
                            dut_ip=a.dut_ip, expect_dut=a.expect_dut)
+        web = start_web(a, daemon)
         try:
             return _serve_panel(a, daemon, serial, PanelLink, nonblocking_writer, serve)
         except KeyboardInterrupt:
@@ -1175,6 +1207,8 @@ def main(argv=None) -> int:
             # PPI-2: one way out for Ctrl+C, systemd (KillSignal SIGINT, KillMode mixed: only the
             # daemon gets it, the run is in its own session) and errors: STOP the run, wait for it
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if web is not None:
+                web.close()                        # no new web START once the shutdown begins
             if daemon.proc is not None or daemon._probing:
                 print('daemon stopping: STOP to the running run_hil.py, waiting for it ...', flush=True)
             ok = daemon.shutdown()
