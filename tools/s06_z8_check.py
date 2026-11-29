@@ -7,7 +7,8 @@ Một cửa sổ không đạt là lượt không đạt (spec Z8).
 
 Written by Claude (CODE_S06, 29/11/2026; phiên CODE `local_54b58787` giao, C5 của hướng dẫn buổi bàn S06 nền).
 Sửa sau Codex Sol vòng 1/2 (`tra_loi.md`, S6G-1…S6G-8, S6G-14) và vòng 2/2 (`tra_loi_vong2.md`, cùng thư mục
-`03_CODE/docs/review/raw/2026-11-29_Sol_S06_go_chan_vong1/`): các gạch "[S6G-n]" dưới; "[v2]" là phần sửa sau vòng 2.
+`03_CODE/docs/review/raw/2026-11-29_Sol_S06_go_chan_vong1/`): các gạch "[S6G-n]" dưới; "[v2]" là phần sửa sau vòng 2;
+"[v3]" là sửa hẹp sau vòng 3 (`tra_loi_vong3.md`; Liam 29/11 ~23:1x ở CODE: "sửa hẹp, không Sol vòng 4").
 Bổ sung cho `tools/s06_load_activity.py`, không thay nó.
 
 Đầu vào: `frames.npz` (run_hil.py --frame-log, có manifest), `esp32_events.txt` (s06_logger.py: dòng E đọc count
@@ -24,7 +25,9 @@ giờ lùi quá 12 h) và `<t_pc_us>\\t<dòng>` của `h7_serial_capture.py` (`t
   * `SPI link lost …` + `Link period: N frames, … up_ms=U`: H7 in khi quá `SPI_LINK_TIMEOUT_MS` = 50 ms không có frame
     (`main.c` 56, 663–686) → giờ Pi của frame cuối + 50 ms (thêm ≤ 2 ms do tick 1 ms, cộng vào bất định).
   Đoạn link của lượt: `--session session.json --session-run TÊN` chọn đoạn có dòng link up trong [t0; t1] của lượt
-  (`hil_bench_session.py` ghi `runs[].t0`, `t1` cùng đồng hồ với `h7_COM3.txt`); trong khoảng đó có hơn một dòng link
+  (`hil_bench_session.py` ghi `runs[].t0`, `t1` cùng đồng hồ với `h7_COM3.txt`); TÊN phải khớp tên file theo cách
+  `hil_bench_session` đặt (`<TÊN>_frames.npz`, thư mục `<TÊN>_esp`), không thì mã 2 (gõ nhầm lượt) [v3, S6G-5];
+  trong khoảng đó có hơn một dòng link
   up hay có dòng khởi động H7 → H7 mất link hay khởi động lại giữa lượt, mã 1. Không có `--session`: đoạn duy nhất có
   N = số frame của frames.npz (±1); không có hay nhiều đoạn → mã 3. N lệch số frame quá 1 → mã 3.
   Giờ Pi ước lượng t̂ = A0 + (t_log − t_up)·r, r từ hai mốc, |r − 1| ≤ 1 000 ppm [ĐỀ XUẤT CODE: thạch anh hai máy và
@@ -44,27 +47,31 @@ giờ lùi quá 12 h) và `<t_pc_us>\\t<dòng>` của `h7_serial_capture.py` (`t
     không đủ điều kiện (3) trước thiếu bằng chứng (3) [v2, S6G-1].
   * Đủ luồng [S6G-2]: frame Pi đủ theo manifest (`s06_frames_decode.manifest_check`); mọi qseq (P, S, J, mốc) của lượt
     có đúng một dòng (`s06_stream.qseq_stream`); khi encoder là tác vụ chấm, luồng E đủ theo số đọc của producer
-    (`s06_stream.enc_stream`). Mất → mã 1 (Z19); thiếu mốc producer → mã 3.
+    (`s06_stream.enc_stream`); không nhận được dòng E nào (hay chỉ một) mà producer báo `enc_reads_run` > 0 cũng là
+    mất dữ liệu [v3, S6G-2]. Mất → mã 1 (Z19); thiếu mốc producer → mã 3.
   * Phạm vi [v2, S6G-7]: `heavy` = khối `heavy_block` của manifest, 0 ≤ a < b ≤ số frame, và cả khối phải nằm trong
     [#run_start; #run_end] [S6G-1]. Phép T3–T6: **[lo; #run_end]**, lo = max(#run_start, frame Pi đầu tiên).
-    Frame Pi đầu tiên muộn hơn #run_start quá `--start-max-s` (mặc định 10 s [ĐỀ XUẤT CODE, chờ THESIS khóa]: lượt
-    mở logger trước của `hil_bench_session.py` chạy run_hil.py sau 4 s, `S06_PLANT_AFTER_S`, cộng thời gian khởi động
-    plant) → mã 3 `khong_du_dieu_kien`; phần trước frame đầu không có tải nên không chấm. Frame Pi cuối cùng trước
-    #run_end → phần cuối lượt không có tải: mã 1. Lưới cửa sổ luôn bắt đầu từ `#run_start`.
+    Chỉ lượt **mở logger trước** (`session.json` ghi `s06.logger_first` cho lượt) được bắt đầu chấm từ frame Pi đầu,
+    khi frame đó ≤ `--start-max-s` (mặc định 10 s [ĐỀ XUẤT CODE, chờ THESIS khóa]: `hil_bench_session.py` chạy
+    run_hil.py sau 4 s, `S06_PLANT_AFTER_S`, cộng thời gian khởi động plant) sau #run_start; lượt khác (plant chạy
+    trước, logger sau 2 s) phải có frame Pi trước #run_start [v3, S6G-7]. Sai → mã 3 `khong_du_dieu_kien`. Frame Pi
+    cuối cùng trước #run_end → phần cuối lượt không có tải: mã 1. Lưới cửa sổ luôn bắt đầu từ `#run_start`.
   * **Mỗi tác vụ chấm, mỗi bánh, phải có ít nhất một cửa sổ chấm được** [S6G-3]; không có → mã 3.
   * Lỗi đầu vào (mã 2) không in dòng `#ket_qua` (spec CB1) [v2, S6G-13].
 
 Toàn vẹn log H7 [v2, S6G-6], trên các dòng của đoạn link của lượt: (a) `print_drop` của các dòng `S06log` không tăng;
 (b) mỗi khối in trọn (giữa hai dòng `---`, `main.c` 238–415: mỗi khối 0,5 s in đúng một dòng `Relay:`, một dòng
 `S06log:`, rồi `---`) có đúng một dòng `Relay:` và một dòng `S06log:`; (c) hai dòng `PWMdma` liền nhau cách nhau
-≤ 4 khối (khối cách nhau ≥ 500 ms theo tick H7 và dòng PWM in ở khối đầu tiên ≥ 2 000 ms sau lần chụp PWM trước,
-`main.c` 699–716: nên ≤ 4 khối). Sai một điều → mất dòng log, mã 1. Kiểm theo nội dung, không theo giờ, vì trễ in
-dao động tới ε.
+≤ 5 khối (khối cách nhau ≥ 500 ms theo tick H7 và dòng PWM in ở khối đầu tiên ≥ 2 000 ms sau lần chụp PWM trước,
+`main.c` 699–716, nên 4 khối; thêm một khối vì H7 đọc tick hai lần, 701 và 705, và tick có thể nhảy giữa hai lần
+đọc [v3, S6G-6]). Sai một điều → mất dòng log, mã 1. Kiểm theo nội dung, không theo giờ, vì trễ in dao động tới ε.
 
 Tác vụ:
   * Encoder bánh i, cửa sổ 10 ms: hai đầu là lần đọc E đầu tiên có t_before ≥ đầu (cuối) cửa sổ và cách nó
     ≤ 2 ms (`s06_stream.READ_GAP_MAX_US`, nhịp đọc 1 ms) [S6G-4]; mỗi lần đọc dài t_after − t_before ∈ [0; 1 ms]
     (`--read-max-us` [ĐỀ XUẤT CODE]: đọc 4 PCNT mất cỡ µs) và trung điểm đầu sau phải lớn hơn đầu trước [v2, S6G-4];
+    chỉ dựng cửa sổ có biên cuối ≤ lần đọc cuối của lượt (firmware ngừng ghi E ở #run_end; luồng E đã chứng minh đủ
+    bằng số của producer) [v3, S6G-4];
     MOSI phải phủ trọn khoảng giữa hai lần đọc. Δcount ≥ 0,9 · (1320/2π) · ∫|ω_eff,i| dt trên đúng khoảng đó;
     ω_eff = ω trong MOSI (sau lượng tử int16), 0 khi |ω| ≤ 0,3 rad/s (Z1); frame k có hiệu lực từ giờ gửi +
     `--delay-us` (chỉ encoder). Lần đổi ω_d của bánh có hiệu lực ở H7 trong [giờ gửi; giờ gửi + `--apply-max-us`]
@@ -137,7 +144,7 @@ LINK_TIMEOUT_US = 50_000.0        # main.c 56 SPI_LINK_TIMEOUT_MS
 LINK_LOST_JITTER_US = 2000.0      # tick 1 ms: lost seen 50..52 ms after the last frame
 CLOCK_PPM_MAX = 1000.0            # [ĐỀ XUẤT CODE] log clock vs Pi clock between the two anchors
 N_FRAMES_TOL = 1                  # H7 frames of the link period vs frames of the Pi log
-PWM_BLOCKS_MAX = 4                # PWMdma lines at most 4 blocks apart (main.c 699-716)
+PWM_BLOCKS_MAX = 5                # PWMdma lines 4 blocks apart (main.c 699-716) + 1 for the tick read twice [v3]
 RELAY_GAP_ESP_US = 1.5e6          # consecutive S lines (1 s); more -> a line lost
 START_MAX_US = 10e6               # [ĐỀ XUẤT CODE, chờ THESIS] first Pi frame after #run_start
 IMU_WIN_US = 1_000_000.0
@@ -252,16 +259,28 @@ def read_h7_lines(path):
     return out, res[0], res[1]
 
 
-def session_window(session_path, run_name, fmt):
-    """[t0; t1] of the run in session.json on the clock of the wall-format log (µs since the local midnight of the
-    session start date)."""
-    if fmt != 'wall':
-        raise ValueError('--session chỉ dùng với log H7 giờ laptop của hil_bench_session (dạng HH:MM:SS.mmm > …)')
+def session_run(session_path, run_name, frames_path, events_path):
+    """(session dict, the run record). [v3, S6G-5] the run name must match the file names hil_bench_session gives
+    (`frames/<name>_frames.npz`, `pi/<name>_esp/esp32_events.txt`): a mistyped --session-run is an input error."""
     with open(session_path, encoding='utf-8') as f:
         sess = json.load(f)
     recs = [r for r in sess.get('runs', []) if r.get('name') == run_name and 't0' in r and 't1' in r]
     if len(recs) != 1:
         raise ValueError(f'session.json: {len(recs)} lượt tên {run_name!r} có t0, t1 (cần đúng 1)')
+    fr = os.path.basename(frames_path)
+    ev = os.path.basename(os.path.dirname(os.path.abspath(events_path)))
+    if fr != f'{run_name}_frames.npz' or ev != f'{run_name}_esp':
+        raise ValueError(f'--session-run {run_name}: file {fr}, thư mục {ev} không phải của lượt này '
+                         f'(cần {run_name}_frames.npz, {run_name}_esp/)')
+    return sess, recs[0]
+
+
+def session_window(sess, rec, fmt):
+    """[t0; t1] of the run in session.json on the clock of the wall-format log (µs since the local midnight of the
+    session start date)."""
+    if fmt != 'wall':
+        raise ValueError('--session chỉ dùng với log H7 giờ laptop của hil_bench_session (dạng HH:MM:SS.mmm > …)')
+    recs = [rec]
     day0 = datetime.datetime.fromisoformat(sess['started']).date()
 
     def cv(ep):
@@ -513,8 +532,10 @@ def analyse(z, events, h7_log, affine, test='heavy', run=None, delay_us=0.0, app
         raise ValueError('frames.npz không có manifest')
     marks = stm.run_marks(events, run)
     stm.require_run(marks)
+    sess = session_run(session[0], session[1], session[2], events) if session else None
+    logger_first = bool(sess and (sess[1].get('s06') or {}).get('logger_first'))
     fails, missing, cond = run_losses(marks), [], []
-    out = dict(test=test, tasks=list(tasks))
+    out = dict(test=test, tasks=list(tasks), logger_first=logger_first)
     f_hz = None
     if 'imu' in tasks:
         cfg = run_cfg(events, marks)
@@ -560,9 +581,11 @@ def analyse(z, events, h7_log, affine, test='heavy', run=None, delay_us=0.0, app
     else:
         # [v2, S6G-7] the scope is the run up to #run_end; the Pi must cover it from its first frame on
         lo, hi = max(t_start, float(t_chg[0])), t_end
-        if float(t_chg[0]) - t_start > start_max_us:
-            cond.append(f'frame Pi đầu tiên {(float(t_chg[0]) - t_start) / 1e6:.1f} s sau #run_start '
-                        f'> {start_max_us / 1e6:g} s (--start-max-s)')
+        late = float(t_chg[0]) - t_start
+        if late > (start_max_us if logger_first else 0.0):     # [v3, S6G-7] only a logger-first run may start late
+            cond.append(f'frame Pi đầu tiên {late / 1e6:.1f} s sau #run_start (lượt '
+                        + (f'mở logger trước, cận {start_max_us / 1e6:g} s, --start-max-s)' if logger_first else
+                           'không ghi logger_first trong session.json: frame Pi phải có trước #run_start)'))
         if float(t_chg[-1]) < t_end:
             fails.append(f'frame Pi cuối cùng {(t_end - float(t_chg[-1])) / 1e6:.1f} s trước #run_end: phần cuối '
                          'lượt không có tải (Z8)')
@@ -573,18 +596,29 @@ def analyse(z, events, h7_log, affine, test='heavy', run=None, delay_us=0.0, app
     enc_rows, pwm_rows, imu_rows = [], [], []
     per_wheel = {}
     if 'encoder' in tasks:
-        reads, _, _ = t5s.load_esp32_events(events, marks=marks)
-        es = stm.enc_stream(reads.eseq, reads.tb, lo, hi, marks)
-        out['enc_stream'] = es
-        if not es['ok']:
-            fails += stm.stream_notes(es) or ['luồng đọc encoder mất dữ liệu (Z19)']
-        elif not es['known']:
-            missing.append('luồng E không chứng minh đủ (thiếu #run_stats enc_reads_run hay #run_end)')
-        enc_rows = encoder_windows(reads, t_fr, t_chg, raw, t_start, lo, hi, apply_max_us, read_max_us)
+        try:
+            reads, _, _ = t5s.load_esp32_events(events, marks=marks)
+        except ValueError as ex:                           # [v3, S6G-2] no (or one) E line of the run
+            reads = None
+            n_prod = stm._mark_int(marks, 'run_stats', 'enc_reads_run')
+            if n_prod:
+                fails.append(f'không nhận được đủ dòng E ({ex}) dù producer đọc {n_prod} lần (Z19)')
+            else:
+                missing.append(f'không có dòng E của lượt ({ex})')
+        if reads is not None:
+            es = stm.enc_stream(reads.eseq, reads.tb, lo, hi, marks)
+            out['enc_stream'] = es
+            if not es['ok']:
+                fails += stm.stream_notes(es) or ['luồng đọc encoder mất dữ liệu (Z19)']
+            elif not es['known']:
+                missing.append('luồng E không chứng minh đủ (thiếu #run_stats enc_reads_run hay #run_end)')
+            # [v3, S6G-4] the last window must end at or before the last read of the run
+            enc_rows = encoder_windows(reads, t_fr, t_chg, raw, t_start, lo, min(hi, float(reads.tb[-1])),
+                                       apply_max_us, read_max_us)
     h7 = None
     if 'pwm' in tasks or 'relay' in tasks:
         lines, res_us, fmt = read_h7_lines(h7_log)
-        window = session_window(session[0], session[1], fmt) if session else None
+        window = session_window(sess[0], sess[1], fmt) if sess else None
         p, f7, m7 = h7_period(lines, n, window)
         fails += f7
         missing += m7
@@ -727,7 +761,7 @@ def main(argv=None):
         z = np.load(a.frames, allow_pickle=False)
         summ, enc, pwm_rows, imu_rows = analyse(
             z, a.esp32_events, a.h7_serial, a.clock_affine, a.test, a.run, a.delay_us, a.apply_max_us, a.deliver_us,
-            a.imu_hz, a.accept_relay_coarse, (a.session, a.session_run) if a.session else None,
+            a.imu_hz, a.accept_relay_coarse, (a.session, a.session_run, a.frames) if a.session else None,
             a.start_max_s * 1e6, a.read_max_us)
     except stm.RunProblem as ex:
         return stm.report_run_problem(ex)

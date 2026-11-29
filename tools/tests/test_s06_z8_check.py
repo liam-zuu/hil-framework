@@ -12,7 +12,9 @@ Relay: with the NEW frames relayed so far, S06log:, ---), each block delivered 5
 up after the first frame, SPI link lost + Link period 51 ms after the last; written by default as hil_bench_session
 writes h7_COM3.txt: laptop wall clock (30 ppm off, ms, the run crosses midnight) with session.json.
 S lines every 1 s (relay_ok grows only while frames flow), J lines of the three IMU reports at 100 Hz; every non-E
-line carries one qseq. Faults are put in on purpose and must be caught.
+line carries one qseq. Faults are put in on purpose and must be caught. Files named as hil_bench_session names
+them (R1_frames.npz, R1_esp/esp32_events.txt); round 3 (sửa hẹp, Liam 29/11): no E line, last window at #run_end,
+PWMdma 5 blocks apart on a clean H7, plant-first run starting late, mistyped --session-run.
 Run: python -m pytest tools/tests/test_s06_z8_check.py"""
 import datetime
 import json
@@ -78,7 +80,7 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
           j_rate=100, logger_first=False, flip_omega_wheel=None, fmt='wall', log_qdrop=0, send_err=0,
           stats_no_end=False, heavy_block=None, long_read=None, cfg=True, imu_period_us=10000, drop_relay_block=None,
           print_drop_at=None, reboot_mid=False, bad_period_n=False, pi_cut_s=0.0, first_frame_late_s=None,
-          h7_shift_us=0.0):
+          h7_shift_us=0.0, no_e=False, end_on_grid=False, pwm_tick_late=False):
     t_pi = T0_PI + np.arange(N) * 1000.0
     w = omegas(heavy)
     if flip_omega_wheel is not None:              # that wheel changes omega every frame of the heavy block
@@ -102,7 +104,7 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
         keep = np.ones(n_keep, dtype=bool)
         keep[drop_row] = False
         t_send, mosi_l = t_send[keep], mosi_l[keep]
-    npz = os.path.join(tmp_path, 'frames.npz')
+    npz = os.path.join(tmp_path, 'R1_frames.npz')
     np.savez(npz, t_send_ns=(t_send * 1000).astype(np.int64), mosi=mosi_l, miso=np.zeros_like(mosi_l),
              manifest=json.dumps(man))
     t_pi_last = t_pi[n_keep - 1]
@@ -114,6 +116,8 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
     lead = first_frame_late_s * 1e6 if first_frame_late_s is not None else (3e6 if logger_first else -5000.0)
     t_run0 = float(esp(t_pi[0])) - lead
     t_run1 = float(esp(t_pi[-1])) - 5000.0
+    if end_on_grid:                               # #run_end 50 µs after a window edge: no read after that edge
+        t_run1 = t_run0 + np.floor((t_run1 - t_run0) / 1e4) * 1e4 + 50.0
     tb = np.arange(t_run0 + 100.0, t_run1, 1000.0)
     if sparse_e:                                  # E lines only every sparse_e ms in the heavy block (S6G-4)
         hb0, hb1 = float(esp(t_pi[HEAVY[0]])), float(esp(t_pi[HEAVY[1]]))
@@ -134,7 +138,7 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
     ev = []                                       # (t_esp, text without qseq or with {q}), E lines apart
     e_lines = []
     for i, t in enumerate(tb):
-        if i in drop_e:
+        if i in drop_e or no_e:
             continue
         e_lines.append((t, f'E,{i + 1},{int(t)},{int(ta[i])},' + ','.join(str(int(x)) for x in cnt[i]) + ',1'))
     ev.append((t_run0, '#run_start,run=1,first_data_seq=1,timestamp_us={t0},qseq={q}'))
@@ -178,7 +182,8 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
         q += 1
     lines += e_lines
     lines.sort(key=lambda x: x[0])
-    path = os.path.join(tmp_path, 'esp32_events.txt')
+    os.makedirs(os.path.join(tmp_path, 'R1_esp'), exist_ok=True)
+    path = os.path.join(tmp_path, 'R1_esp', 'esp32_events.txt')
     with open(path, 'w') as f:
         f.write('\n'.join(f'{int(pi(t)) + 2000}\t{x}' for t, x in lines) + '\n')
     # H7 log, Pi clock first (delivery = enqueue + 5..300 ms)
@@ -207,14 +212,14 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
                 es[chop_channel(pwm_low[1], speed_at(pwm_low[1], float(esp(s)), sw0))] = 30000.0
             if j != drop_pwm_line:
                 blk.append('PWMdma: e/s=' + ','.join(str(int(round(x))) for x in es) + ' lost=0,0,0,0,0,0,0,0 lap=0')
-            last_pwm, j = s, j + 1
+            last_pwm, j = s + (1e3 if pwm_tick_late else 0.0), j + 1     # tick read twice (main.c 701, 705)
         if k != drop_relay_block:
             sent = int(np.searchsorted(t_new, s))
             blk.append(f'Relay: sent={sent} dropped=0  traj vx=0.00 vy=0.00 wz=0.00')
         pd = 1 if print_drop_at is not None and k >= print_drop_at else 0
         blk += [f'S06log: pushed=0 dropped=0  print_drop={pd}', '---']
         h7 += [(d + i, x) for i, x in enumerate(blk)]
-        s += 500e3 + rng.uniform(0, 10e3)
+        s += 500e3 + (0.0 if pwm_tick_late else rng.uniform(0, 10e3))
         k += 1
     h7.sort(key=lambda x: x[0])
     log = os.path.join(tmp_path, 'h7_serial.log')
@@ -227,18 +232,19 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
             sess = os.path.join(tmp_path, 'session.json')
             with open(sess, 'w', encoding='utf-8') as g:
                 json.dump(dict(started=datetime.datetime.fromtimestamp(EPOCH0 - 20).isoformat(timespec='seconds'),
-                               runs=[dict(name='R1', t0=laptop(T0_PI - 1e6), t1=laptop(t_pi[-1] + 3e6))]), g)
+                               runs=[dict(name=nm, t0=laptop(T0_PI - 1e6), t1=laptop(t_pi[-1] + 3e6),
+                                          s06=dict(logger_first=logger_first)) for nm in ('R1', 'R2')]), g)
         else:
             f.write('\n'.join(f'{int(t + h7_shift_us)}\t{x}' for t, x in h7) + '\n')
     return npz, path, log, sess
 
 
-def run(tmp_path, *extra, affine=True, test='heavy', session=True, **kw):
+def run(tmp_path, *extra, affine=True, test='heavy', session=True, session_run='R1', **kw):
     npz, ev, log, sess = build(tmp_path, **kw)
     out = os.path.join(tmp_path, 'out')
     args = [npz, '--esp32-events', ev, '--h7-serial', log, '--out', out, '--test', test, *extra]
     if sess and session:
-        args += ['--session', sess, '--session-run', 'R1']
+        args += ['--session', sess, '--session-run', session_run]
     if affine:
         args += ['--clock-affine', str(OFF), repr(RATE)]
     code = z8.main(args)
@@ -435,8 +441,40 @@ def test_logger_first_start_bound(tmp_path):
     code, s = run(tmp_path, *OK_ARGS, test='T5', heavy=False, logger_first=True)
     assert code == 0, s['fails'] + s['missing']
     (tmp_path / 'b').mkdir()
-    code, s = run(tmp_path / 'b', *OK_ARGS, test='T5', heavy=False, first_frame_late_s=12)
+    code, s = run(tmp_path / 'b', *OK_ARGS, test='T5', heavy=False, logger_first=True, first_frame_late_s=12)
     assert code == 3 and s['why'] == 'khong_du_dieu_kien'
+
+
+def test_plant_first_run_may_not_start_late(tmp_path):
+    # S6G-7 (round 3, Codex): T6 runs the plant first; its first frame 8 s after #run_start is not excused
+    code, s = run(tmp_path, *OK_ARGS, test='T6', heavy=False, first_frame_late_s=8)
+    assert code == 3 and s['why'] == 'khong_du_dieu_kien', s['cond']
+
+
+def test_session_run_name_must_match(tmp_path, capsys):
+    # S6G-5 (round 3, Codex): --session-run of another run of the session (same frame count) is a typed mistake
+    code, _ = run(tmp_path, *OK_ARGS, session_run='R2')
+    assert code == 2 and '#ket_qua' not in capsys.readouterr().out
+
+
+def test_no_e_line_is_loss(tmp_path):
+    # S6G-2 (round 3, Codex): every E line lost while the producer counted its reads -> lost data, mã 1 (not 2)
+    code, s = run(tmp_path, *OK_ARGS, no_e=True)
+    assert code == 1, s and s['fails']
+
+
+def test_last_window_ends_at_run_end(tmp_path):
+    # S6G-4 (round 3, Codex): #run_end 50 µs after a window edge, so no read after that edge: a clean run is not
+    # missing evidence
+    code, s = run(tmp_path, *OK_ARGS, test='T6', heavy=False, end_on_grid=True)
+    assert code == 0, s['cond'] + s['fails'] + s['missing']
+
+
+def test_pwm_five_blocks_apart_clean(tmp_path):
+    # S6G-6 (round 3, Codex): blocks every 500 ms and the PWM snapshot one tick after the block tick: the PWM line
+    # comes every 5 blocks on a clean H7, not a lost line
+    code, s = run(tmp_path, *OK_ARGS, pwm_tick_late=True)
+    assert code == 0, s['fails'] + s['missing']
 
 
 def test_pi_stops_early_fails(tmp_path):
