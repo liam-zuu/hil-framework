@@ -848,12 +848,12 @@ def test_s2c1_s2c2_metrics_scope_is_the_scope_of_check(tmp_path):
     for r in rows:                                       # every run broken: no log is needed to score
         if r['result']:
             r['result'], r['reason'] = 'broken', 'thu'
-    rows[0]['result'] = ''                               # S2C-1: an empty battery_rerun history row is history
+    rows[0]['result'] = ''                               # S2C2-1: an empty battery_rerun history row is chua_dien
     i11 = next(i for i, r in enumerate(rows) if r['block'] == '11')
     rows[i11]['result'] = 'completed'                    # S2C-2: a block after N with a result: not scored
     _write(d / 'runs.csv', rows)
     res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
-    assert res[0]['status'] == 'battery_rerun', res[0]
+    assert res[0]['status'] == 'chua_dien', res[0]
     assert res[i11]['status'] == 'chua_chay', res[i11]
     p = sp.check([dict(r) for r in rows], pj['blocks'], sp.REPS_MAIN, 10)
     assert any('is after --den-khoi 10 but has results' in x for x in p), p
@@ -949,3 +949,152 @@ def test_s2c8_a_block_starts_at_12_1_to_12_6_v(tmp_path, v0, bad):
     rows[last]['v_batt_end'] = str(min(float(v0), 12.6) - 0.1)
     p = sp.check(rows, pj['blocks'], sp.REPS_MAIN)
     assert any('outside 12.1..12.6 V' in x for x in p) == bad, p
+
+
+# Sol round 2 of fix/s02-check-tung-buoi (S2C-1 again, S2C2-1..6): raw/2026-11-29_Sol_s02_check_tung_buoi_vong2/tra_loi.md
+
+def test_s2c1_s2c2_1_a_battery_rerun_history_row_needs_a_result(tmp_path):
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _rerun_rows(_after(rr, 10), pj['blocks'][0]['tests'])
+    for r in rows:                                       # every run broken: no log is needed to score
+        if r['result']:
+            r['result'], r['reason'] = 'broken', 'thu'
+    rows[0]['result'] = ''                               # a history row of block 1 (battery_rerun) not filled in
+    for n in (10, None):
+        p = sp.check([dict(r) for r in rows], pj['blocks'], sp.REPS_MAIN, n)
+        assert any(x.startswith('line 2 ') and "result '' not in" in x for x in p), (n, p)
+    _write(d / 'runs.csv', rows)
+    res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    assert res[0]['status'] == 'chua_dien', res[0]            # S2C2-1: not counted as battery_rerun history
+    rows[0]['result'] = 'broken'
+    assert sp.check([dict(r) for r in rows], pj['blocks'], sp.REPS_MAIN, 10) == []
+
+
+def _sag(rows, b):
+    """Block b marked battery_rerun, its rest voltage 12.4 -> 12.0 V."""
+    ix = [i for i, r in enumerate(rows) if r['block'] == b]
+    for i in ix:
+        rows[i]['block_status'] = 'battery_rerun'
+    rows[ix[-1]]['v_batt_end'] = '12.0'
+    return ix
+
+
+def test_s2c2_2_a_battery_rerun_waits_only_until_a_later_planned_block_runs(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    for n, ok in ((10, True), (11, False)):
+        rows = _after(rr, n)
+        _sag(rows, '10')                                 # lifted block 10 sagged, not run again yet
+        _write(d / 'runs.csv', rows)
+        capsys.readouterr()
+        assert sp.main(['check', str(d), '--den-khoi', str(n)]) == (0 if ok else 1), n
+        out = capsys.readouterr().out
+        if ok:
+            assert '#cho block 10: battery_rerun' in out, out
+        else:                                            # floor block 11 ran: block 10 can no longer run in order
+            assert '#cho block 10' not in out and 'block 10: battery_rerun, its re-run' in out, out
+            assert 'planned block 11 after it already ran' in out, out
+    rows = _rerun_rows(_after(rr, 14), pj['blocks'][0]['tests'])
+    _sag(rows, '21')                                     # the re-run of block 1 sagged too, blocks 2..14 ran after it
+    p = sp.check(rows, pj['blocks'], sp.REPS_MAIN, 14)
+    assert any(x.startswith('block 21: battery_rerun, its re-run') for x in p), p
+
+
+def test_s2c2_2_a_replaced_run_waits_only_until_a_later_condition_runs(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    for b, n, ok in (('10', 10, True), ('10', 11, False), ('11', 14, True)):
+        rows = _after(rr, n)
+        k = max(i for i, r in enumerate(rows) if r['block'] == b)
+        rows[k] = dict(rows[k], result='replaced', cause_group='3', reason='operator')
+        _write(d / 'runs.csv', rows)
+        capsys.readouterr()
+        assert sp.main(['check', str(d), '--den-khoi', str(n)]) == (0 if ok else 1), (b, n)
+        out = capsys.readouterr().out
+        assert ('#cho line' in out) == ok, out
+        if not ok:                                       # a lifted run cannot be run again after a floor block
+            assert 'replaced, its later run' in out and 'a floor block already ran' in out, out
+
+
+def test_s2c2_3_a_duplicate_key_in_meta_yaml_is_refused(tmp_path, capsys):
+    import hashlib
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    good = hashlib.sha256((d / 's02_plan.json').read_bytes()).hexdigest()
+    (d / 'meta.yaml').write_text(f'cau_hinh:\n  s02_plan_json_sha256: {"0" * 64}\n  s02_plan_json_sha256: {good}\n',
+                                 encoding='utf-8')
+    capsys.readouterr()
+    assert sp.main(['check', str(d)]) == 1                 # the later value would hide the first one (safe_load)
+    assert 'duplicate key' in capsys.readouterr().out
+    (d / 'meta.yaml').write_text(f'cau_hinh: {{}}\ncau_hinh:\n  s02_plan_json_sha256: {good}\n', encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1
+    (d / 'meta.yaml').write_text(f'a: &x {{b: 1}}\nc:\n  <<: *x\ncau_hinh:\n  s02_plan_json_sha256: {good}\n',
+                                 encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 0                 # valid YAML (an anchor, a merge key) still read
+
+
+@pytest.mark.parametrize('body', ['cau_hinh: [1, 2]\n', 'cau_hinh: 7\n', '- 1\n',
+                                  'cau_hinh:\n  s02_plan_json_sha256: 5\n'])
+def test_s2c2_4_meta_yaml_of_another_type_is_reported_not_raised(tmp_path, capsys, body):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    (d / 'meta.yaml').write_text(body, encoding='utf-8')
+    capsys.readouterr()
+    assert sp.main(['check', str(d)]) == 1
+    assert 'meta.yaml has no cau_hinh.s02_plan_json_sha256' in capsys.readouterr().out
+
+
+def _broken_upto(rows, n):
+    for r in rows:                                       # blocks 1..n broken: no log is needed to score
+        if int(r['block']) <= n:
+            r['result'], r['reason'] = 'broken', 'thu'
+    return rows
+
+
+def test_s2c2_5_a_later_block_with_a_key_outside_the_plan_is_not_scored(tmp_path, monkeypatch):
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _broken_upto(_after(rr, 10), 10)
+    k = max(i for i, r in enumerate(rows) if r['block'] == '10')
+    src = next(r for r in rows if r['block'] == '1')
+    extra = dict(src, block='22', rep='6', run_id='x6', result='completed', reason='', missing_pct='0',
+                 gen_pause_n='0')
+    rows = rows[:k + 1] + [extra] + rows[k + 1:]
+    assert sp.pham_vi(rows, pj['blocks'], 10)[k + 1] == 'ngoai_plan'
+    p = sp.check([dict(r) for r in rows], pj['blocks'], sp.REPS_MAIN, 10)
+    assert any(x.startswith('block 22: not in s02_plan.json and no planned block') for x in p), p
+    _write(d / 'runs.csv', rows)
+    monkeypatch.setattr(sm, 'load_log', lambda *a, **k: pytest.fail('the log of a block outside the plan is read'))
+    res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    assert res[k + 1]['status'] == 'ngoai_plan', res[k + 1]
+    line = sm.cell_line(('A-L1', 'real', 'PID'), {'ngoai_plan': 1})
+    assert 'not scored (--den-khoi): ngoai_plan 1' in line
+
+
+def test_s2c2_6_metrics_den_khoi_reports_a_missing_manifest_or_column(tmp_path):
+    import subprocess
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _broken_upto(_rerun_rows(_after(rr, 10), pj['blocks'][0]['tests']), 10)   # block 21: a later block
+    _write(d / 'runs.csv', rows)
+    (d / 's02_plan.json').rename(d / 'x.json')
+    with pytest.raises(sm.ScopeError, match='s02_plan.json'):
+        sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 's02_metrics.py')
+    cp = subprocess.run([sys.executable, script, str(d), '--den-khoi', '10'], capture_output=True, text=True)
+    assert cp.returncode != 0 and 'Traceback' not in cp.stderr and 's02_plan.json' in cp.stderr, cp.stderr
+    (d / 's02_plan.json').write_text('{"blocks": ', encoding='utf-8')         # a manifest that is not JSON
+    with pytest.raises(sm.ScopeError, match='cannot be read'):
+        sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    (d / 's02_plan.json').unlink()
+    (d / 'x.json').rename(d / 's02_plan.json')
+    cols = [c for c in sp.COLUMNS if c != 'condition']        # no condition column: scored, not raised
+    with open(d / 'runs.csv', 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rows)
+    res = sm.run_dir_metrics(str(d), 'm2.csv', den_khoi=10)
+    st = {}
+    for o in res:
+        st[o['status']] = st.get(o['status'], 0) + 1
+    # block 21 cannot be matched to a planned key without its condition: not scored (check: "lacks columns")
+    assert st == {'battery_rerun': 3, 'broken': 27, 'ngoai_plan': 3, 'chua_chay': 60}, st

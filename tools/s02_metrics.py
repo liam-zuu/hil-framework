@@ -933,20 +933,30 @@ def _sha256(path):
     return h.hexdigest()
 
 
-NOT_RUN = ('chua_chay', 'chua_dien')   # --den-khoi: a row not run yet (block after N), a row of 1..N not filled in
+NOT_RUN = ('chua_chay', 'chua_dien', 'ngoai_plan')   # --den-khoi: a row not run yet (block after N), a row of 1..N
+#                                                     not filled in, a later block with a key outside the plan
+
+
+class ScopeError(Exception):
+    """--den-khoi cannot read the scope of the score (no s02_plan.json, a manifest or runs.csv it cannot read;
+    S2C2-6): reported, the command exits non-zero."""
 
 
 def not_run_status(r, den_khoi, scope=None):
     """(status, reason) of a row in a score after one session (den_khoi = N; CODE 29/11, Devin S02 (c) CAN QUYET 1),
     or None (score the row as before). scope: s02_plan.pham_vi of the row (S2C-2, the same scope as check
     --den-khoi): a planned block after N, or a later block with the key of one, is chua_chay whatever is filled in
-    (its log is not read); in scope, a battery_rerun row is history as before (S2C-1), and a row without a result
-    is chua_dien (s02_plan.py check --den-khoi reports it)."""
+    (its log is not read); a later block with the key of no planned block is ngoai_plan, not scored (S2C2-5, check
+    reports it); in scope, a row without a result is chua_dien, a battery_rerun history row too (S2C2-1: check
+    reports it, S2C-1)."""
     if den_khoi is None:
         return None
+    b = str(r.get('block') or '').strip()
     if scope in ('sau', 'sau_khoa'):
-        return 'chua_chay', f'block {str(r.get("block", "")).strip()} after --den-khoi {den_khoi}'
-    if (r.get('block_status') or '').strip() == 'battery_rerun' or (r.get('result') or '').strip():
+        return 'chua_chay', f'block {b} after --den-khoi {den_khoi}'
+    if scope == 'ngoai_plan':
+        return 'ngoai_plan', f'block {b}: key not in s02_plan.json'
+    if (r.get('result') or '').strip():
         return None
     return 'chua_dien', 'no result'
 
@@ -962,8 +972,15 @@ def run_dir_metrics(d, out_name='metrics.csv', den_khoi=None):
         # S2C-2: the scope of s02_plan.py check --den-khoi (planned blocks 1..N and their later blocks)
         import json as _json
         import s02_plan
-        with open(os.path.join(d, 's02_plan.json'), encoding='utf-8') as f:
-            scope = s02_plan.pham_vi(runs, _json.load(f)['blocks'], den_khoi)
+        js = os.path.join(d, 's02_plan.json')
+        if not os.path.isfile(js):                    # S2C2-6: reported, not raised
+            raise ScopeError(f'--den-khoi needs s02_plan.json in {d} (the planned blocks)')
+        try:
+            with open(js, encoding='utf-8') as f:
+                scope = s02_plan.pham_vi(runs, _json.load(f)['blocks'], den_khoi)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ScopeError(f'--den-khoi: the scope cannot be read from s02_plan.json ({type(exc).__name__}: '
+                             f'{exc})') from exc
     out = []
     for r, sc in zip(runs, scope):
         ids = {k: r.get(k, '') for k in ID_FIELDS}
@@ -1091,7 +1108,10 @@ if __name__ == '__main__':
     for nm in (name, os.path.splitext(name)[0] + '_columns.json'):
         if os.path.exists(os.path.join(args[0], nm)):
             sys.exit(f'{nm} already exists in {args[0]}: choose a new name (outputs are not overwritten).')
-    res = run_dir_metrics(args[0], name, den_khoi)
+    try:
+        res = run_dir_metrics(args[0], name, den_khoi)
+    except ScopeError as exc:                         # S2C2-6: reported, exit code 1, nothing written
+        sys.exit(str(exc))
     if den_khoi is not None:
         print(f'#den_khoi={den_khoi}: blocks 1..{den_khoi} scored, a provisional score (the final score has no flag)')
     print(f'{len(res)} runs -> {os.path.join(args[0], name)}')

@@ -328,24 +328,32 @@ def _hashable(k):
 def pham_vi(rows, planned, den_khoi):
     """Scope of a check or score after one session (den_khoi = N), one entry per row: None = in scope (planned blocks
     1..N and later blocks with the key of one of them), 'sau' = a planned block after N, 'sau_khoa' = a later block
-    with the key of a planned block after N. s02_metrics --den-khoi uses the same scope (S2C-2)."""
-    pb = {str(bl['block']).strip(): bl for bl in planned}
+    with the key of a planned block after N, 'ngoai_plan' = a later block with the key of no planned block (S2C2-5,
+    check reports it). s02_metrics --den-khoi uses the same scope (S2C-2). Rows are read with .get (S2C2-6: a
+    runs.csv without a column is reported by check, not raised here)."""
+    pb = {str(bl.get('block')).strip(): bl for bl in planned}
     late = {b for b, bl in pb.items() if _num(bl.get('block')) is not None and int(bl['block']) > den_khoi}
-    late_keys = set()
-    for b in late:
-        rep = _num(pb[b].get('rep'))
-        k = (pb[b].get('controller'), pb[b].get('condition'), int(rep) if rep is not None and rep == int(rep) else None)
+    late_keys, keys = set(), set()
+    for b, bl in pb.items():
+        rep = _num(bl.get('rep'))
+        k = (bl.get('controller'), bl.get('condition'), int(rep) if rep is not None and rep == int(rep) else None)
         if _hashable(k):                              # S2C-6: a manifest of another type is reported elsewhere
-            late_keys.add(k)
+            keys.add(k)
+            if b in late:
+                late_keys.add(k)
     out = []
     for r in rows:
-        b = r['block'].strip()
+        b = (r.get('block') or '').strip()
         if b in late:
             out.append('sau')
             continue
-        v = _num(r['rep'])
-        k = (r['controller'].strip(), r['condition'].strip(), int(v) if v is not None and v == int(v) else None)
-        out.append('sau_khoa' if b not in pb and k in late_keys else None)
+        if b in pb:
+            out.append(None)
+            continue
+        v = _num(r.get('rep'))
+        k = ((r.get('controller') or '').strip(), (r.get('condition') or '').strip(),
+             int(v) if v is not None and v == int(v) else None)
+        out.append('sau_khoa' if k in late_keys else None if k in keys else 'ngoai_plan')
     return out
 
 
@@ -374,6 +382,40 @@ def _partial(rows, planned, den_khoi):
             continue
         keep.append(r)
     return keep, [bl for bl in planned if str(bl['block']).strip() not in late], out
+
+
+def _late_ran(rows, blocks, bkey, planned, full):
+    """S2C2-2 (Sol round 2 of this branch; P2-2, P2-5): work left for a later session is due only while it can still
+    run in order. Returns why(block, battery): why it no longer can, or ''. battery (a battery_rerun block waiting for
+    its re-run): a planned block after its own (a later block: after the planned block of its key) has a result, or a
+    block of a later condition has one; a replaced run waiting for its later run (battery False): a block of a later
+    condition has a result (replacement blocks of one condition have no order rule). rows, blocks, bkey: as in check;
+    planned: the planned blocks 1..N; full: the whole plan (its condition order)."""
+    ppos = {str(bl.get('block')).strip(): k for k, bl in enumerate(planned)}
+    origin = {}
+    for bl in planned:
+        rep = _num(bl.get('rep'))
+        k = (bl.get('controller'), bl.get('condition'), int(rep) if rep is not None and rep == int(rep) else None)
+        if _hashable(k):
+            origin.setdefault(k, str(bl.get('block')).strip())
+    corder = list(dict.fromkeys(c for c in (bl.get('condition') for bl in full) if isinstance(c, str)))
+    ran = {b: any((x['result'] or '').strip() for x in rs) for b, rs in blocks.items()}
+
+    def why(b, battery):
+        if battery:
+            o = b if b in ppos else origin.get(bkey[b])
+            if o is not None:
+                b2 = next((p for p in ppos if ppos[p] > ppos[o] and ran.get(p)), None)
+                if b2 is not None:
+                    return f'planned block {b2} after it already ran'
+        c = bkey[b][1]
+        if c in corder:
+            b2 = next((x for x in blocks if ran[x] and bkey[x][1] in corder
+                       and corder.index(bkey[x][1]) > corder.index(c)), None)
+            if b2 is not None:
+                return f'a {bkey[b2][1]} block already ran (block {b2})'
+        return ''
+    return why
 
 
 V_START = (Decimal('12.1'), Decimal('12.6'))  # P2-5: a REAL block starts only at a rest voltage in 12.1..12.6 V
@@ -418,6 +460,7 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
     bkey = {b: (rs[0]['controller'].strip(), rs[0]['condition'].strip(), rs[0]['_rep']) for b, rs in blocks.items()}
     reruns = _reruns(blocks, bkey)
     pend_cells = set()
+    late_ran = _late_ran(rows, blocks, bkey, planned, full) if den_khoi is not None else None
     for b, rs in blocks.items():
         st = {r['block_status'].strip() for r in rs}
         if 'battery_rerun' in st and st != {'battery_rerun'}:
@@ -438,7 +481,12 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
             # key after it are replacement blocks
             rb = reruns.get(b)
             if rb is None:
-                if den_khoi is not None:
+                why = late_ran(b, True) if den_khoi is not None else None
+                if why:
+                    # S2C2-2 (Sol round 2 of this branch): a later block already ran, so the re-run can no longer run
+                    # in the planned order (P2-2, P2-5): not work left for a later session
+                    out.append(f'block {b}: battery_rerun, its re-run of {key} is still due but {why} (P2-2, P2-5)')
+                elif den_khoi is not None:
                     pend.append(f'block {b}: battery_rerun, its re-run of {key} is due in a later session (P2-5)')
                     pend_cells |= {(t, rs[0]['controller'], rs[0]['_rep']) for t in tests}
                 else:
@@ -472,7 +520,11 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
             if r['cause_group'].strip() not in ('1', '2', '3'):
                 out.append(f'line {i} {r["run_id"]}: replaced needs cause_group 1, 2 or 3 (P2-5)')
             if not any((x['test_id'], x['controller'], x['_rep']) == cell for x in live[j + 1:]):
-                if den_khoi is not None:                  # S2C-5: its later run is due in a later session
+                why = late_ran(r['block'].strip(), False) if den_khoi is not None else None
+                if why:                                   # S2C2-2: a block of a later condition already ran
+                    out.append(f'line {i} {r["run_id"]}: replaced, its later run of {cell} is still due but {why} '
+                               '(P2-2, P2-5)')
+                elif den_khoi is not None:                # S2C-5: its later run is due in a later session
                     pend.append(f'line {i} {r["run_id"]}: replaced, its later run of {cell} is due in a later session')
                     pend_cells.add(cell)
                 else:
@@ -492,6 +544,11 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
         if cell in done:
             out.append(f'line {i} {r["run_id"]}: {cell} already has a {done[cell]} run (5 fixed runs, P2-4)')
         done[cell] = res
+    # S2C-1 (Sol rounds 1, 2 of this branch): a battery_rerun history row is a run too, its result filled in
+    for i, r in enumerate(rows, start=2):
+        if r['block_status'].strip() == 'battery_rerun' and (r['result'] or '').strip() not in RESULTS:
+            out.append(f'line {i} {r["run_id"]}: result {(r["result"] or "").strip()!r} not in {RESULTS} '
+                       '(a battery_rerun history row, P2-5)')
     # S02 v1.17 P2-5: a run replaced for a measuring system fault is group 1, on every row (S2C1-1, Codex round 1:
     # a battery_rerun block's history included); an empty or unknown group of a counted row is reported above
     # S2C2-1 (Codex round 2): cause_group read only on such a row, None (a short CSV line) as empty
@@ -530,6 +587,27 @@ def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
 META_SHA = re.compile(r'^\s*s02_plan_json_sha256:\s*([0-9a-fA-F]{64})\b', re.M)
 
 
+def _yaml_no_dup(text):
+    """yaml.safe_load that refuses a key written twice in one mapping (S2C2-3, Sol round 2 of this branch: safe_load
+    keeps the later value, so a second cau_hinh.s02_plan_json_sha256 would hide the first). A merge key (<<) is
+    still merged as safe_load does."""
+    import yaml
+
+    class _NoDup(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = set()
+            for k, _ in node.value:
+                if k.tag == 'tag:yaml.org,2002:merge':
+                    continue
+                kv = self.construct_object(k, deep=True)
+                if kv in seen:
+                    raise yaml.constructor.ConstructorError(None, None, f'duplicate key {kv!r}', k.start_mark)
+                seen.add(kv)
+            return super().construct_mapping(node, deep=deep)
+
+    return yaml.load(text, Loader=_NoDup)            # noqa: S506 (a SafeLoader subclass)
+
+
 def _manifest_lock(run_dir, js):
     """S2K-3 (Sol rounds 1, 2): the main numbers need meta.yaml of the folder with s02_plan_json_sha256, equal to the
     sha256 of s02_plan.json as written (CRLF on the Windows laptop), or of the same bytes with LF or CRLF line ends (a
@@ -540,11 +618,13 @@ def _manifest_lock(run_dir, js):
     # S2C-4 (Sol round 1 of this branch): the field itself, cau_hinh.s02_plan_json_sha256, read as YAML (quoted or
     # not), never the first line that looks like it (a block scalar, a comment)
     try:
-        import yaml
-        meta = yaml.safe_load(open(mp, encoding='utf-8'))
+        with open(mp, encoding='utf-8') as f:
+            meta = _yaml_no_dup(f.read())
     except Exception as exc:                          # noqa: BLE001 (ImportError, a YAML error: reported)
         return [f'meta.yaml cannot be read as YAML ({type(exc).__name__}: {exc})'.splitlines()[0]]
-    val = (meta.get('cau_hinh') or {}).get('s02_plan_json_sha256') if isinstance(meta, dict) else None
+    # S2C2-4 (Sol round 2 of this branch): YAML of another type (a list, a number) is reported, not raised
+    ch = meta.get('cau_hinh') if isinstance(meta, dict) else None
+    val = ch.get('s02_plan_json_sha256') if isinstance(ch, dict) else None
     m = META_SHA.match(f's02_plan_json_sha256: {val}') if isinstance(val, str) else None
     if not m or len(val.strip()) != 64:
         return ['meta.yaml has no cau_hinh.s02_plan_json_sha256 (64 hex): the main numbers need it (S2K-3)']
