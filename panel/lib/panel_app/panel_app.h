@@ -95,12 +95,13 @@ bool app_is_update(const app_t *a, int i);
 int app_start_profile(const app_t *a, uint32_t now);
 bool app_proto_mismatch(const app_t *a, uint32_t now);
 
-/* LINK LED (separate LED, Liam 05/11: "thêm đèn link đi, nếu không dùng thì thôi"): slow
- * blink (APP_LED_SLOW_MS on, APP_LED_SLOW_MS off) while the link to the RPi5 is up (the
- * screen is not NO LINK), fast blink (APP_LED_FAST_MS) while it is down or not up yet; off
- * when the firmware does not run. Returns the LED state to drive now. */
-#define APP_LED_SLOW_MS  500u
-#define APP_LED_FAST_MS  100u
+/* LINK LED (separate LED, Liam 05/11: "thêm đèn link đi, nếu không dùng thì thôi"): steady on
+ * while the link to the RPi5 is up (the screen is not NO LINK), blink APP_LED_BLINK_MS on,
+ * APP_LED_BLINK_MS off while it is down or not up yet; off when the firmware does not run.
+ * Returns the LED state to drive now (brightness: src/main.cpp LINK_DUTY). Liam 29/11 at
+ * CODE_PANEL: "cho nó sáng đều khi có link, còn nó chớp khi mất link" (was: slow blink when up,
+ * 100 ms fast blink when down). */
+#define APP_LED_BLINK_MS 500u
 bool app_link_led(const app_t *a, uint32_t now);
 bool app_profile_ok(const app_t *a, int i);         /* test i is in the list and its name arrived */
 app_result_t app_result(const app_t *a);

@@ -104,6 +104,13 @@ static void frame_cb(void *ctx, const uint8_t *frame, size_t len)
     pp_client_on_frame(&g_c, frame, len, *(const uint32_t *)ctx);     /* the pass's now (P4) */
 }
 
+/* LINK LED dimmed by PWM (Liam 29/11 at CODE_PANEL: "độ sáng giảm còn 60% hiện tại đi"): duty
+ * 60 % of the full-on level it had (digitalWrite HIGH). LEDC channel 0 = timer 0; the buzzer
+ * has channel 6 (timer 3), nothing else uses LEDC. 5 kHz: no visible flicker. */
+#define LINK_CH      0
+#define LINK_BITS    8
+#define LINK_DUTY  ((60u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 153 of 255 */
+
 static void leds(uint32_t now)
 {
     app_screen_t s = app_screen(&g_app, now);
@@ -112,7 +119,12 @@ static void leds(uint32_t now)
     bool stop_on = s == APP_SCR_RUN || s == APP_SCR_FAULT || g_c.stop.active;
     digitalWrite(PIN_LED_START, start_on ? HIGH : LOW);
     digitalWrite(PIN_LED_STOP, stop_on ? HIGH : LOW);
-    digitalWrite(PIN_LED_LINK, app_link_led(&g_app, now) ? HIGH : LOW);
+    static int link_last = -1;                 /* write LEDC only on a change */
+    int link_on = app_link_led(&g_app, now) ? 1 : 0;
+    if (link_on != link_last) {
+        ledcWrite(LINK_CH, link_on ? LINK_DUTY : 0);
+        link_last = link_on;
+    }
 }
 
 /* "Alive" rainbow on the on-board WS2812 (pins.h PIN_LED_RGB, Liam 29/11). Driven from the link
@@ -198,7 +210,9 @@ void setup()
 #endif
     pinMode(PIN_LED_START, OUTPUT);
     pinMode(PIN_LED_STOP, OUTPUT);
-    pinMode(PIN_LED_LINK, OUTPUT);
+    ledcSetup(LINK_CH, 5000, LINK_BITS);
+    ledcWrite(LINK_CH, 0);
+    ledcAttachPin(PIN_LED_LINK, LINK_CH);
     buttons_begin();
     const char *spr = ui_begin();
     pp_parser_init(&g_parser, PP_ACCEPT_PANEL, PP_PARSER_STALE_MS);
