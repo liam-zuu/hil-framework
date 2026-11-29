@@ -11,11 +11,12 @@ import s02_plan as sp  # noqa: E402
 
 
 def test_blocks_grouped_by_condition():
+    """S02 v1.22 P2-2: every lifted block first, then every floor block."""
     b = sp.blocks(['PID', 'LADRC'], 5)
     assert len(b) == 20
-    assert [x[0] for x in b] == ['floor'] * 10 + ['lifted'] * 10
-    assert b[:4] == [('floor', 1, 'PID'), ('floor', 1, 'LADRC'), ('floor', 2, 'LADRC'), ('floor', 2, 'PID')]
-    assert b[10:12] == [('lifted', 1, 'PID'), ('lifted', 1, 'LADRC')]
+    assert [x[0] for x in b] == ['lifted'] * 10 + ['floor'] * 10
+    assert b[:4] == [('lifted', 1, 'PID'), ('lifted', 1, 'LADRC'), ('lifted', 2, 'LADRC'), ('lifted', 2, 'PID')]
+    assert b[10:12] == [('floor', 1, 'PID'), ('floor', 1, 'LADRC')]
 
 
 def test_plan_counts_and_columns():
@@ -58,7 +59,7 @@ def test_refuses_sim_and_other_controllers():
 
 
 def _rows(*specs, platform='real', block='1', v=('12.4', '12.3')):
-    base = sp.plan(platform, ['PID', 'LADRC'], 1, 3, trial=True)[0][0]
+    base = next(r for r in sp.plan(platform, ['PID', 'LADRC'], 1, 3, trial=True)[0] if r['condition'] == 'floor')
     out = []
     for tid, rep, res, cause, reason in specs:
         r = dict(base, test_id=tid, rep=str(rep), result=res, cause_group=cause, reason=reason, block=block,
@@ -286,10 +287,12 @@ def test_blocks_are_whole_together_and_follow_the_plan():
     for b in {r['block'] for r in full}:
         rs = [r for r in full if r['block'] == b]
         rs[0]['v_batt_start'], rs[-1]['v_batt_end'] = '12.4', '12.3'
+    F = str(next(bl['block'] for bl in blocks if bl['condition'] == 'floor'))   # first floor block (11, v1.22)
+    assert F == '11' and str(blocks[0]['block']) == '1' and blocks[0]['condition'] == 'lifted'
 
     def with_later(moved):
         out = [dict(r) for r in full]
-        i = next(j for j, r in enumerate(out) if r['block'] == '1')
+        i = next(j for j, r in enumerate(out) if r['block'] == F)
         out[i]['result'], out[i]['cause_group'], out[i]['reason'] = 'replaced', '3', 'operator'
         later = [dict(out[i], block='21', result='completed', cause_group='', reason='', run_id='again')]
         if moved is not None:
@@ -313,20 +316,21 @@ def test_blocks_are_whole_together_and_follow_the_plan():
     other[0]['controller'] = 'LADRC'                                    # one row of block 1 with the other controller
     assert any(x.startswith('block 1: rows of 2') for x in sp.check(other, blocks, sp.REPS_MAIN))
     p = sp.check(with_later({}), blocks, sp.REPS_MAIN)
-    assert any("block 21: tests ['A-K1'] not in the planned block 1" in x for x in p), p
-    into = [dict(r) for r in full]                                       # A-K1 moved into planned block 1
+    assert any(f"block 21: tests ['A-K1'] not in the planned block {F}" in x for x in p), p
+    into = [dict(r) for r in full]                                       # A-K1 moved into planned floor block F
     k = next(j for j, r in enumerate(into) if r['test_id'] == 'A-K1' and r['controller'] == 'PID' and r['rep'] == '1')
-    row = dict(into.pop(k), block='1', condition='floor')
-    into.insert(next(j for j, r in enumerate(into) if r['block'] == '1') + 1, row)
-    assert any("block 1: tests ['A-K1'] not planned in this block" in x for x in sp.check(into, blocks, sp.REPS_MAIN))
-    swap = [dict(r, controller='LADRC') if r['block'] == '1' else dict(r) for r in full]   # whole block relabelled
-    assert any(x.startswith("block 1: ('LADRC', 'floor', 1) in runs.csv, ('PID', 'floor', 1) in s02_plan.json")
+    row = dict(into.pop(k), block=F, condition='floor')
+    into.insert(next(j for j, r in enumerate(into) if r['block'] == F) + 1, row)
+    assert any(f"block {F}: tests ['A-K1'] not planned in this block" in x for x in sp.check(into, blocks, sp.REPS_MAIN))
+    swap = [dict(r, controller='LADRC') if r['block'] == F else dict(r) for r in full]   # whole block relabelled
+    assert any(x.startswith(f"block {F}: ('LADRC', 'floor', 1) in runs.csv, ('PID', 'floor', 1) in s02_plan.json")
                for x in sp.check(swap, blocks, sp.REPS_MAIN))
-    later6 = [dict(r) for r in full] + [dict(full[0], block='21', rep='6', run_id='x6')]   # a later block, no plan
+    f0 = next(r for r in full if r['block'] == F)
+    later6 = [dict(r) for r in full] + [dict(f0, block='21', rep='6', run_id='x6')]   # a later block, no plan
     assert any(x.startswith("block 21: not in s02_plan.json and no planned block ('PID', 'floor', 6)")
                for x in sp.check(later6, blocks, sp.REPS_MAIN))
-    lifted_first = ([dict(r) for r in full if r['block'] == '11'] + [dict(r) for r in full if r['block'] != '11'])
-    assert any(x.startswith('planned blocks run in the order') for x in sp.check(lifted_first, blocks, sp.REPS_MAIN))
+    floor_first = ([dict(r) for r in full if r['block'] == F] + [dict(r) for r in full if r['block'] != F])
+    assert any(x.startswith('planned blocks run in the order') for x in sp.check(floor_first, blocks, sp.REPS_MAIN))
     swapped = [dict(r) for r in full]                                    # S2M2-3: two tests of block 1 swapped
     i = [k for k, r in enumerate(swapped) if r['block'] == '1'][:2]
     swapped[i[0]], swapped[i[1]] = swapped[i[1]], swapped[i[0]]
@@ -453,14 +457,17 @@ def test_a_short_csv_line_of_a_broken_run_still_checks():
     assert sp.check(short) == []
 
 
-# --conditions (Liam 29/11 at CODE "Doi: ke banh truoc (Recommended)": the REAL lifted session runs first)
+# S02 v1.22 P2-2 "Thu tu" (Liam 29/11 at CODE "Doi: ke banh truoc (Recommended)", at THESIS "Duyet, ap v1.22"):
+# lifted blocks first, then floor, on HIL and the car; manifests written before v1.22 (no conditions key) were
+# floor first
 
-def _real_filled(rows):
-    """Every run completed, rest voltages 12.4 -> 12.3 V on each block (REAL check needs them, P2-5)."""
+def _filled_for(platform, rows):
+    """Every run completed; on REAL rest voltages 12.4 -> 12.3 V on each block (check needs them, P2-5)."""
     out = _filled(rows)
-    for b in dict.fromkeys(r['block'] for r in out):
-        rs = [r for r in out if r['block'] == b]
-        rs[0]['v_batt_start'], rs[-1]['v_batt_end'] = '12.4', '12.3'
+    if platform == 'real':
+        for b in dict.fromkeys(r['block'] for r in out):
+            rs = [r for r in out if r['block'] == b]
+            rs[0]['v_batt_start'], rs[-1]['v_batt_end'] = '12.4', '12.3'
     return out
 
 
@@ -471,16 +478,13 @@ def _write(path, rows_):
         w.writerows(rows_)
 
 
-def test_blocks_lifted_first():
-    b = sp.blocks(['PID', 'LADRC'], 5, ('lifted', 'floor'))
-    assert [x[0] for x in b] == ['lifted'] * 10 + ['floor'] * 10
-    assert b[:4] == [('lifted', 1, 'PID'), ('lifted', 1, 'LADRC'), ('lifted', 2, 'LADRC'), ('lifted', 2, 'PID')]
-    assert b[10:12] == [('floor', 1, 'PID'), ('floor', 1, 'LADRC')]
-    assert sp.blocks(['PID', 'LADRC'], 5, 'lifted,floor') == b
-    # inside each condition the same blocks as the default order, only the two halves swapped
-    d = sp.blocks(['PID', 'LADRC'], 5)
-    assert b == d[10:] + d[:10]
-    assert sp.blocks(['PID', 'LADRC'], 5, ('floor', 'lifted')) == d
+def test_v122_lifted_first_and_the_pre_v122_order():
+    assert sp.CONDITIONS == ('lifted', 'floor') and sp.CONDITIONS_PRE_V122 == ('floor', 'lifted')
+    b = sp.blocks(['PID', 'LADRC'], 5)
+    old = sp.blocks(['PID', 'LADRC'], 5, sp.CONDITIONS_PRE_V122)
+    assert [x[0] for x in old] == ['floor'] * 10 + ['lifted'] * 10
+    assert b == old[10:] + old[:10]                   # the same blocks inside each condition, halves swapped
+    assert sp.blocks(['PID', 'LADRC'], 5, 'floor,lifted') == old
 
 
 @pytest.mark.parametrize('bad', [('floor', 'floor'), ('lifted',), ('floor', 'lifted', 'floor'), 'floor,wet', ''])
@@ -489,59 +493,66 @@ def test_conditions_are_floor_and_lifted_once(bad):
         sp.plan('real', ['PID', 'LADRC'], 5, 1, conditions=bad)
 
 
-def test_plan_lifted_first_same_cells_numbered_in_run_order():
-    rows, blist = sp.plan('real', ['PID', 'LADRC'], 5, 42, conditions=('lifted', 'floor'))
-    rows0, _ = sp.plan('real', ['PID', 'LADRC'], 5, 42)
+@pytest.mark.parametrize('platform', ['hil', 'real'])
+def test_plan_lifted_first_on_hil_and_the_car(platform):
+    rows, blist = sp.plan(platform, ['PID', 'LADRC'], 5, 42)
+    old, _ = sp.plan(platform, ['PID', 'LADRC'], 5, 42, conditions=sp.CONDITIONS_PRE_V122)
     assert len(rows) == 90 and len(blist) == 20
     assert [bl['block'] for bl in blist] == list(range(1, 21))
     assert [bl['condition'] for bl in blist] == ['lifted'] * 10 + ['floor'] * 10
-    assert {r['run_id'] for r in rows} == {r['run_id'] for r in rows0}       # the same 90 cells
+    assert [(bl['rep'], bl['controller']) for bl in blist[:4]] == [(1, 'PID'), (1, 'LADRC'), (2, 'LADRC'), (2, 'PID')]
+    assert {r['run_id'] for r in rows} == {r['run_id'] for r in old}         # the same 90 cells
     assert all(r['condition'] == 'lifted' for r in rows if r['block'] <= 10)
     assert {r['env'] for r in rows if r['block'] <= 10} == {'wheels_lifted', 'ladrc_wheels_lifted'}
     assert [r['block'] for r in rows] == sorted(r['block'] for r in rows)    # rows in block order
 
 
-def test_cli_writes_conditions_and_check_follows_them(tmp_path):
-    d = tmp_path / 'kb'
-    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--conditions', 'lifted,floor',
-                    '--out', str(d)]) == 0
+@pytest.mark.parametrize('platform', ['hil', 'real'])
+def test_cli_writes_v122_conditions_and_check_follows_them(tmp_path, platform):
     import json
-    pj = json.loads((d / 's02_plan.json').read_text(encoding='utf-8'))
+    d = tmp_path / platform
+    assert sp.main(['plan', '--platform', platform, '--order-seed', '9', '--out', str(d)]) == 0
+    js = d / 's02_plan.json'
+    pj = json.loads(js.read_text(encoding='utf-8'))
     assert pj['conditions'] == 'lifted,floor'
     assert [bl['condition'] for bl in pj['blocks'][:10]] == ['lifted'] * 10
     with open(d / 'runs.csv', newline='') as f:
-        rr = _real_filled(list(csv.DictReader(f)))
+        rr = _filled_for(platform, list(csv.DictReader(f)))
     _write(d / 'runs.csv', rr)
     assert sp.main(['check', str(d)]) == 0
-    # floor blocks run before the lifted ones (the old order) against this plan: refused (S2M2-3)
+    # floor blocks run first (the pre-v1.22 order) against this plan: refused (S2M2-3)
     swapped = [r for r in rr if r['condition'] == 'floor'] + [r for r in rr if r['condition'] == 'lifted']
     probs = sp.check([dict(r) for r in swapped], pj['blocks'], sp.REPS_MAIN)
     assert any(p.startswith('planned blocks run in the order') for p in probs), probs
     _write(d / 'runs.csv', swapped)
     assert sp.main(['check', str(d)]) == 1
-    # the manifest's conditions edited away: rebuilt as floor,lifted, not the plan of its own arguments
     _write(d / 'runs.csv', rr)
-    js = d / 's02_plan.json'
     js.write_text(json.dumps({k: v for k, v in pj.items() if k != 'conditions'}), encoding='utf-8')
-    assert sp.main(['check', str(d)]) == 1
+    assert sp.main(['check', str(d)]) == 1                     # key gone: rebuilt floor first, not its plan
     js.write_text(json.dumps(dict(pj, conditions='floor,floor')), encoding='utf-8')
     assert sp.main(['check', str(d)]) == 1                     # cannot rebuild: reported, not an error
-    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--conditions', 'lifted',
-                    '--out', str(tmp_path / 'bad')]) == 2
-    assert not (tmp_path / 'bad' / 'runs.csv').exists()
+    with pytest.raises(SystemExit):                            # the order is not an option
+        sp.main(['plan', '--platform', platform, '--order-seed', '9', '--conditions', 'floor,lifted',
+                 '--out', str(tmp_path / 'opt')])
+    assert not (tmp_path / 'opt').exists()
 
 
-def test_default_manifest_and_one_written_before_conditions(tmp_path):
-    """Default stays floor,lifted (P2-2 v1.10); a manifest from before --conditions (no key) still checks."""
-    d = tmp_path / 'df'
-    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--out', str(d)]) == 0
+def test_a_pre_v122_manifest_is_not_main_numbers(tmp_path, capsys):
+    """A folder planned before v1.22 (floor first, no conditions key) still rebuilds and checks as a trial, but
+    is not main numbers under P2-2 v1.22; the same order written with the key is refused alike."""
     import json
-    js = d / 's02_plan.json'
-    pj = json.loads(js.read_text(encoding='utf-8'))
-    assert pj['conditions'] == 'floor,lifted'
-    with open(d / 'runs.csv', newline='') as f:
-        rr = _real_filled(list(csv.DictReader(f)))
-    _write(d / 'runs.csv', rr)
-    assert sp.main(['check', str(d)]) == 0
-    js.write_text(json.dumps({k: v for k, v in pj.items() if k != 'conditions'}), encoding='utf-8')
-    assert sp.main(['check', str(d)]) == 0
+    d = tmp_path / 'old'
+    rows, blocks = sp.plan('hil', ['PID', 'LADRC'], 5, 9, conditions=sp.CONDITIONS_PRE_V122)
+    d.mkdir()
+    _write(d / 'runs.csv', _filled_for('hil', rows))
+    pj = dict(argv=[], platform='hil', controllers='PID,LADRC', reps=5, order_seed=9, with_strafe=False,
+              prep_s=3.0, trial=False, numpy='x', blocks=blocks)
+    (d / 's02_plan.json').write_text(json.dumps(pj), encoding='utf-8')
+    capsys.readouterr()
+    assert sp.main(['check', str(d)]) == 1
+    out = capsys.readouterr().out
+    assert 'conditions floor,lifted, S02 v1.22 P2-2 runs lifted,floor' in out
+    assert 'not the plan of its own arguments' not in out          # it is the plan of its own (old) arguments
+    assert sp.main(['check', str(d), '--trial']) == 0
+    (d / 's02_plan.json').write_text(json.dumps(dict(pj, conditions='floor,lifted')), encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1 and sp.main(['check', str(d), '--trial']) == 0
