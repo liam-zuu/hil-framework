@@ -50,8 +50,8 @@ M2 (Liam 29/11, direction (i) + P-A; plan 03_CODE/docs/2026-11-29_Ke_hoach_sua_X
 check counts (dem_truot_kiem_gio) only on a run without any operation (boot, khoa_sieu_am, loi_nap_gain); a run with a
 boot ID change never counts (J5-9 exception dropped). The counters recompute the run with kiem_lai_luot from its own
 capture (CSV + .events.txt + .raw.jsonl), frames and task and only compare the fields of the time file (doi_chieu).
-Limit (Liam 29/11): the slip counter guards against a wrong file and tool faults; it does not guard against a
-deliberate edit of the self-declared files. --score gives the scorer's operations, kept as a cross-check. Refused
+Scope (Liam 29/11): the slip counter guards against a wrong file and tool faults (a thesis tool run by its author).
+--score gives the scorer's operations, kept as a cross-check. Refused
 (exit 2): duplicate log lines not marked by the logger segments file (a repeated log_seq, L92), a log_seq jump in the
 run window (o1_time_sync.log_window), non-increasing times within a single clock.
 Start-up check (F5; C8B4R2-3; a consistency check only, never narrows the interval): from standstill, over the
@@ -1074,7 +1074,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
 
 
 THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lost to an operation
-GIOI_HAN_M2 = 'bo dem truot kiem gio chong nham file va loi cong cu; khong chong sua co y file tu khai (Liam 29/11)'
+GIOI_HAN_M2 = 'bo dem truot kiem gio chong nham file va loi cong cu (cong cu luan van, tac gia van hanh; Liam 29/11)'
 
 
 def thao_tac_capture(log_path, boot_queries=None):
@@ -1189,7 +1189,7 @@ def doi_chieu(clock, res):
         diff.append('kiem_gio_d1.truoc_boot.thao_tac')
     if diff:
         raise GioError(f'M2R-2: the time file differs from the run recomputed from its capture and frames in {diff} '
-                       '(a time file of another run, another version or edited)')
+                       '(a time file of another run or of another version)')
 
 
 def score_thao_tac(score_path, log_path):

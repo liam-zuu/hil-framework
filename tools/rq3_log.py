@@ -247,9 +247,8 @@ C8B_RERUNS_MAX = 3
 C8B_GIO_FORMAT = 'c8b_gio_v1'
 # M2 (Liam 29/11, direction (i) + P-A; plan 03_CODE/docs/2026-11-29_Ke_hoach_sua_X3_M2_huong_i_v1.md): a kiem_gio_c8b
 # row counts once, on its time file recomputed from the run's capture (c8b_gio.kiem_lai_luot); a run with a boot ID
-# change never counts; no row of an older writer counts (M2R-8: migrate only adds empty columns). Limit (Liam 29/11):
-# the slip counter guards against a wrong file and tool faults; it does not guard against a deliberate edit of the
-# self-declared files.
+# change never counts; no row of an older writer counts (M2R-8: migrate only adds empty columns). Scope (Liam 29/11):
+# the slip counter guards against a wrong file and tool faults (a thesis tool run by its author).
 # R134 package (Liam 14/11 CODE_R134 local_eb9f3b5c "duyet goi sua code fix/r134-answers"):
 # (b) S05 v3.13-v3.17 4.7 (iv), R3V-9, O1 v11.10 R4: the boot of gain_send.py --query just before and just after
 #     the run go to the run history (boot_before, boot_after). Both given and equal: one ESP32 boot over the run.
@@ -2530,7 +2529,7 @@ def _clock_slip(r: dict, ds: str) -> bool:
     counts once, on its time file recomputed from the run's capture (kiem_lai_luot, _read_clock_evidence); its flag
     is always true (an empty or other cell, e.g. 'lich_su' of the X3V3-4 writer, is refused: M2R-8). A BOOT_FAIL row
     never counts (P-A, M2R-1). A run lost at so-h by its H1 clock check carries its count from apply_so_h (M2R-6).
-    Limit: the counter guards against a wrong file and tool faults, not a deliberate edit of the self-declared files."""
+    Scope (Liam 29/11): the counter guards against a wrong file and tool faults (a thesis tool run by its author)."""
     if SO_H_GIO in r:
         return r[SO_H_GIO]
     uid = r.get('run_uid')
@@ -2622,8 +2621,7 @@ def _read_clock_evidence(path, task, results_dir, *, boot, row=None):
     a BOOT_FAIL run (boot) never counts and its file must not say it does (M2R-1); a kiem_gio_c8b run counts only when
     the run recomputed from its own capture, frames and task (c8b_gio.kiem_lai_luot) is lost to a slip of the D1 check
     with no operation, and the time file agrees with it (M2R-2, doi_chieu). The self-declared fields of the file are
-    compared, never used. Limit: this guards against a wrong file and tool faults; not a deliberate edit of the
-    self-declared files (Liam 29/11)."""
+    compared, never used. Scope (Liam 29/11): a wrong file and tool faults (a thesis tool run by its author)."""
     d, sha = read_json_sha(path, '--c8b-gio')
     if not isinstance(d, dict) or d.get('format') != C8B_GIO_FORMAT:
         raise LogError(f'--c8b-gio {path!r}: expected {C8B_GIO_FORMAT} (ok false for a counted slip)')
@@ -3528,9 +3526,6 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
                        '(S05 4.7 (iv), R3V-9)')
     if fail_cause == BOOT_FAIL and not bbad:
         raise LogError(f'fail cause {BOOT_FAIL} needs the two boot answers showing it (missing or different)')
-    if fail_cause == C8B_GIO_FAIL and not gate_khong_nut and not asked:                  # M2R-5 (F-M2-2 (c))
-        raise LogError(f'fail cause {C8B_GIO_FAIL}: a counted D1 slip needs the two boot queries of the run '
-                       f'(--query-before, --query-after); without them it is {BOOT_FAIL}, never counted (M2R-5, P-A)')
     if not gate_khong_nut and fail_cause != BOOT_FAIL and (fail_cause == C8B_GIO_FAIL) != bool(c8b_gio):      # O1 v11.37 D1, S05 v3.43 D3
         raise LogError(f'fail cause {C8B_GIO_FAIL} and --c8b-gio go together (the C8b time file of the run, ok false)')
     c8b_sha = ''
@@ -3538,6 +3533,10 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         if plat != 'HW' or outcome != 'hong_he_do':
             raise LogError(f'fail cause {C8B_GIO_FAIL}: a floor run lost to the measurement (hong_he_do), not '
                            f'{plat} {outcome}')
+        if fail_cause == C8B_GIO_FAIL and not asked:                                      # M2R-5 (F-M2-2 (c))
+            raise LogError(f'fail cause {C8B_GIO_FAIL}: a counted D1 slip needs the two boot queries of the run '
+                           f'(--query-before, --query-after); without them it is {BOOT_FAIL}, never counted (M2R-5, '
+                           'P-A)')
         if not results_dir or not os.path.isdir(results_dir) or not _inside(c8b_gio, results_dir):   # GT1-8
             raise LogError(f'--c8b-gio {c8b_gio!r}: the C8b time file of this run, under its --results-dir folder '
                            f'({results_dir!r}; GT1-8)')

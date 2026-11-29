@@ -1649,8 +1649,8 @@ def _m2(fg, ops, w, *, root=None, log_path=None, score=None):
     M2R-9) and must agree with the result (doi_chieu, M2R-2); the operations of score.json (ops) must be those of the
     capture (M2R-3), the frames of score.json (score, frames_sha256) those of the time file (X3V3-3). A run with an
     operation never counts (P-A). A time file reporting neither a slip nor a count is
-    not recomputed here (limit). Limit (Liam 29/11): the counter guards against a wrong file and tool faults, not a
-    deliberate edit of the self-declared files."""
+    not recomputed here (limit). Scope (Liam 29/11): the counter guards against a wrong file and tool faults
+    (a thesis tool run by its author)."""
     k1 = fg['kiem_gio_d1']
     if not isinstance(fg.get('dem_truot_kiem_gio'), bool):
         raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}: true / false (F11, M2)')
