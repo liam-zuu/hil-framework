@@ -1,9 +1,12 @@
 """Tests of tools/gain_table.py. Run: python -m pytest tools/tests/test_gain_table.py -q
 
-The cross-repository test uses the campaign AGV worktree.
+The cross-repository tests read the campaign AGV binary's gain_set.c as the git blob of commit
+AGV_CAMPAIGN in the AGV repository (X5S-17), not a worktree file.
 """
 import os
+import re
 import struct
+import subprocess
 from pathlib import Path
 import json
 import hashlib
@@ -15,14 +18,26 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import gain_send as gs  # noqa: E402
 import gain_table as gt  # noqa: E402
 
-FW_PATH = Path(os.environ.get('AGV_WORKTREE', 'D:/HIL_WT/AGV_bang_v88')) / 'src/controller/gain_set.c'
+AGV_REPO = os.environ.get('AGV_REPO', 'D:/CLAUDE_THESIS/03_CODE/AGV_FIRMWARE')
+AGV_CAMPAIGN = '58b08be22e7c'          # CODE 29/11: the campaign AGV binary (X5S-17, RX5-10)
+_BLOB = None
+
+
+def _campaign_blob():
+    global _BLOB
+    if _BLOB is None:
+        _BLOB = subprocess.run(['git', '-C', AGV_REPO, 'show', f'{AGV_CAMPAIGN}:src/controller/gain_set.c'],
+                               capture_output=True, check=True).stdout
+    return _BLOB
 SOURCE = Path(os.environ.get('S03_SOURCE_DIR',
                              'D:/CLAUDE_THESIS/03_CODE/docs/_source/2026-11-28_bang_chan_S03_v8.8')) / 'bang_v5.json'
 
 
 @pytest.fixture
-def fw():
-    return str(FW_PATH)
+def fw(tmp_path):
+    p = tmp_path / 'gain_set_58b08be.c'
+    p.write_bytes(_campaign_blob())
+    return str(p)
 
 
 PID = dict(kp_xy=1.2, ki_xy=0.4, kp_wz=1.0, ki_wz=0.05, pos_kp=6, pos_ki=3, k_psi=1)
@@ -357,15 +372,33 @@ def test_diff_with_firmware(fw):
     assert gt.diff_with_firmware(fw) == []
 
 
+def _oracle_diff(text):
+    """X5S-17: the expected cell list of diff_with_firmware, from an independent parse of the four
+    arrays and float32 bit comparison with the PC table."""
+    out = []
+    for kind, ctrl in (('LO', 'PID'), ('HI', 'PID'), ('LO', 'ADRC'), ('HI', 'ADRC')):
+        body = re.search(rf'{kind}_{ctrl}\[GAIN_N\]\s*=\s*\{{([^}}]*)\}}', text).group(1)
+        values = [float(v.strip().rstrip('f')) for v in body.split(',')]
+        for i, (name, v) in enumerate(zip(gt.NAMES[ctrl], values)):
+            pc = (gt.lower if kind == 'LO' else gt.upper)(ctrl, name)
+            if f32_bits(pc) != f32_bits(v):
+                out.append((f'{kind}_{ctrl}', i, name))
+    return out
+
+
 def test_diff_empty_when_equal(tmp_path):
     f = tmp_path / 'gain_set.c'
-    campaign = FW_PATH.read_text(encoding='utf-8')
+    campaign = _campaign_blob().decode('utf-8')
     f.write_text(campaign, encoding='utf-8')
-    assert gt.diff_with_firmware(str(f)) == []
+    assert gt.diff_with_firmware(str(f)) == [] and _oracle_diff(campaign) == []
     f.write_text(campaign.replace('38.77f', '38.0f', 1), encoding='utf-8')
     assert gt.diff_with_firmware(str(f)) == [f'HI_PID[0] kp_xy: PC {gt._f32(38.77):.9g}, firmware 38']
     f.write_text(GOOD_FW)
-    assert len(gt.diff_with_firmware(str(f))) == 24
+    got = gt.diff_with_firmware(str(f))
+    want = _oracle_diff(GOOD_FW)
+    assert len(want) == 24 and len(got) == len(want)
+    for line, (arr, i, name) in zip(got, want):              # X5S-17: every cell named and in order
+        assert line.startswith(f'{arr}[{i}] {name}: PC ')
 
 
 def test_v88_source_cells_and_defaults(fw):
