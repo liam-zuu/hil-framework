@@ -36,6 +36,7 @@ typedef struct {
     uint32_t spi_errors;           /* HAL_SPI_ErrorCallback on SPI4          */
     uint32_t max_clocked;          /* longest transaction in bytes           */
     uint32_t samples;              /* plant samples given to the core        */
+    uint32_t dbg_marks;            /* PG12 toggles, normal CS rises (S06 Z15 (1)) */
 } BnoPort_Stats_t;
 
 void BnoPort_Init        (SPI_HandleTypeDef *hspi, TIM_HandleTypeDef *htim);

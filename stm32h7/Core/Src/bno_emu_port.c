@@ -64,13 +64,58 @@ static uint32_t _cyc_last;
 static uint64_t _cyc_total;
 static uint32_t _cyc_per_ms;
 
-static uint32_t _now_us(void)
+/* _now_us_at(c): the same time base from a CYCCNT value c read by the caller
+ * (S06 Z15 (1): EXTI4 reads CYCCNT and drives PG12 back to back, then
+ * converts). Same priority-6 rule as _now_us. */
+static uint32_t _now_us_at(uint32_t c)
 {
-    uint32_t c = DWT->CYCCNT;
     _cyc_total += (uint32_t)(c - _cyc_last);
     _cyc_last = c;
     return (uint32_t)((_cyc_total * 1000u) / _cyc_per_ms);
 }
+
+static uint32_t _now_us(void)
+{
+    return _now_us_at(DWT->CYCCNT);
+}
+
+/* ── S06 Z15 (1) debug pin PG12 (EXTI4 latency calibration) ───────────────
+ * Spec S06 v3.6 line 131 (Z15 (1)): a logic analyzer takes the rising edge
+ * of CS (SPI4 NSS, PE4) and a H7 debug pin; the pin is driven only on the
+ * normal CS-rise branch (_cs_rise after a CS fall seen in time), not on the
+ * missed-edge branches; the timestamp read and the pin write are back to back
+ * with interrupts off. PG12 (ZIO CN10-2 D7, Morpho CN11-65; chosen 29/10,
+ * docs/2026-10-29_Thiet_ke_H7_S06.md section 4.6; not in the .ioc or other
+ * code): it TOGGLES once per normal CS rise, right after the CYCCNT read that
+ * gives the timestamp, so every edge of PG12 (either direction) is one mark.
+ * Same pattern as PF3 in encoder_gen.c: the PC test (pc_tests/bno_port)
+ * replaces only the two raw register accesses and the pin init with a model;
+ * the choice of the BSRR word stays in BNO_DBG_MARK. Written by Claude
+ * (CODE_S06 29/11), branch feat/s06-z15-exti4.
+ * Timing (estimate, not measured): Debug build -O0, I-cache on, D-cache off
+ * (main.c SCB_EnableICache only), SYSCLK 480 MHz; one ODR load, a compare and
+ * one BSRR store after the CYCCNT load, about 10-20 instructions at -O0,
+ * i.e. some tens of ns (spec: delta_H <= 1 us + 0.1 us); the masked section
+ * adds about that much to the latency of a higher-priority IRQ (SPI1).
+ * Measured on the board by the Z15 (1) run itself (tools/s06_z15_exti4.py). */
+#ifndef BNO_DBG_ODR_LOAD
+#define BNO_DBG_ODR_LOAD()     (GPIOG->ODR)
+#define BNO_DBG_BSRR_STORE(w)  (GPIOG->BSRR = (w))
+#endif
+#ifndef BNO_DBG_PIN_INIT
+#define BNO_DBG_PIN_INIT() do {                                               \
+        GPIO_InitTypeDef g = {0};                                             \
+        __HAL_RCC_GPIOG_CLK_ENABLE();                                         \
+        HAL_GPIO_WritePin(GPIOG, GPIO_PIN_12, GPIO_PIN_RESET);                \
+        g.Pin = GPIO_PIN_12; g.Mode = GPIO_MODE_OUTPUT_PP;                    \
+        g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;                  \
+        HAL_GPIO_Init(GPIOG, &g);                                             \
+    } while (0)
+#endif
+/* toggle PG12 only: BSRR low half sets, high half resets, other GPIOG pins untouched */
+#define BNO_DBG_MARK() BNO_DBG_BSRR_STORE((BNO_DBG_ODR_LOAD() & (uint32_t)GPIO_PIN_12) \
+                                          ? ((uint32_t)GPIO_PIN_12 << 16) : (uint32_t)GPIO_PIN_12)
+static uint32_t _n_dbg_mark;           /* PG12 toggles so far (BnoPort_GetStats) */
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 static void _set_int(uint8_t low)
@@ -199,8 +244,18 @@ void EXTI4_IRQHandler(void)
 {
     S06_IRQ_ENTER();                     /* S06 T10 */
     __HAL_GPIO_EXTI_CLEAR_IT(_NSS_PIN);
-    uint32_t now = _now_us();
+    /* S06 Z15 (1): level, timestamp and PG12 in one masked section; PG12 only
+     * on the normal rise branch below (in a transfer and CS high) */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
     uint8_t high = _cs_high();
+    uint32_t c = DWT->CYCCNT;
+    if (_in_xfer && high) {
+        BNO_DBG_MARK();
+        _n_dbg_mark++;
+    }
+    __set_PRIMASK(primask);
+    uint32_t now = _now_us_at(c);
 
     if (!_in_xfer) {
         _cs_fall(now);
@@ -310,6 +365,8 @@ void BnoPort_Init(SPI_HandleTypeDef *hspi, TIM_HandleTypeDef *htim)
     _set_int(0);
     _rearm();
 
+    BNO_DBG_PIN_INIT();                  /* PG12 output, low (S06 Z15 (1)), before EXTI4 is on */
+
     /* EXTI4 on PE4, both edges. PE4 stays SPI4_NSS (alternate function);
      * the EXTI input still sees the pin level. */
     __HAL_RCC_SYSCFG_CLK_ENABLE();
@@ -344,5 +401,6 @@ void BnoPort_GetStats(BnoPort_Stats_t *out)
     out->spi_errors   = _n_spi_errors;
     out->max_clocked  = _max_clocked;
     out->samples      = _n_samples;
+    out->dbg_marks    = _n_dbg_mark;
     __enable_irq();
 }
