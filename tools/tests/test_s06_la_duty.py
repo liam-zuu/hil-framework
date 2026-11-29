@@ -6,7 +6,9 @@ is BUILT: `data/logic2_digital_mau_dung.csv` is a hand-made sample in the docume
 s06_load T6 level list (shorter holds), compares by GPIO as AGV motor.c writes them, 20 kHz PWM on an ESP32
 clock 20 ppm fast, edges sampled on a 24 MS/s grid and printed with 9 decimals.
 After Codex Sol round 1/2 (S6G-9..S6G-14): phase of the time grid, per-cycle deviation, one time axis, W15, X gaps,
-short captures, run choice.
+short captures, run choice. After round 2/2 (S6G-9..S6G-14): min-max grid phase (Sol's counterexample), glitch right
+after the trim, P lines of another timing (beta 2), a level before the run, X inside a hold (mã 3), run marks
+required, mã 2 without #ket_qua; every run has #run_start / #run_end by default.
 Run: python -m pytest tools/tests/test_s06_la_duty.py"""
 import json
 import os
@@ -49,11 +51,13 @@ def test_names():
 
 
 def build(tmp_path, steps=STEPS, swap=None, start_s=0.0, stop_s=None, header=None, ppm=20e-6, bias=None,
-          shift=None, phase=0.0, glitch=None, x_gap=None, runs=None):
+          shift=None, phase=0.0, glitch=None, x_gap=None, runs=(1,), p_time_scale=1.0, pre_level=None):
     """Logic 2 CSV and esp32_events.txt of one T6 run. swap = (gpio_a, gpio_b): probe labels exchanged;
     start_s/stop_s cut the capture; bias = (gpio, frac): that pin high `frac` longer each period; shift = (wheel, s):
     that wheel's waveform late on the LA only; phase: added to every LA time (grid not at 0); glitch = (gpio, t, frac):
-    one period near t high `frac` longer; x_gap = (gpio, t0, t1): no data; runs: run ids with #run_start lines."""
+    one period near t high `frac` longer; x_gap = (gpio, t0, t1): no data; runs: run ids with #run_start / #run_end
+    lines (empty: no marks); p_time_scale: P times scaled (P lines of another timing); pre_level: speed of every wheel
+    from the capture start until 30 ms before the first P line (a level left from before the run)."""
     T = 50e-6 * (1 - ppm)                                      # ESP32 PWM period seen on the LA clock
     pre, post = 0.05, 0.05
     t_cmd = [pre + i * HOLD_S for i in range(len(steps))]
@@ -61,13 +65,17 @@ def build(tmp_path, steps=STEPS, swap=None, start_s=0.0, stop_s=None, header=Non
     ev = [f'1000\t#run_start,run={r},first_data_seq=1,timestamp_us=3000000,qseq=0' for r in (runs or [])]
     q = 0
     cmp_t = {g: [(0.0, 1000)] for g in GPIOS}                  # idle: both pins compare 1000 (duty 0)
+    if pre_level is not None:
+        for w in range(4):
+            for g, c in motor_set_info(w, pre_level):
+                cmp_t[g] = [(0.0, c), (pre - 0.03, 1000)]
     for i, st in enumerate(steps):
         for w in range(4):
             if i > 0 and steps[i - 1][w] == st[w]:
                 continue
             (g0, c0), (g1, c1) = motor_set_info(w, st[w])
             q += 1
-            tb = int(3e6 + t_cmd[i] * 1e6 * (1 + ppm)) + 20 * w
+            tb = int(3e6 + t_cmd[i] * p_time_scale * 1e6 * (1 + ppm)) + 20 * w
             run_f = f',{runs[0]}' if runs else ''
             ev.append(f'{int(t_cmd[i] * 1e6) + 3000}\tP,{q},{tb},{tb + 15},{w},{st[w]},{g0},{c0},{g1},{c1}{run_f}')
             dt = shift[1] if shift and shift[0] == w else 0.0
@@ -119,6 +127,9 @@ def build(tmp_path, steps=STEPS, swap=None, start_s=0.0, stop_s=None, header=Non
         for i in range(len(times)):
             f.write(f'{times[i]:.9f},' + ','.join(cols[g][i] for g in GPIOS) + '\n')
         f.write(f'{times[-1]:.9f},' + ','.join(cols[g][-1] for g in GPIOS) + '\n')
+    for r in (runs or []):
+        ev.append(f'{int(t_end * 1e6) + 3000}\t#run_end,run={r},timestamp_us={int(3e6 + t_end * 1e6 * (1 + ppm))},'
+                  f'qseq={q + 1}')
     ev_path = os.path.join(tmp_path, 'esp32_events.txt')
     with open(ev_path, 'w') as f:
         f.write('\n'.join(ev) + '\n')
@@ -171,6 +182,15 @@ def test_grid_phase_and_rounding():
     t = np.array([42e-9, 208e-9, 1250e-9])
     assert la.sample_period(t, 24e6)[0] == pytest.approx(1 / 24e6)
     assert la.grid_residual(t, 1 / 24e6) <= la.GRID_TOL_S
+
+
+def test_grid_phase_min_max():
+    # S6G-9 (round 2, Codex): samples 1, 4, ..., 298, 302 at 24 MS/s printed with 9 decimals: every stamp is within
+    # 0.5 ns of the grid, but a circular mean is pulled towards the crowd (0.66 ns) and refused the right rate
+    idx = np.array([1] + list(range(4, 299, 3)) + [302])
+    t = np.round(idx / 24e6, 9)
+    assert la.grid_residual(t, 1 / 24e6) <= 0.5e-9 + 1e-12
+    assert la.sample_period(t, 24e6)[0] == pytest.approx(1 / 24e6)
 
 
 def test_grid_phase_on_run(tmp_path):
@@ -229,13 +249,44 @@ def test_one_cycle_error_reaches_u(tmp_path):
     assert s['dev_mean_max'] < 0.01
 
 
-def test_x_gap_not_bridged(tmp_path):
-    # S6G-12: no data on one line inside a hold: the hold splits and the parts are not merged across the X
+def test_x_gap_inside_a_hold(tmp_path):
+    # S6G-12 (round 2): no data on one line inside a hold: the two parts are one level for the matching (marked), the
+    # X periods are not observed -> mã 3 (not a wiring fault, mã 1), no u_duty
     x = la.plateaus(np.array([0.5] * 30 + [np.nan] * 2 + [0.5] * 30), 0.0, 1.0, 10, 1, 0.01)
-    assert len(x) == 2
+    assert len(x) == 1 and x[0]['x_bridged']
+    assert len(la.plateaus(np.array([0.5] * 30 + [np.nan, 0.2, np.nan] + [0.5] * 30), 0.0, 1.0, 10, 1, 0.01)) == 2
     t_hold = 0.05 + 7 * HOLD_S + HOLD_S / 2
-    code, s = run(tmp_path, x_gap=(8, t_hold, t_hold + 0.002))
-    assert code == 1 and s['wheels']['FL']['n_plateau_la'] > s['wheels']['FL']['n_level_p']
+    code, s = run(tmp_path, x_gap=(8, t_hold, t_hold + 0.00025))
+    assert code == 3 and s['u_duty'] is None, s['reasons']
+    assert s['wheels']['FL']['align'] == 'ok' and s['wheels']['FL']['x_windows_in_holds'] > 0
+
+
+def test_glitch_right_after_the_trim(tmp_path):
+    # S6G-10, S6G-14 (round 2, Codex): one period 0.10 off 1.2 ms after the command splits the LA segment; the hold
+    # comes from the synced P line, so that period still reaches u_duty
+    code, s = run(tmp_path, glitch=(8, 0.05 + 7 * HOLD_S + 1.2e-3, 0.10))
+    assert code == 0, s['reasons'] + s['missing']
+    assert s['dev_window_max'] == pytest.approx(0.10, abs=0.005) and s['u_duty'] > 0.1
+
+
+def test_p_lines_of_another_timing(tmp_path):
+    # S6G-11 (round 2, Codex): the same capture with P holds half as long fits a line with beta ~ 2: refused (mã 1)
+    code, s = run(tmp_path, p_time_scale=0.5)
+    assert code == 1 and any('ppm' in r for r in s['reasons']), s['reasons']
+
+
+def test_level_before_the_run(tmp_path):
+    # S6G-11 (round 2, Codex): the capture starts on a level left from before the run, back to 0 30 ms before the
+    # first P line (which writes 0 again): that first P line is not an electrical change and is not in the fit
+    code, s = run(tmp_path, pre_level=500)
+    assert code == 0, s['reasons'] + s['missing']
+    assert s['time_axis']['resid_max_ms'] < 0.2
+
+
+def test_no_run_marks_no_u(tmp_path):
+    # S6G-13 (round 2): a file with only P lines (no #run_start / #run_end) gives no u_duty
+    code, s = run(tmp_path, runs=())
+    assert code == 3 and s['u_duty'] is None and s['why'] == 'khong_du_dieu_kien'
 
 
 def test_last_whole_period_kept():
@@ -277,10 +328,11 @@ def test_run_choice(tmp_path, capsys):
     assert code == 0, s['reasons'] + s['missing']
 
 
-def test_channel_map(tmp_path):
+def test_channel_map(tmp_path, capsys):
     names = {g: f'Channel {i}' for i, g in enumerate(GPIOS)}
     csv_path, ev_path = build(tmp_path, header=lambda g: names[g])
     out = str(tmp_path / 'o')
     assert la.main([csv_path, '--esp32-events', ev_path, '--out', out, *ARGS]) == 2
+    assert '#ket_qua' not in capsys.readouterr().out             # S6G-13 (round 2): CB1
     mp = ','.join(f'{names[g]}={g}' for g in GPIOS)
     assert la.main([csv_path, '--esp32-events', ev_path, '--out', out, *ARGS, '--map', mp]) == 0
