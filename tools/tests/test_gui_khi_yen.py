@@ -1300,3 +1300,231 @@ def test_hold_time_not_dropped_with_incomplete_tail_at_audit_close(log, clock, m
     assert hold['status'] == 'hold' and final['status'] == 'pass'
     expected_hold = final['pi_epoch_s'] - hold['pi_epoch_s']
     assert final['total_hold_s'] == pytest.approx(expected_hold, abs=0.05)
+
+
+# --- Written by Claude (CODE_CODEX, 29/11): C14V4-1, C14V3-3, C14V3-4 (Sol vong 4) ---
+
+
+def _eof_hook(log, gate_passed_ref, on_eof):
+    """open() hook: after the gate passed, the first readline() that hits EOF in the next
+    'rb' open of the CSV calls on_eof(), i.e. bytes land before the final size probe."""
+    real_open = builtins.open
+    state = {'fired': False}
+
+    class EofHookFile:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def readline(self, *args):
+            line = self._inner.readline(*args)
+            if not line and not state['fired']:
+                state['fired'] = True
+                on_eof()
+            return line
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def hooked_open(file, mode='r', *args, **kwargs):
+        f = real_open(file, mode, *args, **kwargs)
+        if str(file) == str(log) and mode == 'rb' and gate_passed_ref[0] and not state['fired']:
+            return EofHookFile(f)
+        return f
+
+    return hooked_open, state
+
+
+@pytest.mark.parametrize('row', ['motor_off', 'yaw_row', 'partial'])
+def test_row_after_eof_before_final_size_probe_is_parsed_before_pass(log, clock, monkeypatch, row):
+    """C14V4-1: a row appended after readline() returned EOF and before the final size probe."""
+    append(log, 0, 100, slope=0.01)
+    end = 100
+    motor = 1
+    pending_tail = None
+    gate_passed = [False]
+    sent = []
+
+    def feed():
+        nonlocal end, pending_tail
+        if pending_tail is not None:
+            with log.open('a', encoding='utf-8') as out:
+                out.write(pending_tail)
+            pending_tail = None
+            end += 1
+        append(log, end, end + 5, slope=0.01, motor=motor)
+        end += 5
+
+    def inject():
+        nonlocal end, motor, pending_tail
+        yaw = math.radians(0.01 * end / 100 + (0.5 if row == 'yaw_row' else 0.0))
+        line = f'{10000*end},{end},11,-5,8,90,{0 if row == "motor_off" else 1},0,0,0,{yaw}\n'
+        with builtins.open(log, 'a', encoding='utf-8') as out:
+            if row == 'partial':
+                cut = line.index(',', line.index(',') + 1)
+                out.write(line[:cut])
+                pending_tail = line[cut:]
+                return
+            out.write(line)
+        end += 1
+        if row == 'motor_off':
+            motor = 0
+
+    orig_check = gate._check_samples
+
+    def track_pass(*args, **kwargs):
+        res = orig_check(*args, **kwargs)
+        if res['status'] == 'pass':
+            gate_passed[0] = True
+        return res
+
+    def sender(executable, argv):
+        sent.append((records(log), gate.check(log), log.read_bytes().endswith(b'\n')))
+        raise SystemExit(0)
+
+    hooked_open, hook = _eof_hook(log, gate_passed, inject)
+    clock.on_sleep = feed
+    monkeypatch.setattr(gate, '_check_samples', track_pass)
+    monkeypatch.setattr(builtins, 'open', hooked_open)
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    try:
+        code = gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
+    except SystemExit as done:
+        code = done.code
+    assert hook['fired']
+    if row == 'motor_off':
+        assert code == 3 and not sent
+        final = records(log)[-1]
+        assert final['status'] == 'timeout' and 'motor_on' in final['reason']
+        return
+    assert code == 0
+    [(audit, independent, ends_with_newline)] = sent
+    assert ends_with_newline
+    assert audit[-1]['status'] == 'pass'
+    assert audit[-1]['window_end_us'] == independent['window_end_us']
+    assert audit[-1]['slope_deg_s'] == pytest.approx(independent['slope_deg_s'], abs=1e-9)
+
+
+def test_write_record_is_one_write_call():
+    """C14V3-4: body and newline in one write, so Ctrl-C cannot split a record."""
+    calls = []
+
+    class Spy:
+        def write(self, text):
+            calls.append(text)
+
+        def flush(self):
+            pass
+
+    gui.write_record(Spy(), status='pass', reason='x')
+    assert len(calls) == 1
+    assert calls[0].endswith('\n') and json.loads(calls[0])['status'] == 'pass'
+
+
+def _pass_quickly(log, clock):
+    append(log, 0, 100, slope=0.01)
+    end = 100
+
+    def feed():
+        nonlocal end
+        append(log, end, end + 5, slope=0.01)
+        end += 5
+
+    clock.on_sleep = feed
+
+
+def test_cut_pass_record_is_ended_and_revoked_on_ctrl_c(log, clock, monkeypatch):
+    """C14V3-4: a pass record cut mid-line by Ctrl-C does not glue onto the cancelled record."""
+    _pass_quickly(log, clock)
+    orig_write = gui.write_record
+
+    def cut_pass(stream, **fields):
+        if fields.get('status') == 'pass':
+            body = json.dumps({'pi_epoch_s': 0.0, **fields}, allow_nan=False)
+            stream.write(body[:len(body) // 2])
+            stream.flush()
+            raise KeyboardInterrupt()
+        orig_write(stream, **fields)
+
+    monkeypatch.setattr(gui, 'write_record', cut_pass)
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 130
+    lines = Path(str(log) + '.l140.jsonl').read_text(encoding='utf-8').splitlines()
+    tail = [json.loads(line) for line in lines[-2:]]
+    assert [r['status'] for r in tail] == ['revoked', 'cancelled']
+    assert 'total_hold_s' in tail[-1]
+
+
+def test_ctrl_c_at_exec_records_cancelled_and_returns_130(log, clock, monkeypatch):
+    """C14V3-4: KeyboardInterrupt at the execvp call does not escape main or leave pass last."""
+    _pass_quickly(log, clock)
+
+    def interrupted_exec(executable, argv):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(gui.os, 'execvp', interrupted_exec)
+    try:
+        code = gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
+    except KeyboardInterrupt:
+        pytest.fail('KeyboardInterrupt at execvp escaped main')
+    assert code == 130
+    audit = records(log)
+    assert [r['status'] for r in audit[-3:]] == ['pass', 'revoked', 'cancelled']
+
+
+def test_exec_failure_revokes_pass_and_ends_on_error(log, clock, monkeypatch):
+    """C14V3-3: missing interpreter (execvp OSError) -> exit 2, audit ends revoked, error."""
+    _pass_quickly(log, clock)
+
+    def missing_interpreter(executable, argv):
+        raise FileNotFoundError(2, 'No such file or directory', executable)
+
+    monkeypatch.setattr(gui.os, 'execvp', missing_interpreter)
+    try:
+        code = gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
+    except OSError:
+        pytest.fail('execvp OSError escaped main')
+    assert code == 2
+    audit = records(log)
+    assert [r['status'] for r in audit[-3:]] == ['pass', 'revoked', 'error']
+    assert 'total_hold_s' in audit[-1]
+
+
+def test_audit_close_error_after_pass_revokes_and_ends_on_error(log, clock, monkeypatch):
+    """C14V3-3: close() of the audit fails after pass was flushed -> no send, audit ends on error."""
+    _pass_quickly(log, clock)
+    orig_open_audit = gui.open_audit
+    sent = []
+
+    class FailOnClose:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.__exit__(*exc)
+            if exc[0] is None:
+                raise OSError(5, 'Input/output error on close')
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def sender(executable, argv):
+        sent.append(argv)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(gui, 'open_audit', lambda p: FailOnClose(orig_open_audit(p)))
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9']) == 2
+    assert not sent
+    audit = records(log)
+    assert [r['status'] for r in audit[-3:]] == ['pass', 'revoked', 'error']

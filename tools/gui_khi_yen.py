@@ -23,7 +23,8 @@ Khi gui that, khong duoc noi --threshold > 0.015 hay --min-still-s < 7.0 (chi du
 Truoc khi ghi pass, doc lai CSV mot lan tren dung anh chup moi nhat; dat thi ghi pass, dong audit
 va exec pc_sender.py --ip <ip> --o1 <task> (khe giua lan doc cuoi va execvp la gioi han C14V3-1).
 Chan doan ra stderr, stdout danh cho sender.
---kho cung do va ghi quyet dinh, roi thoat 0 khi pass. Loi cong/ghi nhat ky: ma 2; het gio: ma 3;
+--kho cung do va ghi quyet dinh, roi thoat 0 khi pass. Loi cong/ghi nhat ky/dong audit/execvp: ma 2
+(pass da ghi thi them revoked roi error, khi audit con ghi duoc); het gio: ma 3;
 huy bang Ctrl-C o bat ky doan nao truoc exec: ghi ban ghi cancelled kem total_hold_s va thoat 130.
 Moi lan gui/kho tao <csv>.l140.jsonl (them .2, .3,... truoc .jsonl neu da co).
 Dong dau ghi tham so va SHA-256; moi hold ghi waiting_s tich luy, dong cuoi ghi total_hold_s.
@@ -142,7 +143,11 @@ class LogReader:
             error=error,
         )
 
-    def refresh(self, now):
+    def refresh(self, now, limit=None):
+        """Parse complete new lines; with limit, stop at that byte offset (C14V4-1).
+
+        A line cut by limit counts as an incomplete tail and is left unread.
+        """
         has_incomplete_tail = False
         file_size = 0
         prev_count = len(self.samples)
@@ -187,7 +192,12 @@ class LogReader:
 
                 while True:
                     line_start = source.tell()
-                    line = source.readline()
+                    if limit is None:
+                        line = source.readline()
+                    elif line_start >= limit:
+                        break
+                    else:
+                        line = source.readline(limit - line_start)
                     if not line:
                         break
                     if not line.endswith(b'\n'):
@@ -340,7 +350,26 @@ def open_audit(csv_path):
 
 
 def write_record(stream, **fields):
-    print(json.dumps({'pi_epoch_s': time.time(), **fields}, allow_nan=False), file=stream, flush=True)
+    # One write call per record so Ctrl-C cannot land between body and newline (C14V3-4).
+    stream.write(json.dumps({'pi_epoch_s': time.time(), **fields}, allow_nan=False) + '\n')
+    stream.flush()
+
+
+def _end_partial_line(stream, path):
+    """Terminate a record cut mid-line so the next record starts on its own line (C14V3-4)."""
+    try:
+        stream.flush()
+        with open(path, 'rb') as raw:
+            raw.seek(0, io.SEEK_END)
+            if raw.tell() == 0:
+                return
+            raw.seek(-1, io.SEEK_END)
+            last = raw.read(1)
+    except (OSError, ValueError):
+        return
+    if last != b'\n':
+        stream.write('\n')
+        stream.flush()
 
 
 class WaitTimes:
@@ -407,6 +436,12 @@ def _final_confirm(a, reader, snap, decision):
     Returns (outcome, latest_snap, latest_decision, fail_why_or_None, legacy_lost).
     """
     latest = reader.refresh(time.monotonic())
+    if (latest.error is None and not latest.has_incomplete_tail
+            and latest.file_size > latest.read_pos):
+        # C14V4-1: the final size probe saw bytes the parser has not read (a row appended
+        # after readline() hit EOF). Parse up to that observed mark; a row cut at the mark
+        # is an incomplete tail and defers handoff. Bytes after the mark are C14V3-1.
+        latest = reader.refresh(time.monotonic(), limit=latest.file_size)
     if latest.error is not None:
         return 'error', latest, latest.error, None, False
     legacy_ok, why = still_ok(latest.rows)
@@ -435,23 +470,43 @@ def _last_audit_status(audit_path):
             for line in stream:
                 if line.strip():
                     last_line = line
-        return json.loads(last_line).get('status') if last_line else None
-    except (OSError, ValueError):
+        if not last_line:
+            return None
+        try:
+            return json.loads(last_line).get('status')
+        except ValueError:
+            return 'partial'
+    except OSError:
         return None
 
 
-def _record_cancelled(audit, audit_path, state, *, close_open=False):
-    """Finalize monotonic hold timer and write cancelled (revoking any trailing pass)."""
-    state.timers.enter('cancelled')
-    decision = {'status': 'cancelled', 'reason': 'interrupted by user'}
-    needs_revoke = _last_audit_status(audit_path) == 'pass'
+def _record_terminal(audit, audit_path, state, decision, revoke_reason, *, close_open=False):
+    """Finalize the hold timer and write a terminal record, revoking a trailing pass.
+
+    A cut last line ('partial', C14V3-4) is ended first and revoked too: it may be a pass.
+    """
+    state.timers.enter(decision['status'])
+    last_status = None
+    try:
+        if audit is not None and not getattr(audit, 'closed', False):
+            audit.flush()
+    except (OSError, ValueError):
+        pass
+    last_status = _last_audit_status(audit_path)
+    needs_revoke = last_status in ('pass', 'partial')
+
+    def finish(stream):
+        if last_status == 'partial' and audit_path:
+            _end_partial_line(stream, audit_path)
+        if needs_revoke:
+            write_record(stream, status='revoked', reason=revoke_reason,
+                         total_hold_s=state.timers.hold_s)
+        report(stream, decision, state.timers)
+
     try:
         if audit is not None and not getattr(audit, 'closed', False):
             try:
-                if needs_revoke:
-                    write_record(audit, status='revoked', reason='interrupted before exec',
-                                 total_hold_s=state.timers.hold_s)
-                report(audit, decision, state.timers)
+                finish(audit)
             finally:
                 if close_open:
                     try:
@@ -461,12 +516,23 @@ def _record_cancelled(audit, audit_path, state, *, close_open=False):
             return
         if audit_path:
             with open(audit_path, 'a', encoding='utf-8') as reopened:
-                if needs_revoke:
-                    write_record(reopened, status='revoked', reason='interrupted before exec',
-                                 total_hold_s=state.timers.hold_s)
-                report(reopened, decision, state.timers)
+                finish(reopened)
     except OSError:
         pass
+
+
+def _record_cancelled(audit, audit_path, state, *, close_open=False):
+    """Finalize monotonic hold timer and write cancelled (revoking any trailing pass)."""
+    _record_terminal(audit, audit_path, state,
+                     {'status': 'cancelled', 'reason': 'interrupted by user'},
+                     'interrupted before exec', close_open=close_open)
+
+
+def _record_handoff_error(audit, audit_path, state, exc):
+    """OSError after or around pass (audit close, execvp; C14V3-3): revoke pass, end on error."""
+    _record_terminal(audit, audit_path, state,
+                     {'status': 'error', 'reason': f'handoff failed: {exc}'},
+                     'handoff failed before exec', close_open=True)
 
 
 def wait_to_send(a, audit, state):
@@ -624,14 +690,16 @@ def main(argv=None):
         if a.kho:
             print('#gui_khi_yen KHO: se gui, khong gui', flush=True, file=sys.stderr)
             return 0
+        # C14V3-1 (gioi han da biet): khe giua lan doc cuoi va execvp khong dong duoc neu khong bat tay voi logger.
+        # execvp nam trong try (C14V3-3, -4): Ctrl-C ngay truoc exec -> cancelled; exec loi -> revoked, error.
+        os.execvp(a.python, [a.python, a.sender, '--ip', a.ip, '--o1', a.o1])
     except KeyboardInterrupt:
         _record_cancelled(audit, audit_path, state, close_open=True)
         return 130
     except OSError as exc:
+        _record_handoff_error(audit, audit_path, state, exc)
         print(f'#gui_khi_yen L140 error | {exc}', file=sys.stderr, flush=True)
         return 2
-    # C14V3-1 (gioi han da biet): khe giua lan doc cuoi va execvp khong dong duoc neu khong bat tay voi logger.
-    os.execvp(a.python, [a.python, a.sender, '--ip', a.ip, '--o1', a.o1])
 
 
 if __name__ == '__main__':
