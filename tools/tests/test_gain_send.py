@@ -669,7 +669,9 @@ def test_v88_changed_gain_send_float32_bounds(ctrl, name, lo, hi, packets, capsy
         count = len(packets)
         assert gs.main([*argv, '--gains', gains_arg(dict(base, **{name: outside}))]) == 1
         assert len(packets) == count
-        assert any(name + '=' in line and bound in line for line in capsys.readouterr().err.splitlines())
+        # RG-3 (RAX5): below a 0 lower bound the value is negative, refused in binary64 since RX5-20
+        why = 'is negative' if bound == 'lower bound' and edge == 0 else bound
+        assert any(name + '=' in line and why in line for line in capsys.readouterr().err.splitlines())
 
 
 # ── X5 sửa gom (Written by Claude, CODE_CODEX 29/11): X5S-1, X5S-2 (S04 v6.11 5b: send the latest lan_thu) ──

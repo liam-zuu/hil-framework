@@ -979,8 +979,12 @@ def test_mien_check_send_bounds_from_generated_csv(w0):
             else:
                 assert lo > 0
                 outside.append(neighbor(lo, -1))
+            # RG-2 (RAX5): the other gains of the row hold a value inside their bounds; an empty cell
+            # is reported 'thieu' since RX5-19
+            others = {C.GAIN_COL[g]: str(gain_table.upper(ctrl, g)) for g in gain_table.NAMES[ctrl]
+                      if g != gain and g in C.GAIN_COL}
             for x in accepted + outside:
-                row = dict(campaign=campaign, **{C.GAIN_COL[gain]: str(x)})
+                row = dict(campaign=campaign, **others, **{C.GAIN_COL[gain]: str(x)})
                 expected = [dict(gain=gain, value=x, lo=lo, hi=hi)] if x in outside else []
                 assert C.mien_check(row, folder) == (expected, None), (ctrl, gain, x)
 
