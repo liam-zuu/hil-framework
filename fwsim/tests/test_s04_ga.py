@@ -1389,7 +1389,7 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
             assert e['kep_note'] == ''
         else:
             assert all(e[k] == '' or math.isfinite(float(e[k])) for k in s4.KEP_FRAC_COLS)
-    sel = list(csv.DictReader(open(out / 'selected.csv')))
+    sel = list(csv.DictReader(open(out / 'selected.csv', encoding='utf-8')))   # V7-8: hill_note is Vietnamese
     hist = list(csv.DictReader(open(out / 'history.csv')))
     for send in (r for r in sel if r['kind'] == 'send_to_HIL'):
         h = next(r for r in hist if all(r[k] == send[k] for k in ('controller', 'budget_level', 'ga_seed', 'gen', 'cand_id')))
@@ -2353,7 +2353,7 @@ def test_post_three_mu_findings_wait_for_liam(tmp_path, monkeypatch, case):
             tmp_path / 'a', monkeypatch,
             mu3_mod=lambda r, v, mu: r.update(g4_state='khong_dat') if (mu, v) == (0.4, 0.2) else None)
         assert rc == 2                                                  # Codex C3-8 (old code: 0)
-        assert notes['cho_liam'] == [dict(controller='PID', check='three_mu',
+        assert notes['cho_liam'] == [dict(controller='PID', check='three_mu', lan_thu=1,      # V7-8: post_checks carry lan_thu
                                         reasons=notes['notes']['PID three_mu']['findings'])]
         assert len(notes['cho_liam'][0]['reasons']) == 1
         assert 'mu=0.4' in notes['cho_liam'][0]['reasons'][0]
@@ -3603,7 +3603,7 @@ def test_c3_46_determinism_launch_failure_waits_for_liam(tmp_path, monkeypatch, 
     check = notes['notes']['PID determinism']
     assert check['all_equal'] is False and check['n_runs'] == 2
     assert check['reasons'][0] == f'PID: determinism worker failed ({error_type})'
-    assert notes['cho_liam'] == [dict(controller='PID', check='determinism', reasons=check['reasons'])]
+    assert notes['cho_liam'] == [dict(controller='PID', check='determinism', lan_thu=1, reasons=check['reasons'])]
     with (out / 'post_checks' / 'determinism.csv').open(encoding='utf-8') as f:
         det = list(csv.DictReader(f))
     assert len(det) == 2 and all(r['equal'] == 'false' for r in det)
@@ -4316,3 +4316,150 @@ def test_v610_control_uniform_on_W_and_cost(tmp_path):
     assert notes['k3'] == 3 and notes['upper95'] is None
     assert s4.control_size(6000, 2) == 3000 and s4.control_size(20000, 2) == 10000
     assert s4.control_size(5999, 2) == 3000
+
+
+# ── V7-9: S04 v6.10 §13 random control (Claude, 29/11) ────────────────────────────────
+
+def _v79_box(tmp_path):
+    dom = s4.read_domain(str(_s03_dir(tmp_path)), 'PID')
+    W = {d['name']: [d['L'], d['H']] for d in dom}
+    return W, [d['L'] for d in dom], [d['H'] for d in dom]
+
+
+def test_v79_event_keeps_x_star_first_on_ties(tmp_path):
+    """§13 item 4: on a tie at every step of the section 5 rule x* comes first, so a set with a smaller
+    float32 vector does not count as changing the choice (on 50252a9 it counted, k3 = 1)."""
+    W, lo, hi = _v79_box(tmp_path)
+    U = np.zeros((1, 7))                       # every gain at its lower bound: a smaller vector than x*
+    rows, notes = s4.control_comparison(GridEvaluator(lambda g: .05), W, U, [P(.05, 1., x=hi)], hi)
+    assert (notes['n3'], notes['k3']) == (1, 0) and not rows[0]['event']
+    assert rows[0]['feasible'] and notes['upper95'] == pytest.approx(.95)
+
+
+def test_v79_union_drops_duplicates_and_reports_source(tmp_path):
+    """§13 item 6 (a): a new set with the float32 values of a point of P is dropped, coinciding new sets
+    are kept once; S3 duplicates still count once each in n3 (item 3); the chosen set is reported as a
+    new S3 point, with 'GA bo sot' only when history.csv never held it."""
+    W, lo, hi = _v79_box(tmp_path)
+    U = np.array([[0.] * 7, [0.] * 7, [1.] * 7])
+    ev = GridEvaluator(lambda g: .01 if all(g[n] == W[n][0] for n in W) else .05)
+    key_lo = s4.gain_key(lo)
+    rows, notes = s4.control_comparison(ev, W, U, [P(.05, 1., x=hi)], hi, ga_keys={key_lo})
+    assert (notes['n3'], notes['k3'], notes['n_feasible']) == (3, 2, 3)
+    assert [e['row'] for e in notes['events']] == [1, 2]
+    a = notes['union_6a']
+    assert a['n_dropped_duplicates'] == 2 and a['n_points'] == 2
+    assert a['nguon'] == 'S3' and a['diem_moi'] and a['khac_x_star']
+    assert a['ga_da_danh_gia'] and not a['ga_bo_sot']
+    assert notes['union_selected']['x'] == list(rows[0][n] for n in W)
+    _, notes = s4.control_comparison(ev, W, U, [P(.05, 1., x=hi)], hi, ga_keys=set())
+    assert notes['union_6a']['ga_bo_sot'] and 'k3 = 2' in notes['statement']
+
+
+def test_v79_union_keeps_point_of_P(tmp_path):
+    """§13 item 6 (a): when no new set is better the chosen set is the point of P (x*), not a new point."""
+    W, lo, hi = _v79_box(tmp_path)
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((2, 7)), [P(.05, 1., x=hi)], hi,
+                                     ga_keys=set())
+    a = notes['union_6a']
+    assert a['nguon'] == 'P' and not a['diem_moi'] and not a['khac_x_star'] and 'ga_bo_sot' not in a
+    assert notes['k3'] == 0 and 'với độ tin 95 %' in notes['statement']
+
+
+@pytest.mark.parametrize('f1_min, inside', [(.03, False), (.05, True)])
+def test_v79_threshold_of_S1_item_6b(tmp_path, f1_min, inside):
+    """§13 item 6 (b): f1 min of P against f1_min,j of S1 and whether x* belongs to C_j (f1 <= f1_min + 0.01)."""
+    W, lo, hi = _v79_box(tmp_path)
+    thr = dict(f1_min=f1_min, tau=f1_min + s4.F1_TOL)
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((1, 7)),
+                                     [P(.05, 1., x=hi), P(.07, .5, x=lo)], hi, s1_threshold=thr)
+    b = notes['s1_6b']
+    assert b['f1_min_P'] == .05 and b['f1_min_P_minus_S1'] == pytest.approx(.05 - f1_min)
+    assert b['x_star_in_C'] is inside
+
+
+def test_v79_screening_comparison_item_6c(tmp_path):
+    """§13 item 6 (c), [DE XUAT]: P plus the feasible screening sets of the locked mode inside [L, H]; a
+    screening set equal to a point of P is dropped."""
+    W, lo, hi = _v79_box(tmp_path)
+    mid = [(a * b) ** .5 for a, b in zip(lo, hi)]
+    screening = [dict(x=list(hi), f1=.001, f2=.1, nguon='S1:1'), dict(x=mid, f1=.02, f2=.5, nguon='S2:4')]
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((1, 7)), [P(.05, 1., x=hi)], hi,
+                                     screening=screening)
+    c = notes['sangloc_6c']
+    assert c['de_xuat'] and c['n_screening_feasible_in_LH'] == 2 and c['n_dropped_duplicates'] == 1
+    assert c['nguon'] == 'S2:4' and c['diem_moi'] and c['chosen']['x'] == mid
+    _, notes = s4.control_comparison(GridEvaluator(lambda g: .09), W, np.zeros((1, 7)), [P(.05, 1., x=hi)], hi)
+    assert notes['sangloc_6c'] is None and notes['s1_6b'] is None
+
+
+def test_v79_every_controller_replayed_before_first_S3_set(tmp_path, monkeypatch):
+    """§13 item 1: the leo_doi.csv replay of every controller passes before the first gain set of S3 runs
+    (on 50252a9 PID ran its S3 sets before the ADRC replay failed)."""
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    lock['controllers']['ADRC'] = dict(lock['controllers']['PID'], domain=s4.read_domain(str(s03), 'ADRC'))
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    sends = [dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID),
+             dict(kind='send_to_HIL', controller='ADRC', feasible=True, lan_thu=1, **G_ADRC)]
+    s4.write_rows(out / 'selected.csv', sends)
+    s4.write_rows(out / 'pareto.csv', [
+        dict(controller=c, feasible=True, f1=.03, f2=1., ga_seed=1, gains=json.dumps(list(g.values())))
+        for c, g in (('PID', G_PID), ('ADRC', G_ADRC))])
+    bad = dict(controller='ADRC', lan_thu=1, step=1, start=json.dumps([9.] * 7), feasible=True, chosen=True,
+               ga_seed=1, f1=.02, f2=1., **G_ADRC)
+    s4.write_rows(out / 'leo_doi.csv', [bad], list(bad))
+    (out / 'post_checks').mkdir()
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'))))
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': np.full((1, 7), .5)})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    ran = []
+    monkeypatch.setattr(s4.Evaluator, 'candidate', lambda self, *args: ran.append(self.ctrl) or 1 / 0)
+    with pytest.raises(SystemExit, match='ADRC: hill replay: inconsistent incumbent'):
+        s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll)))
+    assert ran == [] and not (out / 'doi_chung_s3').exists()
+
+
+def test_v79_control_mode_and_inputs(tmp_path):
+    """§13 item 6 inputs: the locked mu mode, khoa_S1.json threshold of that mode, the feasible screening
+    sets of that mode inside [L, H], and the GA float32 vectors of history.csv (gen >= 0 only)."""
+    assert s4.control_mode(dict(mu_decision='mid')) == 'giua'
+    assert s4.control_mode(dict(mu_decision='all')) == 'ba_mu'
+    assert s4.control_mode(dict(eval_mu=[.4, .5, .6])) == 'ba_mu'
+    s03 = _s03_dir(tmp_path)
+    dom = s4.read_domain(str(s03), 'PID')
+    W = {d['name']: [d['L'], d['H']] for d in dom}
+    lo, hi = [d['L'] for d in dom], [d['H'] for d in dom]
+    names = list(W)
+    sl_dir = s03 / 'sealed' / 'sangloc'
+    sl_dir.mkdir(parents=True, exist_ok=True)
+    (sl_dir / 'khoa_S1.json').write_text(json.dumps(dict(PID=dict(nguong=dict(
+        giua=dict(f1_min=.04, tau=.05), ba_mu=None)))), encoding='utf-8')
+    xs = {1: lo, 2: [h * 2 for h in hi], 3: hi}
+    s4.write_rows(sl_dir / 'points_S1.csv', [dict(controller='PID', set='S1', row=r, **{
+        f'x{k + 1}': x[k] for k in range(7)}) for r, x in xs.items()])
+    s4.write_rows(sl_dir / 'score_S1.csv', [
+        dict(controller='PID', set='S1', row=1, che_do='giua', kha_thi=True, f1=.04, f2=1.),
+        dict(controller='PID', set='S1', row=2, che_do='giua', kha_thi=True, f1=.01, f2=1.),   # outside [L, H]
+        dict(controller='PID', set='S1', row=3, che_do='giua', kha_thi=False, f1=.01, f2=1.),
+        dict(controller='PID', set='S1', row=1, che_do='ba_mu', kha_thi=True, f1=.04, f2=1.)])
+    out = tmp_path / 'run'
+    out.mkdir()
+    s4.write_rows(out / 'history_PID.csv', [dict(gen=1, **dict(zip(names, lo))), dict(gen=-1, **dict(zip(names, hi)))])
+    hashes = {}
+    got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='mid'), W, hashes)
+    assert got['s1_threshold'] == dict(f1_min=.04, tau=.05)
+    assert [p['nguon'] for p in got['screening']] == ['S1:1'] and got['screening'][0]['x'] == lo
+    assert got['ga_keys'] == {s4.gain_key(lo)}
+    assert {'history_PID.csv', 's03:sealed/sangloc/khoa_S1.json', 's03:sealed/sangloc/points_S1.csv',
+            's03:sealed/sangloc/score_S1.csv'} <= set(hashes)
+    got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='all'), W, {})
+    assert got['s1_threshold'] is None and [p['nguon'] for p in got['screening']] == ['S1:1']

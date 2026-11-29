@@ -327,16 +327,18 @@ def gain_key(x):
     return tuple(map(gain_table._f32, x))
 
 
-def select(points, incumbent=None):
+def select(points, incumbent=None, f32=False):
     """Section 5 on a list of feasible points (dicts f1, f2, x (gain list), ga_seed): the chosen one,
-    after a non-dominated filter, or None."""
+    after a non-dominated filter, or None. With an incumbent (5b, §13 item 4) it comes first on ties and the
+    gain vector is compared in float32; f32=True compares the float32 vector without an incumbent (§13 item 6)."""
     nd = nondominated(points)
     if not nd:
         return None
     f1s = min(p['f1'] for p in nd)
     keep = [p for p in nd if p['f1'] <= f1s + F1_TOL]
+    as_f32 = incumbent is not None or f32
     return min(keep, key=lambda p: (p['f2'], p['f1'], p is not incumbent,
-                                    gain_key(p['x']) if incumbent is not None else tuple(p['x']), p['ga_seed']))
+                                    gain_key(p['x']) if as_f32 else tuple(p['x']), p['ga_seed']))
 
 
 def hil_rows(rows, attempt=None):
@@ -2340,14 +2342,15 @@ def control_size(remaining_s, seconds_per_set):
     return 10000 if 10000 * seconds_per_set <= remaining_s else 3000
 
 
-def control_comparison(ev, nodes, U, pareto, selected, hill=()):
-    """B10: compare each independent row with the replayed final selection."""
-    import s03_sangloc as sl
-    front = list(pareto)
-    winner = select(front)
+def replay_hill(nodes, pareto, selected, hill=()):
+    """§13 item 1: P from pareto.csv, the section 5 rule, then the lan_thu 1 steps of leo_doi.csv replayed
+    on their recorded results; the result must be the lan_thu 1 send_to_HIL row (float32), else S03Stop.
+    Returns (x*, the feasible hill nodes of lan_thu 1 in file order)."""
+    winner = select(list(pareto))
     if winner is None:
         raise s3.S03Stop('S3 needs a feasible GA winner')
     visited = {gain_key(winner['x'])}
+    hill_points = []
     first_hill = (r for r in hill if int(r.get('lan_thu', 1)) == 1)
     for step, records in itertools.groupby(first_hill, lambda r: int(r['step'])):
         records = list(records)
@@ -2358,8 +2361,8 @@ def control_comparison(ev, nodes, U, pareto, selected, hill=()):
             if r['feasible'] not in (True, 'true'):
                 continue
             x = [float(r[n]) for n in nodes]
-            point = dict(x=x, ga_seed=int(r['ga_seed']), f1=float(r['f1']), f2=float(r['f2']))
-            front.append(point)
+            point = dict(x=x, ga_seed=int(r['ga_seed']), f1=float(r['f1']), f2=float(r['f2']), nguon='leo_doi')
+            hill_points.append(point)
             if gain_key(x) not in visited:
                 options.append(point)
         next_point = select(options, incumbent=winner)
@@ -2368,29 +2371,149 @@ def control_comparison(ev, nodes, U, pareto, selected, hill=()):
             raise s3.S03Stop('hill replay: wrong chosen neighbour')
         winner = next_point
         visited.add(gain_key(winner['x']))
-    if tuple(map(gain_table._f32, winner['x'])) != tuple(map(gain_table._f32, selected)):
+    if gain_key(winner['x']) != gain_key(selected):
         raise s3.S03Stop('hill replay differs from selected.csv')
-    seed = 1 + max(p['ga_seed'] for p in front)
+    return winner, hill_points
+
+
+def union_select(pareto, new_points, x_star, ga_keys=None):
+    """§13 item 6 (a), (c): the section 5 rule on P plus the new points, after dropping every new point with
+    the seven float32 values of a point of P and keeping the first of the new points that coincide; ties
+    broken on the float32 vector. Reports whether the chosen set is a point of P or a new point, whether it
+    differs from x*, and for a new point whether the GA evaluated the same seven float32 values
+    (history.csv): 'GA bo sot' only for a new point the GA never evaluated (SL1-4)."""
+    front = [dict(p, nguon=p.get('nguon', 'P')) for p in pareto]
+    pareto_keys = {gain_key(p['x']) for p in front}
+    seen = set(pareto_keys)
+    n_dropped = 0
+    for p in new_points:
+        key = gain_key(p['x'])
+        if key in seen:
+            n_dropped += 1
+            continue
+        seen.add(key)
+        front.append(p)
+    chosen = select(front, f32=True)
+    if chosen is None:
+        return dict(chosen=None, n_points=len(front), n_dropped_duplicates=n_dropped)
+    key = gain_key(chosen['x'])
+    new = key not in pareto_keys
+    out = dict(chosen={k: chosen[k] for k in ('x', 'f1', 'f2', 'ga_seed')}, nguon=chosen.get('nguon', 'P'),
+               diem_moi=new, khac_x_star=key != gain_key(x_star['x']), n_points=len(front),
+               n_dropped_duplicates=n_dropped)
+    if new and ga_keys is not None:
+        out['ga_da_danh_gia'] = key in ga_keys
+        out['ga_bo_sot'] = key not in ga_keys
+    return out
+
+
+def control_comparison(ev, nodes, U, pareto, selected, hill=(), *, replayed=None, ga_keys=None,
+                       s1_threshold=None, screening=None):
+    """§13: score each S3 row with the shared scoring path and compare it with x* (the lan_thu 1 send row).
+    replayed: (x*, hill nodes) from replay_hill when the caller already replayed every controller (item 1).
+    ga_keys: float32 vectors the GA evaluated (history.csv, gen >= 0), item 6. s1_threshold: dict(f1_min, tau)
+    of the locked mode from khoa_S1.json, or None (item 6 b). screening: the feasible S1, S2, S2b sets of the
+    locked mode inside [L, H] (item 6 c, [DE XUAT]), or None."""
+    import s03_sangloc as sl
+    winner, hill_points = replayed if replayed is not None else replay_hill(nodes, pareto, selected, hill)
+    seed = 1 + max([p['ga_seed'] for p in list(pareto) + hill_points] + [winner['ga_seed']])
     bounds = sl.w_box(nodes)
-    rows = []
+    rows, s3_points = [], []
+    x_key = gain_key(winner['x'])
     for j, u in enumerate(U, 1):
         g = sl.gains_of_row(ev.ctrl, u, nodes)
         s3.check_candidate(ev.ctrl, g, bounds)
         score_ = ev.candidate(g, seed, 0, j)
+        # item 3: a run_error or a run with a penalty flag (both counted in n_run_error) is not classifiable;
+        # an LADRC set outside the triangle (ngoai_bang, no run) is classifiable and infeasible.
         valid = score_['n_run_error'] == 0
+        feasible = valid and all(score_[f'g{k}'] <= 0 for k in range(1, N_CONSTR + 1))
         event = False
-        if valid and all(score_[f'g{k}'] <= 0 for k in range(1, N_CONSTR + 1)):
-            z = dict(x=list(g.values()), ga_seed=seed, f1=score_['f1'], f2=score_['f2'])
-            if tuple(map(gain_table._f32, z['x'])) != tuple(map(gain_table._f32, selected)):
-                event = select([winner, z]) is z
-            front.append(z)
-        rows.append(dict(row=j, **g, **score_, classifiable=valid, event=event))
+        if feasible:
+            z = dict(x=list(g.values()), ga_seed=seed, f1=score_['f1'], f2=score_['f2'], nguon='S3', row=j)
+            if gain_key(z['x']) != x_key:      # item 4: x* first on ties at every step, float32 vector
+                event = select([winner, z], incumbent=winner) is z
+            s3_points.append(z)
+        rows.append(dict(row=j, **g, **score_, classifiable=valid, feasible=feasible, event=event))
     n3 = sum(r['classifiable'] for r in rows)
     k3 = sum(r['event'] for r in rows)
-    return rows, dict(n=len(rows), n3=n3, k3=k3, n_unclassified=len(rows) - n3,
-                      n_outside_triangle=sum(r['status'] == 'ngoai_bang' for r in rows),
-                      upper95=(-math.expm1(math.log(.05) / n3) if n3 and not k3 else None),
-                      union_selected=select(front))
+    upper = -math.expm1(math.log(.05) / n3) if n3 and not k3 else None
+    if not n3:
+        statement = 'n3 = 0: không có phát biểu'
+    elif k3:
+        statement = f'k3 = {k3} trên n3 = {n3}: có bộ gain làm đổi nghiệm; không tính cận'
+    else:
+        statement = (f'n3 = {n3}, k3 = 0: với độ tin 95 %, xác suất để một bộ gain rút đều theo log trên hộp W '
+                     f'(và phân loại được) làm đổi nghiệm được chọn nhỏ hơn {upper:.6g}')
+    a_union = union_select(pareto, hill_points + s3_points, winner, ga_keys)
+    report = dict(n=len(rows), n3=n3, k3=k3, n_unclassified=len(rows) - n3,
+                  n_outside_triangle=sum(r['status'] == 'ngoai_bang' for r in rows),
+                  n_feasible=sum(r['feasible'] for r in rows), upper95=upper, statement=statement,
+                  events=[{k: r[k] for k in ('row', *nodes, 'f1', 'f2')} for r in rows if r['event']],
+                  x_star=dict(x=winner['x'], f1=winner['f1'], f2=winner['f2']),
+                  union_selected=a_union['chosen'], union_6a=a_union)
+    if s1_threshold is not None:                 # item 6 (b)
+        f1_p = min(p['f1'] for p in pareto)
+        report['s1_6b'] = dict(f1_min_S1=s1_threshold['f1_min'], tau=s1_threshold['tau'], f1_min_P=f1_p,
+                               f1_min_P_minus_S1=f1_p - s1_threshold['f1_min'],
+                               x_star_in_C=bool(winner['f1'] <= s1_threshold['f1_min'] + F1_TOL))
+    else:
+        report['s1_6b'] = None
+    if screening is not None:                    # item 6 (c), [DE XUAT]: a direct comparison, no bound
+        report['sangloc_6c'] = dict(union_select(pareto, [dict(p, ga_seed=seed) for p in screening], winner, ga_keys),
+                                    de_xuat=True, n_screening_feasible_in_LH=len(screening))
+    else:
+        report['sangloc_6c'] = None
+    return rows, report
+
+
+def control_mode(L):
+    """The locked mu mode of a controller in S03 screening terms (S03 §3.1b item 5): 'giua' when the mu rule
+    kept the middle mu, else 'ba_mu'."""
+    return 'giua' if L.get('mu_decision', 'mid' if len(L.get('eval_mu') or ()) == 1 else 'all') == 'mid' else 'ba_mu'
+
+
+def control_inputs(out, s03_dir, ctrl, L, nodes, hashes):
+    """§13 item 6 inputs of one controller: the float32 vectors the GA evaluated (history_<ctrl>.csv, gen >= 0),
+    the locked-mode threshold of khoa_S1.json (6 b) and the feasible S1, S2, S2b sets of the locked mode
+    inside [L, H] (6 c). A missing file gives None for its item. Every file read is hashed into hashes."""
+    import s03_sangloc as sl
+    names = list(nodes)
+    ga_keys = None
+    path = os.path.join(out, f'history_{ctrl}.csv')
+    if os.path.isfile(path):
+        hashes[f'history_{ctrl}.csv'] = s3.sha256_file(path)
+        ga_keys = {gain_key(float(r[n]) for n in names) for r in read_csv(path) if int(r['gen']) >= 0}
+    mode = control_mode(L)
+    s1_threshold = None
+    raw = s03_read(s03_dir, 'sealed/sangloc/khoa_S1.json')
+    if raw is not None:
+        hashes['s03:sealed/sangloc/khoa_S1.json'] = hashlib.sha256(raw).hexdigest()
+        thr = (json.loads(raw.decode('utf-8')).get(ctrl) or {}).get('nguong', {}).get(mode)
+        if thr is not None:
+            s1_threshold = dict(f1_min=float(thr['f1_min']), tau=float(thr['tau']))
+    screening = None
+    box = sl.w_box(nodes)
+    for sample in SCREEN_SETS:
+        rel_p, rel_s = f'sealed/sangloc/points_{sample}.csv', f'sealed/sangloc/score_{sample}.csv'
+        raw_p, raw_s = s03_read(s03_dir, rel_p), s03_read(s03_dir, rel_s)
+        if raw_p is None or raw_s is None:
+            continue
+        hashes['s03:' + rel_p] = hashlib.sha256(raw_p).hexdigest()
+        hashes['s03:' + rel_s] = hashlib.sha256(raw_s).hexdigest()
+        points = {r['row']: r for r in csv.DictReader(io.StringIO(raw_p.decode('utf-8'), newline=''))
+                  if r['controller'] == ctrl}
+        screening = screening or []
+        for r in csv.DictReader(io.StringIO(raw_s.decode('utf-8'), newline='')):
+            if r['controller'] != ctrl or r['che_do'] != mode or r['kha_thi'] != 'true':
+                continue
+            pt = points[r['row']]
+            g = {name: float(pt[f'x{k + 1}']) for k, name in enumerate(s3.FACTORS[ctrl])}
+            if not sl.in_box(g, box):
+                continue
+            screening.append(dict(x=[g[name] for name in names], f1=float(r['f1']), f2=float(r['f2']),
+                                  nguon=f'{sample}:{r["row"]}'))
+    return dict(ga_keys=ga_keys, s1_threshold=s1_threshold, screening=screening)
 
 
 def random_control(a):
@@ -2429,31 +2552,48 @@ def random_control(a):
     fw = fwsim.FirmwareSim(a.dll)
     seconds_per_pair = sum(L['trial_elapsed_s'] / (L['pop'] * L['n_gen']) for L in lock['controllers'].values())
     n = control_size(common['T_S3'] * 3600, seconds_per_pair)
-    report = {}
+    report = dict(n=n, T_S3_h=common['T_S3'], seconds_per_row_est=seconds_per_pair)
+    # Item 1: every controller is replayed before the first gain set of S3 runs.
+    plans = {}
+    for ctrl, L in lock['controllers'].items():
+        sel = [r for r in hil_rows(inputs['selected.csv'], 1) if r['controller'] == ctrl]
+        if len(sel) > 1:
+            sys.exit(f'§13: duplicate send_to_HIL for {ctrl} lan_thu 1')
+        if not sel or sel[0]['feasible'] != 'true':
+            report[ctrl] = dict(note='không có x_GA')
+            continue
+        pareto = [dict(x=list(map(float, json.loads(r['gains']))), ga_seed=int(r['ga_seed']),
+                       f1=float(r['f1']), f2=float(r['f2'])) for r in inputs['pareto.csv']
+                  if r['controller'] == ctrl and r['feasible'] == 'true']
+        nodes = {axis['name']: axis['nodes'] for axis in read_domain(common['s03_run'], ctrl)}
+        x_send = [float(sel[0][name]) for name in nodes]
+        hill = [r for r in inputs['leo_doi.csv'] if r['controller'] == ctrl]
+        try:
+            replayed = replay_hill(nodes, pareto, x_send, hill)
+        except s3.S03Stop as exc:
+            sys.exit(f'§13 {ctrl}: {exc}')
+        plans[ctrl] = (L, nodes, pareto, x_send, replayed)
+    extra = {}
+    for ctrl, (L, nodes, pareto, x_send, replayed) in plans.items():
+        extra[ctrl] = control_inputs(a.out, common['s03_run'], ctrl, L, nodes, hashes)
     start = time.monotonic()
     with tempfile.TemporaryDirectory(dir=a.out) as work:
         output = os.path.join(work, 'result')
         os.mkdir(output)
-        for ctrl, L in lock['controllers'].items():
-            sel = [r for r in hil_rows(inputs['selected.csv'], 1) if r['controller'] == ctrl]
-            if len(sel) > 1:
-                sys.exit(f'§13: duplicate send_to_HIL for {ctrl} lan_thu 1')
-            if not sel or sel[0]['feasible'] != 'true':
-                report[ctrl] = dict(note='không có x_GA')
-                continue
-            pareto = [dict(x=list(map(float, json.loads(r['gains']))), ga_seed=int(r['ga_seed']),
-                           f1=float(r['f1']), f2=float(r['f2'])) for r in inputs['pareto.csv']
-                      if r['controller'] == ctrl and r['feasible'] == 'true']
-            nodes = {axis['name']: axis['nodes'] for axis in read_domain(common['s03_run'], ctrl)}
+        for ctrl, (L, nodes, pareto, x_send, replayed) in plans.items():
             ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], work)
-            rows, report[ctrl] = control_comparison(ev, nodes, U[:n], pareto, [float(sel[0][n]) for n in nodes],
-                                                    [r for r in inputs['leo_doi.csv'] if r['controller'] == ctrl])
+            rows, report[ctrl] = control_comparison(ev, nodes, U[:n], pareto, x_send, replayed=replayed,
+                                                    **extra[ctrl])
             report[ctrl]['n_runs_actual'] = len(ev.evals)
+            report[ctrl]['che_do_mu'] = control_mode(L)
             write_rows(os.path.join(output, f'points_{ctrl}.csv'), rows)
             write_rows(os.path.join(output, f'evals_{ctrl}.csv'), ev.evals, EVAL_COLS)
+        if len(plans) == 2 and all(report[c]['upper95'] is not None for c in plans):
+            report['both'] = 'phát biểu cho cả hai controller cùng lúc: độ tin ít nhất 90 %'
         report['elapsed_s'] = time.monotonic() - start
+        report['machine_hours'] = report['elapsed_s'] / 3600
         with open(os.path.join(output, 'notes.json'), 'w', encoding='utf-8') as f:
-            json.dump(report, f, indent=2)
+            json.dump(report, f, indent=2, ensure_ascii=False)
         manifest = dict(commit=ref, inputs=hashes, source=record, files={
             n: s3.sha256_file(os.path.join(output, n)) for n in os.listdir(output)})
         with open(os.path.join(output, 'manifest.json'), 'w', encoding='utf-8') as f:
