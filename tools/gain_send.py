@@ -67,6 +67,7 @@ board's MAC); 5 refused by the S04 hand-over check (--s04-run) or no gain source
 sent); 1 bad arguments or refused by the PC gain table.
 """
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
@@ -307,6 +308,34 @@ def board_mismatch(ack: dict, want_mac):
     return None
 
 
+FAILED_FILE = 'hil_lan_thu_truot.json'      # X5S-1: written by s04_ga retry_hil before it searches
+
+
+def _failed_attempts(run_dir):
+    """{controller: [lan_thu recorded failed]} of the S04 run; {} when no retry was asked; None if unreadable."""
+    path = os.path.join(run_dir, FAILED_FILE)
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not all(isinstance(v, list) for v in data.values()):
+        return None
+    return data
+
+
+def attempt_lock(run_dir):
+    """X5S-1: the lock s04_ga post and retry_hil hold, held here from reading the hand-over to the end of the send."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    rpi5 = os.path.join(here, '..', 'rpi5')
+    if rpi5 not in sys.path:
+        sys.path.insert(0, rpi5)
+    from panel_proto import _FileLock
+    return _FileLock(os.path.join(run_dir, '.hil_attempt.lock'))
+
+
 def s04_hand_over(run_dir, ctrl, gains, reason):
     """S04 section 6 hand-over check before one gain set goes to the board. Reads
     <run_dir>/post_checks/notes.json and <run_dir>/selected.csv (the latter ONCE, as bytes: hashed
@@ -370,11 +399,31 @@ def s04_hand_over(run_dir, ctrl, gains, reason):
         rows = list(csv.DictReader(io.StringIO(raw.decode('utf-8'), newline='')))
     except (OSError, UnicodeDecodeError) as e:
         return 5, [], [f'# error: {sp}: {e}']
-    sel = [r for r in rows if r.get('kind') == 'send_to_HIL' and r.get('controller') == ctrl
-           and r.get('feasible') == 'true']
-    if len(sel) != 1:
-        return 5, [], [f"# error: {sp}: {len(sel)} rows kind=send_to_HIL controller={ctrl} "
-                       f"feasible='true' (exactly one needed; S04 section 6)"]
+    # X5S-2 (S04 v6.11 5b): the send is the row of the LATEST lan_thu of the controller (a file predating
+    # lan_thu holds attempt 1); it must be unique, feasible, the attempt post checked, and not recorded failed.
+    mine = [r for r in rows if r.get('kind') == 'send_to_HIL' and r.get('controller') == ctrl]
+    try:
+        nums = [int(r.get('lan_thu') or 1) for r in mine]
+    except ValueError:
+        return 5, [], [f'# error: {sp}: a send_to_HIL row of {ctrl} has a lan_thu that is not an integer']
+    if not mine:
+        return 5, [], [f'# error: {sp}: no row kind=send_to_HIL controller={ctrl} (exactly one feasible row of the latest lan_thu needed; S04 section 6)']
+    top = max(nums)
+    sel = [r for r, n in zip(mine, nums) if n == top]
+    if len(sel) != 1 or sel[0].get('feasible') != 'true':
+        return 5, [], [f"# error: {sp}: {len(sel)} rows kind=send_to_HIL controller={ctrl} lan_thu={top}, "
+                       f"feasible {[r.get('feasible') for r in sel]} (exactly one feasible row of the latest "
+                       f"lan_thu needed; S04 sections 5b, 6)"]
+    posted = notes.get('lan_thu', {ctrl: 1})
+    if not isinstance(posted, dict) or posted.get(ctrl) != top:
+        return 5, [], [f'# error: {p}: the post checks ran on lan_thu {posted!r}, selected.csv has lan_thu {top} '
+                       f'for {ctrl}: run post for the latest attempt first (S04 5b, 6)']
+    failed = _failed_attempts(run_dir)
+    if failed is None:
+        return 5, [], [f'# error: {os.path.join(run_dir, FAILED_FILE)} is not readable: no hand-over']
+    if top in failed.get(ctrl, ()):
+        return 5, [], [f'# error: {ctrl} lan_thu {top} is recorded failed on HIL or the vehicle ({FAILED_FILE}; '
+                       f'retry_hil found no new candidate yet): nothing sent (S04 5b; X5S-1)']
     diff = []
     for n in NAMES.get(ctrl, ()):
         try:
@@ -533,50 +582,62 @@ def main(argv=None):
     for w in warnings:
         print(f'# warning: {w}')
 
-    if a.s04_run is not None:                    # S04 section 6: the hand-over check before anything is sent
-        try:
-            code, out_lines, err_lines = s04_hand_over(a.s04_run, ctrl, gains, a.liam_da_quyet)
-        except Exception as e:                   # noqa: BLE001  C3-8: a broken record never sends and never
-            code, out_lines, err_lines = 5, [], ['# error: the S04 hand-over check failed: ' +  # ends without #ket_qua
-                                                 json.dumps(f'{type(e).__name__}: {e}', ensure_ascii=True)]
-        for t in out_lines:
+    # X5S-1: one lock with s04_ga post / retry_hil from reading the hand-over record to the end of the send
+    try:
+        held = attempt_lock(a.s04_run) if a.s04_run is not None else contextlib.nullcontext()
+        held.__enter__()
+    except (TimeoutError, OSError) as e:
+        print(f'# error: {e}: the S04 attempt lock is not free (s04_ga post or retry_hil running) or the S04 '
+              'run folder is missing; nothing sent', file=sys.stderr)
+        print('#ket_qua,ma=5')
+        return 5
+    try:
+        if a.s04_run is not None:                    # S04 section 6: the hand-over check before anything is sent
+            try:
+                code, out_lines, err_lines = s04_hand_over(a.s04_run, ctrl, gains, a.liam_da_quyet)
+            except Exception as e:                   # noqa: BLE001  C3-8: a broken record never sends and never
+                code, out_lines, err_lines = 5, [], ['# error: the S04 hand-over check failed: ' +  # ends without #ket_qua
+                                                     json.dumps(f'{type(e).__name__}: {e}', ensure_ascii=True)]
+            for t in out_lines:
+                print(t)
+            for t in err_lines:
+                print(t, file=sys.stderr)
+            if code:
+                print(f'#ket_qua,ma={code}')
+                return code
+        else:                                        # C3-8: a manual send logs its declared source
+            print('#nguon_gain,loai=tay,mo_ta=' + json.dumps(a.nguon_gain_tay.strip(), ensure_ascii=True))
+        for t in spectral_lines(ctrl, gains):        # S04 v6.8 section 6: report only, never blocks
             print(t)
-        for t in err_lines:
-            print(t, file=sys.stderr)
-        if code:
-            print(f'#ket_qua,ma={code}')
-            return code
-    else:                                        # C3-8: a manual send logs its declared source
-        print('#nguon_gain,loai=tay,mo_ta=' + json.dumps(a.nguon_gain_tay.strip(), ensure_ascii=True))
-    for t in spectral_lines(ctrl, gains):        # S04 v6.8 section 6: report only, never blocks
-        print(t)
 
-    print(f'# send {a.ip}:{a.port} ' + build_packet(set_id, ctrl, gains, 0).replace(',tx=0,', ',tx=<new each try>,'))
-    ack, n = exchange(a.ip, a.port, lambda tx: build_packet(set_id, ctrl, gains, tx), a.timeout, a.tries)
-    if ack is None:
-        print(f'# no answer from {a.ip}:{a.port} after {n} tries (ESP32 on? same network? right IP?)')
-        print('#ket_qua,ma=3')
-        return 3
-    print('# ack ' + ','.join(f'{k}={v}' for k, v in ack.items()))
-    bad = board_mismatch(ack, a.mac)
-    if bad:
-        print('# WRONG BOARD: ' + bad)
-        print('#ket_qua,ma=4')
-        return 4
-    if ack.get('ok') != '1':
-        print(f"# rejected: err={ack.get('err')}"
-              + (' (turn SWA off first: gains change only with the motors off)' if ack.get('err') == 'motor_on' else ''))
-        print('#ket_qua,ma=2')
-        return 2
-    errs = verify(ack, set_id, ctrl, gains)
-    if errs:
-        print('# MISMATCH: ' + '; '.join(errs))
-        print('#ket_qua,ma=4')
-        return 4
-    print(f"# applied: id={set_id} ctrl={ctrl} applied_n={ack.get('applied_n')} mac={ack.get('mac')} "
-          f"boot={ack.get('boot')} fw={ack.get('sha')} env={ack.get('env')}")
-    print('#ket_qua,ma=0')
-    return 0
+        print(f'# send {a.ip}:{a.port} ' + build_packet(set_id, ctrl, gains, 0).replace(',tx=0,', ',tx=<new each try>,'))
+        ack, n = exchange(a.ip, a.port, lambda tx: build_packet(set_id, ctrl, gains, tx), a.timeout, a.tries)
+        if ack is None:
+            print(f'# no answer from {a.ip}:{a.port} after {n} tries (ESP32 on? same network? right IP?)')
+            print('#ket_qua,ma=3')
+            return 3
+        print('# ack ' + ','.join(f'{k}={v}' for k, v in ack.items()))
+        bad = board_mismatch(ack, a.mac)
+        if bad:
+            print('# WRONG BOARD: ' + bad)
+            print('#ket_qua,ma=4')
+            return 4
+        if ack.get('ok') != '1':
+            print(f"# rejected: err={ack.get('err')}"
+                  + (' (turn SWA off first: gains change only with the motors off)' if ack.get('err') == 'motor_on' else ''))
+            print('#ket_qua,ma=2')
+            return 2
+        errs = verify(ack, set_id, ctrl, gains)
+        if errs:
+            print('# MISMATCH: ' + '; '.join(errs))
+            print('#ket_qua,ma=4')
+            return 4
+        print(f"# applied: id={set_id} ctrl={ctrl} applied_n={ack.get('applied_n')} mac={ack.get('mac')} "
+              f"boot={ack.get('boot')} fw={ack.get('sha')} env={ack.get('env')}")
+        print('#ket_qua,ma=0')
+        return 0
+    finally:
+        held.__exit__(None, None, None)
 
 
 if __name__ == '__main__':

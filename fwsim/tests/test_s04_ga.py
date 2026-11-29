@@ -4463,3 +4463,55 @@ def test_v79_control_mode_and_inputs(tmp_path):
             's03:sealed/sangloc/score_S1.csv'} <= set(hashes)
     got = s4.control_inputs(str(out), str(s03), 'PID', dict(mu_decision='all'), W, {})
     assert got['s1_threshold'] is None and [p['nguon'] for p in got['screening']] == ['S1:1']
+
+
+def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_path, monkeypatch):
+    """X5S-1 (Written by Claude, X5 sua gom): retry_hil records lan_thu 1 failed before it searches, so
+    tools/gain_send refuses lan_thu 1 even when the retry stops with no new candidate."""
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    L = lock['controllers']['PID']
+    dom = L['domain']
+    names = s3.FACTORS['PID']
+    x = [d['nodes'][0] for d in dom]
+    y = [dom[0]['nodes'][1], *x[1:]]
+    z = [x[0], dom[1]['nodes'][1], *x[2:]]
+    def objective(g):
+        coords = list(g.values())
+        return .01 if coords == y else .02 if coords == z else .03 if coords == x else .05
+    start = dict(P(.03, 1., x), xga=list(map(math.log, x)), budget_level=1)
+    ev = GridEvaluator(objective)
+    run = s4.ControllerBudget(ev, L, [1])
+    run.finals = {1: [start]}
+    run.selections, run.stats = s4.summarise('PID', dom, run.finals)
+    run.stats.update(budget_level=1, budget_note='đủ')
+    run.history.append(dict(zip(names, x), **{k: start[k] for k in
+                            ('ga_seed', 'gen', 'cand_id', 'budget_level', 'f1', 'f2', 'g1', 'g2', 'g3', 'g4', 'g5')},
+                            controller='PID'))
+    args = types.SimpleNamespace(out=str(out), jobs=1, machine={})
+    monkeypatch.setattr(s4, 'write_meta', lambda *a: None)
+    assert s4.finish_main(args, None, None, run, math.inf) == 0
+    p = out / 'selected.csv'
+    rows1 = s4.read_csv(p)
+    first = rows1[-1]
+    assert first['lan_thu'] == '1' and [float(first[n]) for n in names] == y
+    # Same DUT vector, different binary64 spelling in the HIL record.
+    first[names[0]] = repr(math.nextafter(y[0], math.inf))
+    s4.write_rows(p, rows1)
+    original = p.read_bytes().replace(b'\r\n', b'\n')
+    p.write_bytes(original)
+    trace_path = out / 'leo_doi.csv'
+    original_trace = trace_path.read_bytes().replace(b'\r\n', b'\n')
+    trace_path.write_bytes(original_trace)
+    before = s4.read_csv(out / 'leo_doi.csv')
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    monkeypatch.setattr(s4, 'Evaluator', lambda *args, **kw: GridEvaluator(objective))
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'retry_hil', '--failed-attempt', '1',
+                                      '--controller', 'PID', '--out', str(out), '--dll', str(dll)])
+    monkeypatch.setattr(s4, 'select', lambda *a, **k: None)
+    with pytest.raises(SystemExit, match='all feasible candidates'):
+        s4.main()
+    assert json.loads((out / 'hil_lan_thu_truot.json').read_text(encoding='utf-8')) == {'PID': [1]}
+    assert [r['lan_thu'] for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL'] == ['1']

@@ -2131,6 +2131,23 @@ def publish_pending_retry(out):
         os.rmdir(pending)
 
 
+HIL_FAILED_FILE = 'hil_lan_thu_truot.json'     # X5S-1: tools/gain_send.py FAILED_FILE refuses these attempts
+
+
+def record_failed_attempt(out, ctrl, attempt):
+    """X5S-1 (S04 5b): record that lan_thu `attempt` of ctrl failed on HIL or the vehicle, before the retry
+    searches, so gain_send refuses it even when no new candidate is found. Written atomically, kept forever."""
+    path = os.path.join(out, HIL_FAILED_FILE)
+    data = {}
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    data[ctrl] = sorted(set(data.get(ctrl, [])) | {int(attempt)})
+    with tempfile.NamedTemporaryFile('w', dir=out, delete=False, encoding='utf-8') as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(f.name, path)
+
+
 def retry_hil(a):
     out, ctrl = a.out, a.controller
     with open(os.path.join(out, 'lock.yaml'), encoding='utf-8') as f:
@@ -2147,6 +2164,7 @@ def retry_hil(a):
         sys.exit(f'{ctrl}: --failed-attempt must identify the latest lan_thu in selected.csv')
     if any(r['feasible'] != 'true' for r in sends):
         sys.exit(f'{ctrl}: no feasible send_to_HIL to retry')
+    record_failed_attempt(out, ctrl, a.failed_attempt)
 
     L = lock['controllers'][ctrl]
     dom = L['domain']

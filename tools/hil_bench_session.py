@@ -318,7 +318,29 @@ def gain_query(ip, path, run=subprocess.run):
     return glc.read_query(path)
 
 
-def gain_set(ip, gain_file, path, run=subprocess.run):
+def gain_source_args(source):
+    """X5S-3 (S05 4.5, 4.6, 4.7; gain_send C3-8): the gain_send source flags of one gain setting. source is
+    ('s04', <S04 run dir>) for a candidate from S04 (gain_send checks the S04 hand-over) or ('tay', <description>)
+    for a manual or frozen set (gain_send logs the declared source). Anything else is refused."""
+    if isinstance(source, tuple) and len(source) == 2 and isinstance(source[1], str) and source[1].strip():
+        if source[0] == 's04':
+            return ['--s04-run', source[1]]
+        if source[0] == 'tay':
+            return ['--nguon-gain-tay', source[1]]
+    raise ValueError(f'gain source {source!r}: s04:<S04 run> or tay:<description> (X5S-3)')
+
+
+def parse_gain_source(spec):
+    """'s04:<dir>' or 'tay:<description>' -> the source tuple of gain_source_args."""
+    kind, sep, val = (spec or '').partition(':')
+    if not sep or kind not in ('s04', 'tay') or not val.strip():
+        raise ValueError(f'nguồn gain {spec!r}: cần s04:<thư mục S04> hay tay:<mô tả> (X5S-3)')
+    if kind == 's04' and not os.path.isdir(val):
+        raise ValueError(f'nguồn gain {spec!r}: không có thư mục S04 {val}')
+    return kind, val
+
+
+def gain_set(ip, gain_file, path, run=subprocess.run, *, source):
     """B8-1 B81-14 (S05 v3.20 4.7 (iv); Liam 14/11 CODE_R134 local_076fc0aa, hop chon "Cong cu tu dat va luu
     (Recommended)"): gain_send.py --file <gain_file> to the ESP32 just before the run's question 'before' (the
     ESP32 applies a set only with the motors off), its whole output to `path` (new file, never overwritten);
@@ -329,14 +351,49 @@ def gain_set(ip, gain_file, path, run=subprocess.run):
         txt = '# no ESP32 IP (--esp32-ip or a "Got IP:" line): gain not set\n#ket_qua,ma=1\n'
     else:
         try:
-            p = run([sys.executable, GAIN_SEND, '--ip', ip, '--file', gain_file], capture_output=True, text=True,
-                    timeout=GAIN_QUERY_TIMEOUT_S)
+            p = run([sys.executable, GAIN_SEND, '--ip', ip, '--file', gain_file] + gain_source_args(source),
+                    capture_output=True, text=True, timeout=GAIN_QUERY_TIMEOUT_S)
             txt = (p.stdout or '') + (p.stderr or '')
         except (OSError, subprocess.TimeoutExpired) as e:
             txt = f'# gain_send.py --file failed: {e}\n#ket_qua,ma=1\n'
     with open(path, 'x', encoding='utf-8') as f:
         f.write(txt)
     return glc.read_ack(path)
+
+
+def plan_gain_sources(a, plan, run_gains):
+    """X5S-3: {run name: source} for every run that sets a gain (--gain-per-run, else --gain-file). The source is
+    --gain-nguon-per-run TÊN=s04:<dir>|tay:<mô tả> of the run, else --gain-s04-run / --gain-nguon-tay of the session
+    (at most one of the two). A run that sets a gain without a source, a source for a run without a gain, or a
+    name that is not a --run stops before any step (ValueError)."""
+    names = [r[0] for r in plan]
+    sess = []
+    if getattr(a, 'gain_s04_run', None):
+        sess.append(parse_gain_source('s04:' + a.gain_s04_run))
+    if getattr(a, 'gain_nguon_tay', None):
+        sess.append(parse_gain_source('tay:' + a.gain_nguon_tay))
+    if len(sess) > 1:
+        raise ValueError('--gain-s04-run và --gain-nguon-tay: chọn một nguồn cho cả phiên (X5S-3)')
+    per = {}
+    for spec in getattr(a, 'gain_nguon_per_run', None) or []:
+        name, sep, src = spec.partition('=')
+        if not sep or name not in names:
+            raise ValueError(f'--gain-nguon-per-run {spec!r}: cần TÊN=s04:<dir>|tay:<mô tả>, TÊN là một --run')
+        if name in per:
+            raise ValueError(f'lượt {name!r} có hai --gain-nguon-per-run')
+        per[name] = parse_gain_source(src)
+    out = {}
+    for n in names:
+        has_gain = n in run_gains or bool(getattr(a, 'gain_file', None))
+        if n in per and not has_gain:
+            raise ValueError(f'--gain-nguon-per-run cho lượt {n!r} không đặt gain')
+        if has_gain:
+            src = per.get(n) or (sess[0] if sess else None)
+            if src is None:
+                raise ValueError(f'lượt {n!r} đặt gain mà không có nguồn: thêm --gain-s04-run, --gain-nguon-tay '
+                                 'hay --gain-nguon-per-run (gain_send cần một cờ nguồn, X5S-3)')
+            out[n] = src
+    return out
 
 
 def ack_of_run(out_dir, name):
@@ -868,6 +925,7 @@ def bench(a):
         plan = plan_runs(a.run, a.pi_kill, a.pi_stop)
         s06 = plan_s06(getattr(a, 's06', None) or [], plan, getattr(a, 'gain_query', False))
         run_gains = plan_run_gains(getattr(a, 'gain_per_run', None), plan, getattr(a, 'gain_query', False))
+        run_sources = plan_gain_sources(a, plan, run_gains)          # X5S-3: a source for every run that sets a gain
     except ValueError as ex:
         print(ex)
         return 2, []
@@ -971,7 +1029,8 @@ def bench(a):
                         break
                     send = snap
                 if gfile:                                               # B81-14: set the gain first, keep its ack
-                    ack = gain_set(q_ip, send, os.path.join(a.out, 'pi', f'{name}_gain_ack.txt'))
+                    ack = gain_set(q_ip, send, os.path.join(a.out, 'pi', f'{name}_gain_ack.txt'),
+                                   source=run_sources[name])
                     if ack is None:
                         print(f'{name}: DỪNG: không đặt được gain {gfile} (pi/{name}_gain_ack.txt); '
                               'không chạy lượt này và các lượt sau')
@@ -1237,6 +1296,15 @@ def main(argv=None):
                          'file được chép thành pi/<TÊN>_gain_src.json và bản chép đó được gửi; đường dẫn, tên bản '
                          'chép, sha256 ghi vào gain_ack của lượt; tên không phải --run, hai lần một lượt hay file '
                          'không có thì dừng trước mọi bước')
+    ap.add_argument('--gain-s04-run', metavar='DIR',
+                    help='X5S-3: mọi bộ gain của phiên là dòng gửi của lượt S04 DIR (gain_send.py --s04-run DIR, kiểm '
+                         'bàn giao S04 §6); không đi cùng --gain-nguon-tay')
+    ap.add_argument('--gain-nguon-tay', metavar='MÔ_TẢ',
+                    help='X5S-3: mọi bộ gain của phiên là gain tay hay gain đóng băng (gain_send.py --nguon-gain-tay '
+                         'MÔ_TẢ, ghi nguồn đã khai); không đi cùng --gain-s04-run')
+    ap.add_argument('--gain-nguon-per-run', action='append', default=[], metavar='TÊN=s04:DIR|tay:MÔ_TẢ',
+                    help='X5S-3: nguồn bộ gain của riêng lượt TÊN (thay nguồn của phiên); lượt đặt gain không có nguồn '
+                         'thì dừng trước mọi bước')
     ap.add_argument('--analyze-only', action='store_true',
                     help='chỉ chấm thư mục đã có frames/ (không ghi gì vào thư mục, trừ khi --write-summary; '
                          'lượt --s06: s06_esp32_check ghi vào thư mục tạm, với --write-summary vào check_analyze*/ mới)')

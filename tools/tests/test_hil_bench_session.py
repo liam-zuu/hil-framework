@@ -226,6 +226,9 @@ def _bench_env(monkeypatch, tmp_path, ssh_reply=None, out='s', **kw):
                         expect_esp32=None, esp32_ip=None, logger_loose=False, expect_h7=None)
     for k, v in kw.items():
         setattr(a, k, v)
+    if (kw.get('gain_file') or kw.get('gain_per_run')) and not any(
+            k in kw for k in ('gain_s04_run', 'gain_nguon_tay', 'gain_nguon_per_run')):
+        a.gain_nguon_tay = 'gain thu (test)'        # X5S-3: a gain set needs a declared source
     return a, calls, timers
 
 

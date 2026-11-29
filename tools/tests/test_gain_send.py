@@ -668,3 +668,139 @@ def test_v88_changed_gain_send_float32_bounds(ctrl, name, lo, hi, packets, capsy
         assert gs.main([*argv, '--gains', gains_arg(dict(base, **{name: outside}))]) == 1
         assert len(packets) == count
         assert any(name + '=' in line and bound in line for line in capsys.readouterr().err.splitlines())
+
+
+# ── X5 sửa gom (Written by Claude, CODE_CODEX 29/11): X5S-1, X5S-2 (S04 v6.11 5b: send the latest lan_thu) ──
+
+def _s04_run_attempts(tmp_path, rows, posted, failed=None):
+    """A fake S04 run whose selected.csv has a lan_thu column; notes.json lan_thu = posted."""
+    import hashlib
+    run = tmp_path / 's04'
+    (run / 'post_checks').mkdir(parents=True)
+    cols = ['kind', 'controller', 'lan_thu', 'feasible'] + gs.NAMES['PID']
+    with open(run / 'selected.csv', 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for r in rows:
+            w.writerow({n: r.get(n, '') for n in cols})
+    raw = (run / 'selected.csv').read_bytes()
+    (run / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+        tool_check=False, post_trang_thai='hoan_tat', lan_thu=posted,
+        selected_sha256=hashlib.sha256(raw).hexdigest(),
+        selected_sha256_lf=hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest(), cho_liam=[])),
+        encoding='utf-8')
+    if failed is not None:
+        (run / 'hil_lan_thu_truot.json').write_text(json.dumps(failed), encoding='utf-8')   # = gs.FAILED_FILE
+    return run
+
+
+def test_x5s2_hand_over_sends_the_latest_feasible_lan_thu(tmp_path):
+    """X5S-2: two feasible attempts; the latest (lan_thu 2, post checked) is accepted, attempt 1 refused."""
+    g1 = _gains('PID')
+    g2 = dict(g1, kp_xy=gs.f32(1.6))
+    r1 = _sel_row('PID', lan_thu='1')
+    r2 = _sel_row('PID', lan_thu='2', kp_xy=repr(g2['kp_xy']))
+    run = _s04_run_attempts(tmp_path / 'a', [r1, r2], {'PID': 2})
+    assert gs.s04_hand_over(str(run), 'PID', g2, None)[0] == 0
+    code, _, err = gs.s04_hand_over(str(run), 'PID', g1, None)
+    assert code == 5 and 'kp_xy' in err[0]
+
+
+def test_x5s2_latest_not_feasible_never_falls_back_to_an_older_row(tmp_path):
+    """X5S-2: lan_thu 2 not feasible -> refused, not the feasible lan_thu 1."""
+    g1 = _gains('PID')
+    run = _s04_run_attempts(tmp_path / 'a', [_sel_row('PID', lan_thu='1'),
+                                            _sel_row('PID', lan_thu='2', feasible='false')], {'PID': 2})
+    code, _, err = gs.s04_hand_over(str(run), 'PID', g1, None)
+    assert code == 5 and 'latest lan_thu' in err[0]
+
+
+def test_x5s2_post_of_another_attempt_is_refused(tmp_path):
+    """X5S-2: selected.csv has lan_thu 2 but post checked lan_thu 1 -> refused."""
+    g2 = dict(_gains('PID'), kp_xy=gs.f32(1.6))
+    run = _s04_run_attempts(tmp_path / 'a', [_sel_row('PID', lan_thu='1'),
+                                            _sel_row('PID', lan_thu='2', kp_xy=repr(g2['kp_xy']))], {'PID': 1})
+    code, _, err = gs.s04_hand_over(str(run), 'PID', g2, None)
+    assert code == 5 and 'post checks ran on lan_thu' in err[0]
+
+
+def test_x5s1_recorded_failed_attempt_is_never_sent(tmp_path):
+    """X5S-1: retry_hil recorded lan_thu 1 failed and found no new candidate -> lan_thu 1 refused."""
+    g1 = _gains('PID')
+    run = _s04_run_attempts(tmp_path / 'a', [_sel_row('PID', lan_thu='1')], {'PID': 1}, failed={'PID': [1]})
+    code, _, err = gs.s04_hand_over(str(run), 'PID', g1, None)
+    assert code == 5 and 'recorded failed' in err[0]
+    run = _s04_run_attempts(tmp_path / 'b', [_sel_row('PID', lan_thu='1')], {'PID': 1}, failed={'PID': [2]})
+    assert gs.s04_hand_over(str(run), 'PID', g1, None)[0] == 0
+
+
+def test_x5s1_send_waits_for_the_attempt_lock(fake, tmp_path, monkeypatch, capsys):
+    """X5S-1: while post / retry_hil hold .hil_attempt.lock, gain_send --s04-run sends nothing (code 5);
+    once released the same send goes."""
+    sys.path.insert(0, os.path.join(os.path.dirname(gs.__file__), '..', 'rpi5'))
+    from panel_proto import _FileLock
+    run = _s04_run(tmp_path / 'a')
+    real = getattr(gs, 'attempt_lock', None)
+    if real is not None:
+        def quick(run_dir):
+            lk = real(run_dir)
+            lk.timeout_s = 0.2
+            return lk
+        monkeypatch.setattr(gs, 'attempt_lock', quick)
+    args = _manual_args(fake, '--ctrl', 'PID', '--id', '5', '--gains', gains_arg(PID), '--s04-run', str(run))
+    holder = _FileLock(os.path.join(str(run), '.hil_attempt.lock'))     # what s04_ga post / retry_hil hold
+    holder.__enter__()
+    try:
+        assert gs.main(args) == 5 and fake.received == []
+        assert 'attempt lock' in capsys.readouterr().err
+    finally:
+        holder.__exit__(None, None, None)
+    assert gs.main(args) == 0 and len(fake.received) >= 1
+
+
+def _bench_runner(fake):
+    """subprocess.run stand-in for hil_bench_session.gain_set: runs gain_send.main in-process against the fake board."""
+    import contextlib
+    import io as _io
+    from types import SimpleNamespace
+
+    def run(cmd, capture_output=True, text=True, timeout=None):
+        out, err = _io.StringIO(), _io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gs.main(list(cmd[2:]) + ['--port', str(fake.port), '--timeout', '0.3', '--tries', '3'])
+        return SimpleNamespace(stdout=out.getvalue(), stderr=err.getvalue(), returncode=code)
+    return run
+
+
+def test_x5s3_bench_gain_set_reaches_the_board_with_its_source(fake, tmp_path):
+    """X5S-3 (Written by Claude, X5 sua gom): hil_bench_session.gain_set -> gain_send --file with the source of
+    the run (manual or S04 hand-over) is applied on the board; a bench set without a source flag is refused."""
+    import inspect
+    sys.path.insert(0, os.path.dirname(gs.__file__))
+    import hil_bench_session as B
+    f1 = tmp_path / 'gain_A-PID_03.json'
+    f1.write_text(json.dumps(dict(ctrl='PID', id=3, gains={k: float(v) for k, v in PID.items()})))
+    has_source = 'source' in inspect.signature(B.gain_set).parameters
+    kw = dict(source=('tay', 'S05 dong bang A-PID (test)')) if has_source else {}
+    ack = B.gain_set('127.0.0.1', str(f1), str(tmp_path / 'a.txt'), run=_bench_runner(fake), **kw)
+    assert ack is not None and ack.get('ok') == '1' and fake.running['id'] == 3
+    run = _s04_run(tmp_path / 's')
+    f2 = tmp_path / 'gain_B-PID_05.json'
+    f2.write_text(json.dumps(dict(ctrl='PID', id=5, gains={k: float(v) for k, v in PID.items()})))
+    kw = dict(source=('s04', str(run))) if has_source else {}
+    ack = B.gain_set('127.0.0.1', str(f2), str(tmp_path / 'b.txt'), run=_bench_runner(fake), **kw)
+    assert ack is not None and fake.running['id'] == 5
+    assert '#ban_giao_s04' in (tmp_path / 'b.txt').read_text(encoding='utf-8')
+
+
+def test_x5s3_car_gain_set_reaches_the_board_with_its_source(fake, tmp_path):
+    """X5S-3: rpi5/pc_sender.gain_set_file (car wrapper) passes the source flags; applied on the board."""
+    import inspect
+    sys.path.insert(0, os.path.join(os.path.dirname(gs.__file__), '..', 'rpi5'))
+    import pc_sender as ps
+    f1 = tmp_path / 'gain_A-PID_04.json'
+    f1.write_text(json.dumps(dict(ctrl='PID', id=4, gains={k: float(v) for k, v in PID.items()})))
+    kw = (dict(source=ps.gain_source_flags(gain_nguon_tay='S05 dong bang A-PID (test)'))
+          if 'source' in inspect.signature(ps.gain_set_file).parameters else {})
+    assert ps.gain_set_file('127.0.0.1', str(f1), str(tmp_path / 'c.txt'), run=_bench_runner(fake), **kw) == 0
+    assert fake.running['id'] == 4

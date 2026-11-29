@@ -223,7 +223,15 @@ def gain_query_file(ip: str, path: str, run=None) -> int:
     return code
 
 
-def gain_set_file(ip: str, gain_file: str, path: str, run=None) -> int:
+def gain_source_flags(gain_s04_run=None, gain_nguon_tay=None) -> list:
+    """X5S-3: the gain_send source flags of the car's gain set: --s04-run <S04 run> (candidate B, the S04
+    hand-over is checked) or --nguon-gain-tay <description> (manual or frozen set). Exactly one is needed."""
+    if bool(gain_s04_run) == bool(gain_nguon_tay and gain_nguon_tay.strip()):
+        raise ValueError('a gain set needs exactly one source: --gain-s04-run DIR or --gain-nguon-tay TEXT (X5S-3)')
+    return ['--s04-run', gain_s04_run] if gain_s04_run else ['--nguon-gain-tay', gain_nguon_tay]
+
+
+def gain_set_file(ip: str, gain_file: str, path: str, run=None, *, source: list) -> int:
     """B8-1 B81-14 (S05 v3.20 4.7 (iv); Liam 14/11 CODE_R134 local_076fc0aa, hop chon "Cong cu tu dat va luu
     (Recommended)"): tools/gain_send.py --file <gain_file> to the ESP32 of the car just before the question
     'before' of --o1 (applied only with the motors off); its whole output goes to `path` (new file, never
@@ -232,8 +240,8 @@ def gain_set_file(ip: str, gain_file: str, path: str, run=None) -> int:
     import subprocess
     run = run or subprocess.run
     try:
-        p = run([sys.executable, GAIN_SEND, '--ip', ip, '--file', gain_file], capture_output=True, text=True,
-                timeout=20)
+        p = run([sys.executable, GAIN_SEND, '--ip', ip, '--file', gain_file] + list(source), capture_output=True,
+                text=True, timeout=20)
         txt, code = (p.stdout or '') + (p.stderr or ''), p.returncode
     except (OSError, subprocess.TimeoutExpired) as e:
         txt, code = f'# gain_send.py --file failed: {e}\n#ket_qua,ma=1\n', 1
@@ -371,7 +379,7 @@ class ScheduleError(ValueError):
 
 def o1_main(ip: str, o1: str, gain_query_dir, gain_file, allow_final_set: bool, pause_swa: bool = False, *,
             out=print, inp=input, set_gain=None, query=None, ack_check=None, run_test=None, swa_check=None,
-            before_check=None) -> int:
+            before_check=None, gain_source=None) -> int:
     """The --o1 run of __main__ (moved here unchanged so it can be tested, CODE_GAIN0 17/11); returns the exit code
     (0, or 2: no schedule sent). Without pause_swa: set the gain (--gain-file), question before, ack check,
     schedule, question after, as in 9476500. pause_swa: the schedule is checked first; after the ack check the
@@ -391,7 +399,7 @@ def o1_main(ip: str, o1: str, gain_query_dir, gain_file, allow_final_set: bool, 
             raise ScheduleError(str(exc)) from exc
     if gain_query_dir:
         if gain_file:                               # B81-14: set the gain, keep the ack, then ask the boot
-            gcode = set_gain(ip, gain_file, os.path.join(gain_query_dir, ACK_NAME))
+            gcode = set_gain(ip, gain_file, os.path.join(gain_query_dir, ACK_NAME), source=gain_source)
             out(f"#gain_set,exit={gcode}")
             if gcode != 0:
                 out(f"gain {gain_file} not applied (see {ACK_NAME}): no task sent")
@@ -446,6 +454,12 @@ if __name__ == "__main__":
     parser.add_argument("--gain-file", default=None,
                         help="with --gain-query-dir: set this gain file (gain_send.py --file, motors off) before the "
                              "question 'before', output to DIR/gain_ack.txt; not applied: stop, no task (B81-14)")
+    parser.add_argument("--gain-s04-run", default=None, metavar="DIR",
+                        help="with --gain-file: the set is the send row of the S04 run DIR (gain_send --s04-run, "
+                             "S04 hand-over checked; X5S-3)")
+    parser.add_argument("--gain-nguon-tay", default=None, metavar="TEXT",
+                        help="with --gain-file: a manual or frozen set, its declared source (gain_send "
+                             "--nguon-gain-tay; X5S-3)")
     parser.add_argument("--pause-swa", action="store_true",
                         help="--o1 on the car: after the gain set and the question before, wait for SWA on + Enter, "
                              "ask the running set again (DIR/gain_query_swa.txt, must equal 'before'), then send "
@@ -459,6 +473,14 @@ if __name__ == "__main__":
         parser.error("--gain-file goes with --gain-query-dir (the boot of its ack is compared with the two questions)")
     if args.gain_file and not os.path.isfile(args.gain_file):
         parser.error(f"--gain-file {args.gain_file}: no such file")
+    gain_source = None
+    if args.gain_file:
+        try:
+            gain_source = gain_source_flags(args.gain_s04_run, args.gain_nguon_tay)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.gain_s04_run or args.gain_nguon_tay:
+        parser.error("--gain-s04-run / --gain-nguon-tay go with --gain-file")
     if args.gain_query_dir and not os.path.isfile(GAIN_SEND):
         parser.error(f"--gain-query-dir needs {GAIN_SEND} (feat/wifi-gain, L90; not merged here yet)")
 
@@ -472,7 +494,7 @@ if __name__ == "__main__":
                 parser.error(bad)
         try:
             code = o1_main(args.ip, args.o1, args.gain_query_dir, args.gain_file, args.allow_final_set,
-                           pause_swa=args.pause_swa)
+                           pause_swa=args.pause_swa, gain_source=gain_source)
         except ScheduleError as exc:
             parser.error(str(exc))
         if code:
