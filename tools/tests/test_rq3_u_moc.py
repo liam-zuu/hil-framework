@@ -862,6 +862,34 @@ def test_x3v2_2_lost_h1_checks_own_score_and_sessions(w, so_h_pair, reader, faul
 
 
 @pytest.mark.parametrize('reader', ['so_h', 'apply_so_h'])
+@pytest.mark.parametrize('fault', ['other_csv', 'changed_file', 'other_csv_without_luot'])
+def test_x3v3_2_direct_h1_checks_esp32_source(w, so_h_pair, reader, fault):
+    uid, rd, _, block = so_h_pair
+    csv_path = rd / 'esp32.csv'
+    csv_path.write_bytes(b'FAKE ESP32')
+    block['nguon'].append(dict(vai_tro='esp32', duong_dan=csv_path.name, sha256=sha(csv_path)))
+    del block['lan_cham_id']
+    block['lan_cham_id'] = rl._scoring_id(block)
+    h1 = dict(scoring_inputs(block), khung_tuong_doi_v1=block, outcome='hong_he_do', gate_v3=None)
+    final, data, row = historical_h_row(w, uid, rd, h1)
+
+    if fault == 'changed_file':
+        csv_path.write_bytes(b't_us,speed\n100,1\n')
+    else:
+        other = rd / 'other.csv'
+        other.write_bytes(b't_us,speed\n200,2\n')
+        stored_block = data['calib_drift']['h1_score']['khung_tuong_doi_v1']
+        ref = next(r for r in stored_block['nguon'] if r['vai_tro'] == 'esp32')
+        ref.update(duong_dan=other.name, sha256=sha(other))
+        del stored_block['lan_cham_id']
+        if fault == 'other_csv_without_luot':
+            del stored_block['luot']
+        else:
+            stored_block['lan_cham_id'] = rl._scoring_id(stored_block)
+    check_bad_h_row(w, reader, final, data, row, '(?i)H1.*esp32')
+
+
+@pytest.mark.parametrize('reader', ['so_h', 'apply_so_h'])
 @pytest.mark.parametrize('fault', ['node_t0', 'node_luot', 'node_sha', 'clock_esp32', 'clock_sha', 'clip', 'track'])
 def test_x3v2_2_grid_h1_checks_hashed_inputs(w, so_h_pair, reader, fault):
     uid, rd, gate, block = so_h_pair

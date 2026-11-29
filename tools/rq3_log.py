@@ -1607,10 +1607,19 @@ def _grid_run_fields(score, block, base, lan, rd):
 
 def _check_scoring_run(score, block, base, lan, session_sha, rd):
     """A scoring can identify the run only if its inputs corroborate the identity fields."""
-    run = block.get('luot')
+    run = block.get('luot', {})
+    checked = _check_run_fields(run, score, lan)
+    is_grid = sc_is_luoi(score)
+    if not is_grid:
+        ref = _scoring_ref(block, 'esp32', lan)
+        if ref:
+            if not _same_file(os.path.join(base, ref['duong_dan']), ref['sha256']):
+                raise LogError(f'{lan}: scoring ESP32 source changed')
+            if 'esp32_sha256' in score and score['esp32_sha256'] != ref['sha256']:
+                raise LogError(f'{lan}: scoring ESP32 source differs from esp32_sha256')
+            checked.update(_check_run_fields(run, {'esp32_sha256': ref['sha256']}, lan))
     if not run:
         return False
-    checked = _check_run_fields(run, score, lan)
     if score.get('clip') is not None:
         clip = score['clip']
         if not isinstance(clip, dict) or not _hex64(clip.get('clip_sha256')):
@@ -1622,17 +1631,11 @@ def _check_scoring_run(score, block, base, lan, session_sha, rd):
         if track.get('session_sha256') != session_sha:
             raise LogError(f'{lan}: track and scoring session differ')
         checked.update(_check_run_fields(run, track, f'{lan} track', ('video_sha256', 'frames_sha256')))
-    if sc_is_luoi(score):
+    if is_grid:
         grid_fields = _grid_run_fields(score, block, base, lan, rd)
         if 't0_log_us' not in grid_fields:
             return False
         checked.update(grid_fields)
-    elif 'esp32_sha256' not in checked:
-        ref = _scoring_ref(block, 'esp32', lan)
-        if ref:
-            if not _same_file(os.path.join(base, ref['duong_dan']), ref['sha256']):
-                raise LogError(f'{lan}: scoring ESP32 source changed')
-            checked.update(_check_run_fields(run, {'esp32_sha256': ref['sha256']}, lan))
     return {'t0_log_us', 'esp32_sha256', 'video_sha256', 'frames_sha256'} <= checked
 
 
