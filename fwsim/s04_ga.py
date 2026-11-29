@@ -2256,30 +2256,33 @@ def record_failed_attempt(out, ctrl, attempt):
 
 
 def three_mu_stop(out, ctrl, attempt):
-    """F-X5-3: True when a finished post record of ctrl's lan_thu `attempt` lists a three_mu item of ctrl
-    (cho_liam). X5V4-1 (Sol round 4): the root post_checks/notes.json AND the snapshots
-    post_checks/lan_thu_*/notes.json are read, so a post stopped after writing its finished snapshot and
-    before replacing the root record still stops B. No finished record of that attempt: False."""
+    """F-X5-3: True when the LATEST finished post record lists a three_mu item of ctrl for ctrl's lan_thu
+    `attempt` (cho_liam). The latest record is the root post_checks/notes.json; X5V4-1 (Sol round 4): when the
+    root says the post is still running (a post stopped after writing its finished snapshot and before
+    replacing the root), the snapshot of that same post (post_checks/lan_thu_<its attempts>) is read instead.
+    X5V5-1: older snapshots are never read (a later post that checked ctrl again decides). No finished
+    record of that attempt: False."""
     pc = os.path.join(out, 'post_checks')
-    try:
-        snaps = sorted(d for d in os.listdir(pc) if d.startswith('lan_thu_'))
-    except OSError:
-        snaps = []
-    for path in [os.path.join(pc, 'notes.json')] + [os.path.join(pc, d, 'notes.json') for d in snaps]:
+
+    def load(path):
         try:
             with open(path, encoding='utf-8') as f:
-                notes = json.load(f)
+                d = json.load(f)
         except (OSError, ValueError):
-            continue
-        if not isinstance(notes, dict) or notes.get('post_trang_thai') != POST_DONE:
-            continue
-        lt = notes.get('lan_thu')               # an older record without lan_thu is of lan_thu 1
-        if (str(lt.get(ctrl)) if isinstance(lt, dict) else '1') != str(attempt):
-            continue
-        if any(isinstance(c, dict) and c.get('controller') == ctrl and c.get('check') == 'three_mu'
-               for c in notes.get('cho_liam') or []):
-            return True
-    return False
+            return None
+        return d if isinstance(d, dict) else None
+    notes = load(os.path.join(pc, 'notes.json'))
+    if notes is not None and notes.get('post_trang_thai') != POST_DONE:
+        lt = notes.get('lan_thu')
+        notes = (load(os.path.join(pc, 'lan_thu_' + '_'.join(f'{c}_{lt[c]}' for c in sorted(lt)), 'notes.json'))
+                 if isinstance(lt, dict) and lt else None)
+    if notes is None or notes.get('post_trang_thai') != POST_DONE:
+        return False
+    lt = notes.get('lan_thu')                   # an older record without lan_thu is of lan_thu 1
+    if (str(lt.get(ctrl)) if isinstance(lt, dict) else '1') != str(attempt):
+        return False
+    return any(isinstance(c, dict) and c.get('controller') == ctrl and c.get('check') == 'three_mu'
+               for c in notes.get('cho_liam') or [])
 
 
 def retry_hil(a):
@@ -2296,8 +2299,8 @@ def retry_hil(a):
     # Fable F-X5-3 (S05 4.5 steps 4, 5): a candidate whose post checks list three_mu of ctrl stops B; it is
     # not a HIL or vehicle failure, so no next candidate is searched (and no failure is recorded)
     if three_mu_stop(out, ctrl, a.failed_attempt):
-        sys.exit(f'{ctrl}: lan_thu {a.failed_attempt} has a three_mu item in its finished post record '
-                 '(post_checks/notes.json or a lan_thu_* snapshot): B stops (S05 4.5 step 5), no next candidate')
+        sys.exit(f'{ctrl}: lan_thu {a.failed_attempt} has a three_mu item in the latest finished post record '
+                 '(post_checks/notes.json, or the snapshot of a post stopped mid-way): B stops (S05 4.5 step 5), no next candidate')
     record_failed_attempt(out, ctrl, a.failed_attempt)
     with open(os.path.join(out, 'lock.yaml'), encoding='utf-8') as f:     # X5V3-4: after the record
         lock = json.load(f)

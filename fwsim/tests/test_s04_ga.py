@@ -4595,7 +4595,7 @@ def test_v79_control_mode_and_inputs(tmp_path):
 
 
 @pytest.mark.parametrize('stop', ['no_candidate', 'wrong_dll', 'no_s03_meta', 'bad_lock', 'three_mu',
-                                  'three_mu_snapshot'])
+                                  'three_mu_snapshot', 'old_snapshot_three_mu'])
 def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_path, monkeypatch, stop):
     """X5S-1 (Written by Claude, X5 sua gom): retry_hil records lan_thu 1 failed before it searches, so
     tools/gain_send refuses lan_thu 1 even when the retry stops with no new candidate. Sol round 2: also
@@ -4663,7 +4663,16 @@ def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_
             cho_liam=[dict(controller='PID', check='three_mu', reasons=['r'], lan_thu=1)])), encoding='utf-8')
         (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
             post_trang_thai='dang_chay', lan_thu=dict(PID=1), cho_liam=[])), encoding='utf-8')
+    if stop == 'old_snapshot_three_mu':            # X5V5-1: an OLDER post (LADRC lan_thu 2) listed three_mu of
+        old = out / 'post_checks' / 'lan_thu_LADRC_2_PID_1'       # PID lan_thu 1; the latest finished post
+        old.mkdir(parents=True, exist_ok=True)                    # (LADRC 3) checked PID again and passed
+        (old / 'notes.json').write_text(json.dumps(dict(
+            post_trang_thai=s4.POST_DONE, lan_thu=dict(LADRC=2, PID=1),
+            cho_liam=[dict(controller='PID', check='three_mu', reasons=['r'], lan_thu=1)])), encoding='utf-8')
+        (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+            post_trang_thai=s4.POST_DONE, lan_thu=dict(LADRC=3, PID=1), cho_liam=[])), encoding='utf-8')
     match = {'no_candidate': 'all feasible candidates', 'wrong_dll': 'differ from lock.yaml',
+             'old_snapshot_three_mu': 'differ from lock.yaml',
              'no_s03_meta': 'meta.yaml missing', 'bad_lock': None, 'three_mu': 'B stops',
              'three_mu_snapshot': 'B stops'}[stop]
     with pytest.raises(ValueError if stop == 'bad_lock' else SystemExit, match=match):
