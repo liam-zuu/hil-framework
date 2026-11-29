@@ -77,6 +77,7 @@ typedef struct {
     uint8_t  proto_foreign_ver;
     uint32_t proto_foreign_seen, proto_foreign_ms;
     bool     proto_foreign_recent;
+    bool     ota_request;            /* START on UPDATE PANEL: main.cpp enters the OTA mode (design 7) */
     char     msg[56];                /* feedback line */
 } app_t;
 
@@ -86,6 +87,10 @@ void app_update(app_t *a, uint32_t now);
 app_screen_t app_screen(const app_t *a, uint32_t now);
 bool app_ready(const app_t *a, uint32_t now);       /* link + H7 answering */
 bool app_start_allowed(const app_t *a, int profile, uint32_t now);
+/* UPDATE PANEL (Liam 29/11, design 7): a local entry after the RPi5's tests on HOME; START on it
+ * asks main.cpp for the OTA mode, nothing is sent to the RPi5 */
+int app_home_n(const app_t *a);               /* HOME entries: the RPi5's tests + UPDATE PANEL */
+bool app_is_update(const app_t *a, int i);
 /* the test START would act on: cursor on HOME, the test shown on RESULT; -1 elsewhere */
 int app_start_profile(const app_t *a, uint32_t now);
 bool app_proto_mismatch(const app_t *a, uint32_t now);

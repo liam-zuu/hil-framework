@@ -53,10 +53,8 @@ static void base(void)
     A.msg[0] = 0;
 }
 
-static void shot(const char *dir, const char *name)
+static void dump(const char *dir, const char *name)
 {
-    PanelView v{&A, NOW};
-    ui_draw(v);
     TFT_eSPI *t = ui_render_screen();
     char path[512];
     snprintf(path, sizeof path, "%s/%s.ppm", dir, name);
@@ -73,6 +71,13 @@ static void shot(const char *dir, const char *name)
         }
     fclose(f);
     printf("%s\n", name);
+}
+
+static void shot(const char *dir, const char *name)
+{
+    PanelView v{&A, NOW};
+    ui_draw(v);
+    dump(dir, name);
 }
 
 static void figure_eight(uint16_t run, bool partial)
@@ -244,6 +249,15 @@ int main(int argc, char **argv)
     C.st.run_no++;
     C.extra.check_code = PP_CHK_CLEAN;
     shot(dir, "20_result_other_run_track");
+
+    /* UPDATE PANEL (Liam 29/11, design 7): local HOME entry, then the OTA screens */
+    base(); A.cursor = (uint8_t)C.profile_count;
+    strcpy(A.msg, "UPDATE PANEL: press START");
+    shot(dir, "21_home_update_panel");
+    ui_ota("Waiting for firmware", "IP 192.168.1.80", -1);
+    dump(dir, "22_ota_waiting");
+    ui_ota("Receiving firmware", "IP 192.168.1.80", 42);
+    dump(dir, "23_ota_receiving");
 
     printf("missing_glyphs %d\n", TFT_eSPI::missing_glyphs());
 

@@ -272,6 +272,13 @@ void firmware_line(const pp_client_t *c)
     text(h7_x, 111, "H7 -", ui_font_small, MUTED, BG);
 }
 
+/* HOME row name: the RPi5's test, or the local UPDATE PANEL entry after them (design 7). Only
+ * here: elsewhere a profile index is always one of the RPi5's tests. */
+const char *home_name(const app_t *a, int i)
+{
+    return app_is_update(a, i) ? "UPDATE PANEL" : ui_profile_name(a->c, i);
+}
+
 void scr_home(const PanelView &v)
 {
     const pp_client_t *c = v.a->c;
@@ -282,8 +289,11 @@ void scr_home(const PanelView &v)
     text(22, 86, k.name, ui_font_bold, BLUE_T, BLUE_BG);
     text(12 + w + 8, 85, k.state, ui_font_small, k.state_col, BG);
 
-    int n = c->has_profile_count ? c->profile_count : 0;
-    if (v.a->cursor < n && c->has_extra && v.a->cursor == c->extra.reset_index)
+    int n_pi = c->has_profile_count ? c->profile_count : 0;
+    int n = app_home_n(v.a);                    /* + UPDATE PANEL (design 7) */
+    if (app_is_update(v.a, v.a->cursor))
+        text_r(468, 56, "START = update panel", ui_font_small, BLUE_T, BG);
+    else if (v.a->cursor < n_pi && c->has_extra && v.a->cursor == c->extra.reset_index)
         text_r(468, 56, "START = reset DUT", ui_font_small, BLUE_T, BG);
     bool ready = app_start_allowed(v.a, v.a->cursor, v.now);
     const char *rs = ready ? "READY" : "NOT READY";
@@ -294,12 +304,13 @@ void scr_home(const PanelView &v)
     text(470 - rw + 30, 83, rs, ui_font_bold, fg, fill);
 
     firmware_line(c);
-    if (!n) {
+    int y0 = 121;
+    if (!n_pi) {                                /* UPDATE PANEL stays reachable, and visible */
         text(12, 140, c->has_profile_count ? "No tests on the RPi5" : "Loading test list...", ui_font_body,
              MUTED, BG);
-        return;
+        y0 = 163;
     }
-    const int rows = 4, row_h = 36, stride = 42, y0 = 121;
+    const int rows = 4, row_h = 36, stride = 42;
     int first = v.a->cursor - rows / 2;
     if (first > n - rows) first = n - rows;
     if (first < 0) first = 0;
@@ -312,10 +323,10 @@ void scr_home(const PanelView &v)
         if (cur) {
             card_line(12, y, 456, row_h, 8, ROW_SEL, BLUE, BG);
             card(12, y + 6, 4, 24, 2, BLUE, ROW_SEL);
-            text(28, y + 24, ui_profile_name(c, i), ui_font_bold, WHITE, rowbg);
+            text(28, y + 24, home_name(v.a, i), ui_font_bold, WHITE, rowbg);
         } else {
             card(12, y, 456, row_h, 8, CARD, BG);
-            text(28, y + 24, ui_profile_name(c, i), ui_font_body, ROWTXT, rowbg);
+            text(28, y + 24, home_name(v.a, i), ui_font_body, ROWTXT, rowbg);
         }
         if (sel) {
             int bw = width_of("Selected", ui_font_small) + 24;
@@ -684,6 +695,31 @@ uint32_t ui_signature(const PanelView &v)
         fnv(in.error_text, strlen(in.error_text));
     }
     return h;
+}
+
+void ui_ota(const char *state, const char *detail, int pct)
+{
+    if (g_spr_ok)
+        g_spr.fillSprite(BG);
+    else
+        g->fillScreen(BG);
+    text_c(240, 70, "UPDATE PANEL", ui_font_head, BLUE_T, BG);
+    text_c(240, 130, state, ui_font_bold, WHITE, BG);
+    text_c(240, 170, detail, ui_font_body, TXT, BG);
+    if (pct >= 0) {
+        int w = pct > 100 ? 400 : pct * 4;
+        card(40, 200, 400, 24, 12, CARD, BG);
+        if (w > 0)
+            card(40, 200, w < 24 ? 24 : w, 24, 12, BLUE, CARD);
+        char s[8];
+        snprintf(s, sizeof s, "%d%%", pct);
+        text_c(240, 256, s, ui_font_body, TXT, BG);
+    } else {
+        text_c(240, 256, "STOP = cancel", ui_font_small, MUTED, BG);
+    }
+    text_c(240, 300, "Do not flash during a measured run (shared WiFi)", ui_font_small, MUTED, BG);
+    if (g_spr_ok)
+        g_spr.pushSprite(0, 0);
 }
 
 void ui_draw(const PanelView &v)

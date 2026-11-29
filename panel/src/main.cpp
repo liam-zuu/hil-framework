@@ -33,6 +33,23 @@
 #include "pins.h"
 #include "ui.h"
 
+/* UPDATE PANEL (Liam 29/11, design 7): OTA over WiFi only after START on that HOME entry;
+ * WiFi stays off otherwise. Secrets in wifi_secrets.h (not in git; wifi_secrets.example.h). */
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#define PANEL_HAS_WIFI 1
+#include <ArduinoOTA.h>
+#include <WiFi.h>
+#else
+#define PANEL_HAS_WIFI 0
+#endif
+#define OTA_WAIT_MS       (5u * 60u * 1000u)   /* no firmware within 5 min: back to normal */
+#define OTA_CONNECT_MS    20000u
+static volatile bool g_ota = false;             /* link task: buttons only cancel, nothing to the app */
+static volatile bool g_ota_stop = false;
+static volatile int  g_ota_pct = -1;            /* -1 = waiting, 0-100 = receiving */
+static volatile int  g_ota_err = -1;
+
 #ifndef PANEL_LINK_BENCH
 #define PANEL_LINK_BENCH 0
 #endif
@@ -114,6 +131,11 @@ static void link_task(void *)
         g_app.proto_foreign_ver = g_parser.last_foreign_version;
         app_update(&g_app, now);                /* events of the frames first (Q8) */
         uint8_t ev = buttons_poll(now);
+        if (g_ota) {                            /* OTA mode: STOP cancels, no press reaches the app */
+            if (ev & APP_EV_STOP)
+                g_ota_stop = true;
+            ev = 0;
+        }
         if (ev) {
             app_buttons(&g_app, ev, now);
             app_update(&g_app, now);            /* only what this press caused */
@@ -154,6 +176,61 @@ void setup()
     xTaskCreatePinnedToCore(link_task, "panel_link", 6144, nullptr, 3, nullptr, 0);
 }
 
+static void ota_restart(const char *state)
+{
+    ui_ota(state, "Restarting", -1);
+    delay(1500);
+    ESP.restart();                              /* WiFi is off again after the boot */
+}
+
+/* never returns: the panel restarts after the update, a cancel, a timeout or an error */
+static void ota_mode()
+{
+#if !PANEL_HAS_WIFI
+    ota_restart("No WiFi config in this build");
+#else
+    ui_ota("Connecting WiFi...", PANEL_WIFI_SSID, -1);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(PANEL_WIFI_SSID, PANEL_WIFI_PASS);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED) {
+        if (g_ota_stop)
+            ota_restart("Cancelled");
+        if (millis() - t0 > OTA_CONNECT_MS)
+            ota_restart("WiFi failed");
+        delay(100);
+    }
+    ArduinoOTA.setHostname("hil-panel");
+    ArduinoOTA.setPassword(PANEL_OTA_PASS);
+    ArduinoOTA.onStart([]() { g_ota_pct = 0; });
+    ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+        g_ota_pct = total ? (int)(100ull * done / total) : 0;
+    });
+    ArduinoOTA.onError([](ota_error_t e) { g_ota_err = (int)e; });
+    ArduinoOTA.begin();                         /* reboots by itself after a good update */
+    char ip[32];
+    snprintf(ip, sizeof ip, "IP %s", WiFi.localIP().toString().c_str());
+    uint32_t t_wait = millis(), t_draw = 0;
+    int shown = -2;
+    for (;;) {
+        ArduinoOTA.handle();
+        int pct = g_ota_pct;
+        if (g_ota_err >= 0)
+            ota_restart("Update failed");
+        if (pct < 0 && g_ota_stop)              /* once receiving, STOP waits for the end */
+            ota_restart("Cancelled");
+        if (pct < 0 && millis() - t_wait > OTA_WAIT_MS)
+            ota_restart("No firmware in 5 min");
+        if (pct != shown && millis() - t_draw >= 250) {
+            ui_ota(pct < 0 ? "Waiting for firmware" : "Receiving firmware", ip, pct);
+            shown = pct;
+            t_draw = millis();
+        }
+        delay(2);
+    }
+#endif
+}
+
 void loop()
 {
     static uint32_t t_draw = 0, sig_drawn = 0;
@@ -161,6 +238,12 @@ void loop()
     static app_t as;
 
     xSemaphoreTake(g_mx, portMAX_DELAY);
+    if (g_app.ota_request) {                    /* START on UPDATE PANEL (design 7) */
+        g_app.ota_request = false;
+        g_ota = true;
+        xSemaphoreGive(g_mx);
+        ota_mode();
+    }
     memcpy(&cs, &g_c, sizeof cs);
     as = g_app;
     uint32_t now = millis();                    /* after the copy: never older than it (Q5) */

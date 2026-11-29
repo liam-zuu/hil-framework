@@ -21,6 +21,9 @@ lib.app_start_allowed.restype, lib.app_start_allowed.argtypes = ct.c_bool, [ct.c
 lib.app_start_profile.restype, lib.app_start_profile.argtypes = ct.c_int, [ct.c_void_p, ct.c_uint32]
 lib.app_proto_mismatch.restype, lib.app_proto_mismatch.argtypes = ct.c_bool, [ct.c_void_p, ct.c_uint32]
 lib.app_run.restype, lib.app_run.argtypes = ct.c_uint16, [ct.c_void_p]
+lib.app_host_ota_request.restype, lib.app_host_ota_request.argtypes = ct.c_bool, [ct.c_void_p]
+lib.app_home_n.restype, lib.app_home_n.argtypes = ct.c_int, [ct.c_void_p]
+lib.app_is_update.restype, lib.app_is_update.argtypes = ct.c_bool, [ct.c_void_p, ct.c_int]
 lib.app_update.restype, lib.app_update.argtypes = None, [ct.c_void_p, ct.c_uint32]
 lib.app_screen.restype, lib.app_screen.argtypes = ct.c_int, [ct.c_void_p, ct.c_uint32]
 lib.app_buttons.restype, lib.app_buttons.argtypes = None, [ct.c_void_p, ct.c_uint8, ct.c_uint32]
@@ -945,3 +948,43 @@ def test_link_led_is_about_the_rpi5_not_the_h7():
     assert b.screen == HOME and not lib.app_ready(b.app, b.t)
     samples = _led_over(b, 1000)
     assert all(on == ((t // 500) % 2 == 0) for t, on in samples)       # still the slow blink
+
+
+
+# ---- UPDATE PANEL (Liam 29/11, design 7) -------------------------------------------------
+
+def _to_update(b):
+    for _ in range(3):
+        b.press(NAV)
+        b.draw()
+    assert b.cursor == 3 and lib.app_is_update(b.app, 3) and lib.app_home_n(b.app) == 4
+
+
+def test_update_panel_is_the_last_home_entry_and_nav_wraps_through_it():
+    b = ready()
+    _to_update(b)
+    b.press(NAV)
+    assert b.cursor == 0
+    b.press(NAV_BACK)
+    assert b.cursor == 3
+
+
+def test_start_on_update_panel_asks_for_ota_and_sends_nothing_to_the_pi():
+    b = ready()
+    b.run.h7 = False                            # local: needs neither the H7 nor a test list entry
+    b.step(10)
+    _to_update(b)
+    assert lib.app_start_allowed(b.app, 3, b.t) and not lib.app_ready(b.app, b.t)
+    assert b.press(SELECT) == [] and b.msg == 'UPDATE PANEL: press START'
+    assert not lib.app_host_ota_request(b.app)
+    assert b.press(START) == [] and b.msg == 'Panel update: starting WiFi'
+    assert lib.app_host_ota_request(b.app)
+
+
+def test_update_panel_press_waits_for_the_drawn_cursor():
+    b = ready()
+    for _ in range(3):
+        b.press(NAV)
+    assert b.cursor == 3
+    assert b.press(START) == [] and not lib.app_host_ota_request(b.app)
+    assert b.msg in ('Cursor moved: press again', 'Screen changing: press again')

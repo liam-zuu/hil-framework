@@ -9,6 +9,16 @@ static int profile_n(const app_t *a)
     return a->c->has_profile_count ? a->c->profile_count : 0;
 }
 
+int app_home_n(const app_t *a)
+{
+    return profile_n(a) + 1;
+}
+
+bool app_is_update(const app_t *a, int i)
+{
+    return i == profile_n(a);
+}
+
 bool app_profile_ok(const app_t *a, int i)
 {
     return i >= 0 && i < profile_n(a) && i < PP_PROFILES_STORED && a->c->profile_ok[i];
@@ -28,6 +38,8 @@ static bool reset_profile(const pp_client_t *c, int profile)
 static const char *start_problem(const app_t *a, int profile, uint32_t now)
 {
     const pp_client_t *c = a->c;
+    if (app_is_update(a, profile))
+        return NULL;                            /* local: needs no RPi5, no H7 */
     bool ready = reset_profile(c, profile) ? c->sid && pp_client_link(c, now) : app_ready(a, now);
     if (!ready)
         return "NOT READY: START not sent";
@@ -168,11 +180,9 @@ void app_update(app_t *a, uint32_t now)
     }
     if (c->has_st && a->closed_valid && c->st.run_no != a->closed_run)
         a->closed_valid = false;                /* another run seen: the closed one is over (S4) */
-    int n = profile_n(a);                       /* P3: keep the cursor in the list */
-    if (n <= 0)
-        a->cursor = 0;
-    else if (a->cursor >= n)
-        a->cursor = (uint8_t)(n - 1);
+    int n = profile_n(a);                       /* P3: keep the cursor in the list; a list that */
+    if (a->cursor > n)                          /* shrank puts it on its last test, not on UPDATE PANEL */
+        a->cursor = (uint8_t)(n > 0 ? n - 1 : 0);
 }
 
 app_view_t app_view(const app_t *a, uint32_t now)
@@ -258,16 +268,23 @@ void app_buttons(app_t *a, uint8_t ev, uint32_t now)
         snprintf(a->msg, sizeof a->msg, "Screen changing: press again");   /* P2, Q3, R5 */
         return;
     }
-    int n = profile_n(a);
+    int n = app_home_n(a);
     switch (s) {
     case APP_SCR_HOME:
-        if ((ev & APP_EV_NAV) && n > 0)
+        if (ev & APP_EV_NAV)
             a->cursor = (uint8_t)((a->cursor + 1) % n);
-        if ((ev & APP_EV_NAV_BACK) && n > 0)
+        if (ev & APP_EV_NAV_BACK)
             a->cursor = (uint8_t)((a->cursor + n - 1) % n);
         if (ev & (APP_EV_SELECT | APP_EV_START)) {
             if (a->cursor != a->drawn.cursor) {         /* P2: the cursor moved, not drawn yet */
                 snprintf(a->msg, sizeof a->msg, "Cursor moved: press again");
+            } else if (app_is_update(a, a->cursor)) {   /* design 7: local, nothing to the RPi5 */
+                if (ev & APP_EV_START) {
+                    a->ota_request = true;
+                    snprintf(a->msg, sizeof a->msg, "Panel update: starting WiFi");
+                } else {
+                    snprintf(a->msg, sizeof a->msg, "UPDATE PANEL: press START");
+                }
             } else if (ev & APP_EV_SELECT) {
                 if (app_profile_ok(a, a->cursor))
                     pp_client_press(a->c, PP_CMD_SELECT, a->cursor, now);
