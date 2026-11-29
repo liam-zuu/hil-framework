@@ -48,8 +48,9 @@ vòng 2/2 (S6G-15):
     `--step-log` trong `argv` của `.json` → lỗi lệnh, mã 2 (CB1).
   * Danh tính bài (điều kiện (1) "đúng cấu hình S02"): `.json` có `argv` của `run_hil.py` với `--test <bài nhóm A>`,
     `--s02-prep`, đủ các cặp của `s02_plan.HIL_ARGS` (`--ground traction --mu 0.436 --imu-noise 20`, S02 P2-2),
-    `--seed 1` (seed nhiễu của lần lặp 1, THESIS mục 6), và không có cờ plant giả hay lịch ω (`--mock`,
-    `--fixed-omega`, `--omega-steps`, `--omega-schedule`, `--load-schedule`, `--traj-loop`). Bài không đạt danh tính không
+    `--seed 1` (seed nhiễu của lần lặp 1, THESIS mục 6), so theo giá trị số (sửa hẹp sau Sol vòng 3, Liam 29/11), và
+    không có cờ plant giả, lịch ω hay IMU tĩnh (`--mock`, `--fixed-omega`, `--omega-steps`, `--omega-schedule`,
+    `--load-schedule`, `--traj-loop`, `--imu-static`). Bài không đạt danh tính không
     được cộng và lượt là mã 3 `khong_du_dieu_kien` (trừ khi đã có mã 1). Controller, gain, hash binary không có trong
     `.json`: `meta.yaml` ghi (THESIS mục 6), công cụ không kiểm.
   Không có `--min-total-s`: nhánh quyết định mã như cũ.
@@ -80,7 +81,8 @@ DISCARD_S = 10.0
 MIN_SCORED_S = 600.0
 CLUSTER_GAP_STEPS = 100
 S02_T2_SEED = '1'                 # THESIS 29/11 (Ra_S06_dieu_kien_khoa mục 6): seed nhiễu của lần lặp 1
-NOT_S02 = ('--mock', '--fixed-omega', '--omega-steps', '--omega-schedule', '--load-schedule', '--traj-loop')
+NOT_S02 = ('--mock', '--fixed-omega', '--omega-steps', '--omega-schedule', '--load-schedule', '--traj-loop',
+           '--imu-static')                                    # [v3] IMU held static: not the S02 plant
 
 
 def _opt(argv, flag):
@@ -92,6 +94,13 @@ def _opt(argv, flag):
         elif x.startswith(flag + '='):
             out.append(x.split('=', 1)[1])
     return out
+
+
+def _same(a, b):
+    try:
+        return float(a) == float(b)
+    except ValueError:
+        return a == b
 
 
 def s02_identity(argv):
@@ -108,8 +117,9 @@ def s02_identity(argv):
         bad.append('thiếu --s02-prep (bài S02 P2-HIL)')
     want = s02_plan.HIL_ARGS.split()
     for flag, val in zip(want[::2], want[1::2]):
-        if _opt(argv, flag) != [val]:
-            bad.append(f'{flag} {_opt(argv, flag)}, cấu hình S02 P2-2 cần {val}')
+        got = _opt(argv, flag)
+        if len(got) != 1 or not _same(got[0], val):          # [v3] by value: 0.4360 == 0.436
+            bad.append(f'{flag} {got}, cấu hình S02 P2-2 cần {val}')
     if _opt(argv, '--seed') != [S02_T2_SEED]:
         bad.append(f"--seed {_opt(argv, '--seed')}, lượt cấu hình S02 của T2 cần {S02_T2_SEED}")
     bad += [f'có {f}: plant giả hay lịch ω, không phải bài S02' for f in NOT_S02

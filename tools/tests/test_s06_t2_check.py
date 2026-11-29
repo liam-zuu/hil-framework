@@ -231,7 +231,8 @@ def test_s02_chain_same_run_twice(tmp_path):
 @pytest.mark.parametrize('argv', [None, s02_argv(2, ('--mock',)), s02_argv(2, ('--fixed-omega', '1,1,1,1')),
                                   [x if x != '0.436' else '0.5' for x in s02_argv(2)],
                                   [x if x != 'A-C1' else 'T5' for x in s02_argv(2)],
-                                  [x for x in s02_argv(2) if x not in ('--s02-prep', '3')]])
+                                  [x for x in s02_argv(2) if x not in ('--s02-prep', '3')],
+                                  s02_argv(2, ('--imu-static', '0,0,0,9.81,0'))])
 def test_s02_chain_identity(tmp_path, capsys, argv):
     # S6G-15 (Codex): a run that is not an S02 P2-HIL block-1 run (no argv, mock plant, wrong mu, not a group A
     # test, no --s02-prep) is not counted, and the chain is mã 3 khong_du_dieu_kien
@@ -239,3 +240,10 @@ def test_s02_chain_identity(tmp_path, capsys, argv):
                                                   t_base=9 * 10**12)]
     assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '400']) == 3
     assert 'ly_do=khong_du_dieu_kien' in capsys.readouterr().out
+
+
+def test_s02_chain_identity_by_value(tmp_path):
+    # S6G-15 (round 3, Codex): --mu 0.4360 is the same configuration as 0.436 (values, not spelling)
+    runs = chain(tmp_path, [210_000] * 2) + [write(tmp_path, n=210_000, name='x.csv', t_base=9 * 10**12,
+                                                  argv=[x if x != '0.436' else '0.4360' for x in s02_argv(2)])]
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '600']) == 0
