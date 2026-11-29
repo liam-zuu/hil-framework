@@ -1382,9 +1382,9 @@ def main():
         while open_batches:
             open_batches.pop().close()
 
-    def n_unreceived(window):
+    def n_unreceived(window, key='ran_not_received'):
         close_batches()
-        return unreceived[window].get('ran_not_received', 0)
+        return unreceived[window].get(key, 0)
     worker_tree_stopped = True
     stop_test, test_rows, test_notes, test_s = None, [], [], None
     t_sweep_end = None
@@ -1791,7 +1791,7 @@ files:
                  trang_thai='dung_giua_pha', moc_bat_dau=sl._stamp(), moc_ket_thuc=None)
         pha_notes.append(e)
         return dict(e=e, n=len(all_runs), rr=len(rerun_notes), t=_mono(), n_thuc=None,
-                    u=n_unreceived('niem_phong'))
+                    u=n_unreceived('niem_phong'), uf=n_unreceived('niem_phong', 'failed_not_received'))
 
     def pha_close(live, state='xong'):
         """Close a phase entry of pha_open: run/diagnosis counts from the all_runs /
@@ -1803,7 +1803,9 @@ files:
         extra = n_unreceived('niem_phong') - live['u']
         n1 = (len(all_runs) - live['n'] if live['n_thuc'] is None else live['n_thuc']) + extra
         n2 = len(rerun_notes) - live['rr']
+        failed = n_unreceived('niem_phong', 'failed_not_received') - live['uf']     # X5V3-6: not runs
         e.update(n_luot_thuc=n1, n_chay_lai_chan_doan=n2, n_luot_tong=n1 + n2, n_luot_chay_chua_nhan=extra,
+                 n_tac_vu_loi_chua_nhan=failed,
                  giay_may=_mono() - live['t'], trang_thai=state, moc_ket_thuc=sl._stamp())
 
     # step 4: the SEALED WINDOW (v8.5 section 7 'Thứ tự chạy khóa', 3.1b item 13): from the end of

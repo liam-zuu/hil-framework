@@ -1337,6 +1337,12 @@ def ga_points(inp, ctrl, betas):
     return pts, summ
 
 
+def ran_pred(name):
+    """X5V3-8: a determinism row whose new-process run was not made (launcher failed before it, chay_moi
+    false) is no run; rows of an older post without the column are counted as before."""
+    return (lambda r: str(r.get('chay_moi', '')).lower() != 'false') if name == 'determinism.csv' else None
+
+
 def count_rows(path, ctrl, pred=None):
     if not os.path.isfile(path):
         return 0, 0
@@ -1393,7 +1399,7 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
                                                    if p.get('phase') == 'main' and p.get('controller') == ctrl),
                      machine_s_basis='measured', row_type='measured_total',
                      source_file=f'evals_{ctrl}.csv, phases.json'))
-    npc = sum(count_rows(os.path.join(inp.s04, 'post_checks', f), ctrl)[0]
+    npc = sum(count_rows(os.path.join(inp.s04, 'post_checks', f), ctrl, ran_pred(f))[0]
               for f in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv'))
     rows.append(dict(controller=ctrl, part='c', item='S04 post checks (runs)', n_runs_actual=npc, n_attempt2=0,
                      row_type='measured_total', source_file='post_checks/determinism.csv, sensitivity.csv, three_mu.csv'))
@@ -1409,7 +1415,7 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
                          source_file='evals.csv minus evals_<controller>.csv, phases.json (retry_hil)'))
     # X5V2-8: a later post re-checks every controller, also one that did not retry (its lan_thu 1 again);
     # its runs are counted for each controller that has rows in the later snapshots, retried or not
-    n_snap = sum(count_rows(os.path.join(d, f), ctrl)[0] for d in later_post_dirs(inp.s04)
+    n_snap = sum(count_rows(os.path.join(d, f), ctrl, ran_pred(f))[0] for d in later_post_dirs(inp.s04)
                  for f in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv'))
     if retry or n_snap:
         rows.append(dict(controller=ctrl, part='c', item='S04 post checks (runs), lan_thu > 1',

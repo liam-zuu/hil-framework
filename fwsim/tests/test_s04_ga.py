@@ -2906,6 +2906,16 @@ def test_post_sensitivity_waits_for_liam(tmp_path, monkeypatch):
     assert rc == 0 and notes['cho_liam'] == []
 
 
+def test_x5v3_8_post_notes_count_the_determinism_runs_made(tmp_path, monkeypatch):
+    """X5V3-8 (Fable, near case): the new-process launcher returns no result; notes.json records n_runs 0
+    (runs made) and n_runs_planned 2, the determinism rows carry chay_moi false."""
+    rc, notes, out, _ = _fake_post(tmp_path, monkeypatch, det_mod=lambda jobs, res: [])
+    d = notes['notes']['PID determinism']
+    assert (d['n_runs'], d['n_runs_planned'], d['all_equal']) == (0, 2, False)
+    rows = s4.read_csv(out / 'post_checks' / 'determinism.csv')
+    assert len(rows) == 2 and {r['chay_moi'] for r in rows} == {'false'}
+
+
 def test_post_findings_gate_the_gain_send(tmp_path, monkeypatch, capsys):
     """S04 6 hand-over: a post with a cho_liam finding makes gain_send --s04-run refuse (5, nothing
     sent); --liam-da-quyet '<reason>' sends once and logs the reason; a clean post sends. CQ-2: a
@@ -3627,7 +3637,7 @@ def test_c3_46_determinism_launch_failure_waits_for_liam(tmp_path, monkeypatch, 
     assert rc == 2 and notes['post_trang_thai'] == s4.POST_DONE
     assert notes['determinism_all_equal'] is False
     check = notes['notes']['PID determinism']
-    assert check['all_equal'] is False and check['n_runs'] == 2
+    assert check['all_equal'] is False and check['n_runs_planned'] == 2 and check['n_runs'] == 0   # X5V3-8
     assert check['reasons'][0] == f'PID: determinism worker failed ({error_type})'
     assert notes['cho_liam'] == [dict(controller='PID', check='determinism', lan_thu=1, reasons=check['reasons'])]
     with (out / 'post_checks' / 'determinism.csv').open(encoding='utf-8') as f:
@@ -4256,14 +4266,17 @@ def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
     lock['common']['T_S3'] = 1
     (out / 'lock.yaml').write_text(json.dumps(lock))
     first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
-    s4.write_rows(out / 'selected.csv', [dict(first, lan_thu=2, kp_xy=2.), first])
+    # X5V3-5: as retry_hil writes it, lan_thu 2 appended after lan_thu 1; the latest post signs the whole file,
+    # the lan_thu 1 post (snapshot) the part up to the lan_thu 1 row
+    s4.write_rows(out / 'selected.csv', [first, dict(first, lan_thu=2, kp_xy=2.)])
     s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
                                            gains=json.dumps(list(G_PID.values())))])
     s4.write_rows(out / 'leo_doi.csv', [_t_ga_step('PID', G_PID.values())])
-    (out / 'post_checks').mkdir()
-    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
-        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'),
-        selected_sha256_lf=hashlib.sha256((out / 'selected.csv').read_bytes().replace(b'\r\n', b'\n')).hexdigest())))
+    (out / 'post_checks' / 'lan_thu_PID_1').mkdir(parents=True)
+    raw = (out / 'selected.csv').read_bytes()
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(_post_rec(raw, lan_thu=dict(PID=2))))
+    (out / 'post_checks' / 'lan_thu_PID_1' / 'notes.json').write_text(json.dumps(
+        _post_rec(b''.join(raw.splitlines(keepends=True)[:2]), lan_thu=dict(PID=1))))
     def blob(args, **kwargs):
         return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
     monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
@@ -4581,7 +4594,7 @@ def test_v79_control_mode_and_inputs(tmp_path):
     assert got['s1_threshold'] is None and [p['nguon'] for p in got['screening']] == ['S1:1']
 
 
-@pytest.mark.parametrize('stop', ['no_candidate', 'wrong_dll'])
+@pytest.mark.parametrize('stop', ['no_candidate', 'wrong_dll', 'no_s03_meta', 'bad_lock', 'three_mu'])
 def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_path, monkeypatch, stop):
     """X5S-1 (Written by Claude, X5 sua gom): retry_hil records lan_thu 1 failed before it searches, so
     tools/gain_send refuses lan_thu 1 even when the retry stops with no new candidate. Sol round 2: also
@@ -4632,8 +4645,23 @@ def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_
                                       '--controller', 'PID', '--out', str(out),
                                       '--dll', str(dll if stop == 'no_candidate' else other)])
     monkeypatch.setattr(s4, 'select', lambda *a, **k: None)
-    with pytest.raises(SystemExit, match='all feasible candidates' if stop == 'no_candidate' else None):
+    if stop == 'no_s03_meta':                      # X5V3-4: the S03 folder moved, its meta.yaml is gone
+        (s03 / 'meta.yaml').unlink()
+    if stop == 'bad_lock':                         # Fable, X5V3-4: a broken lock.yaml, read after the record
+        (out / 'lock.yaml').write_text('{broken', encoding='utf-8')
+    if stop == 'three_mu':                         # Fable F-X5-3: the post of lan_thu 1 lists three_mu of PID
+        (out / 'post_checks').mkdir(exist_ok=True)
+        (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+            post_trang_thai=s4.POST_DONE, lan_thu=dict(PID=1),
+            cho_liam=[dict(controller='PID', check='three_mu', reasons=['r'], lan_thu=1)])), encoding='utf-8')
+    match = {'no_candidate': 'all feasible candidates', 'wrong_dll': 'differ from lock.yaml',
+             'no_s03_meta': 'meta.yaml missing', 'bad_lock': None, 'three_mu': 'B stops'}[stop]
+    with pytest.raises(ValueError if stop == 'bad_lock' else SystemExit, match=match):
         s4.main()
+    if stop == 'three_mu':                         # not a HIL or vehicle failure: nothing recorded, no row
+        assert not (out / 'hil_lan_thu_truot.json').exists()
+        assert [r['lan_thu'] for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL'] == ['1']
+        return
     assert json.loads((out / 'hil_lan_thu_truot.json').read_text(encoding='utf-8')) == {'PID': [1]}
     assert [r['lan_thu'] for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL'] == ['1']
 
@@ -4834,6 +4862,29 @@ def test_x5v2_5_random_control_checks_one_byte_set_and_the_first_post(tmp_path, 
     else:
         with pytest.raises(SystemExit, match='differs from post checks' if case == 'two_reads' else 'lan_thu 1'):
             s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll)))
+
+
+@pytest.mark.parametrize('case', ['adrc_only_snapshot', 'old_record_whole_file', 'pid_first_snapshot'])
+def test_x5v3_5_first_post_must_sign_the_lan_thu_1_row_of_the_controller(tmp_path, case):
+    """X5V3-5 (Sol round 3): selected.csv rows ADRC 1, PID 1, PID 2. A snapshot of ADRC only whose hash matches
+    the part before the PID row, or an old record without lan_thu that signs the whole file (PID 1 and 2),
+    is no proof of PID's lan_thu 1 post; a record of PID 1 signing the part up to the PID 1 row is."""
+    out = tmp_path / 'run'
+    (out / 'post_checks').mkdir(parents=True)
+    first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
+    adrc = dict(kind='send_to_HIL', controller='ADRC', feasible=True, lan_thu=1)
+    s4.write_rows(out / 'selected.csv', [adrc, first, dict(first, lan_thu=2, kp_xy=2.)])
+    raw = (out / 'selected.csv').read_bytes()
+    lines = raw.splitlines(keepends=True)
+    latest = _post_rec(raw, lan_thu=dict(PID=2, ADRC=1))
+    if case == 'old_record_whole_file':
+        latest = _post_rec(raw)
+    else:
+        name, n, lt = (('lan_thu_ADRC_1', 2, dict(ADRC=1)) if case == 'adrc_only_snapshot'
+                       else ('lan_thu_ADRC_1_PID_1', 3, dict(PID=1, ADRC=1)))
+        (out / 'post_checks' / name).mkdir()
+        (out / 'post_checks' / name / 'notes.json').write_text(json.dumps(_post_rec(b''.join(lines[:n]), lan_thu=lt)))
+    assert s4.first_post_matches(str(out), raw, 'PID', latest) is (case == 'pid_first_snapshot')
 
 
 def test_x5s14_same_dll_replay_compares_the_whole_log_with_kep():

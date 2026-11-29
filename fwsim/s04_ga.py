@@ -1571,7 +1571,8 @@ def determinism_rows(ctrl, tc, jobs, res, ga_rows):
                        f'run bit for bit')
         rows.append(dict(tool_check=tc, controller=c, v=v, mu=mu, ga_log_sha256=ref,
                          new_process_log_sha256=got, equal=both and ref == got,
-                         so_sanh='toan_bo_log' if full else 'khoa_bit_exact'))
+                         so_sanh='toan_bo_log' if full else 'khoa_bit_exact',
+                         chay_moi=bool(digs)))     # X5V3-8: a new-process run was made for this key (cost)
     return rows, why
 
 
@@ -1652,7 +1653,8 @@ def post(a):
         det += rows_
         all_equal = not why
         det_checks.append(all_equal)
-        notes[f'{ctrl} determinism'] = dict(all_equal=all_equal, n_runs=len(jobs), reasons=why)
+        notes[f'{ctrl} determinism'] = dict(all_equal=all_equal, n_runs=sum(r['chay_moi'] for r in rows_),   # X5V3-8: runs made
+                                            n_runs_planned=len(jobs), reasons=why)
         if why:                             # C3-46: a determinism difference waits for Liam
             cho_liam.append(dict(controller=ctrl, check='determinism', reasons=why))
         for kind, factors in (('b0_factor', B0_FACTORS if ctrl == 'ADRC' else ()), ('r_factor', R_FACTORS)):
@@ -2253,21 +2255,44 @@ def record_failed_attempt(out, ctrl, attempt):
     os.replace(f.name, path)
 
 
+def three_mu_stop(out, ctrl, attempt):
+    """F-X5-3: True when the latest finished post checks of ctrl's lan_thu `attempt` list a three_mu item
+    of ctrl (cho_liam). No post record, or a record of another attempt: False."""
+    try:
+        with open(os.path.join(out, 'post_checks', 'notes.json'), encoding='utf-8') as f:
+            notes = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(notes, dict) or notes.get('post_trang_thai') != POST_DONE:
+        return False
+    lt = notes.get('lan_thu')                   # an older record without lan_thu is of lan_thu 1
+    if (str(lt.get(ctrl)) if isinstance(lt, dict) else '1') != str(attempt):
+        return False
+    return any(isinstance(c, dict) and c.get('controller') == ctrl and c.get('check') == 'three_mu'
+               for c in notes.get('cho_liam') or [])
+
+
 def retry_hil(a):
     out, ctrl = a.out, a.controller
-    with open(os.path.join(out, 'lock.yaml'), encoding='utf-8') as f:
-        lock = json.load(f)
-    common = lock['common']
-    check_s03_trial(common, 'retry_hil')
     selected = read_csv(os.path.join(out, 'selected.csv'))
     sends = [r for r in selected if r['controller'] == ctrl and r['kind'] == 'send_to_HIL']
     if sorted(int(r.get('lan_thu', 1)) for r in sends) != list(range(1, a.failed_attempt + 1)):
         sys.exit(f'{ctrl}: --failed-attempt must identify the latest lan_thu in selected.csv')
     if any(r['feasible'] != 'true' for r in sends):
         sys.exit(f'{ctrl}: no feasible send_to_HIL to retry')
-    # X5S-1 (Sol round 2): the failure is a fact of the HIL or vehicle run; it is recorded before any check
-    # of this retry (classify, fingerprint, DLL source) can stop it, so the old post record is never sent again
+    # X5S-1 (Sol round 2), X5V3-4: the failure is a fact of the HIL or vehicle run; it is recorded before any
+    # check of this retry (S03 meta.yaml, classify, fingerprint, DLL source) can stop it, so the old post
+    # record is never sent again
+    # Fable F-X5-3 (S05 4.5 steps 4, 5): a candidate whose post checks list three_mu of ctrl stops B; it is
+    # not a HIL or vehicle failure, so no next candidate is searched (and no failure is recorded)
+    if three_mu_stop(out, ctrl, a.failed_attempt):
+        sys.exit(f'{ctrl}: lan_thu {a.failed_attempt} has a three_mu item in post_checks/notes.json: B stops '
+                 '(S05 4.5 step 5), no next candidate')
     record_failed_attempt(out, ctrl, a.failed_attempt)
+    with open(os.path.join(out, 'lock.yaml'), encoding='utf-8') as f:     # X5V3-4: after the record
+        lock = json.load(f)
+    common = lock['common']
+    check_s03_trial(common, 'retry_hil')
     require_classify()
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
     check_fingerprint(common, fp, 'main')
@@ -2720,11 +2745,23 @@ def first_post_matches(out, raw, ctrl, latest):
         except (OSError, ValueError):
             continue
     ends = [i + 1 for i, b in enumerate(raw) if b == 0x0a] + ([len(raw)] if not raw.endswith(b'\n') else [])
+
+    def first_only(part):
+        # X5V3-5: the part the record signs holds exactly one feasible send row of ctrl, and it is lan_thu 1
+        try:
+            rows = list(csv.DictReader(io.StringIO(part.decode('utf-8'))))
+        except (UnicodeDecodeError, csv.Error):
+            return False
+        sends = [r for r in rows if r.get('kind') == 'send_to_HIL' and r.get('controller') == ctrl]
+        return (len(sends) == 1 and sends[0].get('feasible') == 'true'
+                and str(sends[0].get('lan_thu') or '1') == '1')
     for rec in records:
-        lt = rec.get('lan_thu', {}) if isinstance(rec, dict) else None
-        if not isinstance(lt, dict) or lt.get(ctrl, 1) != 1 or rec.get('post_trang_thai') != POST_DONE:
+        if not isinstance(rec, dict) or rec.get('post_trang_thai') != POST_DONE:
             continue
-        if any(selected_matches_post(raw[:e], rec) for e in ends):
+        lt = rec.get('lan_thu')            # X5V3-5: a record with a lan_thu map names ctrl's attempt 1 explicitly
+        if lt is not None and (not isinstance(lt, dict) or str(lt.get(ctrl)) != '1'):
+            continue
+        if any(selected_matches_post(raw[:e], rec) and first_only(raw[:e]) for e in ends):
             return True
     return False
 

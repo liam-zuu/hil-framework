@@ -57,12 +57,15 @@ def pool(jobs, initializer=None, initargs=()):
                     # for and counted (they cost machine time), the others are cancelled
                     for future in pending:
                         if not future.cancel():
+                            # X5V3-6: only a task that returned a result ran; a future that failed (e.g. a
+                            # broken pool before the task started) is counted apart, never as a run
                             try:
                                 future.result()
+                                key = 'ran_not_received'
                             except Exception:       # noqa: BLE001 (only counted, never recorded)
-                                pass
+                                key = 'failed_not_received'
                             if stats is not None:
-                                stats['ran_not_received'] = stats.get('ran_not_received', 0) + 1
+                                stats[key] = stats.get(key, 0) + 1
 
             yield ordered
     finally:

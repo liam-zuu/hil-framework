@@ -845,8 +845,9 @@ def test_x5v2_2_candidate_b_file_never_goes_the_manual_way(fake, tmp_path, capsy
 
 def test_x5v2_2_bench_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_path):
     """X5V2-2: hil_bench_session stops before any step when a run sets a candidate B file with the session's
-    tay: source (inherited) or a tay: of the run; s04: of that run is planned; --gain-liam-da-quyet reaches
-    gain_send for the s04: runs only. The low-level gain_set with a tay: source is refused by gain_send."""
+    tay: source (inherited) or a tay: of the run; s04: of that run is planned. X5V3-3: Liam's reason goes to
+    the one run it names (--gain-liam-da-quyet-per-run), never to another s04: run, never with a tay: run.
+    The low-level gain_set with a tay: source is refused by gain_send."""
     from types import SimpleNamespace
     sys.path.insert(0, os.path.dirname(gs.__file__))
     import hil_bench_session as B
@@ -856,7 +857,7 @@ def test_x5v2_2_bench_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_
 
     def ns(**kw):
         d = dict(gain_s04_run=None, gain_nguon_tay=None, gain_nguon_per_run=[], gain_file=None,
-                 gain_liam_da_quyet=None)
+                 gain_liam_da_quyet_per_run=[])
         d.update(kw)
         return SimpleNamespace(**d)
     with pytest.raises(ValueError, match='X5V2-2'):
@@ -864,17 +865,50 @@ def test_x5v2_2_bench_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_
     with pytest.raises(ValueError, match='X5V2-2'):
         B.plan_gain_sources(ns(gain_s04_run=str(run), gain_nguon_per_run=['r2=tay:sua tay']), plan,
                             {'r1': str(f), 'r2': str(f)})
-    got = B.plan_gain_sources(ns(gain_s04_run=str(run), gain_file=str(f), gain_liam_da_quyet='Liam ok'), plan, {})
-    assert got == {n: ('s04', str(run), 'Liam ok') for n in ('r1', 'r2')}
+    got = B.plan_gain_sources(ns(gain_s04_run=str(run), gain_file=str(f),
+                                 gain_liam_da_quyet_per_run=['r1=Liam ok']), plan, {})
+    assert got == {'r1': ('s04', str(run), 'Liam ok'), 'r2': ('s04', str(run))}
     assert B.gain_source_args(got['r1']) == ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok']
-    with pytest.raises(ValueError, match='X5V2-2'):
-        B.plan_gain_sources(ns(gain_nguon_tay='x', gain_file=str(f), gain_liam_da_quyet='Liam ok'), plan, {})
+    assert B.gain_source_args(got['r2']) == ['--s04-run', str(run)]
+    g = tmp_path / 'gain_A-PID_03.json'
+    g.write_text(json.dumps(dict(ctrl='PID', id=3, gains={k: float(v) for k, v in PID.items()})))
+    for bad in (['r1=Liam ok', 'r1=again'], ['r3=Liam ok'], ['r1=  ']):
+        with pytest.raises(ValueError):
+            B.plan_gain_sources(ns(gain_s04_run=str(run), gain_file=str(f), gain_liam_da_quyet_per_run=bad), plan, {})
+    with pytest.raises(ValueError, match='X5V3-3'):
+        B.plan_gain_sources(ns(gain_nguon_tay='x', gain_file=str(g), gain_liam_da_quyet_per_run=['r1=Liam ok']),
+                            plan, {})
     ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'b.txt'), run=_bench_runner(fake),
                      source=('tay', 'phien ban'))
     assert ack is None and fake.received == []
     ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'c.txt'), run=_bench_runner(fake),
                      source=('s04', str(run), 'Liam ok'))           # three_mu: still a hard stop
     assert ack is None and fake.received == []
+
+
+def test_x5v3_3_bench_reason_reaches_only_its_run(fake, tmp_path):
+    """X5V3-3 (Sol round 3): run A's S04 record has a spectral_radius item Liam approved; run B's (another S04
+    folder) a determinism item nobody approved; run C's none. The reason given for A reaches A only: A is sent,
+    B is refused (5, nothing sent), C is sent without --liam-da-quyet."""
+    from types import SimpleNamespace
+    sys.path.insert(0, os.path.dirname(gs.__file__))
+    import hil_bench_session as B
+    runs = dict(A=_s04_run(tmp_path / 'A', cho=[dict(controller='PID', check='spectral_radius', reasons=['r'])]),
+                B=_s04_run(tmp_path / 'B', cho=[dict(controller='PID', check='determinism', reasons=['r'])]),
+                C=_s04_run(tmp_path / 'C'))
+    files = {k: _cand_b(tmp_path, r, f'gain_B-PID_0{i}.json', i) for i, (k, r) in enumerate(runs.items(), 1)}
+    plan = [(k, [], None) for k in runs]
+    a = SimpleNamespace(gain_s04_run=None, gain_nguon_tay=None, gain_file=None,
+                        gain_nguon_per_run=[f'{k}=s04:{r}' for k, r in runs.items()],
+                        gain_liam_da_quyet_per_run=['A=Liam xem ban kinh pho'])
+    src = B.plan_gain_sources(a, plan, {k: str(f) for k, f in files.items()})
+    assert src['A'][2:] == ('Liam xem ban kinh pho',) and len(src['B']) == len(src['C']) == 2
+    sent = {}
+    for k in runs:
+        n0 = len(fake.received)
+        B.gain_set('127.0.0.1', str(files[k]), str(tmp_path / f'{k}.txt'), run=_bench_runner(fake), source=src[k])
+        sent[k] = len(fake.received) > n0
+    assert sent == dict(A=True, B=False, C=True)
 
 
 def test_x5v2_2_car_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_path):

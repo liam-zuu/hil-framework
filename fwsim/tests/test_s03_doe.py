@@ -1079,10 +1079,15 @@ def test_x5v2_9_w_budget_meta_hash_is_of_the_bytes_parsed(tmp_path, monkeypatch)
 
 
 @needs_dll
-def test_x5v2_3_w_budget_stop_prints_through_a_cp1252_pipe(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('isolated', [False, True])
+def test_x5v2_3_w_budget_stop_prints_through_a_cp1252_pipe(tmp_path, monkeypatch, capsys, isolated):
     """X5V2-3: N_W = 14 399 with stdout a cp1252 pipe (Windows redirect): main() switches the console
-    to UTF-8, so the public sentence reaches the pipe and main() returns 2 (no UnicodeEncodeError)."""
+    to UTF-8, so the public sentence reaches the pipe and main() returns 2 (no UnicodeEncodeError).
+    X5V3-7: isolated, the out-of-range summary (Vietnamese words, printed earlier in a --trial run) is
+    empty, so the stop sentence is the first non-cp1252 text the run prints."""
     import io
+    if isolated:
+        monkeypatch.setattr(s3, 'out_of_range_check', lambda *a, **k: ([], {}))
     pipe = io.BytesIO()
     out_stream = io.TextIOWrapper(pipe, encoding='cp1252', newline='')
     monkeypatch.setattr(sys, 'stdout', out_stream)
@@ -4290,6 +4295,39 @@ def test_x5s7_runs_handed_to_workers_are_counted_when_s03_stops(monkeypatch, job
     assert taken[0][0] == 0
     assert stats.get('ran_not_received', 0) == (3 if jobs == 4 else 0)
     assert len(ran) == (4 if jobs == 4 else 1)
+
+
+def test_x5v3_6_failed_futures_are_not_counted_as_runs(monkeypatch):
+    """X5V3-6 (Sol round 3): one result taken, then the three futures still pending fail with BrokenProcessPool
+    before their tasks start; closing the batch counts them as failed_not_received, never as runs."""
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+    import s03_jobs
+
+    class Pool:
+        def __init__(self, max_workers, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, item):
+            f = Future()
+            if item[0] == 0:
+                f.set_result((item[0], 'row'))
+            else:
+                f.set_exception(BrokenProcessPool('worker died before the task started'))
+            return f
+
+    monkeypatch.setattr(s03_jobs, 'ProcessPoolExecutor', Pool)
+    stats = {}
+    b = s03_jobs.run_batch([(k, 'PID', k, .2, .5) for k in range(8)], 4, '', None, None, stats=stats)
+    assert next(b)[0] == 0
+    b.close()
+    assert stats.get('ran_not_received', 0) == 0 and stats['failed_not_received'] == 3
 
 
 def test_x5s9_main_run_checks_the_dll_build_against_the_campaign_binary():

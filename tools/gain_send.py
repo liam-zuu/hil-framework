@@ -26,6 +26,9 @@ Gains: 7 per controller, the fwsim names (fwsim/tune_ga.py VARS_BY_MODE):
 --ctrl is needed); --id / --ctrl on the command line must agree with the file when both are given.
 X5V2-2: a candidate B file carries "s04_run": "<S04 run folder>"; it is sent only with --s04-run of
 that folder, a manual source (--nguon-gain-tay) or another folder is refused (exit 5, nothing sent).
+Limit (Liam 29/11, threat model of X5: wrong files and tool errors, not deliberate bypass): the same gains
+typed with --gains or saved in a file without "s04_run" are not recognised as candidate B; doing so is
+outside S05 4.5 step 6. The frozen copy used at the final check (S05 4.6) is a file without "s04_run".
 Every value is rounded to float32 and sent as %.9g, so the ESP32 gets exactly those bits.
 Before sending, the set is checked against the PC gain table tools/gain_table.py (range; ADRC
 omega_c + 2*omega_o < 200 on each axis, xy and wz); a violation sends nothing (exit 1, like bad
@@ -230,7 +233,8 @@ def candidate_source_problem(mark, s04_run, manual):
         return None
     if manual:
         return (f'the gain file is a candidate B set of the S04 run {mark!r} ("s04_run"): a manual source '
-                '(--nguon-gain-tay) is refused; send it with --s04-run of that run (X5V2-2)')
+                '(--nguon-gain-tay) is refused; send it with --s04-run of that run (X5V2-2); for the final '
+                'check (S05 4.6) use the frozen copy without "s04_run" (X5V3-2)')
     if s04_run is None or not same_folder(s04_run, mark):
         return f'the gain file names the S04 run {mark!r} ("s04_run") but --s04-run is {s04_run!r} (X5V2-2)'
     return None

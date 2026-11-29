@@ -2098,3 +2098,27 @@ def test_x5v2_8_post_after_retry_counts_the_controller_checked_again(tmp_path, d
     assert 'S04 retry_hil (lan_thu > 1, not in the comparison)' not in rows
     shared = {r['item']: r for r in rc.shared_cost_rows(inp)}
     assert shared['S04 post checks time, lan_thu > 1']['machine_s'] == 90
+
+
+def test_x5v3_8_determinism_rows_not_run_are_no_cost(tmp_path, dummy_dll, fake_eval):
+    """X5V3-8 (Sol round 3): only ADRC retried; in the later post the PID launcher failed before any run, so
+    determinism_rows still writes the two PID rows (equal false) with chay_moi false. The PID cost counts the
+    three three_mu runs only; a determinism row of an older post (no chay_moi column) still counts."""
+    jobs = [('PID', {}, .2, .5), ('PID', {}, .5, .5)]
+    rows, why = s4.determinism_rows('PID', False, jobs, [], [])
+    assert len(rows) == 2 and all(r['chay_moi'] is False for r in rows) and why
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    phases = json.loads((s04 / 'phases.json').read_text())
+    phases += [dict(phase='retry_hil', controller='ADRC', lan_thu=2, elapsed_s=7.5),
+               dict(phase='post', lan_thu={'PID': 1, 'ADRC': 2}, elapsed_s=90)]
+    (s04 / 'phases.json').write_text(json.dumps(phases))
+    snap = s04 / 'post_checks' / 'lan_thu_ADRC_2_PID_1'
+    snap.mkdir()
+    s3.write_csv(str(snap / 'three_mu.csv'), [dict(controller='PID', v=.2, mu=.5)] * 3)
+    s3.write_csv(str(snap / 'determinism.csv'), rows)
+    inp = rc.Inputs(str(s04), dummy_dll)
+    got = {r['item']: r for r in rc.cost_rows(inp, 'PID', [], {}, {})}
+    assert got['S04 post checks (runs), lan_thu > 1']['n_runs_actual'] == 3
+    s3.write_csv(str(snap / 'determinism.csv'), [{k: v for k, v in r.items() if k != 'chay_moi'} for r in rows])
+    got = {r['item']: r for r in rc.cost_rows(inp, 'PID', [], {}, {})}
+    assert got['S04 post checks (runs), lan_thu > 1']['n_runs_actual'] == 5
