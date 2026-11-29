@@ -1,6 +1,8 @@
 """C14 floor-car send path, using local CSVs and a sender with no network code."""
 
+import builtins
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -409,8 +411,10 @@ def test_motor_off_during_audit_write_blocks_send(log, clock, monkeypatch):
     clock.on_sleep = feed
     monkeypatch.setattr(gui, 'write_record', motor_off_on_pass)
     assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
-    assert records(log)[-1]['status'] == 'timeout'
-    assert 'motor_on' in records(log)[-1]['reason']
+    audit = records(log)
+    assert any(r['status'] == 'revoked' for r in audit)
+    assert audit[-1]['status'] == 'timeout'
+    assert 'motor_on' in audit[-1]['reason']
 
 
 def test_stalled_csv_from_start_never_sends(log, clock):
@@ -576,6 +580,252 @@ def test_ctrl_c_during_hold_records_cancelled_and_total_hold_s(log, clock):
     assert final['total_hold_s'] > 3.5
 
 
+def test_row_after_size_seek_during_confirm_blocks_send(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.01499)
+    end = 100
+    motor = 1
+    pass_written = False
+    injected = False
+
+    def feed():
+        nonlocal end
+        append(log, end, end + 5, slope=0.01499, motor=motor)
+        end += 5
+
+    orig_write = gui.write_record
+
+    def track_pass(stream, **fields):
+        nonlocal pass_written
+        orig_write(stream, **fields)
+        if fields.get('status') == 'pass':
+            pass_written = True
+
+    real_open = builtins.open
+
+    class SeekHookFile:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def seek(self, offset, whence=0):
+            nonlocal end, motor, injected
+            pos = self._inner.seek(offset, whence)
+            if pass_written and not injected and whence == io.SEEK_END:
+                injected = True
+                motor = 0
+                yaw = math.radians(0.01499 * end / 100 + 1.0)
+                with real_open(log, 'a', encoding='utf-8') as out:
+                    out.write(f'{10000*end},{end},11,-5,8,90,0,0,0,0,{yaw}\n')
+                end += 1
+            return pos
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def hooked_open(file, mode='r', *args, **kwargs):
+        f = real_open(file, mode, *args, **kwargs)
+        if str(file) == str(log) and mode == 'rb' and pass_written and not injected:
+            return SeekHookFile(f)
+        return f
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui, 'write_record', track_pass)
+    monkeypatch.setattr(builtins, 'open', hooked_open)
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
+    assert injected
+    audit = records(log)
+    assert any(r['status'] == 'revoked' for r in audit)
+    assert audit[-1]['status'] == 'timeout'
+    assert 'motor_on' in audit[-1]['reason']
+
+
+def test_row_during_final_recheck_blocks_send(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.01)
+    end = 100
+    motor = 1
+    in_final_confirm = False
+    injected_during_recheck = False
+
+    def feed():
+        nonlocal end
+        append(log, end, end + 5, slope=0.01, motor=motor)
+        end += 5
+
+    orig_write = gui.write_record
+
+    def append_valid_on_pass(stream, **fields):
+        nonlocal end, in_final_confirm
+        orig_write(stream, **fields)
+        if fields.get('status') == 'pass' and not in_final_confirm:
+            in_final_confirm = True
+            append(log, end, end + 1, slope=0.01, motor=1)
+            end += 1
+
+    orig_check = gate._check_samples
+
+    def inject_motor_off_in_recheck(samples, duplicates, threshold, min_still_s, trim_s):
+        nonlocal end, motor, injected_during_recheck
+        res = orig_check(samples, duplicates, threshold, min_still_s, trim_s)
+        if in_final_confirm and not injected_during_recheck and res['status'] == 'pass':
+            injected_during_recheck = True
+            motor = 0
+            append(log, end, end + 1, slope=0.01, motor=0)
+            end += 1
+        return res
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui, 'write_record', append_valid_on_pass)
+    monkeypatch.setattr(gate, '_check_samples', inject_motor_off_in_recheck)
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
+    assert injected_during_recheck
+    audit = records(log)
+    assert any(r['status'] == 'revoked' for r in audit)
+    assert audit[-1]['status'] == 'timeout'
+    assert 'motor_on' in audit[-1]['reason']
+
+
+def test_row_during_audit_close_blocks_send(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.01)
+    end = 100
+    motor = 1
+    injected = False
+
+    def feed():
+        nonlocal end
+        append(log, end, end + 5, slope=0.01, motor=motor)
+        end += 5
+
+    orig_open_audit = gui.open_audit
+
+    class CloseHookAudit:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            nonlocal end, motor, injected
+            res = self._inner.__exit__(*exc)
+            if not injected:
+                injected = True
+                motor = 0
+                append(log, end, end + 1, slope=0.01, motor=0)
+                end += 1
+            return res
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui, 'open_audit', lambda p: CloseHookAudit(orig_open_audit(p)))
+    assert gui.main(['--csv', str(log), '--o1', 'O1-F08', '--het-gio', '9']) == 3
+    assert injected
+    audit = records(log)
+    assert any(r['status'] == 'revoked' for r in audit)
+    assert audit[-1]['status'] == 'timeout'
+    assert 'motor_on' in audit[-1]['reason']
+
+
+def test_audit_final_pass_matches_rechecked_window_and_slope(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.01)
+    end = 100
+    injected = False
+    sent = []
+
+    def feed():
+        nonlocal end
+        append(log, end, end + 5, slope=0.01)
+        end += 5
+
+    orig_write = gui.write_record
+
+    def append_row_on_first_pass(stream, **fields):
+        nonlocal end, injected
+        orig_write(stream, **fields)
+        if fields.get('status') == 'pass' and not injected:
+            injected = True
+            # Append one valid row with +0.5 deg bump -> slope ~0.010610 (still <= 0.015, pass).
+            yaw = math.radians(0.01 * end / 100 + 0.5)
+            with log.open('a', encoding='utf-8') as out:
+                out.write(f'{10000*end},{end},11,-5,8,90,1,0,0,0,{yaw}\n')
+            end += 1
+
+    def sender(executable, argv):
+        sent.append((records(log), gate.check(log)))
+        raise SystemExit(0)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui, 'write_record', append_row_on_first_pass)
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '9'])
+    assert done.value.code == 0
+    [(audit, independent)] = sent
+    assert injected
+    assert audit[-1]['status'] == 'pass'
+    assert audit[-1]['window_end_us'] == independent['window_end_us']
+    assert audit[-1]['slope_deg_s'] == pytest.approx(independent['slope_deg_s'], abs=1e-9)
+    assert any(r['status'] == 'revoked' for r in audit)
+
+
+def test_incomplete_tail_during_hold_does_not_timeout_or_cut_hold(log, clock, monkeypatch):
+    append(log, 0, 100, slope=0.04)
+    end = 100
+    flat_yaw = None
+    partial_start = None
+    partial_done = False
+    sent = []
+
+    def feed():
+        nonlocal end, flat_yaw, partial_start, partial_done
+        _, *holds = records(log)
+        if holds and not partial_done:
+            if partial_start is None:
+                partial_start = clock.now
+                flat_yaw = 0.04 * (end - 1) / 100
+                with log.open('a', encoding='utf-8') as out:
+                    out.write(f'{10000*end},{end},11,-5,8,90,1,0,0,0')
+                return
+            if clock.now - partial_start < 0.4:
+                return
+            partial_done = True
+            with log.open('a', encoding='utf-8') as out:
+                out.write(f',{math.radians(flat_yaw)}\n')
+            end += 1
+            return
+        stop = end + 5  # 100 Hz
+        if not holds:
+            append(log, end, stop, slope=0.04)
+        else:
+            append(log, end, stop, slope=0.0, yaw_offset=flat_yaw)
+        end = stop
+
+    def sender(executable, argv):
+        sent.append((records(log), clock.now))
+        raise SystemExit(0)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--o1', 'O1-F08', '--sender', 'stub.py', '--het-gio', '8.4'])
+    assert done.value.code == 0
+    [(audit, sent_at)] = sent
+    assert partial_done
+    start, hold, final = audit
+    assert hold['status'] == 'hold'
+    assert final['status'] == 'pass'
+    expected_hold = sent_at - (hold['pi_epoch_s'] - start['pi_epoch_s'])
+    assert final['total_hold_s'] == pytest.approx(expected_hold, abs=0.06)
+
+
 @pytest.mark.parametrize('with_command', [True, False])
 def test_replay_reports_original_window_offline(log, clock, capsys, with_command):
     append(log, 0, 851)
@@ -584,3 +834,12 @@ def test_replay_reports_original_window_offline(log, clock, capsys, with_command
     assert gui.main(['--replay', str(log), '0']) == 0
     assert 'dieu kien dat luc' in capsys.readouterr().out
     assert not list(log.parent.glob('*.jsonl'))
+
+
+def test_replay_matches_original_with_backward_clock_after_motor_off(log, capsys):
+    # Segment 1: 0.00..3.83 s with motor_on=0; then clock resets to 0.00..10.50 s with motor_on=1.
+    append(log, 0, 384, slope=0.01, motor=0)
+    append(log, 0, 1051, slope=0.01, motor=1, seq_offset=384)
+    t_first, bad = gui.replay(str(log), 0.0)
+    assert bad == 0
+    assert t_first == pytest.approx(9.99, abs=0.01)
