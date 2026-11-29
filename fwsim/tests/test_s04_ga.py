@@ -1372,6 +1372,16 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit, match='interrupted'):
         s4.main()
     (out / s4.MAIN_RUNNING).unlink()
+    # X5V2-7: a main run whose T_GA preflight refuses (estimate too large) spends nothing and leaves no
+    # mark, so the next main run in the folder is accepted
+    estimate = s4.ControllerBudget.estimate
+    s4.ControllerBudget.estimate = lambda self, level: 1e12
+    try:
+        with pytest.raises(SystemExit, match='T_GA cannot cover'):
+            s4.main()
+    finally:
+        s4.ControllerBudget.estimate = estimate
+    assert not (out / s4.MAIN_RUNNING).exists()
     s4.main()
     assert not (out / s4.MAIN_RUNNING).exists()
     m_adrc = yaml.safe_load(open(out / 'meta_ADRC.yaml', encoding='utf-8'))
@@ -2180,7 +2190,7 @@ _DIG = {'t': ['float64', [3], 'ab' * 32]}   # a fixed log digest the stubbed run
 
 def _fake_post(tmp_path, monkeypatch, gains=G_PID, ctrl='PID', eval_mu=(0.5,), levels=(0.4, 0.5, 0.6),
                tool_check=False, mu3_mod=None, sens_mod=None, det_mod=None, evals_mod=None,
-               use_real_determinism=False):
+               use_real_determinism=False, sel_extra=None):
     """The real s4.post through s4.main() without a DLL: GA outputs (lock.yaml with the REAL fingerprint
     and the real S03 fixture, selected.csv with one send_to_HIL row, evals.csv attempt-1 rows with a
     valid log_sha256) and every sim call is stubbed; write_root_meta and log_phase run for real.
@@ -2204,7 +2214,7 @@ def _fake_post(tmp_path, monkeypatch, gains=G_PID, ctrl='PID', eval_mu=(0.5,), l
     (out / 'lock.yaml').write_text(json.dumps(lock), encoding='utf-8')
     s3.write_csv(str(out / 'selected.csv'),
                  [dict(kind='send_to_HIL', controller=ctrl, ga_seed=1, feasible='true', gen=1, cand_id=0,
-                       f1=0.03, f2=5.0, **{n: repr(float(v)) for n, v in gains.items()})])
+                       f1=0.03, f2=5.0, **{n: repr(float(v)) for n, v in gains.items()}, **(sel_extra or {}))])
     erows = [dict(controller=ctrl, ga_seed=1, gen=1, cand_id=0, v=v, mu=mu, attempt=1,
                   log_sha256=s4.digest_sha(_DIG))
              for mu in eval_mu for v in speeds]
@@ -4161,6 +4171,82 @@ def test_v78_control_comparison_replays_lan_thu_1_prefix():
     s4.control_comparison(GridEvaluator(None), nodes, [], [p], y, [later, row])
 
 
+def test_x5s15_s3_ledger_is_one_evals_s3_with_row(tmp_path, monkeypatch):
+    """X5S-15 (Sol round 2, S04 v6.11 8, 13.8): two S3 rows, the second with a diagnosis rerun. doi_chung_s3/
+    has one evals_s3.csv (columns of evals.csv + row; key controller, row, v, mu, attempt unique) whose every
+    row joins a row of points_PID.csv, the rerun included; notes.json counts 2 first attempts, 1 rerun."""
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
+    s4.write_rows(out / 'selected.csv', [first])
+    s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
+                                           gains=json.dumps(list(G_PID.values())))])
+    s4.write_rows(out / 'leo_doi.csv', [_t_ga_step('PID', G_PID.values())])
+    (out / 'post_checks').mkdir()
+    raw = (out / 'selected.csv').read_bytes()
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+        post_trang_thai=s4.POST_DONE, selected_sha256=hashlib.sha256(raw).hexdigest(),
+        selected_sha256_lf=hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest())))
+
+    class EvS3(GridEvaluator):
+        def __init__(self, ctrl):
+            super().__init__(lambda g: .5)
+            self.ctrl = ctrl
+
+        def candidate(self, gains, seed, gen, cand):
+            base = dict(controller=self.ctrl, ga_seed=seed, gen=gen, cand_id=cand, v=.2, mu=.5, status='ok')
+            self.evals.append(dict(base, attempt=1))
+            if cand == 2:
+                self.evals.append(dict(base, attempt=2, cause='run_error'))
+            return super().candidate(gains, seed, gen, cand)
+
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': [[.5] * 7, [.25] * 7]})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    monkeypatch.setattr(s4, 'Evaluator', lambda fw, dll_, ctrl, *a, **k: EvS3(ctrl))
+    assert s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll))) == 0
+    d = out / 'doi_chung_s3'
+    ev = s4.read_csv(d / 'evals_s3.csv')
+    pts = s4.read_csv(d / 'points_PID.csv')
+    assert not (d / 'evals_PID.csv').exists()
+    keys = [(e['controller'], e['row'], e['v'], e['mu'], e['attempt']) for e in ev]
+    assert len(keys) == len(set(keys)) == 3
+    assert {e['row'] for e in ev} == {p['row'] for p in pts} == {'1', '2'}
+    assert [e['attempt'] for e in ev if e['row'] == '2'] == ['1', '2']
+    report = json.loads((d / 'notes.json').read_text(encoding='utf-8'))
+    assert report['PID']['n_runs_actual'] == 2 and report['PID']['n_chay_lai_chan_doan'] == 1
+
+
+def test_x5v2_6_hill_replay_takes_only_the_prefix_rows():
+    """X5V2-6 (S04 v6.11 13.1, 5b): a T_GA step with n_scored 1 gets an extra row factor '' feasible true
+    (same stop and count): refused, never a second hill point; a step with no neighbour scored must hold one
+    placeholder row, not feasible and not chosen. The clean traces still replay."""
+    names = s3.FACTORS['PID']
+    x = [2.] * 7
+    p = P(.04, 1., x)
+    y = [1., *x[1:]]
+    nodes = {n: [1., 2., 3.] for n in names}
+    row = dict(zip(names, y), step=1, start=json.dumps(x), f1=.02, f2=2., ga_seed=2,
+               chosen=True, feasible=True, stopped='T_GA', lan_thu=1, factor=names[0], n_scored=1)
+    extra = dict(row, factor='', chosen=False, f1=.5, f2=5., **{names[1]: 3.})
+    winner, pts = s4.replay_hill(nodes, [p], y, [row])
+    assert winner['x'] == y and len(pts) == 1
+    with pytest.raises(s3.S03Stop, match='outside the scored neighbour prefix'):
+        s4.replay_hill(nodes, [p], y, [row, extra])
+    hold = dict(_t_ga_step('PID', x), **dict(zip(names, x)))
+    assert s4.replay_hill(nodes, [p], x, [hold])[1] == []
+    bad = dict(hold, feasible=True, f1=.5, f2=5., ga_seed=1, **{names[1]: 3.})
+    with pytest.raises(s3.S03Stop, match='placeholder'):
+        s4.replay_hill(nodes, [p], x, [bad])
+
+
 def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
     import s03_sangloc as sl
     dll = _fake_dll(tmp_path)
@@ -4495,9 +4581,11 @@ def test_v79_control_mode_and_inputs(tmp_path):
     assert got['s1_threshold'] is None and [p['nguon'] for p in got['screening']] == ['S1:1']
 
 
-def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stop', ['no_candidate', 'wrong_dll'])
+def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_path, monkeypatch, stop):
     """X5S-1 (Written by Claude, X5 sua gom): retry_hil records lan_thu 1 failed before it searches, so
-    tools/gain_send refuses lan_thu 1 even when the retry stops with no new candidate."""
+    tools/gain_send refuses lan_thu 1 even when the retry stops with no new candidate. Sol round 2: also
+    when the retry stops at its fingerprint check (a wrong DLL given), before any search."""
     dll = _fake_dll(tmp_path)
     s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
     out = tmp_path / 'out'
@@ -4538,10 +4626,13 @@ def test_x5s1_retry_records_the_failed_attempt_even_without_a_new_candidate(tmp_
     before = s4.read_csv(out / 'leo_doi.csv')
     monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
     monkeypatch.setattr(s4, 'Evaluator', lambda *args, **kw: GridEvaluator(objective))
+    other = tmp_path / 'other.dll'
+    other.write_bytes(b'another build')
     monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'retry_hil', '--failed-attempt', '1',
-                                      '--controller', 'PID', '--out', str(out), '--dll', str(dll)])
+                                      '--controller', 'PID', '--out', str(out),
+                                      '--dll', str(dll if stop == 'no_candidate' else other)])
     monkeypatch.setattr(s4, 'select', lambda *a, **k: None)
-    with pytest.raises(SystemExit, match='all feasible candidates'):
+    with pytest.raises(SystemExit, match='all feasible candidates' if stop == 'no_candidate' else None):
         s4.main()
     assert json.loads((out / 'hil_lan_thu_truot.json').read_text(encoding='utf-8')) == {'PID': [1]}
     assert [r['lan_thu'] for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL'] == ['1']
@@ -4688,6 +4779,63 @@ def test_x5s13_random_control_uses_the_two_form_hash_check(tmp_path, monkeypatch
             s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll)))
 
 
+def _post_rec(raw, **kw):
+    return dict(post_trang_thai=s4.POST_DONE, selected_sha256=hashlib.sha256(raw).hexdigest(),
+                selected_sha256_lf=hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest(), **kw)
+
+
+@pytest.mark.parametrize('case', ['two_reads', 'retry_no_first_post', 'retry_first_post'])
+def test_x5v2_5_random_control_checks_one_byte_set_and_the_first_post(tmp_path, monkeypatch, case):
+    """X5V2-5 (S04 v6.11 13.1). two_reads: the selected.csv read for the commit check (A) and a later read
+    (B, signed by post) differ: refused, the post hash is compared on the bytes replayed. retry_*: PID retried
+    (lan_thu 2 appended); the latest post signs the whole file; §13 replays lan_thu 1, so a finished post of
+    PID lan_thu 1 must sign the first part: refused without it, accepted with the snapshot."""
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
+    rows = [first] if case == 'two_reads' else [first, dict(first, lan_thu=2, kp_xy=2.)]
+    s4.write_rows(out / 'selected.csv', rows)
+    raw_a = (out / 'selected.csv').read_bytes()
+    s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
+                                           gains=json.dumps(list(G_PID.values())))])
+    s4.write_rows(out / 'leo_doi.csv', [_t_ga_step('PID', G_PID.values())])
+    (out / 'post_checks').mkdir()
+    if case == 'two_reads':
+        raw_b = raw_a.replace(b'\r\n', b'\n') + b'\n'
+        (out / 'post_checks' / 'notes.json').write_text(json.dumps(_post_rec(raw_b)))
+        real, seen = s4.s03_read, []
+
+        def read(d, rel, **kw):
+            if rel == 'selected.csv':
+                seen.append(1)
+                return raw_a if len(seen) == 1 else raw_b
+            return real(d, rel, **kw)
+        monkeypatch.setattr(s4, 's03_read', read)
+    else:
+        (out / 'post_checks' / 'notes.json').write_text(json.dumps(_post_rec(raw_a, lan_thu=dict(PID=2))))
+        if case == 'retry_first_post':
+            head = b''.join(raw_a.splitlines(keepends=True)[:2])
+            (out / 'post_checks' / 'lan_thu_PID_1').mkdir()
+            (out / 'post_checks' / 'lan_thu_PID_1' / 'notes.json').write_text(
+                json.dumps(_post_rec(head, lan_thu=dict(PID=1))))
+
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': []})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    if case == 'retry_first_post':
+        assert s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll))) == 0
+    else:
+        with pytest.raises(SystemExit, match='differs from post checks' if case == 'two_reads' else 'lan_thu 1'):
+            s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll)))
+
+
 def test_x5s14_same_dll_replay_compares_the_whole_log_with_kep():
     """X5S-14 (S04 v6.11 6, S03 v8.10 3.4): two logs that differ only in one kep tick have the same
     bit-exact-keys hash, so the replay on the same DLL compares the whole-log digest."""
@@ -4769,6 +4917,22 @@ def test_x5s5_edge_report_by_w_source_with_evidence():
     assert f'{names[3]}:L phép tìm W dừng vì hết T_W ở đầu này' in lim
 
 
+def test_x5s5_can_bang_witness_and_rsm_zero_sentence():
+    """X5S-5 (Sol round 2, S04 v6.11 section 2): a can_bang W end with a witness keeps its position in
+    edge_limit; on the RSM path ('biên W' at L) the sentence about the point 0 is written only for the
+    integral gains (table floor 0: ki_xy, ki_wz, pos_ki), never for kp_xy and the others."""
+    names = s3.FACTORS['PID']
+    dom = [dict(d, L_src='can_bang', H_src='can_bang', L_kiem='', H_kiem='', L_bao='', H_bao='',
+                zero=None, integral_floor=False) for d in DOM_PID7]
+    dom[4]['H_bao'] = 'chứng kiến tại nút'
+    lim = s4.edge_report(dom, [d['H'] for d in DOM_PID7])['edge_limit']
+    assert f'{names[4]}:H chứng kiến tại nút' in lim
+    rsm = [dict(d, L_src='biên W', H_src='sàng lọc', L_kiem='', H_kiem='') for d in DOM_PID7]
+    lim = s4.edge_report(rsm, [d['L'] for d in DOM_PID7])['edge_limit']
+    part = next(p for p in lim.split(' | ') if p.startswith('0 và (0, a_i) không thuộc miền GA: '))
+    assert sorted(part.split(': ', 1)[1].split()) == sorted(f'{n}:L' for n in ('ki_xy', 'ki_wz', 'pos_ki'))
+
+
 def test_rx5_16_send_row_records_the_level_used():
     """RX5-16: a reused GA record of level 0 chosen at level 1 gives budget_level 1, its own level apart."""
     names = s3.FACTORS['PID']
@@ -4777,3 +4941,20 @@ def test_rx5_16_send_row_records_the_level_used():
                   **dict(zip(names, x)))
     row = s4.hill_selection(DOM_PID7, chosen, 1, 1)
     assert row['budget_level'] == 1 and row['budget_level_nguon'] == 0
+
+
+@pytest.mark.parametrize('nguon', [True, False])
+def test_x5v2_1_post_reads_the_evals_of_the_source_level(tmp_path, monkeypatch, nguon):
+    """X5V2-1: a level-0 record chosen by the hill climb at level 1 (hill_selection) has its attempt-1
+    evals at level 0; post finds them by budget_level_nguon (determinism clean, no cho_liam). An older
+    selected.csv without budget_level_nguon falls back to budget_level."""
+    names = s3.FACTORS['PID']
+    x = [d['L'] for d in DOM_PID7]
+    chosen = dict(P(.03, 1., x), xga=x, budget_level=0, gen=1, cand_id=0, **dict(zip(names, x)))
+    hs = s4.hill_selection(DOM_PID7, chosen, 1, 1)
+    extra = ({k: hs[k] for k in ('budget_level', 'budget_level_nguon')} if nguon
+             else dict(budget_level=0))
+    rc, notes, _, _ = _fake_post(tmp_path, monkeypatch, sel_extra=extra,
+                                 evals_mod=lambda rows: [dict(r, budget_level=0) for r in rows])
+    assert notes['notes']['PID determinism']['all_equal'] is True, notes['notes']['PID determinism']
+    assert rc == 0 and notes['cho_liam'] == []

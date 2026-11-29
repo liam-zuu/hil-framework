@@ -223,12 +223,30 @@ def gain_query_file(ip: str, path: str, run=None) -> int:
     return code
 
 
-def gain_source_flags(gain_s04_run=None, gain_nguon_tay=None) -> list:
+def gain_source_flags(gain_s04_run=None, gain_nguon_tay=None, *, gain_file=None, liam_da_quyet=None) -> list:
     """X5S-3: the gain_send source flags of the car's gain set: --s04-run <S04 run> (candidate B, the S04
-    hand-over is checked) or --nguon-gain-tay <description> (manual or frozen set). Exactly one is needed."""
+    hand-over is checked) or --nguon-gain-tay <description> (manual or frozen set). Exactly one is needed.
+    X5V2-2: a gain_file with "s04_run" (a candidate B set) needs --s04-run of that folder, never a manual
+    source; liam_da_quyet (Liam's reason for the open cho_liam items) goes only with --s04-run."""
     if bool(gain_s04_run) == bool(gain_nguon_tay and gain_nguon_tay.strip()):
         raise ValueError('a gain set needs exactly one source: --gain-s04-run DIR or --gain-nguon-tay TEXT (X5S-3)')
-    return ['--s04-run', gain_s04_run] if gain_s04_run else ['--nguon-gain-tay', gain_nguon_tay]
+    if liam_da_quyet is not None and (not gain_s04_run or not liam_da_quyet.strip()):
+        raise ValueError('--gain-liam-da-quyet needs --gain-s04-run and a non-empty reason (X5V2-2)')
+    if gain_file:
+        tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools')
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import gain_send as gs
+        try:
+            mark = gs.gain_file_s04_run(gain_file)
+        except (gs.UsageError, OSError, ValueError):
+            mark = None                     # gain_send reports an unreadable file at the send
+        why = gs.candidate_source_problem(mark, gain_s04_run or None, not gain_s04_run)
+        if why:
+            raise ValueError(why)
+    if gain_s04_run:
+        return ['--s04-run', gain_s04_run] + (['--liam-da-quyet', liam_da_quyet] if liam_da_quyet else [])
+    return ['--nguon-gain-tay', gain_nguon_tay]
 
 
 def gain_set_file(ip: str, gain_file: str, path: str, run=None, *, source: list) -> int:
@@ -459,7 +477,11 @@ if __name__ == "__main__":
                              "S04 hand-over checked; X5S-3)")
     parser.add_argument("--gain-nguon-tay", default=None, metavar="TEXT",
                         help="with --gain-file: a manual or frozen set, its declared source (gain_send "
-                             "--nguon-gain-tay; X5S-3)")
+                             "--nguon-gain-tay; X5S-3). A gain file with \"s04_run\" (candidate B) is refused with it "
+                             "(X5V2-2)")
+    parser.add_argument("--gain-liam-da-quyet", default=None, metavar="REASON",
+                        help="with --gain-s04-run: Liam's reason for the open cho_liam items of the S04 hand-over "
+                             "(gain_send --liam-da-quyet; three_mu still stops; X5V2-2)")
     parser.add_argument("--pause-swa", action="store_true",
                         help="--o1 on the car: after the gain set and the question before, wait for SWA on + Enter, "
                              "ask the running set again (DIR/gain_query_swa.txt, must equal 'before'), then send "
@@ -476,11 +498,12 @@ if __name__ == "__main__":
     gain_source = None
     if args.gain_file:
         try:
-            gain_source = gain_source_flags(args.gain_s04_run, args.gain_nguon_tay)
+            gain_source = gain_source_flags(args.gain_s04_run, args.gain_nguon_tay, gain_file=args.gain_file,
+                                            liam_da_quyet=args.gain_liam_da_quyet)
         except ValueError as exc:
             parser.error(str(exc))
-    elif args.gain_s04_run or args.gain_nguon_tay:
-        parser.error("--gain-s04-run / --gain-nguon-tay go with --gain-file")
+    elif args.gain_s04_run or args.gain_nguon_tay or args.gain_liam_da_quyet is not None:
+        parser.error("--gain-s04-run / --gain-nguon-tay / --gain-liam-da-quyet go with --gain-file")
     if args.gain_query_dir and not os.path.isfile(GAIN_SEND):
         parser.error(f"--gain-query-dir needs {GAIN_SEND} (feat/wifi-gain, L90; not merged here yet)")
 

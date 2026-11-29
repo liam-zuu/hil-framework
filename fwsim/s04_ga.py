@@ -695,11 +695,18 @@ def edge_report(dom, x):
     limits = ((['vùng ngoài biên chưa khảo sát bằng GA: ' + ' '.join(lim)] if lim else [])
               + ([EDGE_LIMIT_TABLE + ': ' + ' '.join(tab)] if tab else []))
     for n, side, source in src:
+        bao = by[n].get(side + '_bao') or ''
         if source in W_END_TEXT:                # X5S-5: every W source of section 2, with its evidence
-            limits.append(f'{n}:{side} ' + (by[n].get(side + '_bao') or W_END_TEXT[source]))
+            limits.append(f'{n}:{side} ' + (bao or W_END_TEXT[source]))
+        elif bao:                               # X5S-5 (Sol round 2): e.g. a can_bang end with its witness position
+            limits.append(f'{n}:{side} {bao}')
         if side == 'L' and by[n].get('integral_floor'):
             limits.append(f'{n}: 0 và (0, a_i) không thuộc miền GA; F(i,0)={by[n]["zero"]}')
-    integral = [f'{n}:{side}' for n, side, c in src if side == 'L' and c == 'biên W']
+    # X5S-5 (Sol round 2): the zero sentence only for a gain whose table floor is 0; the controller is the one
+    # whose seven factors the domain holds (another domain keeps the sentence, as before)
+    ctrl = next((c for c in s3.CONTROLLERS if set(by) == set(s3.FACTORS[c])), None)
+    integral = [f'{n}:{side}' for n, side, c in src if side == 'L' and c == 'biên W'
+                and (ctrl is None or gain_table.lower(ctrl, n) == 0)]
     if integral:
         limits.append('0 và (0, a_i) không thuộc miền GA: ' + ' '.join(integral))
     return dict(edge=' '.join(edge_flags(dom, x)), edge_side=' '.join(f'{n}:{s}' for n, s in sides),
@@ -1633,9 +1640,12 @@ def post(a):
             launch_reasons.append(f'{ctrl}: determinism worker failed ({type(exc).__name__})')
             res = []
         key = (s['ga_seed'], s['gen'], s['cand_id'])
+        # X5V2-1: a GA record reused at a later level was scored at its own level (budget_level_nguon,
+        # RX5-16); an older selected.csv without that column has budget_level only
+        src_level = s.get('budget_level_nguon') or s.get('budget_level', '')
         ga_rows = [e for e in evals
                    if e['controller'] == ctrl and (e['ga_seed'], e['gen'], e['cand_id']) == key
-                   and e.get('budget_level', '') == s.get('budget_level', '')
+                   and e.get('budget_level', '') == src_level
                    and e['attempt'] == '1']
         rows_, why = determinism_rows(ctrl, tc, jobs, res, ga_rows)     # C3-46: key by key
         why = launch_reasons + why
@@ -2106,10 +2116,11 @@ def main():
     if os.path.exists(mark):
         sys.exit(f'{mark}: a main run in {a.out} was interrupted; its T_GA is spent and not recorded: '
                  'use a new folder (S04 4.3)')
-    with open(mark, 'x', encoding='utf-8') as f:
-        json.dump(dict(controllers=controllers, started=time.strftime('%Y-%m-%d %H:%M:%S')), f)
+    def start_mark():                   # X5V2-7: written once the T_GA preflight accepts, right before level 0
+        with open(mark, 'x', encoding='utf-8') as f:
+            json.dump(dict(controllers=controllers, started=time.strftime('%Y-%m-%d %H:%M:%S')), f)
     try:
-        deadline = run_budget_campaign(runs, hours, a.out)
+        deadline = run_budget_campaign(runs, hours, a.out, on_start=start_mark)
         results = [finish_main(a, fw, pymoo, run, deadline) for run in runs]
         os.remove(mark)
     except ClampStop as e:
@@ -2248,17 +2259,19 @@ def retry_hil(a):
         lock = json.load(f)
     common = lock['common']
     check_s03_trial(common, 'retry_hil')
-    require_classify()
-    fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
-    check_fingerprint(common, fp, 'main')
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])
     selected = read_csv(os.path.join(out, 'selected.csv'))
     sends = [r for r in selected if r['controller'] == ctrl and r['kind'] == 'send_to_HIL']
     if sorted(int(r.get('lan_thu', 1)) for r in sends) != list(range(1, a.failed_attempt + 1)):
         sys.exit(f'{ctrl}: --failed-attempt must identify the latest lan_thu in selected.csv')
     if any(r['feasible'] != 'true' for r in sends):
         sys.exit(f'{ctrl}: no feasible send_to_HIL to retry')
+    # X5S-1 (Sol round 2): the failure is a fact of the HIL or vehicle run; it is recorded before any check
+    # of this retry (classify, fingerprint, DLL source) can stop it, so the old post record is never sent again
     record_failed_attempt(out, ctrl, a.failed_attempt)
+    require_classify()
+    fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
+    check_fingerprint(common, fp, 'main')
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])
 
     L = lock['controllers'][ctrl]
     dom = L['domain']
@@ -2414,12 +2427,15 @@ class ControllerBudget:
         return enough
 
 
-def run_budget_campaign(runs, hours, out, reserve_s=0):
-    """Run complete levels in controller order. Return the shared deadline for §5b."""
+def run_budget_campaign(runs, hours, out, reserve_s=0, on_start=None):
+    """Run complete levels in controller order. Return the shared deadline for §5b. on_start() runs once the
+    preflight accepted, before level 0 (X5V2-7: a refused preflight spends no T_GA and leaves no mark)."""
     spent_s = sum(p['elapsed_s'] for p in _completed_phases(out) if p['phase'] == 'main')
     remaining = hours * 3600 - spent_s - reserve_s
     if 3 * sum(run.estimate(0) for run in runs) > remaining:
         raise s3.S03Stop('T_GA cannot cover levels 0 and 1: report to THESIS and Liam')
+    if on_start is not None:
+        on_start()
     deadline = time.monotonic() + remaining
     active = list(runs)
     for level in itertools.count():
@@ -2495,6 +2511,12 @@ def replay_hill(nodes, pareto, selected, hill=None):
         scored = [r for r in records if r.get('factor')]
         if len(scored) != n_scored or n_scored > len(neighbors) or (not scored and len(records) != 1):
             raise s3.S03Stop(f'hill replay: step {step} records {len(scored)} neighbours, n_scored {n_scored}')
+        # X5V2-6: a step with neighbours holds only the prefix rows (as hill_climb writes them); a step with
+        # no neighbour holds one placeholder row, not feasible and not chosen
+        if scored and len(records) != len(scored):
+            raise s3.S03Stop(f'hill replay: step {step} has rows outside the scored neighbour prefix')
+        if not scored and (records[0]['feasible'] in (True, 'true') or records[0]['chosen'] in (True, 'true')):
+            raise s3.S03Stop(f'hill replay: step {step} placeholder row is feasible or chosen')
         if stopped != 'T_GA' and n_scored != len(neighbors):
             raise s3.S03Stop(f'hill replay: step {step} scored {n_scored} of {len(neighbors)} neighbours '
                              'without a T_GA stop')
@@ -2599,7 +2621,7 @@ def control_comparison(ev, nodes, U, pareto, selected, hill=None, *, replayed=No
                   events=[{k: r[k] for k in ('row', *nodes, 'f1', 'f2')} for r in rows if r['event']],
                   x_star=dict(x=winner['x'], f1=winner['f1'], f2=winner['f2']),
                   union_selected=a_union['chosen'], union_6a=a_union,
-                  khoa_dong_mau=dict(ga_seed=seed, gen=0, cand_id='row of points_<controller>.csv'))
+                  khoa_dong_mau=dict(ga_seed=seed, gen=0, cand_id='row of points_<controller>.csv (column row of evals_s3.csv)'))
     if s1_threshold is not None:                 # item 6 (b)
         f1_p = min(p['f1'] for p in pareto)
         report['s1_6b'] = dict(f1_min_S1=s1_threshold['f1_min'], tau=s1_threshold['tau'], f1_min_P=f1_p,
@@ -2681,6 +2703,32 @@ def selected_matches_post(raw, post_info):
             or hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest() == want_lf)
 
 
+def first_post_matches(out, raw, ctrl, latest):
+    """X5V2-5 (S04 v6.11 13.1): §13 replays the lan_thu 1 solution of ctrl, so a finished post record of
+    ctrl's lan_thu 1 must match these selected.csv bytes, or the part of them up to a line end (retry_hil
+    only appends rows, append_retry_rows). Records: the latest post_checks/notes.json and the snapshots
+    post_checks/lan_thu_*/notes.json; a record without lan_thu is of lan_thu 1 (older post)."""
+    records = [latest]
+    root = os.path.join(out, 'post_checks')
+    for d in sorted(os.listdir(root)):
+        p = os.path.join(root, d, 'notes.json')
+        if not d.startswith('lan_thu_') or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding='utf-8') as f:
+                records.append(json.load(f))
+        except (OSError, ValueError):
+            continue
+    ends = [i + 1 for i, b in enumerate(raw) if b == 0x0a] + ([len(raw)] if not raw.endswith(b'\n') else [])
+    for rec in records:
+        lt = rec.get('lan_thu', {}) if isinstance(rec, dict) else None
+        if not isinstance(lt, dict) or lt.get(ctrl, 1) != 1 or rec.get('post_trang_thai') != POST_DONE:
+            continue
+        if any(selected_matches_post(raw[:e], rec) for e in ends):
+            return True
+    return False
+
+
 def random_control(a):
     """S04 §13, after committed GA selection and post checks, before RSM."""
     import s03_sangloc as sl
@@ -2698,15 +2746,17 @@ def random_control(a):
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
     check_fingerprint(common, fp, 'main')
     ref = subprocess.check_output(['git', '-C', a.out, 'rev-parse', 'HEAD'], text=True).strip()
-    hashes, inputs = {}, {}
+    hashes, inputs, raws = {}, {}, {}
     for name in ('pareto.csv', 'selected.csv', 'leo_doi.csv'):
         raw = s03_read(a.out, name)
         blob = subprocess.check_output(['git', '-C', a.out, 'show', f'{ref}:./{name}'])
         if raw is None or raw.replace(b'\r\n', b'\n') != blob.replace(b'\r\n', b'\n'):
             sys.exit(f'§13: {name} differs from commit {ref}')
+        raws[name] = raw
         hashes[name] = hashlib.sha256(raw).hexdigest()
         inputs[name] = list(csv.DictReader(io.StringIO(raw.decode('utf-8'))))
-    if not selected_matches_post(s03_read(a.out, 'selected.csv'), post_info):        # X5S-13
+    # X5S-13, X5V2-5: the post hashes are compared on the very bytes compared with the commit and parsed
+    if not selected_matches_post(raws['selected.csv'], post_info):
         sys.exit('§13: selected.csv differs from post checks')
     record = fp['so_goc']
     path = os.path.abspath(os.path.join(HERE, '..', record['file']))
@@ -2727,6 +2777,8 @@ def random_control(a):
         if not sel or sel[0]['feasible'] != 'true':
             report[ctrl] = dict(note='không có x_GA')
             continue
+        if not first_post_matches(a.out, raws['selected.csv'], ctrl, post_info):     # X5V2-5
+            sys.exit(f'§13 {ctrl}: no finished post checks of lan_thu 1 match selected.csv')
         pareto = [dict(x=list(map(float, json.loads(r['gains']))), ga_seed=int(r['ga_seed']),
                        f1=float(r['f1']), f2=float(r['f2'])) for r in inputs['pareto.csv']
                   if r['controller'] == ctrl and r['feasible'] == 'true']
@@ -2745,6 +2797,7 @@ def random_control(a):
     with tempfile.TemporaryDirectory(dir=a.out) as work:
         output = os.path.join(work, 'result')
         os.mkdir(output)
+        s3_evals = []
         for ctrl, (L, nodes, pareto, x_send, replayed) in plans.items():
             ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], work)
             t_ctrl = time.monotonic()
@@ -2756,7 +2809,10 @@ def random_control(a):
             report[ctrl]['giay_may'] = time.monotonic() - t_ctrl
             report[ctrl]['che_do_mu'] = control_mode(L)
             write_rows(os.path.join(output, f'points_{ctrl}.csv'), rows)
-            write_rows(os.path.join(output, f'evals_{ctrl}.csv'), ev.evals, EVAL_COLS)
+            # X5S-15 (Sol round 2, S04 v6.11 8): every S3 run in one evals_s3.csv, the columns of evals.csv
+            # and 'row' (the row of points_<controller>.csv = cand_id): key (controller, row, v, mu, attempt)
+            s3_evals += [dict(row=e['cand_id'], **e) for e in ev.evals]
+        write_rows(os.path.join(output, 'evals_s3.csv'), s3_evals, ['row'] + EVAL_COLS)
         if len(plans) == 2 and all(report[c]['upper95'] is not None for c in plans):
             report['both'] = 'phát biểu cho cả hai controller cùng lúc: độ tin ít nhất 90 %'
         report['elapsed_s'] = time.monotonic() - start

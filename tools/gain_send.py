@@ -24,6 +24,8 @@ Gains: 7 per controller, the fwsim names (fwsim/tune_ga.py VARS_BY_MODE):
   Fixed on the ESP32 as in fwsim: PID kd = 0 and the limits of pid.c; LADRC b0, out_limit of adrc.c.
 --file: JSON {"ctrl": "PID", "id": 3, "gains": {name: value, ...}} or a flat {name: value} (then
 --ctrl is needed); --id / --ctrl on the command line must agree with the file when both are given.
+X5V2-2: a candidate B file carries "s04_run": "<S04 run folder>"; it is sent only with --s04-run of
+that folder, a manual source (--nguon-gain-tay) or another folder is refused (exit 5, nothing sent).
 Every value is rounded to float32 and sent as %.9g, so the ESP32 gets exactly those bits.
 Before sending, the set is checked against the PC gain table tools/gain_table.py (range; ADRC
 omega_c + 2*omega_o < 200 on each axis, xy and wz); a violation sends nothing (exit 1, like bad
@@ -156,9 +158,13 @@ def normalize(ctrl: str, gains: dict) -> dict:
             raise UsageError(f'gain {k}={v!r} is not a number that fits a float')
         if not math.isfinite(x):
             raise UsageError(f'gain {k}={v!r} is not finite')
-        if x < 0:                           # RX5-20: the rule of chep_luot_A.mien_rows, in binary64
+        x32 = f32(x)
+        # RX5-20, X5V2-4 (S03 2.1, S05 2.5): checked after the float32 rounding, as the gain table and
+        # chep_luot_A.mien_check compare; a value that rounds to -0.0 is the table's 0, a value still
+        # below 0 in float32 is refused
+        if x32 < 0:
             raise UsageError(f'gain {k}={v!r} is negative')
-        g[name] = f32(x)
+        g[name] = x32
     want = NAMES[ctrl]
     missing = [n for n in want if n not in g]
     extra = [n for n in g if n not in want]
@@ -184,7 +190,7 @@ def check_id(v, where):
     return v
 
 
-def load_file(path: str):
+def _load_marked(path: str):
     with open(path, encoding='utf-8') as f:
         d = json.load(f, object_pairs_hook=_no_dup_keys)
     if not isinstance(d, dict):
@@ -192,9 +198,42 @@ def load_file(path: str):
     if 'gains' in d:
         if not isinstance(d['gains'], dict):
             raise UsageError(f'{path}: "gains" must be an object')
+        mark = None
+        if 's04_run' in d:                    # X5V2-2: a candidate B set names its S04 run
+            mark = d['s04_run']
+            if not isinstance(mark, str) or not mark.strip():
+                raise UsageError(f'{path}: "s04_run" must be a non-empty S04 run folder')
         # a key "id" that is present must be a valid id, even null (Codex round 2, L90-11)
-        return d.get('ctrl'), (check_id(d['id'], path) if 'id' in d else None), d['gains']
-    return None, None, d
+        return d.get('ctrl'), (check_id(d['id'], path) if 'id' in d else None), d['gains'], mark
+    return None, None, d, None
+
+
+def load_file(path: str):
+    return _load_marked(path)[:3]
+
+
+def gain_file_s04_run(path: str):
+    """X5V2-2 (S05 4.5 steps 1-2, 6): the S04 run folder named by the key "s04_run" of a gain file, or None.
+    A file with "s04_run" is a candidate B set: it is sent only with --s04-run of that folder (the S04 section
+    6 hand-over, with the three_mu hard stop of CQ-2), never with a manual source. A relative folder is
+    taken from the current directory, as --s04-run is."""
+    return _load_marked(path)[3]
+
+
+def same_folder(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def candidate_source_problem(mark, s04_run, manual):
+    """X5V2-2: None, or why the declared source of a candidate B file (mark = its "s04_run") is refused."""
+    if mark is None:
+        return None
+    if manual:
+        return (f'the gain file is a candidate B set of the S04 run {mark!r} ("s04_run"): a manual source '
+                '(--nguon-gain-tay) is refused; send it with --s04-run of that run (X5V2-2)')
+    if s04_run is None or not same_folder(s04_run, mark):
+        return f'the gain file names the S04 run {mark!r} ("s04_run") but --s04-run is {s04_run!r} (X5V2-2)'
+    return None
 
 
 def build_packet(set_id: int, ctrl: str, gains: dict, tx: int) -> str:
@@ -555,11 +594,11 @@ def main(argv=None):
         return 5
 
     try:
-        ctrl, set_id, raw = a.ctrl, a.id, {}
+        ctrl, set_id, raw, mark = a.ctrl, a.id, {}, None
         if a.file:
             if a.gains:
                 raise UsageError('give --file or --gains, not both')
-            f_ctrl, f_id, raw = load_file(a.file)
+            f_ctrl, f_id, raw, mark = _load_marked(a.file)
             if f_ctrl is not None and ctrl is not None and f_ctrl != ctrl:
                 raise UsageError(f'--ctrl {ctrl} but the file says {f_ctrl}')
             if f_id is not None and set_id is not None and f_id != set_id:
@@ -578,6 +617,11 @@ def main(argv=None):
         print(f'error: {e}', file=sys.stderr)
         print('#ket_qua,ma=1')
         return 1
+    why = candidate_source_problem(mark, a.s04_run, a.nguon_gain_tay is not None)
+    if why:                                          # X5V2-2: a candidate B set never goes the manual way
+        print(f'error: {why}; nothing sent', file=sys.stderr)
+        print('#ket_qua,ma=5')
+        return 5
 
     violations, warnings = gain_table.check(ctrl, gains)
     if violations:

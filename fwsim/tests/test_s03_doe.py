@@ -1064,6 +1064,39 @@ def test_w_budget_fixed_check_is_public_and_runs_before_start_sets(tmp_path, mon
     assert notes['stop'] is None and all(p['pha'] != 'W' for p in notes['pha'])
 
 
+def test_x5v2_9_w_budget_meta_hash_is_of_the_bytes_parsed(tmp_path, monkeypatch):
+    """X5V2-9 (S03 3.1a): meta.yaml A (N_W 14 400) is parsed; if the file is replaced by B (N_W 28 800)
+    before a second read (here: the file hash function sees B), the recorded SHA-256 must still be the one
+    of A, the bytes the budget came from."""
+    import hashlib
+    a_raw = b'T_W_hours: 1.0\r\ns_c: 0.125\r\nN_W: 14400\r\n'
+    b_raw = b'T_W_hours: 2.0\ns_c: 0.125\nN_W: 28800\n'
+    p = tmp_path / 'meta.yaml'
+    p.write_bytes(a_raw)
+    monkeypatch.setattr(s3, 'sha256_file', lambda path: hashlib.sha256(b_raw).hexdigest())
+    assert s3.read_w_budget(str(p)) == (1.0, 0.125, 14400)
+    assert s3.read_w_budget.source['sha256'] == hashlib.sha256(a_raw).hexdigest()
+
+
+@needs_dll
+def test_x5v2_3_w_budget_stop_prints_through_a_cp1252_pipe(tmp_path, monkeypatch, capsys):
+    """X5V2-3: N_W = 14 399 with stdout a cp1252 pipe (Windows redirect): main() switches the console
+    to UTF-8, so the public sentence reaches the pipe and main() returns 2 (no UnicodeEncodeError)."""
+    import io
+    pipe = io.BytesIO()
+    out_stream = io.TextIOWrapper(pipe, encoding='cp1252', newline='')
+    monkeypatch.setattr(sys, 'stdout', out_stream)
+    code, out, _, _, _ = _run_main(
+        tmp_path, monkeypatch, capsys, sweep_clock=itertools.count(step=.125).__next__,
+        argv=['--mu', '0.5', '--trial', '--gate-speeds', '0.2', '0.8',
+              '--t-w-hours', str(3599.75 / 3600)])
+    out_stream.flush()
+    text = pipe.getvalue().decode('utf-8')
+    assert code == 2
+    assert 'dừng trước phép tìm W: N_W nhỏ hơn 14 400 (N_W=14399)' in text
+    assert text.rstrip().splitlines()[-1].startswith('S03 finished')
+
+
 @needs_dll
 def test_main_pipeline_clean(tmp_path, monkeypatch, capsys):
     import csv as _csv
@@ -3703,6 +3736,36 @@ def test_c3_39_design_stop_mid_phase(tmp_path, monkeypatch, capsys):
     assert e['trang_thai'] == 'dung_giua_pha' and e['n_luot_thuc'] == 1
     assert e['n_chay_lai_chan_doan'] == 1 and e['n_luot_tong'] == 2
     assert isinstance(e['giay_may'], (int, float))
+
+
+@needs_dll
+def test_x5s7_phase_ledger_counts_the_worker_runs_not_taken(tmp_path, monkeypatch, capsys):
+    """X5S-7 (Sol round 2, S03 v8.10 4, 7): the same stop as C3-39 (one run_error, one diagnosis), with
+    three later runs made by workers and not taken (a batch closed early adds them to ran_not_received,
+    as s03_jobs does with --jobs 4): the phase ledger reads 4 runs / 5 in total, 3 of them not taken."""
+    import json as _json
+    import s03_jobs
+    real = s03_jobs.run_batch
+
+    def run_batch(tasks, jobs, dll, fw, path, diag=None, stats=None):
+        taken = 0
+        gen = real(tasks, jobs, dll, fw, path, diag, stats)
+        try:
+            for item in gen:
+                taken += 1
+                yield item
+        finally:
+            gen.close()
+            if taken < len(tasks) and stats is not None:
+                stats['ran_not_received'] = stats.get('ran_not_received', 0) + 3
+    monkeypatch.setattr(s03_jobs, 'run_batch', run_batch)
+    code, out, console, calls, _ = _run_main(tmp_path, monkeypatch, capsys, error_in_design=True)
+    assert code == 2
+    notes = _json.load(open(out / 'sealed' / 'notes.json', encoding='utf-8'))
+    e = next(p for p in notes['pha'] if p['pha'] == 'tam_va_hai_hop')
+    assert e['trang_thai'] == 'dung_giua_pha'
+    assert (e['n_luot_thuc'], e['n_chay_lai_chan_doan'], e['n_luot_tong']) == (4, 1, 5)
+    assert e['n_luot_chay_chua_nhan'] == 3 and notes['n_luot_chay_chua_nhan'] == 3
 
 
 @needs_dll

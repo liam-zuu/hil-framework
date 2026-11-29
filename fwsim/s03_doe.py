@@ -1211,8 +1211,10 @@ def read_w_budget(path):
     """Carry the original W calibration and integer grant limit into a fresh output folder."""
     from s04_ga import meta_value
     try:
-        with open(path, encoding='utf-8') as f:
-            meta = f.read()
+        # X5V2-9: the bytes are read once; the SHA-256 recorded is of the very bytes parsed
+        with open(path, 'rb') as f:
+            raw = f.read()
+        meta = raw.decode('utf-8').replace('\r\n', '\n')
         hours, s_c, n_w = (meta_value(meta, key) for key in ('T_W_hours', 's_c', 'N_W'))
         if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (hours, s_c)):
             raise ValueError('T_W_hours and s_c must be finite and positive')
@@ -1222,14 +1224,24 @@ def read_w_budget(path):
         dll = re.search(r'^\s+dll_sha256: ([0-9a-f]{64})', meta, re.M)
         gate = meta_value(meta, 'gate_speeds') if 'gate_speeds:' in meta else None
         read_w_budget.source = dict(file=os.path.abspath(path),
-                                    sha256=sha256_file(path),
+                                    sha256=hashlib.sha256(raw).hexdigest(),
                                     dll_sha256=dll.group(1) if dll else None, gate_speeds=gate)
         return hours, s_c, n_w
     except (KeyError, OSError, ValueError, OverflowError) as exc:
         raise S03Stop(f'invalid --w-budget-meta: {exc}') from exc
 
 
+def utf8_console():
+    """X5V2-3: the public stop sentences are Vietnamese (S03 3.1a); a Windows pipe or redirect gives a
+    cp1252 stdout, so the console streams are switched to UTF-8 before anything is printed."""
+    for stream in (sys.stdout, sys.stderr):
+        if (getattr(stream, 'encoding', None) or '').lower().replace('-', '') != 'utf8' \
+                and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
+
+
 def main():
+    utf8_console()
     import s03_w
     import s03_sangloc as sl              # lazy: s03_sangloc imports this module (circular at top level)
     # the docstring holds Vietnamese; --help must print on every console encoding
@@ -1778,15 +1790,20 @@ files:
                  n_chay_lai_chan_doan=0, n_luot_tong=0, giay_may=None, so_tien_trinh=a.jobs,
                  trang_thai='dung_giua_pha', moc_bat_dau=sl._stamp(), moc_ket_thuc=None)
         pha_notes.append(e)
-        return dict(e=e, n=len(all_runs), rr=len(rerun_notes), t=_mono(), n_thuc=None)
+        return dict(e=e, n=len(all_runs), rr=len(rerun_notes), t=_mono(), n_thuc=None,
+                    u=n_unreceived('niem_phong'))
 
     def pha_close(live, state='xong'):
         """Close a phase entry of pha_open: run/diagnosis counts from the all_runs /
-        rerun_notes deltas (or live['n_thuc'] when set), giay_may, moc_ket_thuc."""
+        rerun_notes deltas (or live['n_thuc'] when set), giay_may, moc_ket_thuc. X5S-7 (Sol round 2,
+        S03 v8.10 4, 7): the open batches are closed first (their pending worker runs waited for), so
+        the runs a worker made but S03 did not take are in n_luot_thuc / n_luot_tong of the phase
+        (n_luot_chay_chua_nhan apart) and the wait is in giay_may."""
         e = live['e']
-        n1 = len(all_runs) - live['n'] if live['n_thuc'] is None else live['n_thuc']
+        extra = n_unreceived('niem_phong') - live['u']
+        n1 = (len(all_runs) - live['n'] if live['n_thuc'] is None else live['n_thuc']) + extra
         n2 = len(rerun_notes) - live['rr']
-        e.update(n_luot_thuc=n1, n_chay_lai_chan_doan=n2, n_luot_tong=n1 + n2,
+        e.update(n_luot_thuc=n1, n_chay_lai_chan_doan=n2, n_luot_tong=n1 + n2, n_luot_chay_chua_nhan=extra,
                  giay_may=_mono() - live['t'], trang_thai=state, moc_ket_thuc=sl._stamp())
 
     # step 4: the SEALED WINDOW (v8.5 section 7 'Thứ tự chạy khóa', 3.1b item 13): from the end of
@@ -2004,8 +2021,13 @@ files:
                 pha_notes += getattr(exc, 'pha_notes', [])
                 stop_sealed = dict(pha=pha_name, ly_do=f'{type(exc).__name__}: {exc}')
                 traceback.print_exc(file=diag)
-            if pha_live is not None:
-                pha_close(pha_live, 'dung_giua_pha')
+            try:                                # X5S-7: closing waits for the workers; it stays sealed
+                if pha_live is not None:
+                    pha_close(pha_live, 'dung_giua_pha')
+                close_batches()                 # the design time includes the wait for the workers
+            except Exception as exc:            # noqa: BLE001
+                stop_sealed = stop_sealed or dict(pha=pha_name, ly_do=f'{type(exc).__name__}: {exc}')
+                traceback.print_exc(file=diag)
             if t_md0 is not None:
                 t_md1 = _mono()
 
@@ -2067,11 +2089,12 @@ files:
                                      ('fail_counts.csv', fail_rows, None),
                                      ('determinism_check.csv', det_rows, None)):
                 write_csv(os.path.join(sealed, name), rows, cols)
+            n_quet_extra = n_unreceived('quet')         # X5S-7 (Sol round 2): worker runs not taken
             quet_entry = dict(pha='quet', controller='all', n_luot_ke_hoach=sweep_planned,
-                              n_luot_thuc=len(sweep_rows),
+                              n_luot_thuc=len(sweep_rows) + n_quet_extra, n_luot_chay_chua_nhan=n_quet_extra,
                               n_chay_lai_chan_doan=sum(1 for n in rerun_notes if n['point'] is None),
                               giay_may=(t_sweep_end or t_end) - t0, so_tien_trinh=a.jobs,
-                              n_luot_tong=(len(sweep_rows)
+                              n_luot_tong=(len(sweep_rows) + n_quet_extra
                                            + sum(1 for n in rerun_notes if n['point'] is None)),
                               trang_thai='xong' if t_sweep_end else 'dung_giua_pha',
                               moc_bat_dau=sl._stamp(t0), moc_ket_thuc=sl._stamp(t_sweep_end or t_end))
@@ -2161,6 +2184,11 @@ files:
                 stop_test = str(exc)
             except Exception as exc:          # noqa: BLE001 (S3V8-2: any failure of the phase stays sealed)
                 stop_test = f'{type(exc).__name__}: {exc}'
+                traceback.print_exc(file=diag)
+            try:                              # X5S-7: the batches are closed before the time is read
+                close_batches()
+            except Exception as exc:          # noqa: BLE001 (stays sealed)
+                stop_test = stop_test or f'{type(exc).__name__}: {exc}'
                 traceback.print_exc(file=diag)
             test_s = round(time.time() - t_test0)
 

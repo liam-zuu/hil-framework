@@ -967,6 +967,30 @@ def test_ga_points_count_ngoai_bang_as_unlabelled(tmp_path, dummy_dll, fake_eval
     assert summ['n_unlabelled'] == '1' and summ['n_labelled'] == '2'
 
 
+def test_x5s16_hill_ngoai_bang_and_float32_spellings_in_ga_points(tmp_path, dummy_dll, fake_eval):
+    """X5S-16, CQ-1 (Sol round 2, S04 v6.11 12.6): an LADRC hill-climb candidate (gen < 0) outside the
+    triangle, in history only, is not a GA point: not in n_unlabelled. A GA candidate whose gains are the
+    float32 vector of another written with other binary64 digits is the same point: labelled once."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll, ctrls=('ADRC',))
+    p = s04 / 'history_ADRC.csv'
+    rows = list(csv.DictReader(open(p, encoding='utf-8')))
+    names = s3.FACTORS['ADRC']
+    twin = dict(rows[0], cand_id='98', **{names[0]: repr(math.nextafter(float(rows[0][names[0]]), math.inf))})
+    assert s4.gain_key(float(twin[n]) for n in names) == s4.gain_key(float(rows[0][n]) for n in names)
+    rows += [dict(rows[0], gen='-1', cand_id='99', status='ngoai_bang'), twin]
+    s3.write_csv(str(p), rows)
+    e = s04 / 'evals_ADRC.csv'
+    ev = list(csv.DictReader(open(e, encoding='utf-8')))
+    key0 = (rows[0]['ga_seed'], rows[0]['gen'], rows[0]['cand_id'])
+    ev += [dict(r, cand_id='98') for r in ev if (r['ga_seed'], r['gen'], r['cand_id']) == key0]
+    s3.write_csv(str(e), ev)
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    summ = next(r for r in csv.DictReader(open(s04 / 'rsm' / 'check' / 'ga_errors.csv')) if r['kind'] == 'summary')
+    assert summ['n_unlabelled'] == '0' and json.loads(summ['unlabelled_by_reason']) == {}
+    assert summ['n_labelled'] == '2'
+
+
 # ── locks, attempts, no overwrite (12.7) ─────────────────────────────────────────────
 
 def test_order_and_no_overwrite(tmp_path, dummy_dll, fake_eval):
@@ -2052,3 +2076,25 @@ def test_x5s16_cost_of_lan_thu_1_apart_from_retry_and_ga_points_gen_ge_0(tmp_pat
     rc.run_phase('opt', str(s04), dummy_dll)
     pts = list(csv.DictReader(open(s04 / 'rsm' / 'check' / 'ga_points.csv')))
     assert pts and all(int(p['gen']) >= 0 for p in pts)
+
+
+def test_x5v2_8_post_after_retry_counts_the_controller_checked_again(tmp_path, dummy_dll, fake_eval):
+    """X5V2-8 (S04 v6.11 12.6): only ADRC retried; the later post checks ADRC 2 and PID 1 again (snapshot
+    lan_thu_ADRC_2_PID_1). The PID rows of that snapshot are counted for PID (an extra cost, apart from the
+    lan_thu 1 basis), although PID has no retry_hil phase; no retry_hil row is made for PID."""
+    repo, s03, s04 = setup(tmp_path, dummy_dll)
+    phases = json.loads((s04 / 'phases.json').read_text())
+    phases += [dict(phase='retry_hil', controller='ADRC', lan_thu=2, elapsed_s=7.5),
+               dict(phase='post', lan_thu={'PID': 1, 'ADRC': 2}, elapsed_s=90)]
+    (s04 / 'phases.json').write_text(json.dumps(phases))
+    snap = s04 / 'post_checks' / 'lan_thu_ADRC_2_PID_1'
+    snap.mkdir()
+    s3.write_csv(str(snap / 'three_mu.csv'), [dict(controller='PID', v=.2, mu=.5)] * 3
+                 + [dict(controller='ADRC', v=.2, mu=.5)])
+    inp = rc.Inputs(str(s04), dummy_dll)
+    rows = {r['item']: r for r in rc.cost_rows(inp, 'PID', [], {}, {})}
+    assert rows['S04 post checks (runs), lan_thu > 1']['n_runs_actual'] == 3
+    assert rows['S04 post checks (runs), lan_thu > 1']['row_type'] == 'later_attempt'
+    assert 'S04 retry_hil (lan_thu > 1, not in the comparison)' not in rows
+    shared = {r['item']: r for r in rc.shared_cost_rows(inp)}
+    assert shared['S04 post checks time, lan_thu > 1']['machine_s'] == 90

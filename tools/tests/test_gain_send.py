@@ -810,6 +810,96 @@ def test_x5s3_car_gain_set_reaches_the_board_with_its_source(fake, tmp_path):
     assert fake.running['id'] == 4
 
 
+def _cand_b(tmp_path, run, name='gain_B-PID_05.json', set_id=5):
+    """A candidate B gain file: the 7 gains of the S04 send row and "s04_run" naming its S04 run (X5V2-2)."""
+    f = tmp_path / name
+    f.write_text(json.dumps(dict(ctrl='PID', id=set_id, s04_run=str(run),
+                                 gains={k: float(v) for k, v in PID.items()})), encoding='utf-8')
+    return f
+
+
+def test_x5v2_2_candidate_b_file_never_goes_the_manual_way(fake, tmp_path, capsys):
+    """X5V2-2 (Sol round 2): gain_B-PID_05.json of an S04 run with PID/three_mu. --s04-run: 5 (CQ-2), nothing
+    sent. --nguon-gain-tay (inherited by the bench or declared on the car): refused 5, nothing sent; another
+    --s04-run folder: 5. A clean S04 run of the same file sends once."""
+    items = [dict(controller='PID', check='three_mu', reasons=['r'])]
+    run = _s04_run(tmp_path / 'a', cho=items)
+    f = _cand_b(tmp_path, run)
+    assert gs.main(args(fake, '--file', str(f), '--s04-run', str(run), '--liam-da-quyet', 'Liam checked')) == 5
+    assert gs.main(args(fake, '--file', str(f), '--nguon-gain-tay', 'phien ban')) == 5
+    err = capsys.readouterr().err
+    assert 'X5V2-2' in err and fake.received == []
+    other = _s04_run(tmp_path / 'o')
+    assert gs.main(args(fake, '--file', str(f), '--s04-run', str(other))) == 5 and fake.received == []
+    clean = _s04_run(tmp_path / 'c')
+    fc = _cand_b(tmp_path, clean, 'gain_B-PID_06.json', 6)
+    assert gs.main(args(fake, '--file', str(fc), '--s04-run', str(clean))) == 0
+    assert fake.running['id'] == 6
+    g = tmp_path / 'gain_A-PID_03.json'                  # no "s04_run": a frozen or manual set, as before
+    g.write_text(json.dumps(dict(ctrl='PID', id=3, gains={k: float(v) for k, v in PID.items()})))
+    assert gs.main(args(fake, '--file', str(g), '--nguon-gain-tay', 'dong bang A-PID')) == 0
+    bad = tmp_path / 'gain_B-PID_07.json'
+    bad.write_text(json.dumps(dict(ctrl='PID', id=7, s04_run='  ', gains={k: float(v) for k, v in PID.items()})))
+    assert gs.main(args(fake, '--file', str(bad), '--nguon-gain-tay', 'x')) == 1
+
+
+def test_x5v2_2_bench_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_path):
+    """X5V2-2: hil_bench_session stops before any step when a run sets a candidate B file with the session's
+    tay: source (inherited) or a tay: of the run; s04: of that run is planned; --gain-liam-da-quyet reaches
+    gain_send for the s04: runs only. The low-level gain_set with a tay: source is refused by gain_send."""
+    from types import SimpleNamespace
+    sys.path.insert(0, os.path.dirname(gs.__file__))
+    import hil_bench_session as B
+    run = _s04_run(tmp_path / 'a', cho=[dict(controller='PID', check='three_mu', reasons=['r'])])
+    f = _cand_b(tmp_path, run)
+    plan = [('r1', [], None), ('r2', [], None)]
+
+    def ns(**kw):
+        d = dict(gain_s04_run=None, gain_nguon_tay=None, gain_nguon_per_run=[], gain_file=None,
+                 gain_liam_da_quyet=None)
+        d.update(kw)
+        return SimpleNamespace(**d)
+    with pytest.raises(ValueError, match='X5V2-2'):
+        B.plan_gain_sources(ns(gain_nguon_tay='phien ban', gain_file=str(f)), plan, {})
+    with pytest.raises(ValueError, match='X5V2-2'):
+        B.plan_gain_sources(ns(gain_s04_run=str(run), gain_nguon_per_run=['r2=tay:sua tay']), plan,
+                            {'r1': str(f), 'r2': str(f)})
+    got = B.plan_gain_sources(ns(gain_s04_run=str(run), gain_file=str(f), gain_liam_da_quyet='Liam ok'), plan, {})
+    assert got == {n: ('s04', str(run), 'Liam ok') for n in ('r1', 'r2')}
+    assert B.gain_source_args(got['r1']) == ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok']
+    with pytest.raises(ValueError, match='X5V2-2'):
+        B.plan_gain_sources(ns(gain_nguon_tay='x', gain_file=str(f), gain_liam_da_quyet='Liam ok'), plan, {})
+    ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'b.txt'), run=_bench_runner(fake),
+                     source=('tay', 'phien ban'))
+    assert ack is None and fake.received == []
+    ack = B.gain_set('127.0.0.1', str(f), str(tmp_path / 'c.txt'), run=_bench_runner(fake),
+                     source=('s04', str(run), 'Liam ok'))           # three_mu: still a hard stop
+    assert ack is None and fake.received == []
+
+
+def test_x5v2_2_car_wrapper_refuses_a_manual_source_for_candidate_b(fake, tmp_path):
+    """X5V2-2: rpi5/pc_sender refuses --gain-nguon-tay for a candidate B file (and another --gain-s04-run);
+    the reason goes with --gain-s04-run only; gain_set_file with manual flags is refused by gain_send."""
+    sys.path.insert(0, os.path.join(os.path.dirname(gs.__file__), '..', 'rpi5'))
+    import pc_sender as ps
+    run = _s04_run(tmp_path / 'a')
+    f = _cand_b(tmp_path, run)
+    with pytest.raises(ValueError, match='X5V2-2'):
+        ps.gain_source_flags(gain_nguon_tay='xe', gain_file=str(f))
+    with pytest.raises(ValueError, match='X5V2-2'):
+        ps.gain_source_flags(gain_s04_run=str(_s04_run(tmp_path / 'o')), gain_file=str(f))
+    with pytest.raises(ValueError, match='X5V2-2'):
+        ps.gain_source_flags(gain_nguon_tay='xe', liam_da_quyet='Liam ok')
+    assert ps.gain_source_flags(gain_s04_run=str(run), gain_file=str(f), liam_da_quyet='Liam ok') == \
+        ['--s04-run', str(run), '--liam-da-quyet', 'Liam ok']
+    code = ps.gain_set_file('127.0.0.1', str(f), str(tmp_path / 'c.txt'), run=_bench_runner(fake),
+                            source=['--nguon-gain-tay', 'xe'])
+    assert code == 5 and fake.received == []
+    assert ps.gain_set_file('127.0.0.1', str(f), str(tmp_path / 'd.txt'), run=_bench_runner(fake),
+                            source=ps.gain_source_flags(gain_s04_run=str(run), gain_file=str(f))) == 0
+    assert fake.running['id'] == 5
+
+
 def test_cq2_three_mu_of_the_controller_is_never_overridden(fake, tmp_path, capsys):
     """CQ-2 (THESIS 29/11, S05 4.5 step 5): a cho_liam 'three_mu' item of the controller sent refuses
     the send (5) even with --liam-da-quyet; nothing reaches the board."""
@@ -824,8 +914,13 @@ def test_cq2_three_mu_of_the_controller_is_never_overridden(fake, tmp_path, caps
 
 
 def test_rx5_20_negative_gain_refused_in_binary64():
-    """RX5-20: a gain below 0 in binary64 is refused before float32 (-1e-46 would become -0.0)."""
+    """RX5-20, X5V2-4 (S03 2.1, S05 2.5): the sign is checked after float32, as the gain table compares:
+    a value still below 0 in float32 is refused; -1e-46 rounds to -0.0, the table's 0, and is accepted."""
     g = dict(PID)
+    for bad in (-1e-3, -1.5e-45):                  # -1.5e-45 rounds to the smallest negative float32
+        g['ki_xy'] = bad
+        with pytest.raises(gs.UsageError, match='negative'):
+            gs.normalize('PID', g)
     g['ki_xy'] = -1e-46
-    with pytest.raises(gs.UsageError, match='negative'):
-        gs.normalize('PID', g)
+    out = gs.normalize('PID', g)
+    assert out['ki_xy'] == 0.0 and gs.gain_table.check('PID', out)[0] == []

@@ -1311,7 +1311,7 @@ def ga_points(inp, ctrl, betas):
         h = hist.get(key)
         if h is None:
             raise Stop(f'history_{ctrl}.csv has no candidate {key}')
-        gains = tuple(h[d['name']] for d in dom)
+        gains = s4.gain_key(float(h[d['name']]) for d in dom)    # CQ-1 (Sol round 2): one float32 vector, once
         if gains in seen:
             first = seen[gains]
             if (first['f1'], first['f2']) != (s['f1'], s['f2']):
@@ -1325,7 +1325,8 @@ def ga_points(inp, ctrl, betas):
         seen[gains] = p
         pts.append(p)
     for key, h in hist.items():                     # S04 v6.8 2: not run (outside the LADRC triangle): no label
-        if key not in groups and h.get('status') == 'ngoai_bang':
+        # X5S-16 (Sol round 2): a hill-climb candidate (gen < 0) is not a GA visited point, run or not
+        if key not in groups and int(key[2]) >= 0 and h.get('status') == 'ngoai_bang':
             why_none['ngoai_bang (not run)'] = why_none.get('ngoai_bang (not run)', 0) + 1
     summ = dict(controller=ctrl, n_labelled=len(pts), n_unlabelled=sum(why_none.values()),
                 unlabelled_by_reason=json.dumps(why_none), n_dup_differing=len(dups), dup_differing=json.dumps(dups))
@@ -1401,13 +1402,16 @@ def cost_rows(inp, ctrl, evals_rsm, times, n_conf_planned):
     retry = [p for p in phases if p.get('phase') == 'retry_hil' and p.get('controller') == ctrl]
     if retry:
         n_all, n2_all = count_rows(os.path.join(inp.s04, 'evals.csv'), ctrl)
-        n_snap = sum(count_rows(os.path.join(d, f), ctrl)[0] for d in later_post_dirs(inp.s04)
-                     for f in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv'))
         rows.append(dict(controller=ctrl, part='c', item='S04 retry_hil (lan_thu > 1, not in the comparison)',
                          n_runs_actual=n_all - n, n_attempt2=n2_all - n2,
                          machine_s=round(sum(float(p.get('elapsed_s', 0)) for p in retry), 1),
                          machine_s_basis='measured', row_type='later_attempt',
                          source_file='evals.csv minus evals_<controller>.csv, phases.json (retry_hil)'))
+    # X5V2-8: a later post re-checks every controller, also one that did not retry (its lan_thu 1 again);
+    # its runs are counted for each controller that has rows in the later snapshots, retried or not
+    n_snap = sum(count_rows(os.path.join(d, f), ctrl)[0] for d in later_post_dirs(inp.s04)
+                 for f in ('determinism.csv', 'sensitivity.csv', 'three_mu.csv'))
+    if retry or n_snap:
         rows.append(dict(controller=ctrl, part='c', item='S04 post checks (runs), lan_thu > 1',
                          n_runs_actual=n_snap, n_attempt2=0, row_type='later_attempt',
                          source_file='post_checks/lan_thu_*/determinism.csv, sensitivity.csv, three_mu.csv'))

@@ -322,6 +322,9 @@ def gain_source_args(source):
     """X5S-3 (S05 4.5, 4.6, 4.7; gain_send C3-8): the gain_send source flags of one gain setting. source is
     ('s04', <S04 run dir>) for a candidate from S04 (gain_send checks the S04 hand-over) or ('tay', <description>)
     for a manual or frozen set (gain_send logs the declared source). Anything else is refused."""
+    if (isinstance(source, tuple) and len(source) == 3 and source[0] == 's04'      # X5V2-2: with Liam's reason
+            and all(isinstance(x, str) and x.strip() for x in source[1:])):
+        return ['--s04-run', source[1], '--liam-da-quyet', source[2]]
     if isinstance(source, tuple) and len(source) == 2 and isinstance(source[1], str) and source[1].strip():
         if source[0] == 's04':
             return ['--s04-run', source[1]]
@@ -392,8 +395,30 @@ def plan_gain_sources(a, plan, run_gains):
             if src is None:
                 raise ValueError(f'lượt {n!r} đặt gain mà không có nguồn: thêm --gain-s04-run, --gain-nguon-tay '
                                  'hay --gain-nguon-per-run (gain_send cần một cờ nguồn, X5S-3)')
+            # X5V2-2: a candidate B file ("s04_run" in the file) goes only through the S04 hand-over of that run
+            why = candidate_problem(run_gains.get(n) or a.gain_file, src)
+            if why:
+                raise ValueError(f'lượt {n!r}: {why}')
             out[n] = src
+    reason = getattr(a, 'gain_liam_da_quyet', None)
+    if reason is not None:                # X5V2-2: Liam's reason for the open cho_liam items of an S04 hand-over
+        if not reason.strip() or not any(s[0] == 's04' for s in out.values()):
+            raise ValueError('--gain-liam-da-quyet cần một lý do và ít nhất một lượt có nguồn s04: (X5V2-2)')
+        out = {n: (s + (reason,) if s[0] == 's04' else s) for n, s in out.items()}
     return out
+
+
+def candidate_problem(gain_file, source):
+    """X5V2-2 (S05 4.5): None, or why the source of a run is refused for its gain file. A file with "s04_run"
+    is a candidate B set: only ('s04', that folder) may send it; a manual source, inherited from the session or
+    declared for the run, never does (gain_send refuses it too). An unreadable file: None here, gain_send
+    reports it at the run."""
+    import gain_send as gs
+    try:
+        mark = gs.gain_file_s04_run(gain_file)
+    except (gs.UsageError, OSError, ValueError):
+        return None
+    return gs.candidate_source_problem(mark, source[1] if source[0] == 's04' else None, source[0] == 'tay')
 
 
 def ack_of_run(out_dir, name):
@@ -1302,6 +1327,10 @@ def main(argv=None):
     ap.add_argument('--gain-nguon-tay', metavar='MÔ_TẢ',
                     help='X5S-3: mọi bộ gain của phiên là gain tay hay gain đóng băng (gain_send.py --nguon-gain-tay '
                          'MÔ_TẢ, ghi nguồn đã khai); không đi cùng --gain-s04-run')
+    ap.add_argument('--gain-liam-da-quyet', metavar='LÝ_DO',
+                    help='X5V2-2: lý do Liam cho các mục cho_liam được phép mở của bàn giao S04 (gain_send.py '
+                         '--liam-da-quyet), áp cho mọi lượt có nguồn s04:; ba μ (three_mu) vẫn chặn cứng. File gain '
+                         'có "s04_run" là ứng viên B: chỉ gửi qua s04: của đúng thư mục đó, nguồn tay bị từ chối')
     ap.add_argument('--gain-nguon-per-run', action='append', default=[], metavar='TÊN=s04:DIR|tay:MÔ_TẢ',
                     help='X5S-3: nguồn bộ gain của riêng lượt TÊN (thay nguồn của phiên); lượt đặt gain không có nguồn '
                          'thì dừng trước mọi bước')
