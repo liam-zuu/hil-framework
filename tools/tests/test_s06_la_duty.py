@@ -8,7 +8,9 @@ clock 20 ppm fast, edges sampled on a 24 MS/s grid and printed with 9 decimals.
 After Codex Sol round 1/2 (S6G-9..S6G-14): phase of the time grid, per-cycle deviation, one time axis, W15, X gaps,
 short captures, run choice. After round 2/2 (S6G-9..S6G-14): min-max grid phase (Sol's counterexample), glitch right
 after the trim, P lines of another timing (beta 2), a level before the run, X inside a hold (mã 3), run marks
-required, mã 2 without #ket_qua; every run has #run_start / #run_end by default.
+required, mã 2 without #ket_qua; every run has #run_start / #run_end by default. Round 3 (sửa hẹp, Liam 29/11):
+one wide period seen from four capture phases, a negative sample rate, a glitch that delays the LA segment beyond the
+2 ms step-1 tolerance, X over the start of a level and over a whole W15 level.
 Run: python -m pytest tools/tests/test_s06_la_duty.py"""
 import json
 import os
@@ -267,6 +269,41 @@ def test_glitch_right_after_the_trim(tmp_path):
     code, s = run(tmp_path, glitch=(8, 0.05 + 7 * HOLD_S + 1.2e-3, 0.10))
     assert code == 0, s['reasons'] + s['missing']
     assert s['dev_window_max'] == pytest.approx(0.10, abs=0.005) and s['u_duty'] > 0.1
+
+
+@pytest.mark.parametrize('start', [0.0, 12.5e-6, 25e-6, 37.5e-6])
+def test_one_period_seen_from_any_capture_phase(tmp_path, start):
+    # S6G-10 (round 3, Codex): the same waveform captured from another phase: the 0.10 wider pulse of one PWM period
+    # must not be split across two windows (0.05)
+    code, s = run(tmp_path, glitch=(8, 0.05 + 7 * HOLD_S + HOLD_S / 2, 0.10), start_s=start)
+    assert code == 0, s['reasons'] + s['missing']
+    assert s['dev_window_max'] == pytest.approx(0.10, abs=0.005)
+
+
+def test_negative_sample_rate_refused(tmp_path, capsys):
+    # S6G-9 (round 3, Codex): a mistyped negative rate made 2 t_s / T negative and u_duty smaller
+    code, s = run(tmp_path, args=ARGS_NO_RATE + ['--sample-rate-hz=-24e6'])
+    assert code == 2 and s is None and '#ket_qua' not in capsys.readouterr().out
+
+
+def test_late_segment_is_decided_on_step_2(tmp_path):
+    # S6G-11 (round 3, Codex): a 0.10 glitch 3 ms after a command delays where the LA segment starts beyond 2 ms
+    # (step 1); the change itself is found at step 2, so no mapping fault, and the glitch reaches u_duty
+    code, s = run(tmp_path, glitch=(8, 0.05 + 7 * HOLD_S + 3e-3, 0.10))
+    assert code == 0, s['reasons'] + s['missing']
+    assert s['dev_window_max'] == pytest.approx(0.10, abs=0.005)
+
+
+def test_x_over_a_change_or_a_level(tmp_path):
+    # S6G-12 (round 3, Codex): X over the start of a level, or over the whole W15 level of FL: not enough data
+    # (mã 3), not a wiring fault (mã 1)
+    t7 = 0.05 + 7 * HOLD_S
+    code, s = run(tmp_path, x_gap=(8, t7 - 0.5e-3, t7 + 3e-3))
+    assert code == 3 and not s['reasons'], s['reasons']
+    t14 = 0.05 + 14 * HOLD_S
+    (tmp_path / 'b').mkdir()
+    code, s = run(tmp_path / 'b', x_gap=(8, t14 - 1e-3, t14 + HOLD_S + 1e-3))
+    assert code == 3 and not s['reasons'], s['reasons']
 
 
 def test_p_lines_of_another_timing(tmp_path):

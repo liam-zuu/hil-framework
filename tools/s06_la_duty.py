@@ -5,7 +5,8 @@ kiểm ánh xạ điện từng đường và tính bất định phía chuẩn 
 
 Written by Claude (CODE_S06, 29/11/2026; phiên CODE `local_54b58787` giao, C7 của hướng dẫn buổi bàn S06 nền).
 Sửa sau Codex Sol vòng 1/2 (29/11, `03_CODE/docs/review/raw/2026-11-29_Sol_S06_go_chan_vong1/tra_loi.md`,
-S6G-9…S6G-13) và vòng 2/2 (`tra_loi_vong2.md`, cùng thư mục): các gạch "[S6G-n]" dưới; "[v2]" là phần sửa sau vòng 2.
+S6G-9…S6G-13) và vòng 2/2 (`tra_loi_vong2.md`, cùng thư mục): các gạch "[S6G-n]" dưới; "[v2]" là phần sửa sau vòng 2;
+"[v3]" là sửa hẹp sau vòng 3 (`tra_loi_vong3.md`; Liam 29/11 ~23:1x ở CODE: "sửa hẹp, không Sol vòng 4").
 
 Đầu vào:
   * CSV "Export Raw Data" kênh số của Logic 2: dòng đầu `Time [s],<tên kênh 1>,<tên kênh 2>,…`; mỗi dòng là
@@ -27,7 +28,9 @@ Cách tính:
     [S6G-12]. Chu kỳ đo từ dữ liệu: trung bình khoảng cách hai sườn lên liên tiếp quanh 1/`--pwm-hz` trên kênh
     nhiều sườn nhất; mọi kênh có băm phải cho cùng chu kỳ trong 0,1 %, không thì mã 3 [S6G-12]. Cửa sổ chạm X không
     có giá trị. Để ghép dãy mức, hai đoạn cùng mức hai bên một lỗ X được nối thành một đoạn (đánh dấu); cửa sổ X trong
-    một khoảng giữ mức (dưới) là chu kỳ không quan sát được → mã 3, không phải lỗi dây [v2, S6G-12].
+    một khoảng giữ mức (dưới) là chu kỳ không quan sát được → mã 3, không phải lỗi dây [v2, S6G-12]. Dãy mức của một
+    bánh không ghép được mà đường của bánh đó có X bên trong lần chụp → mã 3, không mã 1 (X có thể che cả một mức)
+    [v3, S6G-12].
   * duty của bánh = mức cao ở GPIO nối vào LPWM của H7 − mức cao ở GPIO nối vào RPWM của H7 (`s06_t6_check.WIRING`,
     spec Z11), cùng công thức với `duty_ref`.
   * Mỗi bánh chia thành các đoạn giữ mức (đoạn ≥ `--min-plateau-s`, bỏ `--trim-ms` hai đầu). Dãy mức của
@@ -39,20 +42,24 @@ Cách tính:
     vào phép khớp (nó có thể ghi lại mức đã có, mức điện đổi trước đó) [v2]. Bước 1: đầu đoạn LA ↔ `t_before`; mọi
     bánh cùng khớp một đường thẳng giờ Logic 2 = α + β·giờ ESP32. Bước 2 [v2, S6G-10]: mỗi lần đổi, sườn thật là cửa
     sổ đầu tiên (quét từ trước điểm ước của bước 1 một khoảng `--time-tol-ms` + T) có giá trị gần mức mới hơn mức cũ;
-    khớp lại trên các sườn đó. Ở cả hai bước, phần dư lớn nhất ≤ `--time-tol-ms` (mặc định 2 ms [ĐỀ XUẤT CODE]: ESP32
+    khớp lại trên các sườn đó; sườn có X đứng trước thì bỏ. Bước 1 chỉ để định vùng tìm; kết luận theo bước 2 [v3,
+    S6G-11]. Ở bước 2, phần dư lớn nhất ≤ `--time-tol-ms` (mặc định 2 ms [ĐỀ XUẤT CODE]: ESP32
     ghi 4 bánh trong < 1 ms, duty đổi ở chân trong ≤ 50 µs) và |β − 1| ≤ 1 000 ppm [ĐỀ XUẤT CODE: thạch anh ESP32
     ±10 ppm theo E6; analyzer chưa rõ, ≪ 1 000 ppm], không thì mã 1. Lệch riêng một bánh, hay dãy P của lượt khác
     (β ≈ 2), bị bắt.
   * **Phân biệt bánh [S6G-11]:** dòng P phải có mức W15 (mỗi bánh một duty khác nhau cùng lúc,
     `s06_t6_check.w15_rows_present`); thiếu → mã 3 (đổi nhãn hai đường của hai bánh khác nhau chỉ lộ ở mức này).
   * **u_duty [S6G-10; v2]** = 2·t_s/T_PWM + sai lệch lớn nhất quan sát được (spec Z11), đọc trực tiếp: |duty_LA −
-    duty_ref| lớn nhất trên **mọi chu kỳ trọn** của mọi **khoảng giữ mức dựng từ dòng P đã đồng bộ** (trục bước 2):
+    duty_ref| lớn nhất trên **mọi chu kỳ PWM** của mọi **khoảng giữ mức dựng từ dòng P đã đồng bộ** (trục bước 2);
+    chu kỳ là khoảng giữa hai sườn lên liên tiếp của chân đang băm, nên cửa sổ không cắt đôi một chu kỳ thật [v3,
+    S6G-10]; mức không băm (0, ±1) dùng cửa sổ dài T_PWM:
     mức P[i] giữ trong [t̂(P[i]) + max(trim, g); t̂(P[i+1]) − g], mức cuối tới t̂(#run_end) − g, g = phần dư lớn nhất của
     bước 2 + T_PWM + 50 µs. Khoảng không lấy từ đoạn LA, nên một chu kỳ bất thường làm tách đoạn LA vẫn vào u_duty.
     Sai lệch theo trung bình khoảng chỉ ghi làm chỉ báo (`dev_mean_max`, `u_duty_mean`).
   * **t_s [S6G-9; v2]:** `--sample-rate-hz` (tốc độ thực ghi cùng lượt) được kiểm trên **mọi** mốc thời gian: tồn tại
     pha chung φ sao cho mọi mốc cách lưới φ + k·t_s không quá 0,6 ns (lượng tử in 9 chữ số + sai số số học); φ là
-    pha cực tiểu hóa phần dư lớn nhất (giữa cung trống lớn nhất của các phần dư theo modulo t_s) [v2]. Không
+    pha cực tiểu hóa phần dư lớn nhất (giữa cung trống lớn nhất của các phần dư theo modulo t_s) [v2]. Tốc độ khai
+    báo phải hữu hạn và > 0, không thì mã 2 (gõ nhầm) [v3, S6G-9]. Không
     có tốc độ khai báo thì vẫn suy từ dữ liệu để báo, nhưng **không cấp u_duty cho lượt chính**: mã tối đa 3.
   * Đủ mức Z11: mỗi bánh phải có các mức 0; ±0,03; ±0,5; ±0,97; ±1 trong phần đã ghép; thiếu → mã 3.
   * Dòng cuối `#ket_qua` theo `s06_stream.report_result` (CB2) [S6G-13]; lỗi đầu vào (mã 2) không in dòng đó (CB1)
@@ -158,7 +165,9 @@ def grid_residual(t, ts):
 
 def sample_period(t, rate_hz=None):
     """(t_s, source). Given: checked on every row; else the coarsest common rate on whose grid every row sits."""
-    if rate_hz:
+    if rate_hz is not None:
+        if not (np.isfinite(rate_hz) and rate_hz > 0):          # [v3, S6G-9] a mistyped rate (e.g. negative)
+            raise ValueError(f'--sample-rate-hz {rate_hz!r}: phải là số hữu hạn > 0')
         ts = 1.0 / rate_hz
         r = grid_residual(t, ts)
         if r > GRID_TOL_S:
@@ -302,17 +311,18 @@ def la_time(fit, t_esp_us):
 
 
 def refine_change(x, t0, T, t_guess, d_old, d_new, half):
-    """[v2, S6G-10] start of the first window, scanning from t_guess - half, whose value is nearer the new level
-    than the old one (the change as the Logic 2 saw it); None when an X comes first or none until t_guess + half."""
+    """[v2, S6G-10] (start of the first window, scanning from t_guess - half, whose value is nearer the new level
+    than the old one, 'ok'); (None, 'x') when an X comes first; (None, 'none') when no such window until
+    t_guess + half (the change is not where the common axis puts it)."""
     k0 = max(int(np.floor((t_guess - half - t0) / T)), 0)
     k1 = min(int(np.ceil((t_guess + half - t0) / T)) + 1, len(x))
     for k in range(k0, k1):
         v = x[k]
         if np.isnan(v):
-            return None
+            return None, 'x'
         if abs(v - d_new) < abs(v - d_old):
-            return t0 + k * T
-    return None
+            return t0 + k * T, 'ok'
+    return None, 'none'
 
 
 def check_axis(fit, res_ms, tpairs, time_tol_ms, step, reasons):
@@ -383,7 +393,12 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
                 continue
             else:
                 info['align'] = 'nhieu_cach' if (ks or js) else 'khong_ghep'
-                reasons.append(f'{name}: dãy mức Logic 2 không chứa đúng một lần dãy duty của dòng P ({info["align"]})')
+                ok = np.flatnonzero(~np.isnan(x))
+                if len(ok) and np.isnan(x[ok[0]:ok[-1] + 1]).any():   # [v3, S6G-12] X inside: not proven wrong
+                    missing.append(f'{name}: dãy mức không ghép được và có X trong lần chụp: chưa đủ quan sát')
+                else:
+                    reasons.append(f'{name}: dãy mức Logic 2 không chứa đúng một lần dãy duty của dòng P '
+                                   f'({info["align"]})')
                 continue
         matched[w] = (segs, seq, pairs)
         # [v2, S6G-11] only certain changes: P level >= 1 (differs from the level before) and not the first LA segment
@@ -396,14 +411,18 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
     if fit1 is None:
         missing.append('dưới 3 lần đổi mức ghép được: không dựng được trục thời gian chung Logic 2 ↔ ESP32')
     else:
-        check_axis(fit1, res1, tpairs, time_tol_ms, 'bước 1', reasons)
-        half = time_tol_ms * 1e-3 + T
-        rp = []
+        half = time_tol_ms * 1e-3 + T          # [v3, S6G-11] step 1 only places the search; step 2 decides
+        rp, lost = [], set()
         for tb, _, name, w, pi_ in tpairs:
             seq = matched[w][1]
-            tr = refine_change(xs[w], t[0], T, float(la_time(fit1, tb)), seq[pi_ - 1][1], seq[pi_][1], half)
+            tr, why = refine_change(xs[w], t[0], T, float(la_time(fit1, tb)), seq[pi_ - 1][1], seq[pi_][1], half)
             if tr is not None:
                 rp.append((tb, tr, name, w, pi_))
+            elif why == 'none':
+                lost.add(name)
+        if lost:                                 # [v3, S6G-11] a change not seen near the common axis (not an X)
+            reasons.append(f"trục thời gian chung (bước 2): bánh {', '.join(sorted(lost))} có lần đổi mức không thấy "
+                           f"trong ±{time_tol_ms} ms + T của trục chung: đoạn của bánh đó không cùng lúc với dòng P")
         fit, res2 = time_axis([(a, b) for a, b, *_ in rp])
         if fit is None:
             missing.append('dưới 3 sườn đổi mức tìm được trên Logic 2 (bước 2)')
@@ -419,6 +438,7 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
     if fit is not None and 'run_end' in rm:
         g = fit['resid_max_ms'] * 1e-3 + T + APPLY_S
         t_end_la = float(la_time(fit, rm['run_end']))
+        rise = {gp: t[1:][(ch[gp][:-1] == 0) & (ch[gp][1:] == 1)] for gp in need}
         for w, (segs, seq, pairs) in matched.items():
             (gr, _), (gl, _) = wiring[w]
             name = t6.WHEELS[w]
@@ -432,9 +452,17 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
                 kb = min(int(np.floor((h1 - t[0]) / T + 1e-9)), len(x))
                 if kb <= ka:
                     continue
-                v = x[ka:kb]
+                hp0, hp1 = t[0] + ka * T, t[0] + kb * T
+                rs = {gp: rise[gp][(rise[gp] >= hp0) & (rise[gp] <= hp1)] for gp in (gr, gl)}
+                gc = max((gr, gl), key=lambda gp: len(rs[gp]))
+                if len(rs[gc]) >= 2:               # [v3, S6G-10] one value per PWM period of the chopping pin
+                    pv = {gp: high_fraction(t, ch[gp], rs[gc]) for gp in (gr, gl)}
+                else:                               # not chopping (0, ±1): windows of one period
+                    pv = {gp: hf[gp][ka:kb] for gp in (gr, gl)}
+                v = pv[gl] - pv[gr]
                 nan = np.isnan(v)
-                xw += int(nan.sum())
+                nx = int(np.isnan(x[ka:kb]).sum())     # X counted on the window grid (the periods may skip it)
+                xw += nx
                 if nan.all():
                     continue
                 n_hold_windows += int((~nan).sum())
@@ -442,7 +470,7 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
                 dm = abs(float(np.mean(v[~nan])) - d)
                 pins = {}
                 for gp in (gr, gl):
-                    hm = float(np.nanmean(hf[gp][ka:kb]))
+                    hm = float(np.nanmean(pv[gp]))
                     pins[gp] = hm
                     dev_pin = max(dev_pin, abs(hm - cmp[gp] / 1000.0))
                     if abs(hm - cmp[gp] / 1000.0) > match_tol:
@@ -454,7 +482,7 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
                         got.add(lv)
                 rows.append(dict(wheel=name, idx=pi_, t_esp_before_us=tb, duty_ref=round(d, 6),
                                  t_hold_start_s=round(t[0] + ka * T, 9), t_hold_end_s=round(t[0] + kb * T, 9),
-                                 n_windows=int((~nan).sum()), x_windows=int(nan.sum()),
+                                 n_windows=int((~nan).sum()), x_windows=nx,
                                  duty_la=round(float(np.mean(v[~nan])), 6), dev_mean=round(dm, 6),
                                  dev_window_max=round(dw, 6),
                                  **{f'hf_gpio{gr}': round(pins[gr], 6), f'hf_gpio{gl}': round(pins[gl], 6)}))
