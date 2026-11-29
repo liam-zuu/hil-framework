@@ -485,8 +485,47 @@ def _sweep_levels(s03_dir, ctrl):
     return out
 
 
+W_END_TEXT = {      # S04 v6.11 section 2: the sentence of a flagged W end, by its source in W.json
+    'phep_tim': 'ở nút kề ngoài, phép tìm cùng ngân sách không tìm thấy bộ đạt; vùng ngoài W chưa khảo sát bằng GA',
+    'dung_T_W': 'phép tìm W dừng vì hết T_W ở đầu này',
+    'hoa_giai': 'đầu dời tới nút chứa chứng kiến của một đầu khác',
+    'noi': 'đầu nới để hộp có bề rộng, không có bằng chứng khả thi ở nút này',
+}
+
+
+def _w_end_note(ctrl, name, axis, side):
+    """X5S-5 (S04 v6.11 section 2): the evidence of one W end that the edge report needs, from W.json:
+    the source sentence, the result of the check at the adjacent outer node (hoa_giai), the F result at a
+    widened node (noi) and the witness position ('tại nút' / 'trong ô nút')."""
+    import s03_w
+    end = axis[side]
+    source, parts = end['source'], []
+    if source in W_END_TEXT:
+        parts.append(W_END_TEXT[source])
+    if source == 'hoa_giai':
+        grid = s3.w_nodes(ctrl, name, axis['default'])
+        i = grid.index(end['value']) + (-1 if side == 'L' else 1)
+        if not 0 <= i < len(grid):
+            parts.append('nút kề ngoài: hết bảng chặn')
+        else:
+            done = [c['result'] for c in end['checks'] if c['node'] == grid[i]]
+            parts.append('nút kề ngoài: ' + ('tìm thấy bộ đạt' if done and done[-1] else
+                                             'không tìm thấy bộ đạt' if done else
+                                             end.get('adjacent_status') or s03_w.NOT_RUN))
+    if source == 'noi' and any(c['node'] == end['value'] and not c['result'] for c in end['checks']):
+        parts.append('phép F ở nút nới không tìm thấy bộ đạt')
+    position = end.get('witness_position')
+    if position is None and end.get('witness') is not None:
+        position = ('tại nút' if gain_table._f32(end['witness'][name]) == gain_table._f32(end['value'])
+                    else 'trong ô nút')
+    if position:
+        parts.append(f'chứng kiến {position}')
+    return '; '.join(parts)
+
+
 def read_domain(s03_dir, ctrl):
-    """Read only the node bounds and endpoint sources from the verified W commitment."""
+    """Read only the node bounds and endpoint sources from the verified W commitment, with the evidence
+    of each end the section 2 edge report needs (L_bao, H_bao; X5S-5)."""
     import s03_w
     try:
         box = s03_w.read_locked(s03_dir)[ctrl]
@@ -496,7 +535,9 @@ def read_domain(s03_dir, ctrl):
                      L_src=axes[n]['L']['source'], H_src=axes[n]['H']['source'],
                      zero=axes[n]['L']['zero'], nodes=ns,
                      integral_floor=gain_table.lower(ctrl, n) == 0 and ns[0] == gain_table.positive_lower(ctrl, n),
-                     L_kiem='', H_kiem='') for n, ns in nodes.items()]
+                     L_kiem='', H_kiem='',
+                     L_bao=_w_end_note(ctrl, n, axes[n], 'L'), H_bao=_w_end_note(ctrl, n, axes[n], 'H'))
+                for n, ns in nodes.items()]
     except (ValueError, KeyError, TypeError) as exc:
         sys.exit(f'S03 W.json: {exc}')
 
@@ -654,10 +695,8 @@ def edge_report(dom, x):
     limits = ((['vùng ngoài biên chưa khảo sát bằng GA: ' + ' '.join(lim)] if lim else [])
               + ([EDGE_LIMIT_TABLE + ': ' + ' '.join(tab)] if tab else []))
     for n, side, source in src:
-        if source == 'phep_tim':
-            limits.append(f'{n}:{side} ở nút kề ngoài phép tìm không thấy bộ đạt; vùng ngoài W chưa khảo sát bằng GA')
-        if source == 'dung_T_W':
-            limits.append(f'{n}:{side} phép tìm W dừng vì hết T_W')
+        if source in W_END_TEXT:                # X5S-5: every W source of section 2, with its evidence
+            limits.append(f'{n}:{side} ' + (by[n].get(side + '_bao') or W_END_TEXT[source]))
         if side == 'L' and by[n].get('integral_floor'):
             limits.append(f'{n}: 0 và (0, a_i) không thuộc miền GA; F(i,0)={by[n]["zero"]}')
     integral = [f'{n}:{side}' for n, side, c in src if side == 'L' and c == 'biên W']

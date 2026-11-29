@@ -4730,3 +4730,35 @@ def test_x5s15_replay_refuses_a_broken_trace(case):
     assert s4.replay_hill(nodes, [p], x, [one])[0]['x'] == x            # the valid one-step trace
     with pytest.raises(s3.S03Stop, match='hill replay'):
         s4.replay_hill(nodes, [p], x, trace)
+
+
+def test_x5s5_edge_report_by_w_source_with_evidence():
+    """X5S-5 (S04 v6.11 section 2): a flagged end reports the sentence of its W source, with the
+    adjacent outer check of hoa_giai, the F result of noi and the witness position."""
+    n0 = s3.FACTORS['PID'][0]
+    grid = s3.w_nodes('PID', n0, G_PID[n0])
+    i = len(grid) // 2
+    lo, adj = grid[i], grid[i - 1]
+    axis = dict(default=G_PID[n0],
+                L=dict(value=lo, source='hoa_giai', witness={n0: lo * 1.001}, checks=[dict(node=adj, result=False)]),
+                H=dict(value=grid[i + 1], source='noi', witness=None,
+                       checks=[dict(node=grid[i + 1], result=False)]))
+    note_l = s4._w_end_note('PID', n0, axis, 'L')
+    assert note_l == ('đầu dời tới nút chứa chứng kiến của một đầu khác; nút kề ngoài: không tìm thấy bộ đạt; '
+                      'chứng kiến trong ô nút')
+    assert s4._w_end_note('PID', n0, axis, 'H') == ('đầu nới để hộp có bề rộng, không có bằng chứng khả thi ở '
+                                                     'nút này; phép F ở nút nới không tìm thấy bộ đạt')
+    axis['L']['checks'] = []
+    axis['L']['adjacent_status'] = 'chưa kiểm nút kề ngoài'
+    assert 'nút kề ngoài: chưa kiểm nút kề ngoài' in s4._w_end_note('PID', n0, axis, 'L')
+    dom = [dict(d, L_src=src, H_src='can_bang', L_kiem='', H_kiem='', L_bao=bao, H_bao='', zero=None,
+                integral_floor=False)
+           for d, (src, bao) in zip(DOM_PID7, [('hoa_giai', note_l), ('noi', ''), ('phep_tim', ''),
+                                                ('dung_T_W', ''), ('can_bang', ''), ('can_bang', ''),
+                                                ('can_bang', '')])]
+    lim = s4.edge_report(dom, [d['L'] for d in DOM_PID7])['edge_limit']
+    names = s3.FACTORS['PID']
+    assert f'{names[0]}:L {note_l}' in lim
+    assert f'{names[1]}:L đầu nới để hộp có bề rộng, không có bằng chứng khả thi ở nút này' in lim
+    assert f'{names[2]}:L ở nút kề ngoài, phép tìm cùng ngân sách không tìm thấy bộ đạt' in lim
+    assert f'{names[3]}:L phép tìm W dừng vì hết T_W ở đầu này' in lim
