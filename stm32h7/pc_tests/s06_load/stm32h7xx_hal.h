@@ -12,7 +12,10 @@ extern DWT_Type fake_dwt;
 
 extern uint32_t SystemCoreClock;
 extern uint32_t fake_tick_ms;
-static inline uint32_t HAL_GetTick(void) { return fake_tick_ms; }
+/* T10U-R6-2: the tick may advance by fake_tick_step after every read (0 = frozen), so a window built from two
+ * separate reads shows up */
+extern uint32_t fake_tick_step;
+static inline uint32_t HAL_GetTick(void) { uint32_t t = fake_tick_ms; fake_tick_ms += fake_tick_step; return t; }
 
 extern int fake_irq_disabled;
 static inline uint32_t __get_PRIMASK(void) { return (uint32_t)fake_irq_disabled; }
