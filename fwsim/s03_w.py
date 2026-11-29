@@ -109,11 +109,24 @@ def project_start(ctrl, candidate):
     return projected, changes
 
 
+RUN_FIELDS = ('status',) + tuple(s4.PEN_COLS) + tuple(c + '_state' for c in s4.MU_RULE_GATE)
+
+
+def _run_record(v, mu, row):
+    """X5S-6 (S03 v8.10 3.1a): the per-run fields the sealed journal keeps (v, mu, status, pen_*,
+    g3_state ... g5_state of the normalised row), JSON-safe."""
+    out = dict(v=v, mu=mu)
+    for k in RUN_FIELDS:
+        x = row.get(k, '')
+        out[k] = x if isinstance(x, (str, int, bool)) or x is None else str(x)
+    return out
+
+
 def evaluate(fw, path, ctrl, gains, speeds, mu):
     """Apply the table and triangle checks before the shared S04 gate, validation and score."""
     valid = s3.gain_table.classify(ctrl, gains)
     if not (valid.trong_bang and valid.trong_tam_giac):
-        return dict(score=s4.score_ngoai_bang(len(speeds)), digests=[])
+        return dict(score=s4.score_ngoai_bang(len(speeds)), digests=[], runs=[])
     rows, digests = [], []
     for v in speeds:
         row, log = s4.safe_run_gate(fw, path, ctrl, gains, v, mu)
@@ -121,7 +134,8 @@ def evaluate(fw, path, ctrl, gains, speeds, mu):
         rows.append((mu, v, row))
         digests.append(hashlib.sha256(json.dumps(s3.log_digest(log), sort_keys=True).encode()).hexdigest()
                        if log is not None else None)
-    return dict(score=s4.score(rows, False), digests=digests)
+    return dict(score=s4.score(rows, False), digests=digests,
+                runs=[_run_record(v, m, r) for m, v, r in rows])
 
 
 def constraints(result):

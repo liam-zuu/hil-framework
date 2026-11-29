@@ -661,3 +661,20 @@ def test_machine_record_contains_simd_and_declared_parallelism(monkeypatch):
     assert machine['jobs'] == 3 and machine['logical_threads'] > 0
     assert machine['cpu'] and machine['python'] and machine['numpy']
     assert 'found' in machine['numpy_runtime'] and machine['NPY_DISABLE_CPU_FEATURES'] == 'AVX512F'
+
+
+def test_x5s6_sealed_journal_keeps_the_per_run_fields(tmp_path, monkeypatch):
+    """X5S-6 (S03 v8.10 3.1a): at two speeds one run has pen_tv_duty = 1 and g4_state dat; the W
+    journal keeps v, mu, status, pen_* and g3_state ... g5_state of every run, not only the score."""
+    import s04_ga as s4
+    rows = {.2: dict(status='ok', pen_tv_duty=1, g3_state='dat', g4_state='dat', g5_state='dat'),
+            .8: dict(status='ok', pen_tv_duty=0, g3_state='dat', g4_state='khong_dat', g5_state='dat')}
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda fw, path, ctrl, g, v, mu: (dict(rows[v]), None))
+    monkeypatch.setattr(s4, 'validate_attempt_one', lambda ctrl, row, **kw: row)
+    monkeypatch.setattr(s4, 'score', lambda rs, flag: dict(f1=.05, f2=1e6, g1=1., g2=0., g3=0., g4=0., g5=0.))
+    result = w.evaluate(None, None, 'PID', dict(DEFAULTS['PID']), [.2, .8], .5)
+    runs = {r['v']: r for r in result['runs']}
+    assert runs[.2]['pen_tv_duty'] == 1 and runs[.2]['g4_state'] == 'dat' and runs[.2]['mu'] == .5
+    assert runs[.8]['g4_state'] == 'khong_dat' and runs[.8]['status'] == 'ok'
+    assert all(k in runs[.2] for k in ['pen_' + q for q in s4.PEN_KEYS] + ['g3_state', 'g5_state'])
+    json.dumps(result, allow_nan=False)                                  # the journal line stays JSON
