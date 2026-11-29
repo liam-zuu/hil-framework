@@ -42,6 +42,21 @@ def test_round_out_to_adjacent_node(side, value, expected):
     assert end['value'] == expected and end['witness'] == {'ki_xy': value}
 
 
+@pytest.mark.parametrize('side,sign', [('L', -1), ('H', 1)])
+def test_E_breaks_float32_ties_by_generation_then_population_index(monkeypatch, side, sign):
+    target = 3. + sign
+    def generations(problem, *args, **kwargs):
+        # Rows 1, 2 of generation one and row 0 of generation two tie at firmware precision.
+        for rows in [[(3., 1.), (target, 2.), (target + sign * 1e-8, 3.)],
+                     [(target + sign * 2e-8, 4.), (3., 5.), (3., 6.)]]:
+            problem._evaluate(np.log(rows), {})
+    monkeypatch.setattr(w, 'minimize', generations)
+    gate = lambda g: dict(score=dict.fromkeys(('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
+    hit, _ = w.search({'kp_xy': [1., 6.], 'ki_xy': [1., 6.]}, {'kp_xy': 3., 'ki_xy': 1.},
+                      17, gate, name='kp_xy', side=side, population=3, generations=2)
+    assert hit['ki_xy'] == pytest.approx(2.)
+
+
 def test_equal_end_expansion():
     axis = dict(L=dict(value=2.), H=dict(value=2.))
     w.expand_equal(axis, [1., 2., 4.])
@@ -94,6 +109,52 @@ def test_domain_commitment_and_no_population_reuse(tmp_path, toy_gate):
     path.write_bytes(path.read_bytes() + b' ')
     with pytest.raises(SystemExit, match='SHA-256'):
         s4.read_domain(str(tmp_path), 'PID')
+
+
+def test_W_points_do_not_enter_GA_screening_or_RSM(tmp_path):
+    import rsm_compare as rsm
+    import s03_sangloc as screening
+
+    folder = tmp_path / 'sealed' / 'W'
+    folder.mkdir(parents=True)
+    design, runs = [], []
+    for pid, (box, codes) in rsm.expected_codes().items():
+        point = dict(controller='PID', point_id=pid, box=box)
+        design.append(dict(point, **{f'X{i}': x for i, x in enumerate(codes, 1)}))
+        runs.append(dict(point, v=.2, mu=.5, status='ok', completed='true', e_perp_max=.05,
+                         tv_duty=1., n_upper_frames=0, n_back_frames=0))
+    s3.write_csv(folder.parent / 'design.csv', design)
+    s3.write_csv(folder.parent / 'runs.csv', runs)
+    inp = SimpleNamespace(s03=tmp_path, ctrl_lock=lambda c: dict(speeds=[.2], eval_mu=[.5]),
+                          mu_mid=.5, mu_levels=[.5])
+    defaults = DEFAULTS['PID']
+    nodes = w.grid('PID', defaults)
+    score = dict(f1=.05, f2=1., **dict.fromkeys(('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
+    evaluator = SimpleNamespace(ctrl='PID', candidate=lambda *args: score)
+
+    samples = []
+    for marker in (1.1, 1.2):
+        witness = dict(defaults, k_psi=marker, kp_xy=nodes['kp_xy'][0])
+        box = w.table_box(nodes, defaults)
+        box.update(x_f=witness, nguon_W='phep_tim')
+        box['gains']['kp_xy']['L']['witness'] = witness
+        data = json.dumps({'PID': box}).encode()
+        (folder / 'W.json').write_bytes(data)
+        (tmp_path / 'meta.yaml').write_text(f'W_sha256: "{hashlib.sha256(data).hexdigest()}"\n')
+        (folder / 'PID-kp_xy-L-E.jsonl').write_text(json.dumps(
+            dict(gains=witness, repeat=True, score=dict(score, f1=marker))) + '\n')
+
+        dom = s4.read_domain(str(tmp_path), 'PID')
+        history = []
+        s4.run_seed(evaluator, dom, 101, 4, 1, (1., 2.), history, [], log=lambda msg: None)
+        screened = screening.classify_rows('PID', [[.25] * 7, [.75] * 7],
+                                           w.selected_nodes('PID', w.read_locked(tmp_path)['PID']), 'S0')
+        fitted = rsm.fit_points(inp, 'PID')
+        gains = [{n: r[n] for n in nodes} for r in history] + [r['g'] for r in screened]
+        assert len(history) == 4 and len(screened) == 2 and witness not in gains
+        assert len(fitted) == len(rsm.FIT_IDS) and all(r['f1'] == .05 for r in fitted)
+        samples.append((gains, fitted))
+    assert samples[0] == samples[1]
 
 
 def test_real_runs_have_identical_per_run_and_combined_digests(tmp_path):
@@ -165,32 +226,194 @@ def test_real_w_build_has_identical_journals_and_digests_across_job_counts(tmp_p
     assert serial == run(2)
 
 
-@pytest.fixture
-def toy_gate(monkeypatch):
-    """Exercise the production jobs and journals with a deterministic feasibility function."""
-    monkeypatch.setattr(jobs, 'pool', lambda *args: nullcontext(map))
+def install_toy_gate(monkeypatch, passes):
     monkeypatch.setattr(s3.fwsim, 'FirmwareSim', lambda dll: None)
     monkeypatch.setattr(s3.o1, 'Path8', lambda: None)
 
-    def install(passes):
-        def gate(fw, path, ctrl, gains, speed, mu):
-            completed = 'true' if passes(ctrl, gains) else 'false'
-            row = dict(status='ok', completed=completed, tv_duty=1., e_perp_max=.05,
-                       e_trk_max=.04, e_bao_max=.03, e_theta_cmd_max_deg=4.,
-                       **dict.fromkeys(s4.KEP_FRAC_COLS, 0.))
-            return row, gains
+    def gate(fw, path, ctrl, gains, speed, mu):
+        completed = 'true' if passes(ctrl, gains) else 'false'
+        row = dict(status='ok', completed=completed, tv_duty=1., e_perp_max=.05,
+                   e_trk_max=.04, e_bao_max=.03, e_theta_cmd_max_deg=4.,
+                   **dict.fromkeys(s4.KEP_FRAC_COLS, 0.))
+        return row, gains
 
-        def replay(cmd, *, input, **kwargs):
-            job = json.loads(input)
-            result = w.evaluate(None, None, job['ctrl'], job['gains'], job['speeds'], job['mu'])
-            Path(cmd[-1]).write_text(json.dumps(result), encoding='utf-8')
-        monkeypatch.setattr(s4, 'safe_run_gate', gate)
-        monkeypatch.setattr(w, 'subprocess', SimpleNamespace(run=replay))
-    return install
+    def replay(cmd, *, input, **kwargs):
+        job = json.loads(input)
+        result = w.evaluate(None, None, job['ctrl'], job['gains'], job['speeds'], job['mu'])
+        Path(cmd[-1]).write_text(json.dumps(result), encoding='utf-8')
+    monkeypatch.setattr(s4, 'safe_run_gate', gate)
+    monkeypatch.setattr(w, 'subprocess', SimpleNamespace(run=replay))
+
+
+@pytest.fixture
+def toy_gate(monkeypatch):
+    monkeypatch.setattr(jobs, 'pool', lambda *args: nullcontext(map))
+    return lambda passes: install_toy_gate(monkeypatch, passes)
 
 
 DEFAULTS = {c: dict(zip(s3.FACTORS[c], v)) for c, v in
             [('PID', (1.5,.05,1.,.05,6.,3.,1.)), ('ADRC', (8.,30.,8.,30.,6.,3.,1.))]}
+
+
+def install_cross_gain_case(monkeypatch):
+    base = dict(dict.fromkeys(s3.FACTORS['PID'], 3.), pos_ki=2.)
+    first = dict(base, kp_xy=2., kp_wz=4.25, ki_wz=1.8, k_psi=np.nextafter(7., np.inf))
+    second = dict(base, kp_xy=7., kp_wz=4.75, ki_wz=1.2)
+    own = dict(base, ki_wz=1.6)
+    replacement = dict(base, kp_xy=1.)
+    neighbor = dict(base, kp_xy=2., kp_wz=6., ki_xy=2.25)
+    region = [base, first, second, own, replacement, neighbor, dict(first, ki_wz=0.)]
+    install_toy_gate(monkeypatch, lambda ctrl, g: g in region)
+    endpoints = {('kp_xy', 'L'): first, ('kp_xy', 'H'): second, ('ki_wz', 'L'): own}
+    real_search = w.search
+
+    def search(nodes, anchor, seed, audit, *, name, side, fixed, **kwargs):
+        if fixed == 0:
+            with np.errstate(divide='raise', invalid='raise'):
+                return real_search(nodes, anchor, seed, audit, name=name, fixed=0., **kwargs)
+        if side:
+            candidates = [endpoints.get((name, side), base)]
+        else:
+            candidates = [dict(anchor, **{name: fixed})]
+            if (name, fixed) == ('kp_xy', 1.):
+                candidates.append(replacement)
+            if (name, fixed) == ('kp_wz', 6.):
+                candidates.append(neighbor)
+        for g in candidates:
+            result = audit(g)
+            if w.feasible(result):
+                return g, result
+        return None
+
+    monkeypatch.setattr(w, 'search', search)
+    def build(folder, grants=50, workers=1):
+        nodes = {n: list(map(float, range(1, 8))) for n in base}
+        w.build(folder, {'PID': nodes}, {'PID': base}, {'PID': base}, grants * 480 + 479,
+                '', [.2], .5, workers, population=4, generations=2)
+        return json.loads((folder / 'W.json').read_bytes())['PID']
+    return build, base, first, neighbor
+
+
+@pytest.fixture
+def cross_gain_box(monkeypatch):
+    monkeypatch.setattr(jobs, 'pool', lambda *args: nullcontext(map))
+    return install_cross_gain_case(monkeypatch)
+
+
+def init_cross_gain_worker(folder):
+    jobs.redirect_worker(folder)
+    install_cross_gain_case(pytest.MonkeyPatch())
+
+
+def test_reconciled_W_and_journals_match_with_one_and_two_workers(tmp_path, monkeypatch):
+    spawn = jobs.pool
+    build, *_ = install_cross_gain_case(monkeypatch)
+    monkeypatch.setattr(jobs, 'pool', lambda count, init, args: spawn(count, init_cross_gain_worker, args))
+    snapshots = []
+    for workers in (1, 2):
+        folder = tmp_path / str(workers)
+        box = build(folder, workers=workers)
+        snapshots.append({p.name: p.read_bytes() for p in [folder / 'W.json', *folder.glob('*.jsonl')]})
+    assert snapshots[0] == snapshots[1]
+    assert box['gains']['ki_xy']['L']['source'] == 'hoa_giai'
+
+
+def search_rows(folder, name, side, identity):
+    rows = [json.loads(line) for line in (folder / f'PID-{name}-{side}-F.jsonl').read_bytes().splitlines()]
+    start = next(i for i, row in enumerate(rows) if row.get('search') == identity)
+    stop = next((i for i in range(start + 1, len(rows)) if 'search' in rows[i]), len(rows))
+    return rows[start + 1:stop]
+
+
+def test_reconcile_rechecks_cross_gain_witnesses_in_queue_order(tmp_path, cross_gain_box):
+    build, base, first, neighbor = cross_gain_box
+    box = build(tmp_path)
+    axes = box['gains']
+    assert axes['kp_xy']['L']['witness'] == dict(base, kp_xy=1.)  # first was superseded
+    high = axes['kp_wz']['H']
+    assert (high['value'], high['source'], high['witness']) == (6., 'phep_tim', neighbor)
+    assert high['checks'] == [dict(node=n, result=r) for n, r in [(4., False), (6., True), (7., False)]]
+    assert high['n_checks'] == 3 and high['witness_position'] == 'tại nút'
+    assert 'tại nút' in high['explanation'] and 'không tìm thấy' in high['explanation']
+    cross = axes['ki_xy']['L']
+    assert (cross['value'], cross['source'], cross['witness_position']) == (2., 'hoa_giai', 'trong ô nút')
+    assert cross['checks'][-1] == dict(node=1., result=False) and cross['witness'] == neighbor
+    at_bound = axes['k_psi']['H']
+    assert (at_bound['source'], at_bound['value'], at_bound['witness_position']) == ('hoa_giai', 7., 'tại nút')
+    assert at_bound['checks'] == [dict(node=4., result=False)]
+
+    f6 = w.search_id('F', 'PID', 'kp_wz', 'H', 5)
+    assert search_rows(tmp_path, 'kp_wz', 'H', f6)[0]['gains'] == dict(first, kp_wz=6.)
+    queue = [json.loads(line) for line in (tmp_path / 'queue.jsonl').read_bytes().splitlines()]
+    assert [(r['round'], r['search']) for r in queue if r['round'] >= 2] == [
+        (2, f6), (3, w.search_id('F', 'PID', 'ki_xy', 'L', 0)), (3, w.search_id('F', 'PID', 'kp_wz', 'H', 6)),
+        (4, w.search_id('F0', 'PID', 'ki_wz', 'L', 0)), (4, w.search_id('F0', 'PID', 'pos_ki', 'L', 0))]
+    for path in tmp_path.glob('PID-*.jsonl'):
+        kind = 'start'
+        for line in path.read_bytes().splitlines():
+            row = json.loads(line)
+            if 'search' in row:
+                kind = row['search'].split('|')[2]
+            elif row['repeat'] and kind != 'F0':
+                for n, value in row['gains'].items():
+                    assert np.float32(axes[n]['L']['value']) <= np.float32(value) <= np.float32(axes[n]['H']['value'])
+
+
+@pytest.mark.parametrize('grants,name,side,value', [(26, 'kp_wz', 'H', 5.), (27, 'ki_xy', 'L', 2.)])
+def test_final_witness_hull_survives_exhausted_budget(tmp_path, cross_gain_box, grants, name, side, value):
+    build, _, first, neighbor = cross_gain_box
+    axes = build(tmp_path, grants)['gains']
+    end = axes[name][side]
+    assert (end['value'], end['source']) == (value, 'hoa_giai')
+    assert end['witness'] == (first if grants == 26 else neighbor)
+    assert end['witness_position'] == 'trong ô nút' and 'chưa kiểm nút kề ngoài' in end['explanation']
+    assert axes['ki_wz']['L']['zero'] == w.NOT_RUN
+    if grants == 27:
+        assert axes['kp_wz']['H']['source'] == 'dung_T_W'
+        assert 'hết T_W' in axes['kp_wz']['H']['explanation']
+    assert len((tmp_path / 'queue.jsonl').read_bytes().splitlines()) == grants
+
+
+def test_F0_uses_first_representative_or_xf_after_equal_end_expansion(tmp_path, cross_gain_box):
+    build, base, first, _ = cross_gain_box
+    axes = build(tmp_path)['gains']
+    for n, rep, hit in [('ki_wz', first, True), ('pos_ki', base, False)]:
+        rows = search_rows(tmp_path, n, 'L', w.search_id('F0', 'PID', n, 'L', 0))
+        assert rows[0]['gains'] == dict(rep, **{n: 0.})
+        assert len(rows) == (2 if hit else 8) and all(r['gains'][n] == 0. for r in rows)
+        assert axes[n]['L']['zero'] is hit
+    assert axes['ki_wz']['L']['source'] == 'can_bang'
+    for side, node in [('L', 1.), ('H', 3.)]:
+        end = axes['pos_ki'][side]
+        assert (end['value'], end['source'], end['witness'], end['witness_position']) == (node, 'noi', None, None)
+        assert end['checks'] == [dict(node=node, result=False)]
+        assert 'không tìm thấy' in end['explanation'] and 'bề rộng' in end['explanation']
+
+
+def test_lock_rejects_witness_outside_final_box(tmp_path, cross_gain_box, monkeypatch):
+    build, *_ = cross_gain_box
+    expand = w.expand_equal
+    def shrink(axis, ns):
+        expand(axis, ns)
+        if axis['H']['witness'] and axis['H']['witness']['k_psi'] > 7.:
+            axis['H']['value'] = 6.
+    monkeypatch.setattr(w, 'expand_equal', shrink)
+    with pytest.raises(s3.S03Stop, match='witness'):
+        build(tmp_path)
+    assert not (tmp_path / 'W.json').exists()
+
+
+def test_lock_rejects_ladrc_witness_on_triangle_boundary(tmp_path, toy_gate, monkeypatch):
+    base = DEFAULTS['ADRC']
+    toy_gate(lambda ctrl, g: True)
+    def task_result(task):
+        if (task.name, task.side) == ('omega_c_xy', 'L'):
+            return dict(base, omega_o_xy=96.)  # 8 + 2 * 96 = 200, inside the axis bounds
+        return base
+    monkeypatch.setattr(w, 'do_task', task_result)
+    with pytest.raises(s3.S03Stop, match='witness'):
+        build_toy(tmp_path, {'ADRC': base}, n_w=14 * 480)
+    assert not (tmp_path / 'W.json').exists()
 
 
 @pytest.fixture
@@ -364,6 +587,7 @@ def assert_failed_xf(folder, ctrl, box, count):
             assert end['value'] == bound(ctrl, n) and end['source'] == 'can_bang'
             assert end['E'] == end['F'] == 'không chạy'
             assert end['witness'] is None and end['n_checks'] == 0 and end['checks'] == []
+            assert end['witness_position'] is None and 'bảng chặn' in end['explanation']
         if s3.gain_table.lower(ctrl, n) == 0:
             assert axis['L']['F0'] == axis['L']['zero'] == 'không chạy'
 
