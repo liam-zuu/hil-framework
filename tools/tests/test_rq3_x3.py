@@ -226,6 +226,18 @@ def test_x3_11_k_speed_and_n3_share_condition_key(tmp_path):
     rl._check_replacements([rows[0], dict(rows[3], replaces_run_uid=rows[0]['run_uid'])])
 
 
+def _old_slip(tmp_path, uid):
+    """X3V3-4: the clock columns of a kiem_gio_c8b row of before the count flag (marked by migrate) and its time file."""
+    folder = tmp_path / uid.replace(':', '_')
+    folder.mkdir()
+    clock = folder / 'c8b_gio.json'
+    clock.write_text(json.dumps(dict(format=rl.C8B_GIO_FORMAT, task='O1-F05', ok=False, ket_luan='hong_he_do',
+                                     kiem_gio_d1=dict(trang_thai='truot'), dem_truot_kiem_gio=True,
+                                     sha256=dict(esp32='1' * 64, frames='2' * 64), FAKE=uid)), encoding='utf-8')
+    return dict(fail_cause=rl.C8B_GIO_FAIL, dem_truot_kiem_gio=rl.C8B_LICH_SU, results_dir=str(folder),
+                c8b_gio_sha256=rl.sha256_file(str(clock)))
+
+
 def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
     # enough kiem_gio_c8b refusals to stop the level (> C8B_RERUNS_MAX), but each set only after frozen_at (screen)
     # or in explore: neither is history of the block; the same refusals before frozen_at in screen do stop it
@@ -238,8 +250,8 @@ def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
         rl.append_row(str(tmp_path / rl.SO_H), rl.SO_H_COLS, dict(run_uid=r['run_uid'], ghi_luc='2026-11-20T09:10:00'))
 
     def refused(stage, hour, tag):
-        return [dict(common, stage=stage, run_uid=f'{tag}:{i}', run_outcome='hong_he_do', fail_cause=rl.C8B_GIO_FAIL,
-                     wall_end=f'2026-11-20T{hour:02d}:{i:02d}:00') for i in range(n)]
+        return [dict(common, stage=stage, run_uid=f'{tag}:{i}', run_outcome='hong_he_do',
+                     wall_end=f'2026-11-20T{hour:02d}:{i:02d}:00', **_old_slip(tmp_path, f'{tag}:{i}')) for i in range(n)]
 
     frz = '2026-11-20T10:00:00'
     for extra in (refused('screen', 11, 'S'), refused('explore', 8, 'E')):
@@ -256,7 +268,7 @@ def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path):
     for r in runs:
         rl.append_row(str(tmp_path / rl.SO_H), rl.SO_H_COLS, dict(run_uid=r['run_uid'], ghi_luc='2026-11-20T09:10:00'))
     runs += [dict(common, stage='explore' if i < 2 else 'screen', run_uid=f'E:{i}', run_outcome='hong_he_do',
-                  fail_cause=rl.C8B_GIO_FAIL, wall_end=f'2026-11-20T{9 if i < 2 else 11:02d}:00:00') for i in range(4)]
+                  wall_end=f'2026-11-20T{9 if i < 2 else 11:02d}:00:00', **_old_slip(tmp_path, f'E:{i}')) for i in range(4)]
     assert rl.confirm_block_problem(runs, ds, 'A-PID', 'A-PID/G', '2026-11-20T10:00:00', ['O1-F05']) is None
 
 

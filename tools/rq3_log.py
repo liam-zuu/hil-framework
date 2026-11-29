@@ -244,6 +244,9 @@ D1_STATES = ('dat', 'truot', 'khong_kiem')
 KHONG_NUT = 'chua_ket_luan_khong_nut'
 C8B_RERUNS_MAX = 3
 C8B_GIO_FORMAT = 'c8b_gio_v1'
+# X3V3-4 (Codex Sol round 3 of the X3 campaign review, 29/11): dem_truot_kiem_gio of a kiem_gio_c8b row older than
+# that column. Only migrate writes it, when it adds the column to a log without it; an empty cell is no such row.
+C8B_LICH_SU = 'lich_su'
 # R134 package (Liam 14/11 CODE_R134 local_eb9f3b5c "duyet goi sua code fix/r134-answers"):
 # (b) S05 v3.13-v3.17 4.7 (iv), R3V-9, O1 v11.10 R4: the boot of gain_send.py --query just before and just after
 #     the run go to the run history (boot_before, boot_after). Both given and equal: one ESP32 boot over the run.
@@ -429,11 +432,12 @@ def append_row(path: str, cols: List[str], row: dict) -> None:
         csv.DictWriter(f, fieldnames=cols, lineterminator='\n').writerow({c: row.get(c, '') for c in cols})
 
 
-def migrate_file(path: str, cols: List[str]) -> str:
+def migrate_file(path: str, cols: List[str], mark=None) -> str:
     """Add the missing columns of `cols` at their place, keep every value. 'ok' / 'migrated' / 'created'.
     Refuses a file with a column S05 does not know (nothing is dropped). The single exception (G32-11): the
     g*_u columns of gate_v3_g1235 (hil 7768134) are dropped when every cell of them is empty; a value in any
-    of them refuses the file (no conversion of gate_v3_g1235 rows)."""
+    of them refuses the file (no conversion of gate_v3_g1235 rows). mark(old header, rows) fills cells of the
+    added columns before the file is written (X3V3-4: _mark_old_d1)."""
     if not os.path.exists(path):
         _write_all(path, cols, [])
         return 'created'
@@ -448,13 +452,25 @@ def migrate_file(path: str, cols: List[str]) -> str:
     extra = [c for c in extra if c not in OLD_GATE_U]
     if extra:
         raise LogError(f'{os.path.basename(path)}: columns not in S05 §6 {extra}; not migrated')
+    if mark is not None:
+        mark(old, rows)
     _write_all(path, cols, rows)
     return 'migrated'
 
 
+def _mark_old_d1(old: List[str], rows: List[dict]) -> None:
+    """X3V3-4: a log whose header has no dem_truot_kiem_gio column was written before that column existed (append_row
+    refuses a log with another header), and so were its kiem_gio_c8b rows: marked C8B_LICH_SU in the added column."""
+    if 'dem_truot_kiem_gio' not in old:
+        for r in rows:
+            if r.get('fail_cause') == C8B_GIO_FAIL:
+                r['dem_truot_kiem_gio'] = C8B_LICH_SU
+
+
 def migrate(ds: str) -> Dict[str, str]:
-    out = {name: migrate_file(os.path.join(ds, name), cols)
-           for name, cols in ((TUNING, TUNING_COLS), (EFFORT, EFFORT_COLS), (HWFAIL, HWFAIL_COLS))}
+    out = {name: migrate_file(os.path.join(ds, name), cols, mark)
+           for name, cols, mark in ((TUNING, TUNING_COLS, _mark_old_d1), (EFFORT, EFFORT_COLS, None),
+                                    (HWFAIL, HWFAIL_COLS, None))}
     if os.path.exists(os.path.join(ds, FREEZE)):              # v3.6 file without stop_cause (v3.7)
         out[FREEZE] = migrate_file(os.path.join(ds, FREEZE), FREEZE_COLS)
     if os.path.exists(os.path.join(ds, SO_H)):
@@ -2475,11 +2491,33 @@ def check_khong_nut_rows(tun: List[dict], ds: str) -> None:
             book[sha] = uid
 
 
+def _old_d1_slip(r: dict, ds: str) -> bool:
+    """X3V3-4: a kiem_gio_c8b row marked C8B_LICH_SU counts as it did before the flag, on its time file read again:
+    the file with the SHA of the row under its run folder, of its task, lost to the D1 check and counted by its own
+    field (what end required of the file then, but for its inputs of GT1-8). The M2 checks of a row with the flag
+    (score source, capture) are not applied."""
+    uid = r.get('run_uid')
+    rd = _results_dir(r, ds)
+    if not rd:
+        raise LogError(f'{uid}: no run folder (results_dir) to find the time file of the row in')
+    g = _time_file_of(rd, r.get('c8b_gio_sha256'), r.get('trajectory'), uid)
+    k1 = g.get('kiem_gio_d1')
+    if (g.get('ok') is not False or g.get('ket_luan') != 'hong_he_do' or not isinstance(k1, dict)
+            or k1.get('trang_thai') != 'truot' or g.get('dem_truot_kiem_gio') is not True):
+        raise LogError(f'{uid}: its time file is not one lost to the D1 time check and counted (ok false, ket_luan '
+                       'hong_he_do, kiem_gio_d1 truot, dem_truot_kiem_gio true)')
+    return True
+
+
 def _clock_slip(r: dict, ds: str) -> bool:
     cause, flag = r.get('fail_cause'), r.get('dem_truot_kiem_gio', '')
     sha = r.get('c8b_gio_sha256', '')
+    if cause == C8B_GIO_FAIL and flag == C8B_LICH_SU:
+        return _old_d1_slip(r, ds)
     if cause == C8B_GIO_FAIL and not flag:
-        return True  # Historical plain D1 rows predate the verified count flag.
+        raise LogError(f"{r.get('run_uid')}: a {C8B_GIO_FAIL} row carries its verified count flag (dem_truot_kiem_gio "
+                       f"true / false); a row older than that column is marked {C8B_LICH_SU} by migrate, an empty "
+                       'cell is not one (X3V3-4)')
     if cause not in (BOOT_FAIL, C8B_GIO_FAIL) or not (flag or sha):
         if flag:
             raise LogError(f"{r.get('run_uid')}: unexpected dem_truot_kiem_gio for {cause}")

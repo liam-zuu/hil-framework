@@ -307,7 +307,7 @@ def test_x3v2_4_plain_d1_cannot_bypass_boot(tmp_path, score_kind):
 
 
 @requires_c8
-def test_x3v2_4_plain_recount_checks_raw_and_reads_legacy(tmp_path):
+def test_x3v2_4_plain_recount_checks_raw_and_refuses_a_blank_flag(tmp_path):
     log, _, _ = joined(tmp_path, 100, marker=False, new_rows=False)
     clock, g = clock_file(log, slipped_frames(tmp_path), ops=())
     assert g['dem_truot_kiem_gio']
@@ -324,9 +324,10 @@ def test_x3v2_4_plain_recount_checks_raw_and_reads_legacy(tmp_path):
         f.write(json.dumps(packet) + '\n')
     with pytest.raises(rl.LogError, match='M2'):
         rl.summary(ds)
-    legacy = dict(row)
-    legacy.pop('dem_truot_kiem_gio', None)
-    assert rl.check_c8b_rows([legacy], ds)[rl.map_key(row)] == 1
+    # X3V3-4: the flag taken off the row just written makes no row of before the flag (those: test_x3v3_4.py)
+    for blank in (dict(row, dem_truot_kiem_gio=''), {k: v for k, v in row.items() if k != 'dem_truot_kiem_gio'}):
+        with pytest.raises(rl.LogError, match='count flag'):
+            rl.check_c8b_rows([blank], ds)
 
 
 @requires_c8

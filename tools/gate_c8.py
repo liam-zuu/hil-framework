@@ -1681,6 +1681,22 @@ def _khoa_gio_ref(kho, fg: dict, w: str) -> dict:
     return kho.by(rest[0].get('sha256'), f'{w}: the lock of the time file', rest[0]['file'])
 
 
+def _copies(goc: str, path: str, sha: str) -> List[str]:
+    """X3V3-4: path, a file of sha256 sha, then every other file under the C8 folder goc with the same bytes: what the
+    sidecars next to one copy of a capture show holds for the capture, whichever copy is named."""
+    if sha256_file(path) != sha:
+        raise GateFileError(f'{path}: not the ESP32 log the time file read (sha256.esp32)')
+    size, out = os.path.getsize(path), [path]
+    for root, dirs, names in os.walk(goc):
+        dirs.sort()
+        for n in sorted(names):
+            p = os.path.join(root, n)
+            if os.path.isfile(p) and os.path.getsize(p) == size and not os.path.samefile(p, path) \
+                    and sha256_file(p) == sha:
+                out.append(p)
+    return out
+
+
 def _m2(fg, ops, w, *, root=None, log_path=None):
     _m2_flags(fg, ops, w)
     if not fg['dem_truot_kiem_gio']:
@@ -1690,7 +1706,9 @@ def _m2(fg, ops, w, *, root=None, log_path=None):
     import c8b_gio as gio
     try:
         if 'boot' not in ops:
-            gio.check_plain_d1_log(log_path, root, fg['sha256']['esp32'])
+            esp = fg['sha256']['esp32']
+            for p in _copies(root, log_path, esp):
+                gio.check_plain_d1_log(p, root, esp)
             return
         if not _hex64(fg['sha256'].get('boot_raw')):
             raise GateFileError(f'{w}: M2 needs the SHA of the raw boot evidence')
