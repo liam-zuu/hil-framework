@@ -500,6 +500,15 @@ def test_c9d4_lost_runs_of_the_block_are_out_of_the_denominator(demo_ds, tmp_pat
     assert {r['campaign']: r for r in _summary(demo_ds)}['A-LADRC']['stop_reason_check'] == 'ok'
 
 
+def _stub_count(monkeypatch):
+    """M2 direction (i) (Liam 29/11): a kiem_gio_c8b count is recomputed from a real capture (test_x3_m2r); these
+    tests check the stop rule of the confirmation with FAKE captures, so the recount is stubbed: the time file is
+    read for its SHA and counted."""
+    monkeypatch.setattr(rl, '_read_clock_evidence',
+                        lambda path, task, rd, *, boot, row=None: (rl.sha256_file(path), not boot, None))
+    monkeypatch.setattr(rl, '_clock_slip', lambda r, ds: r.get('fail_cause') == rl.C8B_GIO_FAIL)
+
+
 def _fake_gio(folder, task, run):
     """Give each capture its own IMU lead so that its D1 lower bound exceeds its upper bound."""
     import c8b_gio
@@ -514,7 +523,8 @@ def _fake_gio(folder, task, run):
     return clock
 
 
-def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path):
+def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     # GT1-2 (Codex round 1 of CODE_GATE; Liam 17/11 at CODE_GATE "Sửa theo bảng (Recommended)"): two dat confirmed at
     # so-h, then four runs that failed the C8b time check at the same level: the level is chua_ket_luan (O1 3.5
     # v11.37), so neither freeze nor the summary takes khoi_xac_nhan_dat
@@ -528,7 +538,8 @@ def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, t
         rl.begin(demo_ds, 'FAKE-confirm', 'A-LADRC', 'HW', 'LADRC', 'O1-F05', '0.5', 'confirm',
                  gain_set='A-LADRC/G01', block_id='K1')
         rl.step(demo_ds, 'run')
-        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder)
+        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder,
+               queries=rl.fake_queries())                               # M2R-5
     with pytest.raises(rl.LogError, match='C8b time check'):
         _freeze_ok(demo_ds, tmp_path)
     gfile = fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC'))
@@ -539,7 +550,9 @@ def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, t
     assert s['stop_reason_check'] == 'mismatch' and s['san_gio_c8b_dung'] == 'A-LADRC/G01 O1-F05@0.5'
 
 
-def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirmation(demo_ds, tmp_path, no_moc):
+def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirmation(demo_ds, tmp_path, no_moc,
+                                                                                         monkeypatch):
+    _stub_count(monkeypatch)
     # GT2-2 (Codex round 2 of CODE_GATE; Liam 17/11 at CODE_GATE "Sửa 4 + Codex vòng 3 (Recommended)"): the gate of
     # the demo has O1-F05 only; O1-F08 of the set stopped in explore runs; the F05 block confirms
     for i in range(4):
@@ -548,7 +561,8 @@ def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirma
         p = _fake_gio(folder, 'O1-F08', i)
         rl.begin(demo_ds, 'FAKE-explore', 'A-LADRC', 'HW', 'LADRC', 'O1-F08', '0.8', 'explore', gain_set='A-LADRC/G01')
         rl.step(demo_ds, 'run')
-        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder)
+        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder,
+               queries=rl.fake_queries())                               # M2R-5
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     for u in uids:
         rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))

@@ -40,6 +40,20 @@ def _write(tmp_path, d, name='gate_c8.json'):
 
 # ── 6.5: rq3_log against the gate file ──
 
+@pytest.fixture(autouse=True)
+def fake_recount(monkeypatch):
+    """M2 direction (i) (Liam 29/11): a kiem_gio_c8b run counts on its time file recomputed from a real capture
+    (rq3_log._recount; the real recount is tested in test_x3_m2r). The FAKE captures of this module cannot be
+    recomputed, so the rule tests here take the count the FAKE time file states: a lost D1 slip without operation."""
+    def recount(clock, capture, rd, inputs, row):
+        k1 = clock.get('kiem_gio_d1') if isinstance(clock.get('kiem_gio_d1'), dict) else {}
+        ops = sorted((k1.get('truoc_boot') or {}).get('thao_tac') or [])
+        dem = (clock.get('ok') is False and clock.get('ket_luan') == 'hong_he_do' and k1.get('trang_thai') == 'truot'
+               and clock.get('dem_truot_kiem_gio') is True and not ops)
+        return dict(dem=dem, trang_thai=k1.get('trang_thai'), thao_tac=ops, out=clock)
+    monkeypatch.setattr(rl, '_recount', recount)
+
+
 @pytest.fixture
 def ds(tmp_path):
     d = str(tmp_path / 'ds')
@@ -426,7 +440,7 @@ def test_c8b_check_needs_its_file_ok_false(ds):
     kw = dict(completed=1, results_dir=str(tmp), queries=rl.fake_queries())
     with pytest.raises(rl.LogError, match='go together'):
         rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, **kw)
-    with pytest.raises(rl.LogError, match='ok false'):
+    with pytest.raises(rl.LogError, match='not a counted slip'):                 # M2: the count is that of the run recomputed
         rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=_gio(tmp, 'okt', ok=True), **kw)
     with pytest.raises(rl.LogError, match='ok false'):
         rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=_gio(tmp, 'fmt', fmt='x'), **kw)
@@ -450,7 +464,7 @@ def test_c8b_check_counts_only_a_lost_verdict(ds):
     before = open(path, encoding='utf-8').read() if os.path.isfile(path) else ''
     for name, kl in (('chua', 'chua_ket_luan'), ('none', None), ('okv', 'ok')):
         g = _gio(tmp, name, ket_luan=kl)                                 # None: written as null
-        with pytest.raises(rl.LogError, match='not hong_he_do'):
+        with pytest.raises(rl.LogError, match='not a counted slip'):
             rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=g, **kw)
     after = open(path, encoding='utf-8').read() if os.path.isfile(path) else ''
     assert after == before
@@ -469,11 +483,11 @@ def test_f11_only_a_d1_slip_is_a_kiem_gio_c8b_run(ds):
     kw = dict(completed=1, results_dir=str(tmp), queries=rl.fake_queries())
     for name, st in (('d1dat', 'dat'), ('d1kk', 'khong_kiem')):
         g = _gio(tmp, name, kiem_gio_d1=dict(trang_thai=st), cap_dem=dict(truot=True))
-        with pytest.raises(rl.LogError, match='only a slip of the D1 time check'):
+        with pytest.raises(rl.LogError, match='not a counted slip'):
             rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=g, **kw)
-    with pytest.raises(rl.LogError, match='no kiem_gio_d1 block'):
+    with pytest.raises(rl.LogError, match='not a counted slip'):
         rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=_gio(tmp, 'old', kiem_gio_d1=None), **kw)
-    with pytest.raises(rl.LogError, match='dem_truot_kiem_gio false'):                     # M2: a boot slip
+    with pytest.raises(rl.LogError, match='not a counted slip'):                     # M2: a boot slip
         rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=_gio(tmp, 'boot', dem_truot_kiem_gio=False), **kw)
     with pytest.raises(rl.LogError, match='no dem_truot_kiem_gio'):
         rl.end(d, 'hong_he_do', fail_cause=rl.C8B_GIO_FAIL, c8b_gio=_gio(tmp, 'nodem', dem_truot_kiem_gio=None), **kw)
@@ -540,7 +554,7 @@ def matched_boot(tmp_path_factory):
     assert G.main(['--frames', frames, '--esp32', log_name, '--task', 'O1-F05', '--score', str(score),
                    '--out', str(path)]) == 0
     d = json.loads(path.read_bytes())
-    assert d['dem_truot_kiem_gio'] and d['kiem_gio_d1']['L_le_U'] and not d['kiem_gio_d1']['ghep_ok']
+    assert not d['dem_truot_kiem_gio'] and d['kiem_gio_d1']['L_le_U'] and not d['kiem_gio_d1']['ghep_ok']   # P-A
     return folder
 
 
@@ -574,7 +588,7 @@ def test_x3v2_3_covered_idle_log_cannot_prove_d1(ds, consumer):
         del clock['sha256']['boot_raw']
         with pytest.raises(GC.GateFileError, match='M2'):
             GC._m2(clock, ['boot'], 'file_gio')
-        with pytest.raises(GC.GateFileError, match='raw'):
+        with pytest.raises(GC.GateFileError, match='M2R-4'):            # recomputed: the capture has no events file
             GC._m2(clock, ['boot'], 'file_gio', root=str(tmp), log_path=str(log))
         return
     with open(gio, 'w', encoding='utf-8') as f:
@@ -583,16 +597,16 @@ def test_x3v2_3_covered_idle_log_cannot_prove_d1(ds, consumer):
         row = dict(run_uid='S:1', trajectory='O1-F05', platform='HW', run_outcome='hong_he_do',
                    fail_cause=rl.BOOT_FAIL, results_dir=str(tmp), esp32_log=log.name, gain_set_id='G01',
                    c8b_gio_sha256=rl.sha256_file(gio), dem_truot_kiem_gio='true')
-        with pytest.raises(rl.LogError, match='D1 slip'):
+        with pytest.raises(rl.LogError, match='P-A'):
             rl.check_c8b_rows([row], d)
         return
     rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
-    with pytest.raises(rl.LogError, match='D1 slip'):
+    with pytest.raises(rl.LogError, match='P-A'):
         rl.end(d, 'hong_he_do', fail_cause=rl.BOOT_FAIL, c8b_gio=gio, results_dir=str(tmp), esp32_log=log.name)
     assert not rl.read_rows(os.path.join(d, rl.TUNING))
 
 
-def test_x3v2_3_k_checks_locked_f_upper_bound(ds, matched_boot):
+def test_x3v2_3_k_boot_run_is_never_counted(ds, matched_boot):
     import c8b_gio as G
     from test_c8b_gio_k import _f_file
     d, _, tmp = ds
@@ -603,14 +617,13 @@ def test_x3v2_3_k_checks_locked_f_upper_bound(ds, matched_boot):
     assert G.main(['--frames', str(folder / 'frames.csv'), '--esp32', str(log), '--task', 'O1-K1', '--score',
                    str(folder / 'score.json'), '--u-tu-luot-F', str(f_clock), '--out', str(path)]) == 0
     clock = json.loads(path.read_bytes())
-    assert clock['dem_truot_kiem_gio'] and clock['kenh_xet'] == ['speed_cnt']
+    assert clock['dem_truot_kiem_gio'] is False and clock['kenh_xet'] == ['speed_cnt']          # P-A
     row = dict(run_uid='S:1', trajectory='O1-K1', platform='HW', run_outcome='hong_he_do', gain_set_id='G01',
                fail_cause=rl.BOOT_FAIL, results_dir=str(folder), esp32_log=log.name,
-               c8b_gio_sha256=rl.sha256_file(path), dem_truot_kiem_gio='true')
-    assert rl.check_c8b_rows([row], d)[rl.map_key(row)] == 1
-    f_clock.write_text('{}', encoding='utf-8')
-    with pytest.raises(rl.LogError, match='M2'):
-        rl.check_c8b_rows([row], d)
+               c8b_gio_sha256=rl.sha256_file(path), dem_truot_kiem_gio='false')
+    assert rl.check_c8b_rows([row], d).get(rl.map_key(row), 0) == 0
+    with pytest.raises(rl.LogError, match='P-A'):
+        rl.check_c8b_rows([dict(row, dem_truot_kiem_gio='true')], d)
 
 
 @pytest.mark.parametrize('defect', ['review', 'components', 'empty', 'hole', 'short', 'reset', 'another_log', 'bounds',
@@ -661,44 +674,26 @@ def test_x3cd_5_refuses_unproven_preboot_slip(ds, defect):
     assert not rl.read_rows(os.path.join(d, rl.TUNING))
 
 
-@pytest.mark.parametrize('defect,reason', [
-    ('kenh', 'missing judged channel'), ('bounds', 'L_le_U'), ('kiem', 'boot time'), ('t_boot_log_s', 'boot time'),
-    ('excluded_channel', 'marked as excluded'), ('truncated_log', 'no column'),
-])
-def test_x3cd_5_rechecks_measurements_before_counting(ds, matched_boot, defect, reason):
+def test_x3cd_5_a_matched_boot_slip_is_never_counted(ds, matched_boot):
+    # P-A (Liam 29/11): was test_x3cd_5_rechecks_measurements_before_counting (the J5-9 pre-boot replay); a boot run
+    # with a slip on its old rows is not counted, and a row or file saying it is, is refused
     d, _, tmp = ds
     rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
     before, _ = rl.fake_queries()
     _, after = rl.fake_queries(boot='12345678')
     gio, log = _copy_matched_boot(matched_boot, tmp, 'fit_slip')
-    # Valid second way to slip: ordered bounds, one judged channel failed, the whole window in the run log.
     row = rl.end(d, 'hong_he_do', completed=1, results_dir=str(log.parent), queries=(before, after),
                  fail_cause=rl.BOOT_FAIL, c8b_gio=gio, esp32_log=log.name)
-
+    assert row['dem_truot_kiem_gio'] == 'false' and rl.c8b_refusals([row], d).get(rl.map_key(row), 0) == 0
+    with pytest.raises(rl.LogError, match='P-A'):
+        rl.c8b_refusals([dict(row, dem_truot_kiem_gio='true')], d)
     with open(gio, encoding='utf-8') as f:
         clock = json.load(f)
-    if defect == 'bounds':
-        del clock['L_s'], clock['U_s']
-    elif defect == 't_boot_log_s':
-        del clock['kiem'][defect]
-    elif defect == 'excluded_channel':
-        clock['kenh']['speed_cnt']['xet'] = False
-    elif defect == 'truncated_log':
-        log.write_text('timestamp_us\n1000000\n1050000\n', encoding='utf-8')
-        clock['sha256']['esp32'] = rl.sha256_file(log)
-        score = log.parent / 'score.json'
-        score.write_text(json.dumps(dict(esp32_sha256=clock['sha256']['esp32'],
-                                         frames_sha256=clock['sha256']['frames'], thao_tac=['boot'])))
-        clock['thao_tac_nguon']['sha256'] = rl.sha256_file(score)
-    else:
-        del clock[defect]
+    clock['dem_truot_kiem_gio'] = True
     with open(gio, 'w', encoding='utf-8') as f:
         json.dump(clock, f)
-    # Model a row saved by the old writer. Both SHAs still match the files on disk.
-    row['c8b_gio_sha256'] = rl.sha256_file(gio)
-    rl._write_all(os.path.join(d, rl.TUNING), rl.TUNING_COLS, [row])
-    with pytest.raises(rl.LogError, match=reason):
-        rl.summary(d)
+    with pytest.raises(rl.LogError, match='P-A'):
+        rl.c8b_refusals([dict(row, c8b_gio_sha256=rl.sha256_file(gio))], d)
 
 
 def test_x3_16_cd_boot_with_independent_clock_slip(ds, matched_boot):
@@ -711,15 +706,11 @@ def test_x3_16_cd_boot_with_independent_clock_slip(ds, matched_boot):
     row = rl.end(d, 'hong_he_do', completed=1, results_dir=str(log.parent), queries=(before, after),
                  fail_cause=rl.BOOT_FAIL, c8b_gio=gio, esp32_log=log.name)
     assert row['fail_cause'] == rl.BOOT_FAIL and row['c8b_gio_sha256'] == rl.sha256_file(gio)
-    assert row['dem_truot_kiem_gio'] == 'true'
+    assert row['dem_truot_kiem_gio'] == 'false'                                # P-A: never counted
     rows = rl.read_rows(os.path.join(d, rl.TUNING))
-    assert rl.c8b_refusals(rows)[rl.map_key(row)] == 1
-    wrong_log = log.parent / 'other_run.csv'
-    wrong_log.write_text('timestamp_us\n', encoding='utf-8')
-    with pytest.raises(rl.LogError, match='ESP32 log of the run'):
-        rl.c8b_refusals([dict(row, esp32_log=wrong_log.name)], d)
-    assert next(r for r in rl.summary(d) if r['campaign'] == 'A-PID')['san_gio_c8b_n'] == '1'
-    for i in range(3):
+    assert rl.c8b_refusals(rows).get(rl.map_key(row), 0) == 0
+    assert 'san_gio_c8b_n' not in next(r for r in rl.summary(d) if r['campaign'] == 'A-PID')
+    for i in range(4):                                                          # four plain slips stop the level
         _lost_gio(d, tmp, f'plain_slip_{i}')
     with pytest.raises(rl.LogError, match='stopped after 3 reruns'):
         rl.begin(d, 'S', 'A-PID', 'HW', 'PID', 'O1-F05', '0.5', 'screen', gain_set='A-PID/G01')
@@ -737,10 +728,10 @@ def test_x3_16_cd_no_independent_slip_or_boot_outside_window(ds):
     kw = dict(completed=1, results_dir=str(tmp), queries=(before, after), fail_cause=rl.BOOT_FAIL)
     tb = dict(co_boot=True, du_cua_so=True, t_boot_log_s=1.5, trang_thai='truot', thao_tac=['boot'])
     slip = dict(trang_thai='truot', truoc_boot=tb)
-    with pytest.raises(rl.LogError, match='window'):
+    with pytest.raises(rl.LogError, match='P-A'):                                 # a boot run never counts
         rl.end(d, 'hong_he_do', c8b_gio=_gio(tmp, 'short', kiem_gio_d1=slip, cua_so_ghep_log_s=[1, 2]), **kw)
     no_boot = dict(trang_thai='truot', truoc_boot=dict(tb, thao_tac=[], t_boot_log_s=3.0))
-    with pytest.raises(rl.LogError, match='thao_tac'):
+    with pytest.raises(rl.LogError, match='P-A'):
         rl.end(d, 'hong_he_do', c8b_gio=_gio(tmp, 'conflict', kiem_gio_d1=no_boot, cua_so_ghep_log_s=[1, 2]), **kw)
     tb.update(du_cua_so=False, trang_thai='khong_kiem')
     path = _gio(tmp, 'short2', kiem_gio_d1=slip, cua_so_ghep_log_s=[1, 2], dem_truot_kiem_gio=False)

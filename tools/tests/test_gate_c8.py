@@ -1426,7 +1426,8 @@ def test_gc6_2_lost_kinds_from_the_sources(tmp_path):
     assert GC._lost_kinds(fc, None, [], [dict(outcome='dat'), dict(outcome='hong_he_do')], 'x') == set()
     with pytest.raises(GC.GateFileError, match='c8b_luoi rule'):
         GC._lost_kinds(dict(fc, loai_hong=[]), None, [], [dict(outcome='dat'), dict(outcome='hong_he_do')], 'x')
-    # M2 counted on a gain load error without a boot (Codex round 2)
+    # M2 counted on a gain load error without a boot (Codex round 2). Since M2 direction (i) (Liam 29/11) every time
+    # file that reports a D1 slip is recomputed from the capture: these FAKE files beside a FAKE log are refused by M2
     lk = dict(loai_hong=['thao_tac'])
     for name, ops, tb, dem, msg in [
             ('e3', ('loi_nap_gain',), dict(co_boot=False, t_boot_log_s=None, du_cua_so=True, trang_thai='truot',
@@ -1436,13 +1437,13 @@ def test_gc6_2_lost_kinds_from_the_sources(tmp_path):
                                   thao_tac=['boot']), True, 'M2'),
             # Codex round 3: co_boot false on a boot run, the slip counted
             ('f2', ('boot',), dict(co_boot=False, t_boot_log_s=None, du_cua_so=False, trang_thai=None,
-                                   thao_tac=['boot']), True, 'co_boot'),
+                                   thao_tac=['boot']), True, 'M2'),
             # an independent slip before the boot not counted: refused too (the counter is recomputed both ways)
             ('f3', ('boot',), dict(co_boot=True, t_boot_log_s=5.0, du_cua_so=True, trang_thai='truot',
                                    thao_tac=['boot']), False, 'M2'),
             # Codex round 4: a boot without its time in the log, the whole window claimed before it
             ('f4', ('boot',), dict(co_boot=True, t_boot_log_s=None, du_cua_so=True, trang_thai='truot',
-                                   thao_tac=['boot']), True, 'without a boot time')]:
+                                   thao_tac=['boot']), True, 'M2')]:
         d, goc = build_c8(tmp_path / name)
         _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=dem, ops=ops, luoi_kw=lk,
                   gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=dem,
@@ -1455,7 +1456,7 @@ def test_gc6_2_lost_kinds_from_the_sources(tmp_path):
     _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=True, ops=('boot',), luoi_kw=lk,
               gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=True,
                           kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
-    with pytest.raises(GC.GateFileError, match='M2 needs the SHA of the raw boot evidence'):
+    with pytest.raises(GC.GateFileError, match='M2R-4'):                # P-A: the sidecars of the capture first
         GC.check_nguon(d, goc)
 
 
@@ -2290,13 +2291,14 @@ def _rewrite_nodes(goc, d, x, edit, h1=False):
 
 
 def test_round5_m2_window_before_the_boot(tmp_path):
-    """GC6-2: du_cua_so only when the window of the check ends before the boot (c8b_gio f11)."""
+    """GC6-2 after P-A (Liam 29/11): a reported slip of a boot run is recomputed from the capture (M2), never
+    counted on du_cua_so."""
     tb = dict(co_boot=True, t_boot_log_s=5.0, du_cua_so=True, trang_thai='truot', thao_tac=['boot'])
     d, goc = build_c8(tmp_path)
     _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=True, ops=('boot',), luoi_kw=dict(loai_hong=['thao_tac']),
               gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=True, cua_so_ghep_log_s=[1.0, 9.0],
                           kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
-    with pytest.raises(GC.GateFileError, match='without a boot time'):
+    with pytest.raises(GC.GateFileError, match='M2'):
         GC.check_nguon(d, goc)
 
 
@@ -2708,7 +2710,7 @@ def _only_lost(goc, d, o, **kw):
     return ci
 
 
-def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path):
+def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path, monkeypatch):
     o = 'O1-F08_PID'
     d, goc = build_c8(tmp_path / 'a')
     _only_lost(goc, d, o)
@@ -2741,7 +2743,9 @@ def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path):
         _ghep(goc, o_hong_theo_liam={'O1-F11_PID': LIAM_HONG})
     with pytest.raises(GC.GateFileError, match='ngay'):
         _ghep(goc, o_hong_theo_liam={o: dict(LIAM_HONG, ngay='22/11')})
-    # a cell closed at its cap (dong_tran) is no cell kept lost by Liam
+    # a cell closed at its cap (dong_tran) is no cell kept lost by Liam. The chain rule only: the four FAKE counted
+    # slips are not recomputed here (M2 direction (i): test_x3_m2r, test_x3v3_4)
+    monkeypatch.setattr(GC, '_m2', lambda *a, **k: None)
     d, goc = build_c8(tmp_path / 'c')
     tb = dict(co_boot=False, t_boot_log_s=None, du_cua_so=False, trang_thai=None, thao_tac=[])
     ci = next(i for i, c_ in enumerate(d['o_c8']) if c_['o'] == o)
@@ -2755,6 +2759,7 @@ def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path):
     assert next(c_ for c_ in _ghep(goc, ho_so='chuan_u/ho_so_c.json')['o_c8'] if c_['o'] == o)['trang_thai'] == 'dong_tran'
     with pytest.raises(GC.GateFileError, match="chain gives 'dong_tran'"):
         _ghep(goc, ho_so='chuan_u/ho_so_c2.json', o_hong_theo_liam={o: LIAM_HONG})
+    monkeypatch.undo()
     # a run lost to an operation is run again whatever the record (J v6 section 5)
     d, goc = build_c8(tmp_path / 'b')
     _only_lost(goc, d, o, lh=['thao_tac', 'he_do'], ops=('boot',))

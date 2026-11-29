@@ -290,9 +290,10 @@ def _f11_case(st_fail, t_boot, cw_end, tt=()):
 
 @pytest.mark.parametrize('fail,t_boot,cw_end,dem,truoc', [
     (True, None, 10.0, True, None),               # failed, no boot: counts
-    (True, 12.0, 10.0, True, 'truot'),            # failed on rows all before the boot (whole window before): counts
-    (True, 8.0, 10.0, False, 'khong_kiem'),       # the window reaches past the boot: not independent, not counted
-    (False, 12.0, 10.0, False, 'dat'),
+    # P-A (Liam 29/11, X3 M2 direction (i); J5-9 dropped): a boot run never counts, no pre-boot result is kept
+    (True, 12.0, 10.0, False, None),              # failed on rows all before the boot: not counted any more
+    (True, 8.0, 10.0, False, None),
+    (False, 12.0, 10.0, False, None),
 ])
 def test_m2_boot_and_the_clock_check_count(fail, t_boot, cw_end, dem, truoc):
     # the boot comes from the scorer's thao_tac (one source, CODE 19/11); t_boot_log_s is its time in the log
@@ -329,10 +330,10 @@ def test_m2_reset_n_is_not_a_boot(tmp_path):
 
 
 def test_m2_boot_from_the_score_without_its_time_not_counted():
-    # a boot told by the scorer, its time not in the log rows (one boot per file): not independent evidence (J5-9)
+    # a boot told by the scorer: never counted (P-A, Liam 29/11), no boot time, no pre-boot result
     r = _f11_case(True, None, 10.0, ('boot',))
     tb = r['kiem_gio_d1']['truoc_boot']
-    assert tb['co_boot'] and not tb['du_cua_so'] and tb['trang_thai'] == 'khong_kiem' and 'ly_do' in tb
+    assert tb['co_boot'] and not tb['du_cua_so'] and tb['trang_thai'] is None and 'P-A' in tb['ly_do']
     assert r['dem_truot_kiem_gio'] is False
 
 

@@ -227,18 +227,17 @@ def test_x3_11_k_speed_and_n3_share_condition_key(tmp_path):
 
 
 def _old_slip(tmp_path, uid):
-    """X3V3-4: the clock columns of a kiem_gio_c8b row of before the count flag (marked by migrate) and its time file."""
-    folder = tmp_path / uid.replace(':', '_')
-    folder.mkdir()
-    clock = folder / 'c8b_gio.json'
-    clock.write_text(json.dumps(dict(format=rl.C8B_GIO_FORMAT, task='O1-F05', ok=False, ket_luan='hong_he_do',
-                                     kiem_gio_d1=dict(trang_thai='truot'), dem_truot_kiem_gio=True,
-                                     sha256=dict(esp32='1' * 64, frames='2' * 64), FAKE=uid)), encoding='utf-8')
-    return dict(fail_cause=rl.C8B_GIO_FAIL, dem_truot_kiem_gio=rl.C8B_LICH_SU, results_dir=str(folder),
-                c8b_gio_sha256=rl.sha256_file(str(clock)))
+    """The clock columns of a counted kiem_gio_c8b row. M2 direction (i) (Liam 29/11): a count is recomputed from a
+    real capture (test_x3_m2r); these tests check the rerun-stop rule only, with the count stubbed (_stub_count)."""
+    return dict(fail_cause=rl.C8B_GIO_FAIL, dem_truot_kiem_gio='true', c8b_gio_sha256='3' * 64)
 
 
-def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
+def _stub_count(monkeypatch):
+    monkeypatch.setattr(rl, '_clock_slip', lambda r, ds: r.get('fail_cause') == rl.C8B_GIO_FAIL)
+
+
+def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     # enough kiem_gio_c8b refusals to stop the level (> C8B_RERUNS_MAX), but each set only after frozen_at (screen)
     # or in explore: neither is history of the block; the same refusals before frozen_at in screen do stop it
     ds = str(tmp_path)
@@ -260,7 +259,8 @@ def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
     assert why and 'stopped after' in why
 
 
-def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path):
+def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     ds = str(tmp_path)
     common = dict(campaign='A-PID', platform='HW', trajectory='O1-F05', speed_mps='0.5', gain_set_id='A-PID/G')
     runs = [dict(common, stage='confirm', block_id='B', run_uid=f'B:{i}', run_outcome='dat',
