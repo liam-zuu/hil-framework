@@ -984,6 +984,7 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
 @needs_dll
 def test_w_budget_published_before_search_and_reused_on_rerun(tmp_path, monkeypatch, capsys):
     import json
+    import hashlib
     from pathlib import Path
     import yaml
     import s03_w
@@ -1011,6 +1012,15 @@ def test_w_budget_published_before_search_and_reused_on_rerun(tmp_path, monkeypa
         sweep_clock=lambda: pytest.fail('recalibrated a locked budget'))
     assert code == 0 and budgets[1] == budgets[0]
     assert yaml.safe_load(calls.seen['meta_at_first_run'])['N_W'] == 28802
+    # RX5-13: the budget source is recorded; another gate-speed set refuses the locked budget
+    src = yaml.safe_load((rerun / 'meta.yaml').read_text(encoding='utf-8'))['w_budget_source']
+    assert src['sha256'] == hashlib.sha256((out / 'meta.yaml').read_bytes()).hexdigest()
+    assert src['gate_speeds'] == [0.2, 0.8]
+    code, other, *_ = _run_main(tmp_path/'other', monkeypatch, capsys,
+        argv=['--mu', '0.5', '--trial', '--gate-speeds', '0.2', '--w-budget-meta', str(out/'meta.yaml')],
+        sweep_clock=lambda: pytest.fail('ran with a budget of another run'))
+    assert code == 2 and 'N_W is locked to its run' in yaml.safe_load(
+        (other / 'meta.yaml').read_text(encoding='utf-8'))['status']
     for root in (out, rerun):
         notes = json.loads((root/'sealed'/'notes.json').read_bytes())
         phase = next(p for p in notes['pha'] if p['pha'] == 'W')
@@ -1044,6 +1054,7 @@ def test_w_budget_fixed_check_is_public_and_runs_before_start_sets(tmp_path, mon
     sentence = 'dừng trước phép tìm W: N_W nhỏ hơn 14 400'
     if not stops:
         assert called and meta['N_W'] == 14400 and sentence not in console
+        assert any(i.startswith('W reconciliation') for i in meta['interpretations'])     # RX5-11
         return
     assert code == 2 and not called and meta['N_W'] == 14399
     assert f'{sentence} (N_W=14399)' in console and meta['status'] == f'{sentence} (N_W=14399)'

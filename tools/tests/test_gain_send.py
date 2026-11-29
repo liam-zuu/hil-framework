@@ -819,3 +819,11 @@ def test_cq2_three_mu_of_the_controller_is_never_overridden(fake, tmp_path, caps
     base = args(fake, '--ctrl', 'PID', '--id', '3', '--gains', gains_arg(PID), '--s04-run', str(run))
     assert gs.main(base + ['--liam-da-quyet', 'Liam checked']) == 5
     assert capsys.readouterr().out.rstrip().endswith('#ket_qua,ma=5') and fake.received == []
+
+
+def test_rx5_20_negative_gain_refused_in_binary64():
+    """RX5-20: a gain below 0 in binary64 is refused before float32 (-1e-46 would become -0.0)."""
+    g = dict(PID)
+    g['ki_xy'] = -1e-46
+    with pytest.raises(gs.UsageError, match='negative'):
+        gs.normalize('PID', g)

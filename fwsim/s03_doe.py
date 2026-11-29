@@ -110,6 +110,7 @@ import json
 import math
 import os
 import pickle
+import re
 import struct
 import subprocess
 import sys
@@ -1217,6 +1218,12 @@ def read_w_budget(path):
             raise ValueError('T_W_hours and s_c must be finite and positive')
         if type(n_w) is not int or n_w < 0:
             raise ValueError('N_W must be a nonnegative integer')
+        # RX5-13: the run the budget came from (file SHA-256, its DLL and gate speeds) for meta.yaml
+        dll = re.search(r'^\s+dll_sha256: ([0-9a-f]{64})', meta, re.M)
+        gate = meta_value(meta, 'gate_speeds') if 'gate_speeds:' in meta else None
+        read_w_budget.source = dict(file=os.path.abspath(path),
+                                    sha256=sha256_file(path),
+                                    dll_sha256=dll.group(1) if dll else None, gate_speeds=gate)
         return hours, s_c, n_w
     except (KeyError, OSError, ValueError, OverflowError) as exc:
         raise S03Stop(f'invalid --w-budget-meta: {exc}') from exc
@@ -1506,6 +1513,7 @@ gate_speeds: {json.dumps(gate)}
 controllers: {json.dumps(a.controllers)}
 factors: {json.dumps(FACTORS)}
 machine: {json.dumps(machine)}
+w_budget_source: {json.dumps(getattr(read_w_budget, 'source', None) if a.w_budget_meta else None)}   # RX5-13: --w-budget-meta file, SHA-256, its DLL and gate speeds
 T_W_hours: {json.dumps(a.t_w_hours)}
 T_W: {json.dumps(a.t_w_hours * 3600 if a.t_w_hours is not None else None)}  # seconds
 s_c: {json.dumps(s_c)}  # mean seconds per serial default-check run at active sweep speeds x gate speed count / jobs (original calibration on rerun)
@@ -1529,6 +1537,7 @@ test_set: {json.dumps(tset)}
 sang_loc: {json.dumps(sang_plan, ensure_ascii=False)}   # PLAN of S03 3.1b (item 10, 8.10): mode, m_min, T_max, the formula of N, the numbers-file info; NOTHING of the results of the step
 kep_channel: {str(kep_channel).lower()}                 # fwsim.kep_cols of the DLL: the kep_frac columns are filled only when true
 interpretations:   # of this script, not written in S03 v8 / O1 v7; Liam or THESIS correct if wrong
+  - "W reconciliation (S03 3.1a steps 3-4, RX5-11): the first F phase runs the chain of outward checks to its end; then each loop encloses the replayed witnesses once and runs ONE F round (continuing and new F checks together, in search-key order); with enough N_W both readings give the same W, with N_W short the granted checks can differ (both deterministic)"
   - "completion: conditions 1, 5 at the instant, conditions 2 and 3 together as the trailing unbroken t_d window (condition 2 over the window: L63 (2), Liam 07/11), condition 4 strictly before the deadline; after a tracking error that came before the progress, the window runs to the deadline (o1_feasibility.evaluate_v7)"
   - "sweep level rule: a point is 'completing' only with y1 'true' at every gate speed (inconclusive breaks the run)"
   - "inner box trigger: corners with y1 'false' only (inconclusive not counted)"
@@ -1604,6 +1613,11 @@ files:
                                                    r=a.screen_r, che_do=screening)   # 8.9, C3-36
         if a.w_budget_meta:
             a.t_w_hours, s_c, n_w = read_w_budget(a.w_budget_meta)
+            src_w = read_w_budget.source            # RX5-13: refused when the DLL or gate speeds differ
+            if src_w['dll_sha256'] != sha256_file(a.dll) or src_w['gate_speeds'] != gate:
+                raise S03Stop(f'--w-budget-meta: the budget run had DLL {str(src_w["dll_sha256"])[:12]} and gate '
+                              f'speeds {src_w["gate_speeds"]}, this run {sha256_file(a.dll)[:12]} and {gate}: '
+                              'N_W is locked to its run (S03 3.1a); a rerun for that change is decided by Liam (S03 8)')
         elif not math.isfinite(a.t_w_hours or 0) or (a.t_w_hours or 0) <= 0:
             raise S03Stop('declare finite positive --t-w-hours or reuse --w-budget-meta')
         if not is_trial:

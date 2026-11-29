@@ -678,3 +678,11 @@ def test_x5s6_sealed_journal_keeps_the_per_run_fields(tmp_path, monkeypatch):
     assert runs[.8]['g4_state'] == 'khong_dat' and runs[.8]['status'] == 'ok'
     assert all(k in runs[.2] for k in ['pen_' + q for q in s4.PEN_KEYS] + ['g3_state', 'g5_state'])
     json.dumps(result, allow_nan=False)                                  # the journal line stays JSON
+
+
+def test_rx5_12_search_size_other_than_24_by_20_only_in_tests(tmp_path, monkeypatch):
+    """RX5-12 (S03 3.1a): each W search is charged 480, the 24 x 20 search; another size is refused
+    outside a test."""
+    monkeypatch.delenv('PYTEST_CURRENT_TEST', raising=False)
+    with pytest.raises(ValueError, match='480 per search'):
+        w.build(tmp_path, {}, DEFAULTS, {}, 480, '', [.2], .5, 1, population=4, generations=1)

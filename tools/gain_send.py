@@ -156,6 +156,8 @@ def normalize(ctrl: str, gains: dict) -> dict:
             raise UsageError(f'gain {k}={v!r} is not a number that fits a float')
         if not math.isfinite(x):
             raise UsageError(f'gain {k}={v!r} is not finite')
+        if x < 0:                           # RX5-20: the rule of chep_luot_A.mien_rows, in binary64
+            raise UsageError(f'gain {k}={v!r} is negative')
         g[name] = f32(x)
     want = NAMES[ctrl]
     missing = [n for n in want if n not in g]

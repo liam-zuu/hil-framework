@@ -2100,9 +2100,18 @@ def main():
         L = lock['controllers'][ctrl]
         ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], os.path.join(a.out, '_work'), jobs=a.jobs)
         runs.append(ControllerBudget(ev, L, a.seeds or L['seeds']))
+    # RX5-17 (S04 4.3): an interrupted main run leaves this mark; T_GA spent by it is not in
+    # phases.json, so a new main run in the folder is refused (no fresh T_GA)
+    mark = os.path.join(a.out, MAIN_RUNNING)
+    if os.path.exists(mark):
+        sys.exit(f'{mark}: a main run in {a.out} was interrupted; its T_GA is spent and not recorded: '
+                 'use a new folder (S04 4.3)')
+    with open(mark, 'x', encoding='utf-8') as f:
+        json.dump(dict(controllers=controllers, started=time.strftime('%Y-%m-%d %H:%M:%S')), f)
     try:
         deadline = run_budget_campaign(runs, hours, a.out)
         results = [finish_main(a, fw, pymoo, run, deadline) for run in runs]
+        os.remove(mark)
     except ClampStop as e:
         return stop_clamp(a, e, round(time.time() - t0), lock)
     except s3.S03Stop as exc:
@@ -2185,7 +2194,8 @@ def finish_main(a, fw, pymoo, run, deadline):
 
 
 def hill_selection(dom, chosen, level, attempt):
-    return dict(lan_thu=attempt, budget_level=chosen.get('budget_level', level),
+    # RX5-16: budget_level is the level used; the level of a reused GA record is kept apart
+    return dict(lan_thu=attempt, budget_level=level, budget_level_nguon=chosen.get('budget_level', level),
                 **{k: chosen[k] for k in ('ga_seed', 'gen', 'cand_id', 'f1', 'f2')},
                 hill_stop=chosen.get('hill_stop', 'theo_luat'), hill_note=chosen.get('hill_note', ''),
                 **edge_report(dom, chosen['xga']), **gain_cols(dom, chosen))
@@ -2214,6 +2224,7 @@ def publish_pending_retry(out):
         os.rmdir(pending)
 
 
+MAIN_RUNNING = '_main_dang_chay.json'            # RX5-17: present while a main run is not finished
 HIL_FAILED_FILE = 'hil_lan_thu_truot.json'     # X5S-1: tools/gain_send.py FAILED_FILE refuses these attempts
 
 

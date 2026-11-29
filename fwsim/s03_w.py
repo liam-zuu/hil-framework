@@ -572,6 +572,10 @@ def build(folder, grids, defaults, witnesses, n_w, dll, speeds, mu, n_jobs, *,
           population=POPULATION, generations=GENERATIONS, timings=None):
     if type(n_w) is not int or n_w < 0:
         raise ValueError('N_W must be a nonnegative integer candidate count')
+    if (population, generations) != (POPULATION, GENERATIONS) and not os.environ.get('PYTEST_CURRENT_TEST'):
+        # RX5-12: each search is charged SEARCH_COST = 480 (S03 3.1a), the 24 x 20 search; a smaller
+        # search is a test fixture only
+        raise ValueError(f'W search size {population} x {generations}: S03 3.1a charges 480 per search (24 x 20)')
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     jobs_by_ctrl = {}

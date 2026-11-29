@@ -18,7 +18,8 @@ imported, never changed. --a-r sets the module attribute o1_feasibility.A_R at r
 in every child (the file is not touched; recorded in meta.yaml).
 
 Search (design 4):
-  domain   per gain the S03 3.1 sweep box [a, b]: the ends of s03_doe.sweep_grid without the 0 point; log
+  domain   per gain the C12 witness box [a, b] of box_of / c12_bounds (O1 v11.43 3.9: the S03 v8.7 box, cut
+           to the campaign gain table with campaign=True), not the S03 v8.8 sweep grid; log
            coding when b/a >= 4 (s03_doe.scale_of), else linear; GA variable ln g or g on [xl, xu].
   GA       pymoo GA (single objective), pop 24, 20 generations, seed 20261113, default operators; first
            population: the firmware default + 23 points drawn uniform in the coded box with

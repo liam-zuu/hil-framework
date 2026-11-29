@@ -427,7 +427,8 @@ def mien_check(row, hop):
             continue
         col = GAIN_COL.get(r['gain'])
         v = row.get(col, '') if col else ''
-        if v in ('', None):
+        if v in ('', None):                 # RX5-19: a missing cell is reported, never taken as inside
+            out.append(dict(gain=r['gain'], value=None, lo=float(r['lo']), hi=float(r['hi']), thieu=True))
             continue
         x = _f(v, f'{col}')
         if not (gain_table._f32(r['lo']) <= gain_table._f32(x) <= gain_table._f32(r['hi'])):

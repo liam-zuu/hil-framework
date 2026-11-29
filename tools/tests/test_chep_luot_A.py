@@ -983,3 +983,13 @@ def test_mien_check_send_bounds_from_generated_csv(w0):
                 row = dict(campaign=campaign, **{C.GAIN_COL[gain]: str(x)})
                 expected = [dict(gain=gain, value=x, lo=lo, hi=hi)] if x in outside else []
                 assert C.mien_check(row, folder) == (expected, None), (ctrl, gain, x)
+
+
+def test_rx5_19_mien_check_reports_an_empty_gain_cell(tmp_path):
+    """RX5-19: an empty gain cell of the controller is reported (thieu), not taken as inside the domain."""
+    import gain_table
+    gain, col = next((g, c) for g, c in C.GAIN_COL.items() if g in gain_table.NAMES['PID'])
+    lo, hi = gain_table.lower('PID', gain), gain_table.upper('PID', gain)
+    wcsv(tmp_path / 'mien_A.csv', C.MIEN_COLS, [dict(controller_s03='PID', controller='PID', gain=gain, lo=lo, hi=hi)])
+    out, error = C.mien_check(dict(campaign='A-PID', **{col: ''}), tmp_path)
+    assert error is None and out == [dict(gain=gain, value=None, lo=float(lo), hi=float(hi), thieu=True)]

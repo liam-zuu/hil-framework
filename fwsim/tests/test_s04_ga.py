@@ -1368,7 +1368,12 @@ def test_tool_check_three_phases(tmp_path, monkeypatch, capsys):
         assert tr and all(e['ga_seed'] != '0' for e in tr)
     monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'main', '--tool-check',
                                       '--s03', str(d), '--seeds', '1', '2', '--dll', _DLL, '--out', str(out)])
+    (out / s4.MAIN_RUNNING).write_text('{}')                     # RX5-17: an interrupted main run
+    with pytest.raises(SystemExit, match='interrupted'):
+        s4.main()
+    (out / s4.MAIN_RUNNING).unlink()
     s4.main()
+    assert not (out / s4.MAIN_RUNNING).exists()
     m_adrc = yaml.safe_load(open(out / 'meta_ADRC.yaml', encoding='utf-8'))
     assert m_adrc['jobs'] == 1
     assert 'screen_u' not in open(out / 'meta_PID.yaml', encoding='utf-8').read()   # C3-45: stale wording gone
@@ -4762,3 +4767,13 @@ def test_x5s5_edge_report_by_w_source_with_evidence():
     assert f'{names[1]}:L đầu nới để hộp có bề rộng, không có bằng chứng khả thi ở nút này' in lim
     assert f'{names[2]}:L ở nút kề ngoài, phép tìm cùng ngân sách không tìm thấy bộ đạt' in lim
     assert f'{names[3]}:L phép tìm W dừng vì hết T_W ở đầu này' in lim
+
+
+def test_rx5_16_send_row_records_the_level_used():
+    """RX5-16: a reused GA record of level 0 chosen at level 1 gives budget_level 1, its own level apart."""
+    names = s3.FACTORS['PID']
+    x = [d['L'] for d in DOM_PID7]
+    chosen = dict(P(.03, 1., x), xga=x, budget_level=0, gen=4, cand_id=2,
+                  **dict(zip(names, x)))
+    row = s4.hill_selection(DOM_PID7, chosen, 1, 1)
+    assert row['budget_level'] == 1 and row['budget_level_nguon'] == 0
