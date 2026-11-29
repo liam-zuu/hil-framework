@@ -302,7 +302,13 @@ void app_buttons(app_t *a, uint8_t ev, uint32_t now)
         else if (ev & APP_EV_START)
             start(a, a->drawn.result_profile, now);     /* the test shown, again (Q3) */
         break;
-    default:                                    /* NO LINK, RUN, FAULT: only STOP does something */
+    case APP_SCR_NOLINK:                        /* design 7: UPDATE PANEL without the RPi5 */
+        if (ev & APP_EV_SELECT_HOLD) {
+            a->ota_request = true;
+            snprintf(a->msg, sizeof a->msg, "Panel update: starting WiFi");
+        }
+        break;
+    default:                                    /* RUN, FAULT: only STOP does something */
         break;
     }
 }

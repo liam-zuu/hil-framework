@@ -244,6 +244,8 @@ void scr_nolink(const PanelView &v)
     }
     if (v.a->c->stop.active)
         text_c(240, 266, "STOP pending (resending)", ui_font_bold, RED_T, BG);
+    else
+        text_c(240, 270, "Hold SELECT 3 s: update panel (WiFi)", ui_font_small, MUTED, BG);
 }
 
 void firmware_line(const pp_client_t *c)

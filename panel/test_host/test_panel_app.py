@@ -981,6 +981,33 @@ def test_start_on_update_panel_asks_for_ota_and_sends_nothing_to_the_pi():
     assert lib.app_host_ota_request(b.app)
 
 
+SELECT_HOLD = 32   # APP_EV_SELECT_HOLD (Liam 29/11: "Mở từ NO LINK")
+
+
+def test_select_hold_on_no_link_asks_for_ota_without_the_pi():
+    b = AppBench()
+    b.drop = lambda f: True                     # no RPi5 at all
+    b.step(10)
+    assert b.screen == NOLINK
+    assert b.press(SELECT) == [] and not lib.app_host_ota_request(b.app)    # the press alone: nothing
+    assert b.press(SELECT_HOLD) == [] and lib.app_host_ota_request(b.app)
+    assert b.msg == 'Panel update: starting WiFi'
+
+
+def test_select_hold_does_nothing_outside_no_link():
+    b = ready()
+    assert b.screen == HOME
+    assert b.press(SELECT_HOLD) == [] and not lib.app_host_ota_request(b.app)
+
+
+def test_stop_wins_over_select_hold_on_no_link():
+    b = AppBench()
+    b.drop = lambda f: True
+    b.step(10)
+    b.press(STOP | SELECT_HOLD)
+    assert not lib.app_host_ota_request(b.app)
+
+
 def test_update_panel_press_waits_for_the_drawn_cursor():
     b = ready()
     for _ in range(3):

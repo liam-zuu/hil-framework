@@ -45,6 +45,9 @@ enum {
     APP_EV_SELECT   = 1 << 2,
     APP_EV_START    = 1 << 3,
     APP_EV_STOP     = 1 << 4,
+    /* SELECT held >= SELECT_HOLD_MS (buttons.h), once per press. Only the NO LINK screen uses it:
+     * UPDATE PANEL without the RPi5 (Liam 29/11 at CODE_PANEL: "Mở từ NO LINK"; design 7). */
+    APP_EV_SELECT_HOLD = 1 << 5,
 };
 
 typedef enum { APP_SCR_NOLINK, APP_SCR_HOME, APP_SCR_RUN, APP_SCR_RESULT, APP_SCR_FAULT } app_screen_t;
