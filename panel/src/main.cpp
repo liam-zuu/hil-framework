@@ -21,6 +21,7 @@
  * by the fake Pi's frame parser.
  */
 #include <Arduino.h>
+#include <stdarg.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -188,6 +189,7 @@ void setup()
     pb_play(&g_buzz, PB_BOOT, millis());        /* start-up tune right away (decision 21) */
     g_bmx = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(buzz_task, "panel_buzz", 2048, nullptr, 2, nullptr, 0);
+    Serial.begin(115200);                       /* USB-CDC, CL-5 timing lines only (diag_line) */
     LINK.setRxBufferSize(LINK_RX_BUFFER);       /* before begin (P6) */
 #if PANEL_LINK_BENCH
     LINK.begin(PI_BAUD);
@@ -262,6 +264,68 @@ static void ota_mode()
 #endif
 }
 
+/* CL-5 timing lines (Liam 29/11 at CODE_PANEL: "Thêm dòng in, cắm USB"): printed on the native
+ * USB-CDC port (Serial = HWCDC, the board's "USB" USB-C, COM12 on the PC), never on the Pi link.
+ * Never blocks: a line is dropped when the CDC buffer has no room (no host reading = no lines).
+ *   #draw t_ms=<millis> scr=<screen> us=<ui_draw incl. sprite push> run=<track run> pts=ref/plant/dut
+ *   #track first|done run=<n> t_ms=<millis> [ms=<first chunk seen -> all 3 series complete>]
+ * TRACK times are seen by the drawing loop, so they are late by up to one loop pass (~5 ms + one
+ * draw, ~60 ms). */
+static void diag_line(const char *fmt, ...)
+{
+    char line[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+    if (Serial.availableForWrite() >= (int)len)
+        Serial.write((const uint8_t *)line, len);
+}
+
+static const char *scr_name(app_screen_t s)
+{
+    switch (s) {
+    case APP_SCR_NOLINK: return "NOLINK";
+    case APP_SCR_HOME:   return "HOME";
+    case APP_SCR_RUN:    return "RUN";
+    case APP_SCR_RESULT: return "RESULT";
+    case APP_SCR_FAULT:  return "FAULT";
+    }
+    return "?";
+}
+
+static void diag_track(const pp_client_t &c, uint32_t now)
+{
+    static uint16_t run = 0;
+    static uint32_t t_first = 0;
+    static bool done = false;
+    if (c.track_run_no != run) {
+        run = c.track_run_no;
+        t_first = 0;
+        done = false;
+    }
+    if (!run)
+        return;
+    bool any = false, all = true;
+    for (const pp_track_series_t &s : c.tracks) {
+        any = any || s.received;
+        all = all && pp_track_complete(&s);
+    }
+    if (any && !t_first) {
+        t_first = now ? now : 1;
+        diag_line("#track first run=%u t_ms=%lu\n", (unsigned)run, (unsigned long)now);
+    }
+    if (all && t_first && !done) {
+        done = true;
+        diag_line("#track done run=%u t_ms=%lu ms=%lu pts=%u/%u/%u\n", (unsigned)run, (unsigned long)now,
+                  (unsigned long)(now - t_first), (unsigned)c.tracks[PP_TR_REF].point_count,
+                  (unsigned)c.tracks[PP_TR_PLANT].point_count, (unsigned)c.tracks[PP_TR_DUT].point_count);
+    }
+}
+
 void loop()
 {
     static uint32_t t_draw = 0, sig_drawn = 0;
@@ -288,8 +352,15 @@ void loop()
     if (draw && changes_view)
         app_drawing(&g_app);                    /* buttons other than STOP wait (Q3) */
     xSemaphoreGive(g_mx);
+    diag_track(cs, now);
     if (draw) {
+        uint32_t t0 = micros();
         ui_draw(v);
+        uint32_t us = micros() - t0;
+        diag_line("#draw t_ms=%lu scr=%s us=%lu run=%u pts=%u/%u/%u\n", (unsigned long)now,
+                  scr_name(app_screen(&as, now)), (unsigned long)us, (unsigned)cs.track_run_no,
+                  (unsigned)cs.tracks[PP_TR_REF].point_count, (unsigned)cs.tracks[PP_TR_PLANT].point_count,
+                  (unsigned)cs.tracks[PP_TR_DUT].point_count);
         sig_drawn = sig;
         t_draw = millis();
         xSemaphoreTake(g_mx, portMAX_DELAY);
