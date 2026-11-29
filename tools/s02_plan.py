@@ -8,11 +8,14 @@ local_ff3bd6e3, "Gom theo dieu kien (Recommended)"; spec S02 v1.10 P2-2 (Thu tu)
 
     python tools/s02_plan.py plan --platform hil|real --order-seed N --out <run_dir>
                                   [--controllers PID,LADRC] [--reps 5] [--with-strafe] [--prep-s 3] [--trial]
+                                  [--conditions floor,lifted|lifted,floor]
     python tools/s02_plan.py check <run_dir> [--trial]
 
 plan: a block is one controller x one condition (floor or lifted) x one repetition (P2-5). Blocks grouped by
-condition (Liam 15/11): every floor block of the N repetitions, then every lifted block; inside a
-condition, repetition 1..N, and the two controllers alternate, the first one switching with the
+condition (Liam 15/11): every block of the first condition over the N repetitions, then every block of the
+second; --conditions sets which condition runs first (default floor,lifted; lifted,floor for the REAL car,
+Liam 29/11 at CODE "Doi: ke banh truoc (Recommended)": the lifted session runs the day of the bench session;
+it goes into s02_plan.json and check follows it). Inside a condition, repetition 1..N, and the two controllers alternate, the first one switching with the
 repetition (rep 1: PID, LADRC; rep 2: LADRC, PID; ...). The tests of a block are shuffled by one
 numpy default_rng(order_seed) stream, drawn block after block in this order. seed = noise_seed = the
 repetition (S02 v1.4). A-S1, A-S2 only with --with-strafe. Each change of block is a change of ESP32 binary
@@ -72,12 +75,21 @@ BLOCK_STATUS = ('', 'ok', 'battery_rerun')     # S2P1-9: a block whose battery s
 SAG_MAX_V = Decimal('0.3')                     # P2-5; compared as decimals of the written values (S2P2-4)
 REPS_MAIN = 5                                  # P2-4: 5 runs per cell; another N only as a declared trial (S2P1-8)
 HIL_ARGS = '--ground traction --mu 0.436 --imu-noise 20'     # S02 P2-2: traction, mu_hd 0.436, IMU 20 Hz
+CONDITIONS = ('floor', 'lifted')               # default order of the two conditions (P2-2 "Thu tu", v1.10)
 
 
-def blocks(controllers, reps):
+def _conditions(conditions):
+    """The two conditions in run order: floor and lifted, each once (a list, tuple or 'a,b' string)."""
+    c = tuple(x.strip() for x in (conditions.split(',') if isinstance(conditions, str) else conditions))
+    if sorted(c) != ['floor', 'lifted']:
+        raise ValueError(f'--conditions {",".join(c)}: floor and lifted, each once (floor,lifted or lifted,floor)')
+    return c
+
+
+def blocks(controllers, reps, conditions=CONDITIONS):
     """[(condition, rep, controller)] in run order (module docstring)."""
     out = []
-    for cond in ('floor', 'lifted'):
+    for cond in _conditions(conditions):
         for rep in range(1, reps + 1):
             order = controllers if rep % 2 == 1 else controllers[::-1]
             out += [(cond, rep, c) for c in order]
@@ -91,8 +103,9 @@ def command(platform, test_id, run_id, rep, prep_s):
         ' --allow-strafe' if test_id in STRAFE else '')
 
 
-def plan(platform, controllers, reps, order_seed, with_strafe=False, prep_s=3.0, trial=False):
-    """runs.csv rows and the block list. reps other than REPS_MAIN only with trial (S2P1-8, Codex round 2)."""
+def plan(platform, controllers, reps, order_seed, with_strafe=False, prep_s=3.0, trial=False, conditions=CONDITIONS):
+    """runs.csv rows and the block list. reps other than REPS_MAIN only with trial (S2P1-8, Codex round 2).
+    conditions: which condition runs first (module docstring)."""
     if reps != REPS_MAIN and not trial:
         raise ValueError(f'--reps {reps}: the main numbers have {REPS_MAIN} runs per cell (P2-4); a trial with '
                          'another N needs --trial')
@@ -103,7 +116,7 @@ def plan(platform, controllers, reps, order_seed, with_strafe=False, prep_s=3.0,
     rng = np.random.default_rng(order_seed)
     tests = {'floor': list(FLOOR) + (list(STRAFE) if with_strafe else []), 'lifted': list(LIFTED_TESTS)}
     rows, blist = [], []
-    for b, (cond, rep, ctrl) in enumerate(blocks(controllers, reps), start=1):
+    for b, (cond, rep, ctrl) in enumerate(blocks(controllers, reps, conditions), start=1):
         order = list(tests[cond])
         rng.shuffle(order)
         blist.append(dict(block=b, condition=cond, rep=rep, controller=ctrl, env=ENV[(ctrl, cond)], tests=order))
@@ -191,8 +204,8 @@ def _block_problems(rows, blocks, planned):
     for b in pb:
         if b not in blocks:
             out.append(f'block {b}: planned (s02_plan.json), no row in runs.csv')
-    # S2M2-3 (Codex round 2 of v3): the planned blocks run in the planned order (P2-2 "Thu tu": floor before lifted,
-    # controllers alternating), and inside a planned block the first run of each test in the planned order; later
+    # S2M2-3 (Codex round 2 of v3): the planned blocks run in the planned order (P2-2 "Thu tu": one condition after
+    # the other in the order of s02_plan.json, controllers alternating), and inside a planned block the first run of each test in the planned order; later
     # rows (a replacement in the same block, a later block) do not count for the order
     seen = [b for b in dict.fromkeys(r['block'].strip() for r in rows) if b in pb]
     want = [str(bl['block']).strip() for bl in planned if str(bl['block']).strip() in blocks]
@@ -388,6 +401,8 @@ def main(argv=None) -> int:
     p.add_argument('--with-strafe', action='store_true', help='A-S1, A-S2 (S02 P2-7: after the S05 final check)')
     p.add_argument('--prep-s', type=float, default=3.0)
     p.add_argument('--trial', action='store_true', help=f'a trial plan (--reps other than {REPS_MAIN}): not main numbers')
+    p.add_argument('--conditions', default=','.join(CONDITIONS),
+                   help='which condition runs first: floor,lifted (default) or lifted,floor')
     p.add_argument('--out', required=True)
     c = sub.add_parser('check')
     c.add_argument('run_dir')
@@ -400,8 +415,9 @@ def main(argv=None) -> int:
             print(f'{a.out} already has runs.csv or s02_plan.json: use a new folder')
             return 2
         try:
+            conds = ','.join(_conditions(a.conditions))
             rows, blist = plan(a.platform, a.controllers.split(','), a.reps, a.order_seed, a.with_strafe, a.prep_s,
-                               a.trial)
+                               a.trial, conds)
         except ValueError as exc:
             print(exc)
             return 2
@@ -413,8 +429,9 @@ def main(argv=None) -> int:
         with open(js, 'x', encoding='utf-8') as f:
             json.dump(dict(argv=sys.argv, platform=a.platform, controllers=a.controllers, reps=a.reps,
                            order_seed=a.order_seed, with_strafe=a.with_strafe, prep_s=a.prep_s, trial=a.trial,
-                           numpy=np.__version__, blocks=blist), f, indent=1)
-        print(f'{len(rows)} runs in {len(blist)} blocks -> {path}; order_seed {a.order_seed} goes into meta.yaml')
+                           conditions=conds, numpy=np.__version__, blocks=blist), f, indent=1)
+        print(f'{len(rows)} runs in {len(blist)} blocks, conditions {conds} -> {path}; order_seed {a.order_seed} '
+              'goes into meta.yaml')
         return 0
     try:
         with open(os.path.join(a.run_dir, 'runs.csv'), newline='') as f:
@@ -431,10 +448,12 @@ def main(argv=None) -> int:
         if pj.get('trial') and not a.trial:
             pre.append('s02_plan.json is a trial plan: not main numbers (check --trial to check it as a trial)')
         # S2P3-6 (Codex round 3): the manifest must be the plan of its own arguments (an edited block list, e.g.
-        # one cell dropped from it and from runs.csv, is refused)
+        # one cell dropped from it and from runs.csv, is refused); a manifest written before --conditions has none:
+        # floor,lifted, the only order then
         try:
             again = plan(pj['platform'], pj['controllers'].split(','), int(pj['reps']), int(pj['order_seed']),
-                         bool(pj['with_strafe']), float(pj['prep_s']), trial=True)[1]
+                         bool(pj['with_strafe']), float(pj['prep_s']), trial=True,
+                         conditions=pj.get('conditions', ','.join(CONDITIONS)))[1]
         except (KeyError, ValueError, TypeError) as exc:
             again = None
             pre.append(f's02_plan.json: cannot rebuild the plan from its arguments ({exc})')

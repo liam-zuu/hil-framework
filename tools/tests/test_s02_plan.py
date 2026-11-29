@@ -451,3 +451,97 @@ def test_a_short_csv_line_of_a_broken_run_still_checks():
     p = sp.check(old + _rows(('A-L1', 1, 'completed', '', ''), block='2'))
     assert len(p) == 1 and 'cause_group 1' in p[0], p
     assert sp.check(short) == []
+
+
+# --conditions (Liam 29/11 at CODE "Doi: ke banh truoc (Recommended)": the REAL lifted session runs first)
+
+def _real_filled(rows):
+    """Every run completed, rest voltages 12.4 -> 12.3 V on each block (REAL check needs them, P2-5)."""
+    out = _filled(rows)
+    for b in dict.fromkeys(r['block'] for r in out):
+        rs = [r for r in out if r['block'] == b]
+        rs[0]['v_batt_start'], rs[-1]['v_batt_end'] = '12.4', '12.3'
+    return out
+
+
+def _write(path, rows_):
+    with open(path, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=sp.COLUMNS)
+        w.writeheader()
+        w.writerows(rows_)
+
+
+def test_blocks_lifted_first():
+    b = sp.blocks(['PID', 'LADRC'], 5, ('lifted', 'floor'))
+    assert [x[0] for x in b] == ['lifted'] * 10 + ['floor'] * 10
+    assert b[:4] == [('lifted', 1, 'PID'), ('lifted', 1, 'LADRC'), ('lifted', 2, 'LADRC'), ('lifted', 2, 'PID')]
+    assert b[10:12] == [('floor', 1, 'PID'), ('floor', 1, 'LADRC')]
+    assert sp.blocks(['PID', 'LADRC'], 5, 'lifted,floor') == b
+    # inside each condition the same blocks as the default order, only the two halves swapped
+    d = sp.blocks(['PID', 'LADRC'], 5)
+    assert b == d[10:] + d[:10]
+    assert sp.blocks(['PID', 'LADRC'], 5, ('floor', 'lifted')) == d
+
+
+@pytest.mark.parametrize('bad', [('floor', 'floor'), ('lifted',), ('floor', 'lifted', 'floor'), 'floor,wet', ''])
+def test_conditions_are_floor_and_lifted_once(bad):
+    with pytest.raises(ValueError):
+        sp.plan('real', ['PID', 'LADRC'], 5, 1, conditions=bad)
+
+
+def test_plan_lifted_first_same_cells_numbered_in_run_order():
+    rows, blist = sp.plan('real', ['PID', 'LADRC'], 5, 42, conditions=('lifted', 'floor'))
+    rows0, _ = sp.plan('real', ['PID', 'LADRC'], 5, 42)
+    assert len(rows) == 90 and len(blist) == 20
+    assert [bl['block'] for bl in blist] == list(range(1, 21))
+    assert [bl['condition'] for bl in blist] == ['lifted'] * 10 + ['floor'] * 10
+    assert {r['run_id'] for r in rows} == {r['run_id'] for r in rows0}       # the same 90 cells
+    assert all(r['condition'] == 'lifted' for r in rows if r['block'] <= 10)
+    assert {r['env'] for r in rows if r['block'] <= 10} == {'wheels_lifted', 'ladrc_wheels_lifted'}
+    assert [r['block'] for r in rows] == sorted(r['block'] for r in rows)    # rows in block order
+
+
+def test_cli_writes_conditions_and_check_follows_them(tmp_path):
+    d = tmp_path / 'kb'
+    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--conditions', 'lifted,floor',
+                    '--out', str(d)]) == 0
+    import json
+    pj = json.loads((d / 's02_plan.json').read_text(encoding='utf-8'))
+    assert pj['conditions'] == 'lifted,floor'
+    assert [bl['condition'] for bl in pj['blocks'][:10]] == ['lifted'] * 10
+    with open(d / 'runs.csv', newline='') as f:
+        rr = _real_filled(list(csv.DictReader(f)))
+    _write(d / 'runs.csv', rr)
+    assert sp.main(['check', str(d)]) == 0
+    # floor blocks run before the lifted ones (the old order) against this plan: refused (S2M2-3)
+    swapped = [r for r in rr if r['condition'] == 'floor'] + [r for r in rr if r['condition'] == 'lifted']
+    probs = sp.check([dict(r) for r in swapped], pj['blocks'], sp.REPS_MAIN)
+    assert any(p.startswith('planned blocks run in the order') for p in probs), probs
+    _write(d / 'runs.csv', swapped)
+    assert sp.main(['check', str(d)]) == 1
+    # the manifest's conditions edited away: rebuilt as floor,lifted, not the plan of its own arguments
+    _write(d / 'runs.csv', rr)
+    js = d / 's02_plan.json'
+    js.write_text(json.dumps({k: v for k, v in pj.items() if k != 'conditions'}), encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1
+    js.write_text(json.dumps(dict(pj, conditions='floor,floor')), encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1                     # cannot rebuild: reported, not an error
+    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--conditions', 'lifted',
+                    '--out', str(tmp_path / 'bad')]) == 2
+    assert not (tmp_path / 'bad' / 'runs.csv').exists()
+
+
+def test_default_manifest_and_one_written_before_conditions(tmp_path):
+    """Default stays floor,lifted (P2-2 v1.10); a manifest from before --conditions (no key) still checks."""
+    d = tmp_path / 'df'
+    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--out', str(d)]) == 0
+    import json
+    js = d / 's02_plan.json'
+    pj = json.loads(js.read_text(encoding='utf-8'))
+    assert pj['conditions'] == 'floor,lifted'
+    with open(d / 'runs.csv', newline='') as f:
+        rr = _real_filled(list(csv.DictReader(f)))
+    _write(d / 'runs.csv', rr)
+    assert sp.main(['check', str(d)]) == 0
+    js.write_text(json.dumps({k: v for k, v in pj.items() if k != 'conditions'}), encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 0
