@@ -496,7 +496,7 @@ def test_conditions_are_floor_and_lifted_once(bad):
 @pytest.mark.parametrize('platform', ['hil', 'real'])
 def test_plan_lifted_first_on_hil_and_the_car(platform):
     rows, blist = sp.plan(platform, ['PID', 'LADRC'], 5, 42)
-    old, _ = sp.plan(platform, ['PID', 'LADRC'], 5, 42, conditions=sp.CONDITIONS_PRE_V122)
+    old, _ = sp.plan(platform, ['PID', 'LADRC'], 5, 42, trial=True, conditions=sp.CONDITIONS_PRE_V122)
     assert len(rows) == 90 and len(blist) == 20
     assert [bl['block'] for bl in blist] == list(range(1, 21))
     assert [bl['condition'] for bl in blist] == ['lifted'] * 10 + ['floor'] * 10
@@ -542,7 +542,7 @@ def test_a_pre_v122_manifest_is_not_main_numbers(tmp_path, capsys):
     is not main numbers under P2-2 v1.22; the same order written with the key is refused alike."""
     import json
     d = tmp_path / 'old'
-    rows, blocks = sp.plan('hil', ['PID', 'LADRC'], 5, 9, conditions=sp.CONDITIONS_PRE_V122)
+    rows, blocks = sp.plan('hil', ['PID', 'LADRC'], 5, 9, trial=True, conditions=sp.CONDITIONS_PRE_V122)
     d.mkdir()
     _write(d / 'runs.csv', _filled_for('hil', rows))
     pj = dict(argv=[], platform='hil', controllers='PID,LADRC', reps=5, order_seed=9, with_strafe=False,
@@ -556,3 +556,107 @@ def test_a_pre_v122_manifest_is_not_main_numbers(tmp_path, capsys):
     assert sp.main(['check', str(d), '--trial']) == 0
     (d / 's02_plan.json').write_text(json.dumps(dict(pj, conditions='floor,lifted')), encoding='utf-8')
     assert sp.main(['check', str(d)]) == 1 and sp.main(['check', str(d), '--trial']) == 0
+
+
+# Sol round 1 (S2K-1..7, 29/11): 03_CODE/docs/review/raw/2026-11-29_Sol_s02_plan_ke_banh_truoc/tra_loi.md
+
+@pytest.mark.parametrize('platform', ['hil', 'real'])
+def test_s2k1_main_plan_only_in_the_v122_order(platform):
+    for conds in ('floor,lifted', sp.CONDITIONS_PRE_V122):
+        with pytest.raises(ValueError):
+            sp.plan(platform, ['PID', 'LADRC'], 5, 9, conditions=conds)
+        assert sp.plan(platform, ['PID', 'LADRC'], 5, 9, trial=True, conditions=conds)[1][0]['condition'] == 'floor'
+
+
+def _real_plan_dir(tmp_path, name='r'):
+    import json
+    d = tmp_path / name
+    assert sp.main(['plan', '--platform', 'real', '--order-seed', '9', '--out', str(d)]) == 0
+    pj = json.loads((d / 's02_plan.json').read_text(encoding='utf-8'))
+    with open(d / 'runs.csv', newline='') as f:
+        rr = _filled_for('real', list(csv.DictReader(f)))
+    return d, pj, rr
+
+
+def test_s2k2_a_later_block_keeps_the_condition_order(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    blocks = pj['blocks']
+    b1 = [dict(r) for r in rr if r['block'] == '1']                        # lifted r1 PID
+    assert b1[0]['condition'] == 'lifted'
+    rerun = [dict(r, block_status='battery_rerun') for r in b1]
+    rerun[-1]['v_batt_end'] = '12.0'                                       # 12.4 -> 12.0 V: sagged
+    again = [dict(r, block='21', run_id=r['run_id'] + '_b') for r in b1]  # the whole block once more
+    rest = [dict(r) for r in rr if r['block'] != '1']
+    first_floor = next(i for i, r in enumerate(rest) if r['condition'] == 'floor')
+    ok = rerun + rest[:first_floor] + again + rest[first_floor:]           # re-run before the floor blocks
+    assert sp.check(ok, blocks, sp.REPS_MAIN) == [], sp.check(ok, blocks, sp.REPS_MAIN)
+    late = rerun + rest + again                                            # re-run after every floor block
+    p = sp.check(late, blocks, sp.REPS_MAIN)
+    assert any(x.startswith('block 21 (lifted) runs after block 11 (floor)') for x in p), p
+    # a new floor block with one replaced row before every lifted block
+    f0 = next(r for r in rr if r['condition'] == 'floor')
+    early = [dict(f0, block='22', result='replaced', cause_group='3', reason='operator', run_id='x')]
+    p = sp.check(early + [dict(r) for r in rr], blocks, sp.REPS_MAIN)
+    assert any(x.startswith('block 1 (lifted) runs after block 22 (floor)') for x in p), p
+
+
+def test_s2k4_rows_on_the_platform_of_the_plan(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    out = [dict(r, platform='hil', v_batt_start='', v_batt_end='') if r['block'] == '3' else dict(r) for r in rr]
+    _write(d / 'runs.csv', out)
+    capsys.readouterr()
+    assert sp.main(['check', str(d)]) == 1
+    assert "not on the platform 'real' of s02_plan.json" in capsys.readouterr().out
+    _write(d / 'runs.csv', rr)
+    assert sp.main(['check', str(d)]) == 0
+
+
+@pytest.mark.parametrize('bad', [[None, 'floor'], 5, None, ['lifted', 7], {'a': 1}])
+def test_s2k5_conditions_of_another_type_reported_not_raised(tmp_path, capsys, bad):
+    import json
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    (d / 's02_plan.json').write_text(json.dumps(dict(pj, conditions=bad)), encoding='utf-8')
+    capsys.readouterr()
+    for extra in ([], ['--trial']):
+        assert sp.main(['check', str(d)] + extra) == 1
+        assert 'cannot rebuild the plan' in capsys.readouterr().out
+    with pytest.raises(ValueError):
+        sp.blocks(['PID', 'LADRC'], 5, bad)
+
+
+def test_s2k6_a_test_run_early_only_as_group_3():
+    rows, blocks = sp.plan('real', ['PID', 'LADRC'], 5, 7)
+    full = _filled_for('real', rows)
+    b1 = [k for k, r in enumerate(full) if r['block'] == '1']
+    t0, t1 = full[b1[0]]['test_id'], full[b1[1]]['test_id']
+    for group, reason in (('1', 'camera_lost'), ('2', 'bench'), ('', 'x')):
+        mis = [dict(r) for r in full]
+        mis.insert(b1[0], dict(full[b1[1]], result='replaced', cause_group=group, reason=reason, run_id='early'))
+        p = sp.check(mis, blocks, sp.REPS_MAIN)
+        assert any('early (' + t1 + ') runs before ' + t0 in x for x in p), (group, p)
+    mis = [dict(r) for r in full]
+    mis.insert(b1[0], dict(full[b1[1]], result='replaced', cause_group='3', reason='wrong test', run_id='early'))
+    assert sp.check(mis, blocks, sp.REPS_MAIN) == []
+
+
+@pytest.mark.parametrize('platform', ['hil', 'real'])
+def test_s2k7_all_twenty_block_keys(platform):
+    """S2K-7: the whole block sequence, so a wrong alternation at repetition 3, 4 or 5 is caught."""
+    alt = lambda rep: ['PID', 'LADRC'] if rep % 2 == 1 else ['LADRC', 'PID']    # noqa: E731
+    want = [(c, rep, ctrl) for c in ('lifted', 'floor') for rep in range(1, 6) for ctrl in alt(rep)]
+    assert sp.blocks(['PID', 'LADRC'], 5) == want
+    _, blist = sp.plan(platform, ['PID', 'LADRC'], 5, 3)
+    assert [(bl['condition'], bl['rep'], bl['controller']) for bl in blist] == want
+    assert [bl['env'] for bl in blist] == [sp.ENV[(k[2], k[0])] for k in want]
+
+
+def test_s2k7_test_order_inside_a_floor_block():
+    rows, blocks = sp.plan('real', ['PID', 'LADRC'], 5, 7)
+    full = _filled_for('real', rows)
+    F = str(next(bl['block'] for bl in blocks if bl['condition'] == 'floor'))
+    ix = [k for k, r in enumerate(full) if r['block'] == F]
+    sw = [dict(r) for r in full]
+    sw[ix[0]], sw[ix[2]] = sw[ix[2]], sw[ix[0]]
+    p = sp.check(sw, blocks, sp.REPS_MAIN)
+    assert any(x.startswith(f'block {F}: ') and 'runs before' in x for x in p), p

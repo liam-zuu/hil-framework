@@ -80,8 +80,12 @@ CONDITIONS_PRE_V122 = ('floor', 'lifted')      # manifests written before v1.22 
 
 
 def _conditions(conditions):
-    """The two conditions in run order: floor and lifted, each once (a list, tuple or 'a,b' string)."""
-    c = tuple(x.strip() for x in (conditions.split(',') if isinstance(conditions, str) else conditions))
+    """The two conditions in run order: floor and lifted, each once (a list, tuple or 'a,b' string).
+    S2K-5 (Sol round 1): another type (null, a number, a list of non-strings) is a ValueError, not a traceback."""
+    items = conditions.split(',') if isinstance(conditions, str) else conditions
+    if not isinstance(items, (list, tuple)) or not all(isinstance(x, str) for x in items):
+        raise ValueError(f'conditions {conditions!r}: floor and lifted, each once')
+    c = tuple(x.strip() for x in items)
     if sorted(c) != ['floor', 'lifted']:
         raise ValueError(f'conditions {",".join(c)}: floor and lifted, each once')
     return c
@@ -115,6 +119,10 @@ def plan(platform, controllers, reps, order_seed, with_strafe=False, prep_s=3.0,
         raise ValueError(f'--platform {platform}: hil or real (SIM orders its runs itself)')
     if sorted(controllers) != ['LADRC', 'PID']:
         raise ValueError(f'--controllers {controllers}: PID and LADRC (S02 P2-2)')
+    if _conditions(conditions) != CONDITIONS and not trial:
+        # S2K-1 (Sol round 1): from Python too, a main-number plan is in the v1.22 order only
+        raise ValueError(f'conditions {",".join(_conditions(conditions))}: S02 v1.22 P2-2 runs '
+                         f'{",".join(CONDITIONS)}; another order only with trial (rebuilding an old manifest)')
     rng = np.random.default_rng(order_seed)
     tests = {'floor': list(FLOOR) + (list(STRAFE) if with_strafe else []), 'lifted': list(LIFTED_TESTS)}
     rows, blist = [], []
@@ -207,12 +215,28 @@ def _block_problems(rows, blocks, planned):
         if b not in blocks:
             out.append(f'block {b}: planned (s02_plan.json), no row in runs.csv')
     # S2M2-3 (Codex round 2 of v3): the planned blocks run in the planned order (S02 v1.22 P2-2 "Thu tu": lifted
-    # before floor, the order written in s02_plan.json; controllers alternating), and inside a planned block the first run of each test in the planned order; later
-    # rows (a replacement in the same block, a later block) do not count for the order
+    # before floor, the order written in s02_plan.json; controllers alternating), and inside a planned block the
+    # first run of each test in the planned order; later rows (a replacement in the same block, a later block) do
+    # not count for the order
     seen = [b for b in dict.fromkeys(r['block'].strip() for r in rows) if b in pb]
     want = [str(bl['block']).strip() for bl in planned if str(bl['block']).strip() in blocks]
     if seen != want:
         out.append(f'planned blocks run in the order {seen}, planned {want} (P2-2)')
+    # S2K-2 (Sol round 1): every block, a later one too (battery re-run, replacements), keeps the condition order of
+    # the plan: no block of the first condition after a block of the second (P2-2 "Thu tu": every lifted block
+    # first, then every floor block; P2-5: remaining blocks in the planned order)
+    corder = list(dict.fromkeys(bl['condition'] for bl in planned))
+    last = None
+    for b in dict.fromkeys(r['block'].strip() for r in rows):
+        c = key[b][1]
+        if c not in corder:
+            continue
+        if last is not None and corder.index(c) < corder.index(last[1]):
+            out.append(f'block {b} ({c}) runs after block {last[0]} ({last[1]}): every {corder[0]} block runs '
+                       f'before every {corder[-1]} block (P2-2)')
+            break
+        if last is None or corder.index(c) > corder.index(last[1]):
+            last = (b, c)
     # S2M3-2 (Codex round 3 of v3): walk the block with a pointer to the next planned test: that test's row (even
     # one replaced later) moves the pointer; a test already passed is a re-run (replacement), allowed; a test not yet
     # due is allowed only as a replaced row (a wrong test run by mistake, P2-5 group 3), else the order is wrong
@@ -230,7 +254,8 @@ def _block_problems(rows, blocks, planned):
                 i += 1
                 while i < len(plan_t) and plan_t[i] not in {x['test_id'].strip() for x in rs}:
                     i += 1                                   # a planned test with no row is reported above
-            elif k > i and r['result'].strip() != 'replaced':
+            elif k > i and not (r['result'].strip() == 'replaced' and (r['cause_group'] or '').strip() == '3'):
+                # S2K-6 (Sol round 1): a test run early is kept only as a wrong test run by mistake, group 3 (P2-5)
                 out.append(f"block {b}: {r['run_id']} ({t}) runs before {plan_t[i]} (planned order {plan_t}; P2-2)")
                 break
     return out
@@ -454,9 +479,16 @@ def main(argv=None) -> int:
             again = plan(pj['platform'], pj['controllers'].split(','), int(pj['reps']), int(pj['order_seed']),
                          bool(pj['with_strafe']), float(pj['prep_s']), trial=True,
                          conditions=pj.get('conditions', ','.join(CONDITIONS_PRE_V122)))[1]
-        except (KeyError, ValueError, TypeError) as exc:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
             again = None
             pre.append(f's02_plan.json: cannot rebuild the plan from its arguments ({exc})')
+        # S2K-4 (Sol round 1): every row has the platform of the plan (a block relabelled hil on a REAL plan would
+        # skip the battery check)
+        plat = str(pj.get('platform', '')).strip().lower()
+        bad = [(i, r['run_id']) for i, r in enumerate(rows, start=2) if (r['platform'] or '').strip().lower() != plat]
+        if bad:
+            pre.append(f'runs.csv: {len(bad)} rows not on the platform {plat!r} of s02_plan.json (first: line '
+                       f'{bad[0][0]} {bad[0][1]})')
         if again is not None and json.loads(json.dumps(again)) != planned:
             pre.append('s02_plan.json: the block list is not the plan of its own arguments (edited?)')
         conds = pj.get('conditions', ','.join(CONDITIONS_PRE_V122))
