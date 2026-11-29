@@ -140,6 +140,11 @@
 #define HIL_CMD_SWA_ON      (1u << 3)   /* I8 (Liam 09/11): 1 = iBUS SWA 2000 (motors on),
                                            0 = SWA 1000; a frame of zeros never turns
                                            the motors on */
+#define HIL_CMD_IBUS_OFF    (1u << 4)   /* fault injection batch 2 (CODE_FAULT2, design
+                                           2026-11-15 section 5): 1 = iBUS port off, no
+                                           frame starts (a cut wire, not a lost radio: no
+                                           failsafe frames); after the 3-frame filter of
+                                           the SWA bit; rpi5/protocol.py CMD_IBUS_OFF */
 
 /* ── Status (MISO byte 16) ──────────────────────────────────────────── */
 #define HIL_STATUS_SWA      (1u << 0)   /* I8: SWA of the last iBUS frame started */

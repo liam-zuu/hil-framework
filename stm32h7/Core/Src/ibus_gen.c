@@ -135,6 +135,11 @@ int ibus_swa_filter_step(ibus_swa_filter_t *f, int bit)
     return f->out;
 }
 
+int ibus_off_gate(ibus_swa_filter_t *f, int bit)
+{
+    return ibus_swa_filter_step(f, bit) ? 0 : 1;
+}
+
 int ibus_gen_last_swa(const ibus_gen_t *g)
 {
     return g->last_swa;          /* one byte: a single read, no tearing */

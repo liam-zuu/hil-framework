@@ -1024,3 +1024,68 @@ def test_t3t_10_analyze_only_writes_nothing_without_write_summary(tmp_path, monk
     hb.analyze_only(SimpleNamespace(out=str(out), write_summary=True))
     hb.analyze_only(SimpleNamespace(out=str(out), write_summary=True))
     assert (out / 'check_analyze' / 't2').is_dir() and (out / 'check_analyze_2' / 't2').is_dir()
+
+
+# ── fault injection batch 2, iBUS loss (CODE_FAULT2, Codex FH1-3, FH1-5; CODE 17/11: judge and IBUS offon only) ──
+IBUS_LINE = ('IBUS: win=5 on=5 frames=700 P=7.00..7.01 ms n=700 late=0 tgap=10 us en=1 total=7000 swa=700/700 chg=0 '
+             'now=1 off={} offon={} offcyc=60..120')
+MAN_I = dict(faults=dict(rows=[dict(id='I1', fault='ibus_loss', target='ibus', start_ms=5000, end_ms=6000)]))
+ONE_STOP = [(0, 'I (1) MOTOR: Motor enabled'), (1, 'I (2) MOTOR: Motor disabled'), (2, 'I (3) MOTOR: Motor enabled'),
+            (3, 'I (4) MOTOR: Motor disabled')]
+SW = dict(cmd_on_frames=100, held_mismatch=0, unfollowed=0, unobserved=0, settle_frames=20)
+
+
+FRAME_LINE = 'Frame: unread=0  new seen=5 taken=5 repl=0 drop=0  applied=9000 skipped=0 age_max=952us ibusoff={}'
+
+
+def test_h7_window_offon_rise_from_the_frame_lines():
+    """FH2-3: the samples are the Frame: lines' ibusoff (every block, about 0.5 s); the 10 s IBUS: line is not
+    used; fewer than two samples give None, not 0; an H7 without the field gives no key."""
+    L = [(0, FRAME_LINE.format(2)), (1, FRAME_LINE.format(2)), (2, FRAME_LINE.format(3)), (3, FRAME_LINE.format(3))]
+    assert hb.h7_window(L)['offon_rise'] == 1
+    assert hb.h7_window(L[:1])['offon_rise'] is None
+    assert hb.h7_window(L + [(4, IBUS_LINE.format(1000, 9))])['offon_rise'] == 1
+    assert 'offon_rise' not in hb.h7_window([(0, IBUS_LINE.format(1000, 3)), (1, IBUS_LINE.format(1000, 4))])
+    assert 'offon_rise' not in hb.h7_window([(0, FRAME_LINE.split(' ibusoff=')[0])])   # H7 without the part
+    h = hb.h7_window([(0, FRAME_LINE.format(0))] * 2)
+    assert h['skipped_rise'] == 0 and h['lines'] == 2                    # the old fields still read
+
+
+def test_judge_ibus_loss_stop_allowed_with_h7_evidence():
+    e = hb.esp_window(ONE_STOP)
+    for i8, sw in ((False, None), (True, SW)):
+        assert hb.judge([], dict(offon_rise=1), e, sw, i8=i8, man=MAN_I) == (True, [])
+        ok, why = hb.judge([], None, e, sw, i8=i8, man=MAN_I)                    # no H7 log
+        assert not ok and 'H7 offon tăng None' in why[0]
+        ok, why = hb.judge([], dict(offon_rise=0), e, sw, i8=i8, man=MAN_I)      # H7 ignored bit 4
+        assert not ok and 'H7 offon tăng 0' in why[0]
+        two = hb.esp_window(ONE_STOP[:2] + ONE_STOP)                              # 2 stops, schedule allows 1
+        ok, why = hb.judge([], dict(offon_rise=1), two, sw, i8=i8, man=MAN_I)
+        assert not ok and 'Motor disabled giữa lượt 2 lần (lịch mất iBUS cho tối đa 1)' in why[0]
+    # I8: one Motor enabled more than the stops allow
+    ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[:1] + ONE_STOP), SW, i8=True, man=MAN_I)
+    assert not ok and 'Motor enabled 3 lần (cần 2)' in why[0]
+
+
+def test_judge_without_ibus_loss_unchanged():
+    e = hb.esp_window(ONE_STOP)
+    for h7 in (None, dict(stuck_rise=0, skipped_rise=0), dict(offon_rise=0)):
+        ok, why = hb.judge([], h7, e, man={})
+        assert why == ['ESP32 Motor disabled giữa lượt 1 lần']
+        assert hb.judge([], h7, hb.esp_window(ONE_STOP[2:]), SW, i8=True, man={}) == (True, [])
+    ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[2:]), man={})
+    assert not ok and why == ['H7 offon tăng 1 khi lịch không có mất iBUS']
+
+
+def test_h7_window_offon_samples_must_cover_the_window():
+    """FH3-2: a gap of more than OFFON_GAP_S between samples, or a window whose first / last H7 line is more than
+    OFFON_GAP_S from the first / last sample, gives None (lost lines), not a rise counted on part of the run."""
+    loop = 'Loop: max=400.0 us prn_max=400.0 us over500us=0 over1ms=0 passes=10'
+    ok = [(0.0, loop)] + [(0.5 * k, FRAME_LINE.format(7 if k < 12 else 8)) for k in range(1, 20)] + [(10.0, loop)]
+    assert hb.h7_window(ok)['offon_rise'] == 1
+    head_lost = [(0.0, loop)] + [x for x in ok[1:] if x[0] >= 6.5]           # Codex's case: samples after the edge
+    assert hb.h7_window(head_lost)['offon_rise'] is None
+    tail_lost = [x for x in ok[:-1] if x[0] <= 5.0] + [(10.0, loop)]
+    assert hb.h7_window(tail_lost)['offon_rise'] is None
+    hole = [x for x in ok if not 3.0 < x[0] < 6.0]
+    assert hb.h7_window(hole)['offon_rise'] is None
