@@ -73,8 +73,10 @@ OUT_NAME = {pp.OUT_NONE: 'NONE', pp.OUT_COMPLETED: 'COMPLETED', pp.OUT_USER_STOP
 Q_NAME = ((pp.Q_LOST, 'LOST'), (pp.Q_SP_STALE, 'SP_STALE'), (pp.Q_SPI_STALE, 'SPI_STALE'),
           (pp.Q_DUT_UNCONF, 'DUT_UNCONF'), (pp.Q_DATA_INVALID, 'DATA_INVALID'))
 
-# DUT firmware env (AGV_FIRMWARE platformio.ini, CTRL_MODE of each) or the declared --ctrl ->
-# the contract's names (Sol WEB-10). Envs of measurements (s06_load, imu_*, ...): not known -> ''.
+# /api/hil/info "ctrl" (contract 2: "PID"|"LADRC"|""): DUT firmware env (AGV_FIRMWARE platformio.ini,
+# CTRL_MODE of each) or the declared --ctrl -> the contract's names (Sol WEB-10). Envs of
+# measurements (s06_load, imu_*, ...): not known -> ''. /api/hil/status "ctrl" stays the snapshot's
+# value as is (contract 3, Sol WEB2-4).
 CTRL_OF_ENV = {'esp32-s3-devkitc-1': 'PID', 'wheels_lifted': 'PID', 'pid': 'PID',
                'ladrc': 'LADRC', 'ladrc_wheels_lifted': 'LADRC'}
 
@@ -144,7 +146,7 @@ def status_json(snap) -> dict:
         'phase_s': snap.phase_s, 'profile': snap.profile, 'run_no': snap.run_no,
         'result_run': snap.result_run, 'outcome': OUT_NAME.get(snap.outcome, str(snap.outcome)),
         'quality': [name for bit, name in Q_NAME if snap.quality & bit],
-        'h7_ok': snap.h7_ok, 'esp32_ok': snap.esp32_ok, 'ctrl': ctrl_name(snap.ctrl), 'loop_us': snap.loop_us,
+        'h7_ok': snap.h7_ok, 'esp32_ok': snap.esp32_ok, 'ctrl': snap.ctrl, 'loop_us': snap.loop_us,
         'overruns': snap.overruns, 'error_code': snap.error_code, 'error_text': snap.error_text,
         'result': result,
     }
@@ -207,8 +209,8 @@ def _make_handler(daemon, token: str):
                 raise _BadRequest(400, 'repeated Content-Length')
             if not values:
                 return 0
-            v = values[0].strip()
-            if not v.isdigit():
+            v = values[0].strip(' \t')
+            if not v or len(v) > 6 or any(c not in '0123456789' for c in v):   # Sol WEB2-3: ASCII only
                 raise _BadRequest(400, 'bad Content-Length')
             n = int(v)
             if n > MAX_BODY:
@@ -240,17 +242,31 @@ def _make_handler(daemon, token: str):
                 raise _BadRequest(400, 'index must be an integer')
             return i
 
+        def _drain(self) -> None:
+            """Before a refusal: read and drop a small declared body, so closing the socket does not
+            reset the connection under the client's feet (Windows RST: the reply would be lost).
+            Anything odd or over MAX_BODY is left unread."""
+            try:
+                n = self._length()
+                if n:
+                    self.rfile.read(n)
+            except (_BadRequest, OSError):
+                pass
+
         def _route(self) -> None:
             method = self.command
             path = self.path.split('?', 1)[0]
             if not self._authorised():
+                self._drain()
                 self.close_connection = True
                 self._send(401, {'error': 'missing or wrong X-HIL-Token'})
                 return
             if path not in ROUTES:
+                self._drain()
                 self._send(404, {'error': 'unknown path'})
                 return
             if ROUTES[path] != method:
+                self._drain()
                 self._send(405, {'error': f'use {ROUTES[path]}'}, allow=ROUTES[path])
                 return
             try:
@@ -273,7 +289,7 @@ def _make_handler(daemon, token: str):
             except _BadRequest as exc:
                 self._send(exc.code, {'error': str(exc)})
 
-        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _route
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = do_CONNECT = _route
 
     return Handler
 

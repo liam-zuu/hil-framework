@@ -148,7 +148,7 @@ def raw_exchange(w, data, shut_write=False, wait_s=5.0):
 
 
 def head(token=TOKEN, method='POST', path='/api/hil/start', extra=''):
-    return (f'{method} {path} HTTP/1.0\r\nHost: x\r\nX-HIL-Token: {token}\r\n{extra}\r\n').encode()
+    return (f'{method} {path} HTTP/1.0\r\nHost: x\r\nX-HIL-Token: {token}\r\n{extra}\r\n').encode('latin-1')
 
 
 def test_too_big_body_is_refused_before_it_is_sent(serve):
@@ -161,15 +161,20 @@ def test_too_big_body_is_refused_before_it_is_sent(serve):
 
 @pytest.mark.parametrize('extra,body,why', [
     ('Content-Length: 12\r\n', b'{"index":0}', 'body shorter than declared'),
-    ('Transfer-Encoding: chunked\r\n', b'b\r\n{"index":0}\r\n0\r\n\r\n', 'chunked'),
+    ('Transfer-Encoding: chunked\r\n', b'2\r\n{}\r\n0\r\n\r\n', 'chunked STOP'),
     ('Content-Length: 11\r\nContent-Length: 11\r\n', b'{"index":0}', 'repeated length'),
     ('Content-Length: +11\r\n', b'{"index":0}', 'signed length'),
+    ('Content-Length: \xb2\r\n', b'{', 'non-ASCII digit (Sol WEB2-3)'),
+    ('Content-Length: 0000011\r\n', b'{"index":0}', 'over 6 digits (Sol WEB2-3)'),
+    ('Content-Length: ' + '9' * 4400 + '\r\n', b'', 'huge number (Sol WEB2-3)'),
 ])
 def test_bad_http_framing_is_400_and_calls_nothing(serve, extra, body, why):
-    # Sol WEB-6
+    # Sol WEB-6, WEB2-3, WEB2-5; the answer is the JSON 400, not a dropped connection
     spy = Spy()
     w = serve(spy)
-    out = raw_exchange(w, head(extra=extra) + body, shut_write=True)
+    path = '/api/hil/stop' if 'chunked' in why else '/api/hil/start'
+    out = raw_exchange(w, head(path=path, extra=extra).decode('latin-1').encode('latin-1') + body, shut_write=True)
+    assert b'"error"' in out, why
     assert out.startswith(b'HTTP/1.0 400'), why
     assert spy.calls == []
 
@@ -191,7 +196,7 @@ def test_json_constants_outside_json_are_400(serve, raw):
     assert call(w, 'POST', '/api/hil/start', raw=raw)[0] == 400 and spy.calls == []
 
 
-@pytest.mark.parametrize('method', ['PATCH', 'PUT', 'DELETE', 'OPTIONS', 'HEAD'])
+@pytest.mark.parametrize('method', ['PATCH', 'PUT', 'DELETE', 'OPTIONS', 'HEAD', 'TRACE', 'CONNECT'])
 def test_other_methods_go_through_the_token_then_405(serve, method):
     # Sol WEB-8
     spy = Spy()
@@ -474,13 +479,17 @@ def test_main_closes_the_daemon_before_the_web(monkeypatch, tmp_path):
     order = []
 
     class FakeWeb:
+        def start(self):
+            order.append('web.start')
+            raise KeyboardInterrupt                # Ctrl+C right as the web thread starts (Sol WEB2-1)
+
         def close(self):
             order.append('web.close')
 
     def no_panel(*a):
-        raise KeyboardInterrupt
+        raise AssertionError('not reached')
 
-    monkeypatch.setattr(hil_daemon, 'start_web', lambda a, d: FakeWeb())
+    monkeypatch.setattr(hil_daemon, 'make_web', lambda a, d: FakeWeb())
     monkeypatch.setattr(hil_daemon, '_serve_panel', no_panel)
     monkeypatch.setattr(hil_daemon.HilDaemon, 'begin_close', lambda self: order.append('begin_close'))
     monkeypatch.setattr(hil_daemon.HilDaemon, 'shutdown', lambda self, *a, **k: order.append('shutdown') or True)
@@ -488,7 +497,7 @@ def test_main_closes_the_daemon_before_the_web(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, 'serial', types.ModuleType('serial'))
     rc = hil_daemon.main(['--runs-dir', str(tmp_path / 'r'), '--epoch-file', str(tmp_path / 'ep'),
                           '--lock-dir', str(tmp_path / 'lk'), '--web-port', '0'])
-    assert rc == 0 and order == ['begin_close', 'web.close', 'shutdown']
+    assert rc == 0 and order == ['web.start', 'begin_close', 'web.close', 'shutdown']
 
 
 def test_stop_still_signals_when_no_thread_can_be_made(tmp_path, monkeypatch):
@@ -550,7 +559,9 @@ def test_start_reply_pairs_res_and_run_no_under_one_lock(tmp_path):
 def test_ctrl_names_follow_the_contract(value, name):
     # Sol WEB-10
     assert web_link.ctrl_name(value) == name
-    assert web_link.status_json(RunSnapshot(ctrl=value))['ctrl'] == name
+    assert web_link.status_json(RunSnapshot(ctrl=value))['ctrl'] == value      # Sol WEB2-4: as is
+    spy = Spy(RunSnapshot(ctrl=value))
+    assert web_link.info_json(spy)['ctrl'] == name
 
 
 def test_phase_s_is_not_rounded():
@@ -577,9 +588,48 @@ def test_token_file_directory_is_refused(tmp_path):
 
 @pytest.mark.skipif(os.name != 'posix', reason='FIFO: run on the Pi')
 def test_token_fifo_does_not_hang(tmp_path):
+    import subprocess
     p = tmp_path / 'fifo'
     os.mkfifo(p, 0o600)
-    t0 = time.monotonic()
-    with pytest.raises(web_link.TokenError):
-        web_link.load_token(str(p))
-    assert time.monotonic() - t0 < 1.0
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = ('import sys, web_link\n'
+            'try:\n    web_link.load_token(sys.argv[1])\nexcept web_link.TokenError:\n    sys.exit(7)\n'
+            'sys.exit(0)\n')
+    r = subprocess.run([sys.executable, '-c', code, str(p)], cwd=here, timeout=5)   # a hang fails here
+    assert r.returncode == 7
+
+
+# ── review round 2 (Sol WEB-1 rest) ──────────────────────────────────────
+
+def test_serve_panel_closes_start_before_the_uart_closes(monkeypatch, tmp_path):
+    # Sol WEB-1 (round 2): Ctrl+C inside the UART loop: begin_close runs before the port closes
+    import argparse
+    import hil_daemon
+    order = []
+
+    class FakePort:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            order.append('port closed')
+            return False
+
+    class FakeDaemon:
+        tests = []
+        dut_ip = None
+        h7_ok = False
+
+        def begin_close(self):
+            order.append('begin_close')
+
+    def ctrl_c(port, link):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hil_daemon, 'open_uart_when_ready', lambda *a, **k: FakePort())
+    monkeypatch.setattr(hil_daemon.pp, 'next_daemon_epoch', lambda *a, **k: 1)
+    a = argparse.Namespace(panel_reset_gpio=-1, mock=True, no_probe=True, port='p', baud=1,
+                           epoch_file=str(tmp_path / 'e'), create_epoch=False, runs_dir=str(tmp_path))
+    with pytest.raises(KeyboardInterrupt):
+        hil_daemon._serve_panel(a, FakeDaemon(), None, lambda *x, **k: object(), lambda p: None, ctrl_c)
+    assert order == ['begin_close', 'port closed']

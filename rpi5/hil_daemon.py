@@ -1187,9 +1187,11 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def start_web(a, daemon):
-    """WebLink for --web-port, or None. A bad token file stops the daemon before anything
-    touches the panel or the H7 (no half-open web side)."""
+def make_web(a, daemon):
+    """WebLink for --web-port (bound, not serving yet), or None. A bad token file or a busy
+    port stops the daemon before anything touches the panel or the H7 (no half-open web side).
+    main() keeps the object before its thread starts, so the cleanup always closes it (Sol
+    WEB2-1)."""
     if a.web_port is None:
         return None
     import web_link
@@ -1197,7 +1199,7 @@ def start_web(a, daemon):
         print(f'web token created: {a.web_token_file} (copy it to the laptop config)', flush=True)
     try:
         token = web_link.load_token(a.web_token_file)
-        link = web_link.WebLink(daemon, token, port=a.web_port).start()
+        link = web_link.WebLink(daemon, token, port=a.web_port)
     except (web_link.TokenError, OSError) as exc:  # bad token file, port in use
         raise SystemExit(f'web: {exc}') from None
     print(f'web: contract {web_link.CONTRACT} on port {link.port}', flush=True)
@@ -1220,7 +1222,9 @@ def main(argv=None) -> int:
                            dut_ip=a.dut_ip, expect_dut=a.expect_dut)
         web = None
         try:
-            web = start_web(a, daemon)             # inside the cleanup (Sol WEB-1: Ctrl+C at start-up)
+            web = make_web(a, daemon)              # inside the cleanup (Sol WEB-1: Ctrl+C at start-up)
+            if web is not None:
+                web.start()                        # after the assignment: finally sees it (Sol WEB2-1)
             return _serve_panel(a, daemon, serial, PanelLink, nonblocking_writer, serve)
         except KeyboardInterrupt:
             pass
@@ -1286,7 +1290,10 @@ def _serve_panel(a, daemon, serial, PanelLink, nonblocking_writer, serve) -> int
         link = PanelLink(epoch, daemon, nonblocking_writer(port), baud=a.baud)
         print(f'hil_daemon on {a.port}, epoch {epoch}, {len(daemon.tests)} tests, runs in {a.runs_dir}; '
               'Ctrl+C to quit', flush=True)
-        serve(port, link)
+        try:
+            serve(port, link)
+        finally:
+            daemon.begin_close()                   # Sol WEB-1: START refused before the UART closes
     return 0
 
 
