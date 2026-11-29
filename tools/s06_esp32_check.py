@@ -67,7 +67,8 @@ DATA_GAP_US = 20_000          # §4.3 điều 3: quy ước 2 chu kỳ điều k
 DURATION_TOL_US = 20_000      # §4.3 điều 3
 T9_ACK_US = 120_000           # §4.3 V3-4: t_rx(#run_end) − t_rx(#run_start) ∈ [D; D + 120 ms]
 WIN_US = 1_000_000            # T4: cửa sổ 1 s
-WIN_LO, WIN_HI = 0.95, 1.05   # T4: số report mỗi cửa sổ ∈ [0,95; 1,05]·f (5 % là quy ước)
+WIN_TOL = 1                   # T4 (2), spec S06 v3.5 dòng 120: số report mỗi cửa sổ 1 s ∈ [f − 1; f + 1]
+                              # (thay [0,95; 1,05]·f; Claude CODE_S06 29/11, CODE giao, trước Sol vòng 2 go-chan)
 T_AGE_PERIODS = 2.5           # T4: hở gyro ≤ T_age = 2,5 chu kỳ report (imu_fusion.h 030a836)
 ENC_COUNT_TOL = 1             # [ĐỀ XUẤT CODE 29/10] số lần đọc encoder = thời lượng / chu kỳ ± 1
 RESET_NEAR_US = 1_000_000     # V4-1: thông báo reset trong ±1 s quanh #run_start
@@ -379,7 +380,7 @@ def check_run(run_dir):
     res["imu"] = imu
     for r in imu["kinds"]:
         item(f"imu_{r['report_type']}_windows", f"{r['windows_bad']}/{r['windows']} cửa sổ ngoài khoảng "
-             f"(min {r['min_win']}, max {r['max_win']})", f"0 (∈ [{WIN_LO}; {WIN_HI}]·f, T4)",
+             f"(min {r['min_win']}, max {r['max_win']})", f"0 (∈ [f − {WIN_TOL}; f + {WIN_TOL}], T4 (2))",
              r["windows"] > 0 and r["windows_bad"] == 0)
     g = next((r for r in imu["kinds"] if r["report_type"] == "gyro"), None)
     if g:
@@ -453,7 +454,7 @@ def imu_counts(ev, t0, t1, period_us):
             w = (t - t0) // WIN_US
             if 0 <= w < n_win:
                 wins[w] += 1
-        bad = [c for c in wins if not (WIN_LO * f_hz <= c <= WIN_HI * f_hz)] if f_hz else wins
+        bad = [c for c in wins if not (f_hz - WIN_TOL <= c <= f_hz + WIN_TOL)] if f_hz else wins
         n_cb = sum(1 for j in jk if id(j) in j_in_cb)
         ik = [k for k, i in enumerate(I) if i["kind"] == kind and k in i_to_j
               and t0 <= J_all[i_to_j[k]]["t_us"] <= t1]
