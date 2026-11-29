@@ -1128,6 +1128,62 @@ def test_bench_ibus_short_stop_without_rows(tmp_path, fake_check):
     assert r['pos_resets'] == 1 and r['tick_gaps'] == 2
 
 
+def _data_line_of_seq(log, seq):
+    """1-based data line of the ESP32 CSV whose log_seq is seq."""
+    with log.open(newline='') as fh:
+        return next(i for i, r in enumerate(csv.DictReader(fh), start=1) if int(r['log_seq']) == seq)
+
+
+@pytest.mark.parametrize('variant', ['ok', 'short'])
+def test_bench_ibus_loss_with_marked_esp_copies(tmp_path, fake_check, capsys, variant):
+    """GF2-5 (Codex Sol, trial merge 489b593 onto f5b67e4): L92 and the iBUS loss reading together. A logger-marked
+    copy of the row at the +4 edge after the '#run_end' footer (the first 10 Hz row with the motors off; 'short':
+    the first row back on, no row while off) and, for 'ok', of one 10 Hz row is dropped before esp_gap_rows reads
+    the rows: the table is unchanged but esp_dup_dropped, and the report names the copied log_seq."""
+    d = str(tmp_path)
+    bench_ibus(d, variant)
+    log = tmp_path / 'pi' / 'PID_enc_FL.csv'
+    out = tmp_path / 'c7_table.csv'
+    write_esp_segments(log)
+    write_esp_summary(log, [0])
+    assert ct.main([d]) == 0
+    with out.open(newline='') as fh:
+        before, = csv.DictReader(fh)
+    capsys.readouterr()
+    rows, firsts, ends = gap_rows(esp_rows(True), [SHORT if variant == 'short' else (OFF0, OFF1)])
+    last_on = min(ends)                         # the stop of the window (max(ends): the switch-off after the run)
+    seqs = [last_on + 4] + ([last_on + 6] if variant == 'ok' else [])      # +4 edge; 'ok': a later 10 Hz row
+    if variant == 'short':
+        assert last_on + 4 == firsts[1]                                      # no row while off: back on at +4
+    dests = []
+    for seq in seqs:
+        i = _data_line_of_seq(log, seq)
+        insert_esp_copy(log, i, i + 1)
+        dests.append(i + 1)
+    write_esp_segments(log, dests)
+    write_esp_summary(log, [len(dests)])
+    assert ct.main([d]) == 0
+    with out.open(newline='') as fh:
+        after, = csv.DictReader(fh)
+    assert after == dict(before, esp_dup_dropped=str(len(seqs)))
+    assert (after['t_motor_off'], after['t_motor_on'], after['tick_gaps']) ==         (before['t_motor_off'], before['t_motor_on'], before['tick_gaps'])
+    stdout = [x for x in capsys.readouterr().out.splitlines() if 'duplicate ESP32' in x]
+    assert stdout == [f'fault_c7_table: PID_enc_FL: dropped {len(seqs)} duplicate ESP32 line(s) '
+                      f'(log_seq {", ".join(str(q) for q in seqs)})']
+
+
+def test_bench_ibus_loss_unmarked_esp_copy_refused(tmp_path, fake_check, capsys):
+    """GF2-5: the same copy at the +4 edge without the L92 mark stays in the rows and the run is refused."""
+    d = str(tmp_path)
+    bench_ibus(d)
+    log = tmp_path / 'pi' / 'PID_enc_FL.csv'
+    rows, firsts, ends = gap_rows(esp_rows(True), [(OFF0, OFF1)])
+    i = _data_line_of_seq(log, min(ends) + 4)    # the stop of the window, not the switch-off after the run
+    insert_esp_copy(log, i, i + 1)
+    assert ct.main([d]) == 2
+    assert 'cannot table' in capsys.readouterr().err
+
+
 @pytest.mark.parametrize('variant,want', [('late', (8.99, None)), ('late_short', (8.98, None))])
 def test_bench_ibus_stop_just_before_duration(tmp_path, fake_check, variant, want):
     """FH2-1: the next row after the stop lies after duration (a 10 Hz row at 9.08 s, or the row of the motors

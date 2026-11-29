@@ -1035,9 +1035,11 @@ def bench_row(mode, case, f, base, H_fwd):
 
 def check_h7_ibus(f, h7):
     """Codex FH1-5: an ibus_loss run counts only if the H7 shows its iBUS port turned off by the schedule:
-    bench_summary.json h7.offon_rise (hil_bench_session: rise of the cumulative offon of the H7 'IBUS:' lines
-    inside the run) = the number of ibus_loss rows. A H7 without the iBUS loss part ignores MOSI bit 4 and
-    prints no offon, so such a run is refused. Any other run with an offon_rise must show 0."""
+    bench_summary.json h7.offon_rise (hil_bench_session.h7_window: last - first of the 'ibusoff' field of the
+    H7 'Frame:' lines of the run, the times MOSI bit 4 turned the iBUS port off, printed about 0.5 s apart; None
+    with fewer than two samples or when the samples do not cover the window, OFFON_GAP_S, FH2-3, FH3-2; the
+    10 s 'IBUS:' line is not used) = the number of ibus_loss rows. A H7 without the iBUS loss part ignores MOSI
+    bit 4 and prints no ibusoff, so such a run is refused. Any other run with an offon_rise must show 0 (GF2-6)."""
     n = sum(1 for r in ((f['faults'] or {}).get('rows') or []) if r.get('fault') == 'ibus_loss')
     got = h7.get('offon_rise')
     if (n or got is not None) and got != n:
