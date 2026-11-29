@@ -4216,3 +4216,22 @@ def test_x5s7_runs_handed_to_workers_are_counted_when_s03_stops(monkeypatch, job
     assert taken[0][0] == 0
     assert stats.get('ran_not_received', 0) == (3 if jobs == 4 else 0)
     assert len(ran) == (4 if jobs == 4 else 1)
+
+
+def test_x5s9_main_run_checks_the_dll_build_against_the_campaign_binary():
+    """X5S-9 (S03 v8.10 3.3, 8.1, 11.7 a): the default DLL was built from AGV 1882010; 1882010..58b08be
+    changes only gain_set.c, outside the DLL sources, so it passes; a build record naming a commit
+    whose DLL sources differ, or with no commit, stops S03 before the sweep."""
+    import json
+    from pathlib import Path
+    build = json.loads((Path(s3.HERE) / 'build' / 'fwsim_build.json').read_text(encoding='utf-8'))
+    if s3.subprocess.run(['git', '-C', s3.agv_repo(), 'cat-file', '-t', s3.AGV_CAMPAIGN],
+                         capture_output=True).returncode:
+        pytest.skip('AGV repository with the campaign commit not found')
+    changed = s3.check_campaign_build(dict(build, esp32=dict(build['esp32'], commit='1882010')))
+    assert changed and all(f.endswith('.c') and f[4:] not in build['sources'] for f in changed)
+    with pytest.raises(s3.S03Stop, match='DLL inputs differ'):
+        s3.check_campaign_build(dict(build, sources=build['sources'] + ['controller/gain_set.c'],
+                                     esp32=dict(build['esp32'], commit='1882010')))
+    with pytest.raises(s3.S03Stop, match='no firmware commit'):
+        s3.check_campaign_build(dict(build, esp32={}))

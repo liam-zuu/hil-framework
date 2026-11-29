@@ -918,6 +918,43 @@ def child_main(job_path):
         pickle.dump(out, f)
 
 
+AGV_CAMPAIGN = '58b08be22e7c'      # CODE 29/11: the campaign AGV binary (X5S-9; tools/hil_edge_map FW_COUNTS_AT_TICK)
+
+
+def agv_repo():
+    """The AGV firmware repository: AGV_REPO, else AGV_FIRMWARE beside the main checkout of this repository
+    (found through git's common dir, so a worktree under D:/HIL_WT finds it too)."""
+    if os.environ.get('AGV_REPO'):
+        return os.environ['AGV_REPO']
+    common = subprocess.run(['git', '-C', HERE, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                            capture_output=True, text=True).stdout.strip()
+    return os.path.join(os.path.dirname(os.path.dirname(common)), 'AGV_FIRMWARE') if common else ''
+
+
+def check_campaign_build(build, repo=None, campaign=AGV_CAMPAIGN):
+    """X5S-9 (S03 v8.10 3.3, 8.1, 11.7 a): a main run takes the DLL only when its build record names
+    an AGV commit whose DLL sources are those of the campaign binary: every file under src/ that differs
+    between the two commits is a .c file outside the DLL source list (no header, no compiled file).
+    Returns the differing files; S03Stop else. S04 checks the same DLL by its SHA-256 (S04 7)."""
+    esp, sources = build.get('esp32') or {}, build.get('sources') or []
+    commit = esp.get('commit')
+    if not commit or not sources:
+        raise S03Stop('§11.7(a): the DLL build record has no firmware commit or source list')
+    repo = repo or agv_repo()
+    r = subprocess.run(['git', '-C', repo, 'diff', '--name-only', f'{commit}..{campaign}', '--', 'src'],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise S03Stop(f'§11.7(a): cannot compare the DLL firmware {commit} with the campaign binary '
+                      f'{campaign} in {repo}: {r.stderr.strip()}')
+    changed = r.stdout.split()
+    used = {'src/' + s for s in sources}
+    bad = [f for f in changed if f in used or not f.endswith('.c')]
+    if bad:
+        raise S03Stop(f'§11.7(a): the DLL was built from AGV {commit}; DLL inputs differ in the campaign binary '
+                      f'{campaign}: {bad}; rebuild the DLL from the campaign firmware')
+    return changed
+
+
 def child_text(data):
     """X5S-14: the stderr bytes of a child process as text, UTF-8 with replacement (never a decode
     error that hides the child's own failure, whatever the console code page)."""
@@ -1574,6 +1611,7 @@ files:
                 raise S03Stop('S20: declare --c12-recheck or --no-c12-witness')
             if src_start['script']['dirty'] or fw.build_info.get('esp32', {}).get('dirty', True):
                 raise S03Stop('§1m: campaign requires clean hil and firmware sources')
+            check_campaign_build(fw.build_info)                  # X5S-9: before any run
     except S03Stop as exc:
         stop_before = f'before the sweep: {exc}'
         tp_info = getattr(exc, 'tp_info', tp_info)
