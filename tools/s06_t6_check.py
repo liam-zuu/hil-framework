@@ -20,10 +20,10 @@ lần ghi compare; dòng E cho đồng hồ).
   * Mỗi đoạn ESP32 giữ duty của một bánh (giữa hai lần ghi compare ĐỔI duty của bánh đó): bỏ 100 frame
     đầu từ t_mốc = t_trước của lệnh ghi (V3-7), chấm đúng 200 frame kế tiếp theo chỉ số (S2); d =
     duty_MISO − duty_chuẩn. Đoạn không đủ 300 frame → `short`. Mục 4 với bất định chuẩn `--u-duty`
-    (logic analyzer, Z11): max|d| + u ≤ 0,006 đạt; max|d| − u > 0,006 không đạt; còn lại chưa kết luận.
+    (logic analyzer, Z11): max|d| + u ≤ 0,0055 đạt; max|d| − u > 0,0055 không đạt; còn lại chưa kết luận.
   * Đủ mức: mỗi bánh có mọi mức của spec ở cả hai chiều và duty 0 (`LEVELS`); thiếu → mã 3.
-  * Chỉ báo theo kịp (không ngưỡng; Y8): từ t_mốc tới frame đầu tiên MISO trong ±0,006 quanh mức mới
-    và giữ 100 frame liền (`follow_ms`), và tới frame đầu tiên rời ±0,006 quanh mức cũ (`leave_ms`);
+  * Chỉ báo theo kịp (không ngưỡng; Y8): từ t_mốc tới frame đầu tiên MISO trong ±0,0055 quanh mức mới
+    và giữ 100 frame liền (`follow_ms`), và tới frame đầu tiên rời ±0,0055 quanh mức cũ (`leave_ms`);
     chưa ổn định trước lần đổi kế → `settled` false ("> khoảng giữ"), vẫn ghi. Thành phần mốc
     [0; t_sau − t_trước + 50 µs] ghi ở cột `t_mark_span_us`. Báo lớn nhất và trung vị theo cặp mức.
 
@@ -80,7 +80,7 @@ import s06_stream as stm  # noqa: E402
 import s06_t5_score as t5s  # noqa: E402
 from protocol import decode_torques  # noqa: E402
 
-LIMIT = 0.006
+LIMIT = 0.0055                # spec S06 v3.5 câu 6 (Liam 22/11), thay 0,006; Claude CODE_S06 29/11
 SKIP, SCORE, HOLD_OK = 100, 200, 100
 PWM_PERIOD_US = 50.0
 CLOCK_BIN_US = 1e6            # lượt T6 chỉ ~31 s: bin chặn dưới 1 s (T5 dùng 10 s cho lượt 20 phút)
