@@ -73,7 +73,7 @@ void setup()
     pinMode(PIN_TFT_BL, OUTPUT);
     digitalWrite(PIN_TFT_BL, HIGH);
     g_tft.init();
-    g_tft.setRotation(1);                       /* landscape 480x320 */
+    g_tft.setRotation(3);                       /* landscape 480x320, turned 180 deg (Liam 29/11: screen upside down as mounted) */
     g_tft.fillScreen(TFT_BLACK);
     g_tft.setTextColor(TFT_WHITE, TFT_BLACK);
     g_tft.setTextDatum(TC_DATUM);

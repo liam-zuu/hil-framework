@@ -605,7 +605,7 @@ const char *ui_begin(void)
     pinMode(PIN_TFT_BL, OUTPUT);
     digitalWrite(PIN_TFT_BL, HIGH);
     g_tft.init();
-    g_tft.setRotation(1);                       /* landscape 480x320 */
+    g_tft.setRotation(3);                       /* landscape 480x320, turned 180 deg (Liam 29/11: screen upside down as mounted) */
     g_tft.fillScreen(BG);
     g_spr.setColorDepth(16);
     size_t ps_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
