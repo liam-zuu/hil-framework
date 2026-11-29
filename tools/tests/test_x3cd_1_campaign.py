@@ -1,4 +1,5 @@
 """Synthetic X3CD-1 campaign. Every scoring, scoring ID, manifest, U and premise comes from its producer."""
+import base64
 import csv
 import hashlib
 import json
@@ -74,6 +75,9 @@ def make_log(d):
               f'#us_end,boot={fake.BOOT},on=0,swb=0,changes=0,blk_ticks=0,cut_ticks=0,'
               f'ticks={last-first+1},last_data_seq={last},line_drop=0']
     (d / 'esp32.csv.events.txt').write_text('\n'.join(fake.stamp(events, '2026-11-20T10:00:00')), encoding='utf-8')
+    # M2R-4: agv_logger also writes the raw receive-order file next to the CSV (here the event datagrams)
+    (d / 'esp32.csv.raw.jsonl').write_text(''.join(json.dumps(dict(t_mono_ns=i, ip='192.0.2.1', b64=base64.b64encode(
+        (e + '\n').encode()).decode())) + '\n' for i, e in enumerate(events)), encoding='utf-8')
 
 
 def camera_inputs(d, root, session):
