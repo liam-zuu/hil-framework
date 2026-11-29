@@ -918,6 +918,14 @@ def child_main(job_path):
         pickle.dump(out, f)
 
 
+def child_text(data):
+    """X5S-14: the stderr bytes of a child process as text, UTF-8 with replacement (never a decode
+    error that hides the child's own failure, whatever the console code page)."""
+    if isinstance(data, str):
+        return data
+    return (data or b'').decode('utf-8', errors='replace')
+
+
 def run_in_new_process(dll, runs, work, timeout=None):
     """Run (ctrl, gains, v, mu) jobs in a fresh Python process (DLL loaded again). work must be
     a folder under sealed/ when the runs belong to the main design (S3C-2); the job files are
@@ -929,9 +937,10 @@ def run_in_new_process(dll, runs, work, timeout=None):
         with open(job, 'wb') as f:
             pickle.dump(dict(dll=dll, runs=runs), f)
         r = subprocess.run([sys.executable, os.path.abspath(__file__), '--child', job], capture_output=True,
-                           text=True, timeout=timeout, env={**os.environ, **s03_jobs.THREAD_ENV})
+                           timeout=timeout,                                   # X5S-14: bytes
+                           env={**os.environ, **s03_jobs.THREAD_ENV, 'PYTHONIOENCODING': 'utf-8'})
         if r.returncode != 0:
-            raise S03Stop(f'child process failed ({r.returncode}): {r.stderr[-2000:]}')
+            raise S03Stop(f'child process failed ({r.returncode}): {child_text(r.stderr)[-2000:]}')
         with open(job + '.out', 'rb') as f:
             return pickle.load(f)
     finally:

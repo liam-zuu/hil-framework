@@ -2893,11 +2893,18 @@ def test_post_sensitivity_waits_for_liam(tmp_path, monkeypatch):
 
 def test_post_findings_gate_the_gain_send(tmp_path, monkeypatch, capsys):
     """S04 6 hand-over: a post with a cho_liam finding makes gain_send --s04-run refuse (5, nothing
-    sent); --liam-da-quyet '<reason>' sends once and logs the reason; a clean post sends."""
+    sent); --liam-da-quyet '<reason>' sends once and logs the reason; a clean post sends. CQ-2: a
+    three_mu finding of the controller is never overridden."""
     import gain_send as gs
-    rc, notes, out, _ = _fake_post(
-        tmp_path / 'a', monkeypatch,
+    rc, notes, out3, _ = _fake_post(
+        tmp_path / 'm', monkeypatch,
         mu3_mod=lambda r, v, mu: r.update(g3_state='khong_dat') if mu == 0.4 else None)
+    assert rc == 2 and [c['check'] for c in notes['cho_liam']] == ['three_mu']
+
+    def sens(r, kind, f, v, mu):
+        if f != 1.0:
+            r.update(completed='false')
+    rc, notes, out, _ = _fake_post(tmp_path / 'a', monkeypatch, sens_mod=sens)
     assert rc == 2 and notes['cho_liam']
     calls = []
 
@@ -2908,6 +2915,8 @@ def test_post_findings_gate_the_gain_send(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(gs, 'exchange', exch)
     gains = ','.join(f'{n}={v}' for n, v in G_PID.items())
     base = ['--ip', '127.0.0.1', '--port', '9', '--ctrl', 'PID', '--id', '1', '--gains', gains]
+    assert gs.main(base + ['--s04-run', str(out3), '--liam-da-quyet', 'Liam checked']) == 5 and calls == []
+    capsys.readouterr()
     assert gs.main(base + ['--s04-run', str(out)]) == 5 and calls == []
     txt = capsys.readouterr()
     assert '# cho_liam:' in txt.err and txt.out.rstrip().endswith('#ket_qua,ma=5')
@@ -3671,7 +3680,8 @@ def test_c3_46_determinism_matches_reordered_child_results(tmp_path, monkeypatch
     other = {'t': ['float64', [3], 'cd' * 32]}
     rc, notes, _, _ = _fake_post(tmp_path, monkeypatch,
                                 det_mod=lambda jobs, res: [dict(res[1], digest=other), res[0]],
-                                evals_mod=lambda rows: [rows[0], dict(rows[1], log_sha256=s4.digest_sha(other))])
+                                evals_mod=lambda rows: [rows[0], dict(rows[1], log_sha256=s4.digest_sha(other),
+                                                                      log_sha256_full=s4.digest_sha_full(other))])
     assert rc == 0 and notes['determinism_all_equal'] is True and notes['cho_liam'] == []
 
 
@@ -4155,7 +4165,8 @@ def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
     s4.write_rows(out / 'leo_doi.csv', [], ['controller', 'lan_thu', 'step'])
     (out / 'post_checks').mkdir()
     (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
-        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'))))
+        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'),
+        selected_sha256_lf=hashlib.sha256((out / 'selected.csv').read_bytes().replace(b'\r\n', b'\n')).hexdigest())))
     def blob(args, **kwargs):
         return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
     monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
@@ -4417,7 +4428,8 @@ def test_v79_every_controller_replayed_before_first_S3_set(tmp_path, monkeypatch
     s4.write_rows(out / 'leo_doi.csv', [bad], list(bad))
     (out / 'post_checks').mkdir()
     (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
-        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'))))
+        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'),
+        selected_sha256_lf=hashlib.sha256((out / 'selected.csv').read_bytes().replace(b'\r\n', b'\n')).hexdigest())))
     def blob(args, **kwargs):
         return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
     monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
@@ -4625,3 +4637,69 @@ def test_cq1_lexicographic_tie_is_on_float32_everywhere():
     chosen = s4.hill_climb(GridEvaluator(lambda g: .05), DOM_PID7, nodes,
                            [P(.02, 1., a['x']), P(.02, 1., b['x'])], [], trace, 0)
     assert chosen['x'] == b['x']
+
+
+@pytest.mark.parametrize('case', ['lf_checkout', 'no_hash'])
+def test_x5s13_random_control_uses_the_two_form_hash_check(tmp_path, monkeypatch, case):
+    """X5S-13 (S04 v6.11 7, 13.1): post hashed the CRLF bytes; the checkout has LF. gain_send accepts it
+    through selected_sha256_lf, so §13 must too. A post record without the hashes is refused."""
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
+    s4.write_rows(out / 'selected.csv', [first])
+    lf = (out / 'selected.csv').read_bytes().replace(b'\r\n', b'\n')
+    (out / 'selected.csv').write_bytes(lf)
+    crlf = lf.replace(b'\n', b'\r\n')
+    s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
+                                           gains=json.dumps(list(G_PID.values())))])
+    s4.write_rows(out / 'leo_doi.csv', [], ['controller', 'lan_thu', 'step'])
+    (out / 'post_checks').mkdir()
+    hashes = (dict(selected_sha256=hashlib.sha256(crlf).hexdigest(), selected_sha256_lf=hashlib.sha256(lf).hexdigest())
+              if case == 'lf_checkout' else {})
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(post_trang_thai=s4.POST_DONE, **hashes)))
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': []})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    if case == 'lf_checkout':
+        assert s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll))) == 0
+    else:
+        with pytest.raises(SystemExit, match='differs from post checks'):
+            s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll)))
+
+
+def test_x5s14_same_dll_replay_compares_the_whole_log_with_kep():
+    """X5S-14 (S04 v6.11 6, S03 v8.10 3.4): two logs that differ only in one kep tick have the same
+    bit-exact-keys hash, so the replay on the same DLL compares the whole-log digest."""
+    a = dict(_DIG, kep=['int8', [3], 'aa' * 32])
+    b = dict(_DIG, kep=['int8', [3], 'bb' * 32])
+    assert s4.digest_sha(a) == s4.digest_sha(b) and s4.digest_sha_full(a) != s4.digest_sha_full(b)
+    jobs = [('PID', {}, 0.2, 0.5)]
+    ga = [dict(controller='PID', v='0.2', mu='0.5', attempt='1', log_sha256=s4.digest_sha(a),
+               log_sha256_full=s4.digest_sha_full(a))]
+    rows, why = s4.determinism_rows('PID', False, jobs, [dict(key=('PID', 0.2, 0.5), digest=b)], ga)
+    assert rows[0]['equal'] is False and why and rows[0]['so_sanh'] == 'toan_bo_log'
+    rows, why = s4.determinism_rows('PID', False, jobs, [dict(key=('PID', 0.2, 0.5), digest=dict(a))], ga)
+    assert rows[0]['equal'] is True and why == []
+
+
+def test_x5s14_child_stderr_is_decoded_as_utf8(tmp_path, monkeypatch):
+    """X5S-14: the child runs with bytes on the pipe; a UTF-8 stderr (byte 0x81 in 'Á') reaches the stop
+    message intact instead of a cp1252 decode error, in S04 and in the S03 diagnosis process."""
+    msg = 'lỗi Á ở tiến trình con'
+    seen = []
+    def fake_run(cmd, **kw):
+        seen.append(kw)
+        return subprocess.CompletedProcess(cmd, 1, stdout=b'', stderr=msg.encode('utf-8'))
+    monkeypatch.setattr(s4.subprocess, 'run', fake_run)
+    with pytest.raises(s3.S03Stop, match='Á'):
+        s4.run_determinism('x.dll', [], str(tmp_path))
+    with pytest.raises(s3.S03Stop, match='Á'):
+        s3.run_in_new_process('x.dll', [], str(tmp_path))
+    assert all(not kw.get('text') and kw['env'].get('PYTHONIOENCODING') == 'utf-8' for kw in seen)

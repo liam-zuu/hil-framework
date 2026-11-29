@@ -158,7 +158,8 @@ NO_FRAME_STATES = {c + '_state': og.cond_state(None, None, 0, og.THRESHOLDS[c]) 
 EVAL_COLS = ['controller', 'budget_level', 'ga_seed', 'gen', 'cand_id', 'v', 'mu', 'attempt', 'status', 'completed', 'e_perp_max',
              'tv_duty', 'sat_frac', 't_end', 'e_theta_lane_max_deg', 'e_theta_cmd_max_deg', 'ds_absmax', 'e_trk_max',
              'e_bao_max'] + ['pen_' + k for k in GATE_QUANTITIES] + KEP_FRAC_COLS + [
-                 'kep_note', 'log_sha256', 'cause', 'error'] + [c + '_state' for c in MU_RULE_GATE] + ['pen_tv_duty']
+                 'kep_note', 'log_sha256', 'cause', 'error'] + [c + '_state' for c in MU_RULE_GATE] + ['pen_tv_duty',
+                                                                                    'log_sha256_full']
 GATE_STATE_COLS = [f'{c}_state' for c in og.CONDS]   # g1_state .. g5_state of the gate scorer (o1_gate.gate)
 GA_IO_DELAY_MS = 0            # S04 v6.8 section 6 / S03 v8.6 section 8 condition 12: the GA condition
 GA_SLIP_OMEGA_S = 0.1
@@ -293,6 +294,20 @@ def digest_sha(digest):
         raise ValueError(f'log digest keys {bad} are not fwsim.BIT_EXACT_KEYS (or kep)')
     return hashlib.sha256(json.dumps({k: digest[k] for k in digest if k in fwsim.BIT_EXACT_KEYS},
                                      sort_keys=True).encode()).hexdigest()
+
+
+def digest_sha_full(digest):
+    """X5S-14 (S04 v6.11 6, S03 v8.10 3.4): SHA-256 of the whole log digest, kep included, for a replay
+    on the same DLL (the bit-exact-keys hash digest_sha stays for checks across two DLLs)."""
+    return hashlib.sha256(json.dumps(digest, sort_keys=True).encode()).hexdigest()
+
+
+def log_shas(log):
+    """(log_sha, full-log SHA-256) of one run; ('', '') when there is no log."""
+    if log is None:
+        return '', ''
+    digest = s3.log_digest(log)
+    return digest_sha(digest), digest_sha_full(digest)
 
 
 def log_sha(log):
@@ -803,7 +818,7 @@ def validate_attempt_one(ctrl, row, row_no=None, *, require_fractions=True):
 def _gate_attempt(fw, path, key, gains):
     ctrl, _, _, _, mu, v, _ = key
     row, log = safe_run_gate(fw, path, ctrl, gains, v, mu)
-    return row, log_sha(log)
+    return row, log_shas(log)
 
 
 def _worker_gate(task):
@@ -822,8 +837,10 @@ class Evaluator:
 
     def _rec(self, key, row, sha):
         ctrl, ga_seed, gen, cand, mu, v, attempt = key
+        sha, full = sha if isinstance(sha, tuple) else (sha, '')          # X5S-14: (bit-exact keys, full log)
         r = dict(controller=ctrl, ga_seed=ga_seed, gen=gen, cand_id=cand, v=v, mu=mu, attempt=attempt,
-                 log_sha256=sha, cause='', **{k: row.get(k, '') for k in EVAL_COLS if k in row})
+                 log_sha256=sha, cause='', **{k: row.get(k, '') for k in EVAL_COLS if k in row},
+                 log_sha256_full=full)
         self.evals.append(r)
         return r
 
@@ -851,7 +868,8 @@ class Evaluator:
                 retry = (ctrl, ga_seed, gen, cand, mu, v, 2)
                 try:                     # section 3: once more in a new process, for diagnosis only
                     again = s3.run_in_new_process(self.dll, [(ctrl, g, v, mu)], self.work)[0]
-                    sha = digest_sha(again['digest']) if again.get('digest') else ''
+                    sha = ((digest_sha(again['digest']), digest_sha_full(again['digest']))
+                           if again.get('digest') else '')
                     self._rec(retry, apply_run_penalties(again['row']), sha)
                 except Exception as exc:  # noqa: BLE001
                     retry_row = dict(status='diagnosis_failed', error=f'{type(exc).__name__}: {exc}')
@@ -1166,7 +1184,8 @@ def hill_error_rate(evals, ctrl):
     the per-level GA seed error rates; same numerator and denominator rule as seed_error_rates."""
     a = n = 0
     for r in evals:
-        if r['controller'] != ctrl or int(r['gen']) >= 0 or int(r['attempt']) != 1                 or r.get('status') == 'ngoai_bang':
+        if r['controller'] != ctrl or int(r['gen']) >= 0 or int(r['attempt']) != 1 \
+                or r.get('status') == 'ngoai_bang':
             continue
         n += 1
         a += r['completed'] == 'inconclusive' or run_error_or_missing(r)
@@ -1434,9 +1453,11 @@ def run_determinism(dll, jobs, work):
         with open(job, 'wb') as f:
             pickle.dump((dll, jobs), f)
         result = subprocess.run([sys.executable, os.path.abspath(__file__), '--determinism-child', job],
-                                capture_output=True, text=True)
+                                capture_output=True,              # X5S-14: bytes, decoded below
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
         if result.returncode != 0:
-            raise s3.S03Stop(f'child process failed ({result.returncode}): {result.stderr[-2000:]}')
+            raise s3.S03Stop(f'child process failed ({result.returncode}): '
+                             f'{s3.child_text(result.stderr)[-2000:]}')
         with open(job + '.out', 'rb') as f:
             return pickle.load(f)
 
@@ -1453,7 +1474,8 @@ def determinism_rows(ctrl, tc, jobs, res, ga_rows):
     ga = {}
     for e in ga_rows:
         try:
-            ga.setdefault((e['controller'], float(e['v']), float(e['mu'])), []).append(e.get('log_sha256') or '')
+            ga.setdefault((e['controller'], float(e['v']), float(e['mu'])), []).append(
+                (e.get('log_sha256_full') or '', e.get('log_sha256') or ''))
         except (KeyError, TypeError, ValueError):
             why.append(f'{ctrl}: a GA evals row of the selected candidate has no numeric v, mu '
                        f'({e.get("v")!r}, {e.get("mu")!r})')
@@ -1474,7 +1496,10 @@ def determinism_rows(ctrl, tc, jobs, res, ga_rows):
     for c, _, v, mu in jobs:
         key = (c, float(v), float(mu))
         tag, refs, digs = f'{c} v={v} mu={mu}', ga.get(key, []), child.get(key, [])
-        ref, got = (refs[0] if len(refs) == 1 else ''), ''
+        # X5S-14: a GA row with log_sha256_full is compared on the whole log (kep included, same DLL);
+        # an older row without it on the bit-exact keys, as before
+        full = len(refs) == 1 and bool(refs[0][0])
+        ref, got = ((refs[0][0] if full else refs[0][1]) if len(refs) == 1 else ''), ''
         if want[key] != 1:
             why.append(f'{tag}: {want[key]} jobs with the same key, exactly one needed')
         if len(refs) != 1:
@@ -1488,7 +1513,7 @@ def determinism_rows(ctrl, tc, jobs, res, ga_rows):
         else:
             dig = digs[0]
             try:
-                got = digest_sha(dig) if dig else ''
+                got = (digest_sha_full(dig) if full else digest_sha(dig)) if dig else ''
             except (ValueError, TypeError, AttributeError) as exc:
                 why.append(f'{tag}: the new-process log digest cannot be hashed ({exc})')
             else:
@@ -1499,7 +1524,8 @@ def determinism_rows(ctrl, tc, jobs, res, ga_rows):
             why.append(f'{tag}: the log SHA-256 differ (GA {ref[:12]}, new process {got[:12]}): not the same '
                        f'run bit for bit')
         rows.append(dict(tool_check=tc, controller=c, v=v, mu=mu, ga_log_sha256=ref,
-                         new_process_log_sha256=got, equal=both and ref == got))
+                         new_process_log_sha256=got, equal=both and ref == got,
+                         so_sanh='toan_bo_log' if full else 'khoa_bit_exact'))
     return rows, why
 
 
@@ -2563,6 +2589,17 @@ def control_inputs(out, s03_dir, ctrl, L, nodes, hashes):
     return dict(ga_keys=ga_keys, s1_threshold=s1_threshold, screening=screening)
 
 
+def selected_matches_post(raw, post_info):
+    """X5S-13 (S04 v6.11 7, 13.1): the same two-form check as tools/gain_send: both hashes of the post
+    checks must be SHA-256 strings and the selected.csv bytes must match the raw hash or, with CRLF
+    normalised to LF, the LF hash (a checkout with other line endings passes; a missing hash refuses)."""
+    want, want_lf = post_info.get('selected_sha256'), post_info.get('selected_sha256_lf')
+    if raw is None or not all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h) for h in (want, want_lf)):
+        return False
+    return (hashlib.sha256(raw).hexdigest() == want
+            or hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest() == want_lf)
+
+
 def random_control(a):
     """S04 §13, after committed GA selection and post checks, before RSM."""
     import s03_sangloc as sl
@@ -2588,7 +2625,7 @@ def random_control(a):
             sys.exit(f'§13: {name} differs from commit {ref}')
         hashes[name] = hashlib.sha256(raw).hexdigest()
         inputs[name] = list(csv.DictReader(io.StringIO(raw.decode('utf-8'))))
-    if post_info.get('selected_sha256') not in (hashes['selected.csv'], None):
+    if not selected_matches_post(s03_read(a.out, 'selected.csv'), post_info):        # X5S-13
         sys.exit('§13: selected.csv differs from post checks')
     record = fp['so_goc']
     path = os.path.abspath(os.path.join(HERE, '..', record['file']))
