@@ -862,6 +862,23 @@ def test_pid_result_has_no_triangle_columns_filled(tmp_path, dummy_dll, fake_eva
     assert res['state'] == 'x_RSM'
 
 
+def test_s04_lan_thu_1_is_rsm_reference(tmp_path, dummy_dll, fake_eval):
+    _, _, s04 = setup(tmp_path, dummy_dll)
+    path = s04 / 'selected.csv'
+    rows = rc.read_csv(path)
+    first = next(r for r in rows if r['kind'] == 'send_to_HIL')
+    first['lan_thu'] = '1'
+    s3.write_csv(path, [dict(first, lan_thu=2, f1=.9, f2=900.), *rows])
+    mu_path = s04 / 'post_checks' / 'three_mu.csv'
+    mus = rc.read_csv(mu_path)
+    s3.write_csv(mu_path, [dict(r, lan_thu=n, completed='false' if n == 2 else r['completed'])
+                           for n in (2, 1) for r in mus])
+    rc.run_phase('fit', str(s04), dummy_dll)
+    rc.run_phase('opt', str(s04), dummy_dll)
+    result, = rc.read_csv(s04 / 'rsm' / 'confirm' / 'result.csv')
+    assert (result['f1_ga'], result['f2_ga']) == (first['f1'], first['f2'])
+
+
 def test_triangle_constraints_use_the_solver_margin():
     """C3-32 (Liam 23/11 "Dung le 1e-6"): the SLSQP constraint is TRI_MAX - TRI_SOLVER_MARGIN - sum; the
     independent binary64 check keeps the exact TRI_MAX; SOLVER records the margin and its basis."""

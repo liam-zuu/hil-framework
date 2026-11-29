@@ -37,9 +37,12 @@ Section numbers refer to S04.
   5   selection, on a feasible non-dominated set: f1* = min f1; keep f1 <= f1* + 0.01 m;
       smallest f2, then smaller f1, then the gain vector in lexicographic order (then the
       smaller seed). per_seed rows on each seed's final feasible non-dominated set;
-      send_to_HIL on the union of those sets over the feasible seeds, filtered again. A seed
+      hill start on the union of those sets over the feasible seeds, filtered again. A seed
       with no feasible point in its final population is 'infeasible': not in the median, IQR
       or union; more than half infeasible: no send_to_HIL, report to Liam.
+  5b  The hill winner is the send_to_HIL row. After a failed HIL/vehicle attempt, run
+      --phase retry_hil --controller PID|ADRC --failed-attempt N on the same folder, then post.
+      The combined CSVs include later attempts. The main per-controller files retain attempt one.
   6   --phase post: in a NEW process with the gains read back from selected.csv, every
       evaluation run compared bit for bit with the GA run (log SHA-256); b0 x 0.7..1.3 (LADRC)
       and motor R x 0.8..1.2 (both, R only, plant parameters dumped before and after) with
@@ -90,6 +93,7 @@ import math
 import os
 import pickle
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -319,7 +323,11 @@ def nondominated(points):
     return out
 
 
-def select(points):
+def gain_key(x):
+    return tuple(map(gain_table._f32, x))
+
+
+def select(points, incumbent=None):
     """Section 5 on a list of feasible points (dicts f1, f2, x (gain list), ga_seed): the chosen one,
     after a non-dominated filter, or None."""
     nd = nondominated(points)
@@ -327,7 +335,18 @@ def select(points):
         return None
     f1s = min(p['f1'] for p in nd)
     keep = [p for p in nd if p['f1'] <= f1s + F1_TOL]
-    return min(keep, key=lambda p: (p['f2'], p['f1'], tuple(p['x']), p['ga_seed']))
+    return min(keep, key=lambda p: (p['f2'], p['f1'], p is not incumbent,
+                                    gain_key(p['x']) if incumbent is not None else tuple(p['x']), p['ga_seed']))
+
+
+def hil_rows(rows, attempt=None):
+    """Select one send per controller. A file predating lan_thu contains attempt one."""
+    sends = [r for r in rows if r['kind'] == 'send_to_HIL']
+    latest = {}
+    for r in sends:
+        n = int(r.get('lan_thu', 1))
+        latest[r['controller']] = max(n, latest.get(r['controller'], 0))
+    return [r for r in sends if int(r.get('lan_thu', 1)) == (attempt or latest[r['controller']])]
 
 
 def hypervolume(points, ref):
@@ -947,6 +966,13 @@ def score_ngoai_bang(n):
                 n_false=0, n_inconclusive=0, n_track_err=0, n_run_error=0, pen_f1=1, n_pen_runs=0)
 
 
+HILL_GAINS = list(dict.fromkeys(itertools.chain.from_iterable(s3.FACTORS[c] for c in s3.CONTROLLERS)))
+HILL_COLS = ['controller', 'lan_thu', 'step', 'start', 'factor', 'origin', 'visited', 'feasible',
+             'chosen', 'winner', 'stopped', 'n_scored', 'hill_note', 'budget_level', 'ga_seed', 'gen',
+             'cand_id', *HILL_GAINS, *('x_' + n for n in HILL_GAINS), 'f1', 'f2', 'g1', 'g2', 'g3', 'g4',
+             'g5', 'status', 'n_runs', 'n_false', 'n_inconclusive', 'n_track_err', 'n_run_error', 'pen_f1', 'n_pen_runs']
+
+
 def score(rows, error):
     """Aggregate the objectives, constraints and run counts of one candidate (S04 v6.10 §3)."""
     rows = [(mu, v, apply_run_penalties(r)) for mu, v, r in rows]
@@ -1106,10 +1132,10 @@ def summarise(ctrl, dom, finals):
     ch = select(feas_sets)
     union_pick = {k: ch[k] for k in ('ga_seed', 'gen', 'cand_id', 'f1', 'f2', 'feasible')} if ch else None
     if n_feas * 2 < n_seeds or not per:
-        rows.append(dict(kind='send_to_HIL', controller=ctrl, feasible=False,
+        rows.append(dict(kind='send_to_HIL', controller=ctrl, lan_thu=1, feasible=False,
                          note=f'stop: {n_seeds - n_feas} of {n_seeds} seeds infeasible: tell Liam (S04 5)'))
     else:
-        rows.append(dict(kind='send_to_HIL', controller=ctrl, ga_seed=ch['ga_seed'], feasible=True, gen=ch['gen'],
+        rows.append(dict(kind='send_to_HIL', controller=ctrl, lan_thu=1, ga_seed=ch['ga_seed'], feasible=True, gen=ch['gen'],
                          cand_id=ch['cand_id'], f1=ch['f1'], f2=ch['f2'], **edge_report(dom, ch['xga']),
                          **gain_cols(dom, ch)))
     return rows, dict(n_seeds=n_seeds, n_feasible_seeds=n_feas, per_seed_selected=stats, union_pick=union_pick)
@@ -1467,12 +1493,16 @@ def post(a):
     lock = json.load(open(os.path.join(out, 'lock.yaml'), encoding='utf-8'))
     sel_p = os.path.join(out, 'selected.csv')
     sel_raw = open(sel_p, 'rb').read()          # C3-8: hashed now and again at the end of the checks
-    sel = [r for r in csv.DictReader(io.StringIO(sel_raw.decode('utf-8'), newline=''))
-           if r['kind'] == 'send_to_HIL']
+    sel = hil_rows(csv.DictReader(io.StringIO(sel_raw.decode('utf-8'), newline='')))
+    attempts = {s['controller']: int(s.get('lan_thu', 1)) for s in sel}
+    if len(attempts) != len(sel):
+        sys.exit('selected.csv: duplicate send_to_HIL for the latest lan_thu')
     sel_sha = hashlib.sha256(sel_raw).hexdigest()
     sel_sha_lf = hashlib.sha256(sel_raw.replace(b'\r\n', b'\n')).hexdigest()
     evals = read_csv(os.path.join(out, 'evals.csv'))
-    pc = os.path.join(out, 'post_checks')
+    root = os.path.join(out, 'post_checks')
+    snapshot = os.path.join(root, 'lan_thu_' + '_'.join(f'{c}_{attempts[c]}' for c in sorted(attempts)))
+    pc = root if all(n == 1 for n in attempts.values()) else snapshot
     if os.path.isdir(pc) and os.listdir(pc):
         sys.exit(f'{pc} already holds data')
     common = lock.get('common')
@@ -1577,13 +1607,15 @@ def post(a):
                                                       'status ok and G1-G5 dat (gate state columns)')
                 if warn:                        # C3-8: a run not passing G1-G5 waits for Liam
                     cho_liam.append(dict(controller=ctrl, check='three_mu', reasons=warn))
+    for row in itertools.chain(det, sens, mu3, cho_liam):
+        row['lan_thu'] = attempts[row['controller']]
     write_rows(os.path.join(pc, 'determinism.csv'), det)
     write_rows(os.path.join(pc, 'sensitivity.csv'), sens)
     write_rows(os.path.join(pc, 'three_mu.csv'), mu3)
     with open(os.path.join(pc, 'plant_params.json'), 'w', encoding='utf-8') as f:     # S4C-8
         json.dump(dict(note='every attribute of the plant parameters used, before and after the change '
                             '(one entry per controller, check, factor and mu; the same for every speed)',
-                       entries=plant_full), f, indent=1, default=str)
+                       lan_thu=attempts, entries=plant_full), f, indent=1, default=str)
     work = os.path.join(pc, '_work')
     if os.path.isdir(work) and not os.listdir(work):
         os.rmdir(work)
@@ -1592,8 +1624,8 @@ def post(a):
         # C3-8: post_trang_thai is 'dang_chay' while the checks run and 'hoan_tat' only after
         # selected.csv is re-hashed unchanged (the file gain_send compares); gain_send refuses a
         # notes.json that is not 'hoan_tat'
-        with open(os.path.join(pc, 'notes.json'), 'w', encoding='utf-8') as f:
-            json.dump(dict(tool_check=tc, post_trang_thai=status, selected_sha256=sel_sha,
+        with tempfile.NamedTemporaryFile('w', dir=root, delete=False, encoding='utf-8') as f:
+            json.dump(dict(tool_check=tc, lan_thu=attempts, post_trang_thai=status, selected_sha256=sel_sha,
                            selected_sha256_lf=sel_sha_lf,
                             determinism_all_equal=det_all_equal, notes=notes,
                            cho_liam=cho_liam, cho_liam_note=CHO_LIAM_NOTE,
@@ -1603,6 +1635,11 @@ def post(a):
                                      'e_perp_max changes by more than 50 % of the factor-1.0 value; tv_duty change '
                                      'reported, not a criterion (S04 6, B8b-21); rank after the change not reported',
                            r_factors=R_FACTORS, b0_factors=B0_FACTORS), f, indent=1, default=str)
+        if status == POST_DONE:
+            os.makedirs(snapshot, exist_ok=True)
+            with open(f.name, 'rb') as src, open(os.path.join(snapshot, 'notes.json'), 'xb') as dst:
+                dst.write(src.read())
+        os.replace(f.name, os.path.join(root, 'notes.json'))
     write_notes(POST_RUNNING)
     log_phase(out, dict(phase='post', elapsed_s=round(time.time() - t0)))
     write_root_meta(out, a.dll, lock)
@@ -1660,7 +1697,7 @@ def sens_after(a):
     comparison hashes (section 12) do not change."""
     out = a.out
     lock = json.load(open(os.path.join(out, 'lock.yaml'), encoding='utf-8'))
-    sel = [r for r in read_csv(os.path.join(out, 'selected.csv')) if r['kind'] == 'send_to_HIL']
+    sel = hil_rows(read_csv(os.path.join(out, 'selected.csv')))
     d = os.path.join(out, SENS_AFTER_DIR)
     if os.path.isdir(d) and os.listdir(d):
         sys.exit(f'{d} already holds data')
@@ -1761,10 +1798,11 @@ def stop_clamp(a, reason, elapsed_s=0, lock=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--phase', required=True, choices=('trial', 'main', 'post', 'sens_after', 'doi_chung_s3'))
+    ap.add_argument('--phase', required=True, choices=('trial', 'main', 'retry_hil', 'post', 'sens_after', 'doi_chung_s3'))
     ap.add_argument('--out', required=True)
     ap.add_argument('--controller', choices=s3.CONTROLLERS,
-                    help='controller for the trial. Main runs all locked controllers in PID, ADRC order')
+                    help='controller for trial or retry_hil. Main runs the locked controllers in PID, ADRC order')
+    ap.add_argument('--failed-attempt', type=int, help='retry_hil: lan_thu that failed on HIL or vehicle')
     ap.add_argument('--s03', help='S03 run folder (meta.yaml, levels.csv, sealed/levels_sangloc.csv, '
                                   'sealed/design.csv, sealed/runs.csv)')
     ap.add_argument('--s03-unsealed', action='store_true',
@@ -1774,7 +1812,7 @@ def main():
                     help='speeds still in the O1 gate (default: gate_speeds of the S03 meta.yaml)')
     ap.add_argument('--dll', default=os.path.join(HERE, 'build', 'fwsim.dll'))
     ap.add_argument('--jobs', type=int, default=s03_jobs.DEFAULT_JOBS,
-                    help='worker processes for GA generations in trial and main (default: %(default)s)')
+                    help='worker processes for GA generations and hill neighbours (default: %(default)s)')
     ap.add_argument('--tool-check', action='store_true', help='tool test only, never main numbers')
     ap.add_argument('--t-s3-hours', type=float, help='scheduled hours for both random controls (B10)')
     ap.add_argument('--t-ga-hours', type=float, help='scheduled campaign machine hours, locked at trial')
@@ -1788,13 +1826,20 @@ def main():
     a = ap.parse_args()
     if a.jobs < 1:
         ap.error('--jobs must be >= 1')
+    if a.phase == 'retry_hil' and (not a.controller or not a.failed_attempt or a.failed_attempt < 1):
+        ap.error('retry_hil requires --controller and a positive --failed-attempt')
+    if a.failed_attempt is not None and a.phase != 'retry_hil':
+        ap.error('--failed-attempt belongs to --phase retry_hil')
     if a.io_delay_ms is not None and a.phase != 'sens_after':
         sys.exit('--io-delay-ms only with --phase sens_after: the GA, its trial and the post checks run with '
                  'io_delay_ms = 0 and slip_omega_s = 0.1 (S04 v6.8 section 6; S03 v8.6 section 8 condition 12)')
     if a.phase == 'doi_chung_s3':
         return random_control(a)
-    if a.phase == 'post':
-        return post(a)
+    if a.phase in ('post', 'retry_hil'):
+        from panel_proto import _FileLock
+        with _FileLock(os.path.join(a.out, '.hil_attempt.lock')):
+            publish_pending_retry(a.out)
+            return post(a) if a.phase == 'post' else retry_hil(a)
     if a.phase == 'sens_after':
         return sens_after(a)
     if not a.s03 or (a.phase == 'trial' and not a.controller):
@@ -2018,18 +2063,16 @@ def finish_main(a, fw, pymoo, run, deadline):
     start = time.monotonic()
     stats['remaining_s'] = deadline - start
     steps = []
-    if sel[-1]['feasible']:
-        nodes = {axis['name']: axis['nodes'] for axis in dom}
-        pareto = nondominated([p for pts in finals.values() for p in pts if p['feasible']])
-        try:
+    try:
+        if sel[-1]['feasible']:
+            nodes = {axis['name']: axis['nodes'] for axis in dom}
+            pareto = nondominated([p for pts in finals.values() for p in pts if p['feasible']])
             ch = hill_climb(ev, dom, nodes, pareto, history, steps, stats['budget_level'], deadline)
-            stats['hill_stop'] = ch.get('hill_stop', 'local')
-        finally:
-            write_rows(os.path.join(a.out, f'leo_doi_{ctrl}.csv'), steps)
-            merge_controllers(a.out)
-        sel[-1].update(budget_level=ch.get('budget_level', stats['budget_level']), ga_seed=ch['ga_seed'],
-                       gen=ch['gen'], cand_id=ch['cand_id'], f1=ch['f1'], f2=ch['f2'],
-                       **edge_report(dom, ch['xga']), **gain_cols(dom, ch))
+            stats['hill_stop'] = ch.get('hill_stop', 'theo_luat')
+            sel[-1].update(hill_selection(dom, ch, stats['budget_level'], 1))
+            print(f'[{ctrl}] {sel[-1]["hill_note"]}')
+    finally:
+        write_rows(os.path.join(a.out, f'leo_doi_{ctrl}.csv'), steps, HILL_COLS)
     errs = seed_error_rates(ev.evals, ctrl, seeds)
     n_ngoai = ngoai_bang_counts(history, ctrl)
     check_eval_keys(ev.evals)                                                   # S4C-13
@@ -2045,7 +2088,7 @@ def finish_main(a, fw, pymoo, run, deadline):
         speeds=L['speeds'], selection=stats, seed_error_rates=errs, n_ngoai_bang_per_seed=n_ngoai,
         seeds_over_10pct=[s for s, e in errs.items() if e['over_10pct']]), pymoo, L['eval_mu'])
     log_phase(a.out, dict(phase='main', controller=ctrl, jobs=a.jobs, machine=a.machine, elapsed_s=elapsed, seeds=seeds,
-                          budget_level=stats['budget_level'], hill_candidates=sum(r['origin'] == 'chay_moi' for r in steps)))
+                          budget_level=stats['budget_level'], hill_candidates=sum(int(r['gen']) < 0 for r in history)))
     send = sel[-1]
     print(f'[{ctrl}] main: level {stats["budget_level"]}, {stats["budget_note"]}, '
           f'{len(seeds)} seeds, {stats["n_feasible_seeds"]} feasible, {round(elapsed)} s; '
@@ -2056,8 +2099,115 @@ def finish_main(a, fw, pymoo, run, deadline):
     return 0 if send['feasible'] else 2
 
 
+def hill_selection(dom, chosen, level, attempt):
+    return dict(lan_thu=attempt, budget_level=chosen.get('budget_level', level),
+                **{k: chosen[k] for k in ('ga_seed', 'gen', 'cand_id', 'f1', 'f2')},
+                hill_stop=chosen.get('hill_stop', 'theo_luat'), hill_note=chosen.get('hill_note', ''),
+                **edge_report(dom, chosen['xga']), **gain_cols(dom, chosen))
+
+
+def append_retry_rows(out, stage, name, rows):
+    """Append to an exact copy, including the original quoting and line endings."""
+    path = os.path.join(stage, name)
+    shutil.copyfile(os.path.join(out, name), path)
+    with open(path, 'r+', newline='', encoding='utf-8') as f:
+        header = f.readline()
+        cols = next(csv.reader([header]))
+        f.seek(0, os.SEEK_END)
+        writer = csv.DictWriter(f, fieldnames=cols, lineterminator='\r\n' if header.endswith('\r\n') else '\n')
+        writer.writerows({k: s3.fmt(row.get(k, '')) for k in cols} for row in rows)
+
+
+def publish_pending_retry(out):
+    """Finish a staged attempt after interruption. Publish the send row last."""
+    pending = os.path.join(out, '_hil_pending')
+    if os.path.isdir(pending):
+        for name in ('history.csv', 'evals.csv', 'leo_doi.csv', 'phases.json', 'selected.csv'):
+            src = os.path.join(pending, name)
+            if os.path.isfile(src):
+                os.replace(src, os.path.join(out, name))
+        os.rmdir(pending)
+
+
+def retry_hil(a):
+    out, ctrl = a.out, a.controller
+    with open(os.path.join(out, 'lock.yaml'), encoding='utf-8') as f:
+        lock = json.load(f)
+    common = lock['common']
+    check_s03_trial(common, 'retry_hil')
+    require_classify()
+    fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
+    check_fingerprint(common, fp, 'main')
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])
+    selected = read_csv(os.path.join(out, 'selected.csv'))
+    sends = [r for r in selected if r['controller'] == ctrl and r['kind'] == 'send_to_HIL']
+    if sorted(int(r.get('lan_thu', 1)) for r in sends) != list(range(1, a.failed_attempt + 1)):
+        sys.exit(f'{ctrl}: --failed-attempt must identify the latest lan_thu in selected.csv')
+    if any(r['feasible'] != 'true' for r in sends):
+        sys.exit(f'{ctrl}: no feasible send_to_HIL to retry')
+
+    L = lock['controllers'][ctrl]
+    dom = L['domain']
+    names = s3.FACTORS[ctrl]
+    nodes = {d['name']: d['nodes'] for d in dom}
+    tried = {gain_key(r[n] for n in names) for r in sends}
+    visited = tried.copy()
+    prior = read_csv(os.path.join(out, 'leo_doi.csv'))
+    starts = []
+    for r in read_csv(os.path.join(out, f'pareto_{ctrl}.csv')):
+        if r['feasible'] == 'true':
+            gains = json.loads(r['gains'])
+            starts.append(_hill_point(dict(r, **dict(zip(names, gains))), dom))
+    for r in prior:
+        if r['controller'] != ctrl:
+            continue
+        if r['chosen'] == 'true':
+            visited.add(gain_key(json.loads(r['start'])))
+        if r['feasible'] == 'true':
+            starts.append(_hill_point(r, dom))
+    start = select([p for p in starts if gain_key(p['x']) not in tried])
+    if start is None:
+        sys.exit(f'{ctrl}: all feasible candidates have been tried')
+
+    history = read_csv(os.path.join(out, 'history.csv'))
+    ctrl_history = [r for r in history if r['controller'] == ctrl]
+    n_old = len(ctrl_history)
+    phases = _completed_phases(out)
+    level = next(int(p['budget_level']) for p in phases if p['phase'] == 'main' and p['controller'] == ctrl)
+    remaining = common['T_GA'] * 3600 - sum(p['elapsed_s'] for p in phases if p['phase'] in ('main', 'retry_hil'))
+    t0 = time.monotonic()
+    ev = Evaluator(fwsim.FirmwareSim(a.dll), a.dll, ctrl, L['speeds'], L['eval_mu'],
+                   os.path.join(out, '_work'), jobs=a.jobs)
+    attempt = a.failed_attempt + 1
+    trace = []
+    try:
+        ch = hill_climb(ev, dom, nodes, [start], ctrl_history, trace, level, t0 + remaining,
+                        lan_thu=attempt, visited=visited)
+    except ClampStop as exc:
+        a.machine = s03_jobs.machine_info(a.jobs)
+        return stop_clamp(a, exc, time.monotonic() - t0, lock)
+    row = dict(kind='send_to_HIL', controller=ctrl, feasible=True, **hill_selection(dom, ch, level, attempt))
+    phases.append(dict(phase='retry_hil', controller=ctrl, lan_thu=attempt, failed_attempt=a.failed_attempt,
+                       jobs=a.jobs, elapsed_s=time.monotonic() - t0, ended=time.strftime('%Y-%m-%d %H:%M:%S')))
+    with tempfile.TemporaryDirectory(dir=out) as work:
+        stage = os.path.join(work, 'attempt')
+        os.mkdir(stage)
+        write_rows(os.path.join(stage, 'history.csv'), history + ctrl_history[n_old:])
+        append_retry_rows(out, stage, 'evals.csv', ev.evals)
+        append_retry_rows(out, stage, 'leo_doi.csv', trace)
+        append_retry_rows(out, stage, 'selected.csv', [row])
+        with open(os.path.join(stage, 'phases.json'), 'w', encoding='utf-8') as f:
+            json.dump(phases, f, indent=1)
+        os.rename(stage, os.path.join(out, '_hil_pending'))
+    publish_pending_retry(out)
+    write_root_meta(out, a.dll, lock)
+    print(f'[{ctrl}] lan_thu {attempt}: {ch["hill_note"]}')
+    return 0
+
+
 SELECTION_RULE = ('section 5: f1* = min f1; keep f1 <= f1* + 0.01 m; min f2, then f1, then gains lexicographic, '
-                  'then seed; send_to_HIL on the union of the feasible non-dominated sets of the feasible seeds')
+                  'then seed; start on the union of the feasible non-dominated sets of the feasible seeds; '
+                  'send_to_HIL is the section 5b hill winner for this lan_thu')
 
 
 def budget_sufficient(selections, hv_rows, G, previous):
@@ -2197,26 +2347,27 @@ def control_comparison(ev, nodes, U, pareto, selected, hill=()):
     winner = select(front)
     if winner is None:
         raise s3.S03Stop('S3 needs a feasible GA winner')
-    visited = {tuple(map(gain_table._f32, winner['x']))}
-    for step, records in itertools.groupby(hill, lambda r: int(r['step'])):
+    visited = {gain_key(winner['x'])}
+    first_hill = (r for r in hill if int(r.get('lan_thu', 1)) == 1)
+    for step, records in itertools.groupby(first_hill, lambda r: int(r['step'])):
         records = list(records)
         options = [winner]
         for r in records:
-            if json.loads(r['start']) != list(winner['x']):
+            if gain_key(json.loads(r['start'])) != gain_key(winner['x']):
                 raise s3.S03Stop('hill replay: inconsistent incumbent')
             if r['feasible'] not in (True, 'true'):
                 continue
             x = [float(r[n]) for n in nodes]
             point = dict(x=x, ga_seed=int(r['ga_seed']), f1=float(r['f1']), f2=float(r['f2']))
             front.append(point)
-            if tuple(map(gain_table._f32, x)) not in visited:
+            if gain_key(x) not in visited:
                 options.append(point)
-        next_point = winner if any(r.get('stopped') == 'T_GA' for r in records) else select(options)
+        next_point = select(options, incumbent=winner)
         chosen = [r for r in records if r['chosen'] in (True, 'true')]
         if ([list(next_point['x'])] if next_point is not winner else []) != [[float(r[n]) for n in nodes] for r in chosen]:
             raise s3.S03Stop('hill replay: wrong chosen neighbour')
         winner = next_point
-        visited.add(tuple(map(gain_table._f32, winner['x'])))
+        visited.add(gain_key(winner['x']))
     if tuple(map(gain_table._f32, winner['x'])) != tuple(map(gain_table._f32, selected)):
         raise s3.S03Stop('hill replay differs from selected.csv')
     seed = 1 + max(p['ga_seed'] for p in front)
@@ -2284,7 +2435,9 @@ def random_control(a):
         output = os.path.join(work, 'result')
         os.mkdir(output)
         for ctrl, L in lock['controllers'].items():
-            sel = [r for r in inputs['selected.csv'] if r['controller'] == ctrl and r['kind'] == 'send_to_HIL']
+            sel = [r for r in hil_rows(inputs['selected.csv'], 1) if r['controller'] == ctrl]
+            if len(sel) > 1:
+                sys.exit(f'§13: duplicate send_to_HIL for {ctrl} lan_thu 1')
             if not sel or sel[0]['feasible'] != 'true':
                 report[ctrl] = dict(note='không có x_GA')
                 continue
@@ -2317,58 +2470,135 @@ def _completed_phases(out):
         return json.load(f)
 
 
-# TODO(S03 v8.8 v5, 01_THESIS/review/2026-11-28_Review_S03_v8.8_vong2.md, item 8 (5b: weak statement when time runs out; x before the 5 order on ties; one attempt id per HIL send)): v4 definition, may change; do not build more on it
-def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.inf):
-    """B5: visit adjacent nodes inside W, preserving the evaluation ID on cache hits."""
-    names = [d['name'] for d in dom]
-    def key(x):
-        return tuple(map(gain_table._f32, x))
+def hill_neighbors(names, nodes, x):
+    """Visit the closest distinct firmware node on either side, in S03 factor order."""
+    for i, name in enumerate(names):
+        ns = nodes[name]
+        value = gain_table._f32(x[i])
+        lower = bisect.bisect_left(ns, value, key=gain_table._f32) - 1
+        upper = bisect.bisect_right(ns, value, key=gain_table._f32)
+        for j in (lower, upper):
+            if 0 <= j < len(ns):
+                yield name, [*x[:i], ns[j], *x[i + 1:]]
 
+
+def _init_hill_worker(dll, ctrl, speeds, mus, work):
+    global _hill_ev
+    _hill_ev = Evaluator(fwsim.FirmwareSim(dll), dll, ctrl, speeds, mus, work)
+
+
+def _timed_candidate(ev, task):
+    gains, seed, gen, cand, deadline = task
+    if time.monotonic() >= deadline:
+        return None, None, []
+    first = len(ev.evals)
+    score_ = ev.candidate(gains, seed, gen, cand)
+    return time.monotonic(), score_, ev.evals[first:]
+
+
+def _hill_worker(task):
+    _hill_ev.evals.clear()
+    return _timed_candidate(_hill_ev, task)
+
+
+def _hill_point(rec, dom):
+    x = [float(rec[d['name']]) for d in dom]
+    xga = [math.log(v) if d['scale'] == 'log' else v for d, v in zip(dom, x)]
+    return dict(x=x, xga=xga, f1=float(rec['f1']), f2=float(rec['f2']),
+                ga_seed=int(rec['ga_seed']), gen=int(rec['gen']), cand_id=int(rec['cand_id']),
+                budget_level=int(rec['budget_level']),
+                **{f'g{k}': float(rec[f'g{k}']) for k in range(1, N_CONSTR + 1)})
+
+
+def _score_hill_neighbors(ev, dom, neighbors, cache, seed, gen, level, deadline, ordered, history):
+    names = s3.FACTORS[ev.ctrl]
+    tasks = [(dict(zip(names, x)), seed, gen, i, deadline) for i, (_, x) in enumerate(neighbors)
+             if gain_key(x) not in cache]
+    finished = {}
+    if not tasks or time.monotonic() >= deadline:
+        return finished
+    results = (ordered(_hill_worker, tasks) if ordered else (_timed_candidate(ev, task) for task in tasks))
+    for (g, _, _, i, _), (end, score_, evals) in zip(tasks, results, strict=True):
+        if end is None:
+            continue
+        for row in evals:
+            row['budget_level'] = level
+        if ordered:
+            ev.evals.extend(evals)
+        coded = {'x_' + n: math.log(g[n]) if d['scale'] == 'log' else g[n] for n, d in zip(names, dom)}
+        rec = dict(controller=ev.ctrl, budget_level=level, ga_seed=seed, gen=gen, cand_id=i,
+                   **g, **coded, **score_, hill_accepted=False)
+        # Keep the cost and evaluation ID of speculative work, even beyond the accepted prefix.
+        history.append(rec)
+        finished[i] = end, rec
+    return finished
+
+
+def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.inf, *, lan_thu=1, visited=()):
+    """Apply §5b to the ordered prefix scored by the shared deadline."""
+    names = s3.FACTORS[ev.ctrl]
     current = select(pareto)
-    seen = {key(current['x'])}
-    cache = {key([r[n] for n in names]): r for r in history}
-    for step in itertools.count(1):
-        rows, options = [], [current]
-        for i, name in enumerate(names):
-            ns, value = nodes[name], current['x'][i]
-            for j in (bisect.bisect_left(ns, value) - 1, bisect.bisect_right(ns, value)):
-                if not 0 <= j < len(ns):
-                    continue
-                x = list(current['x'])
-                x[i] = ns[j]
-                vector = key(x)
-                if vector in seen:
-                    continue
-                g = dict(zip(names, x))
-                rec = cache.get(vector)
-                origin = 'GA' if rec and rec['gen'] > 0 else 'leo_doi'
+    seen = set(visited)
+    cache = {}
+    for r in history:
+        if r.get('hill_accepted') not in (False, 'false'):
+            cache[gain_key(r[n] for n in names)] = r
+    for p in pareto:
+        key = gain_key(p['x'])
+        if key not in cache:
+            cache[key] = dict(zip(names, p['x']), budget_level=p.get('budget_level', level),
+                              **{k: p[k] for k in ('ga_seed', 'gen', 'cand_id', 'f1', 'f2',
+                                                   'g1', 'g2', 'g3', 'g4', 'g5')})
+    # Negative generations identify new hill evaluations across steps and HIL attempts.
+    last_gen = min(0, min((int(r['gen']) for r in history), default=0))
+    jobs = getattr(ev, 'jobs', 1)
+    workers = (s03_jobs.pool(jobs, _init_hill_worker, (ev.dll, ev.ctrl, ev.speeds, ev.mus, ev.work))
+               if jobs > 1 else nullcontext())
+    with workers as ordered:
+        for step in itertools.count(1):
+            neighbors = list(hill_neighbors(names, nodes, current['x']))
+            finished = _score_hill_neighbors(ev, dom, neighbors, cache, current['ga_seed'], last_gen - step,
+                                             level, deadline, ordered, history)
+            rows, options = [], [current]
+            for cand, (factor, x) in enumerate(neighbors):
+                key = gain_key(x)
+                rec = cache.get(key)
                 if rec is None:
-                    if time.monotonic() >= deadline:
-                        log_rows.extend(dict(r, stopped='T_GA') for r in rows)
-                        return dict(current, hill_stop='dung_T_GA')
+                    end, rec = finished.get(cand, (math.inf, None))
+                    if rec is None or end > deadline:
+                        break
+                    rec['hill_accepted'] = True
+                    cache[key] = rec
                     origin = 'chay_moi'
-                    first = len(ev.evals)
-                    seed, cand = current['ga_seed'], len(rows)
-                    score_ = ev.candidate(g, seed, -step, cand)
-                    for row in ev.evals[first:]:
-                        row['budget_level'] = level
-                    rec = dict(controller=ev.ctrl, budget_level=level, ga_seed=seed, gen=-step, cand_id=cand,
-                               **g, **{'x_' + n: math.log(v) for n, v in g.items()}, **score_)
-                    history.append(rec)
-                    cache[vector] = rec
-                feasible = all(rec[f'g{k}'] <= 0 for k in range(1, N_CONSTR + 1))
-                rows.append(dict(rec, **dict(step=step, start=json.dumps(current['x']), factor=name,
-                                             feasible=feasible, chosen=False, origin=origin)))
-                if feasible:
-                    options.append(dict(rec, x=x, xga=list(map(math.log, x)), row=len(rows)-1))
-        chosen = select(options)
-        if chosen is current:
-            log_rows.extend(rows)
-            return current
-        rows[chosen['row']]['chosen'] = True
-        log_rows.extend(rows)
-        seen.add(key(chosen['x']))
-        current = chosen
+                else:
+                    origin = 'GA' if int(rec['gen']) >= 0 else 'leo_doi'
+                feasible = all(float(rec[f'g{k}']) <= 0 for k in range(1, N_CONSTR + 1))
+                rows.append(dict(rec, factor=factor, origin=origin, feasible=feasible, visited=key in seen,
+                                 chosen=False))
+                if feasible and key not in seen:
+                    options.append(dict(_hill_point(rec, dom), row=len(rows) - 1))
+            chosen = select(options, incumbent=current)
+            count = len(rows)
+            if chosen is not current:
+                rows[chosen['row']]['chosen'] = True
+                seen.add(gain_key(current['x']))
+            stopped = ''
+            note = ''
+            if count < len(neighbors):
+                stopped = 'T_GA'
+                note = (f'leo đồi dừng vì T_GA ({count}/{len(neighbors)} lân cận đã chấm); '
+                        'x* được luật §5 chọn trên điểm đang đứng và các lân cận đã chấm của bước cuối; '
+                        'chưa chấm đủ lân cận')
+            elif chosen is current:
+                stopped = 'theo_luat'
+                note = 'không lân cận nào chưa thăm được luật §5 chọn hơn x*'
+            for row in rows or [dict(feasible=False, chosen=False, origin='', factor='')]:
+                log_rows.append(dict(row, controller=ev.ctrl, step=step, lan_thu=lan_thu,
+                                     start=json.dumps(current['x']), winner=json.dumps(chosen['x']),
+                                     stopped=stopped, n_scored=count, hill_note=note))
+            if stopped:
+                return dict(chosen, hill_stop=stopped, hill_note=note)
+            current = chosen
 
 
 SOURCES = ('fwsim/s04_ga.py', 'fwsim/s03_doe.py', 'fwsim/o1_feasibility.py', 'fwsim/fwsim.py', 'fwsim/tune_ga.py',
@@ -2716,7 +2946,7 @@ def merge_controllers(out):
                 found = True
                 rows += read_csv(p)
         if found:                               # S4C-R-2: a per-controller file with a header only is kept
-            fixed = {'evals': EVAL_COLS, 'pareto': POP_COLS, 'final_population': POP_COLS}
+            fixed = {'evals': EVAL_COLS, 'pareto': POP_COLS, 'final_population': POP_COLS, 'leo_doi': HILL_COLS}
             cols = fixed.get(name) or list(dict.fromkeys(k for r in rows for k in r))
             with open(os.path.join(out, name + '.csv'), 'w', newline='', encoding='utf-8') as f:
                 w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')

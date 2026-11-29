@@ -4061,6 +4061,229 @@ class GridEvaluator:
                     ('g1', 'g2', 'g3', 'g4', 'g5'), 0.))
 
 
+def test_v78_hill_order_float32_cache_and_incumbent_tie():
+    names = s3.FACTORS['PID']
+    nodes = {n: [1., 2., 3.] for n in reversed(names)}
+    x = [2. + 1e-9, 2.5, 1., 3., 2., 2., 2.]
+    start = P(.04, 1., x, seed=5)
+    cached = dict(zip(names, [1. + 1e-9, *x[1:]]))
+    history = [dict(cached, gen=7, cand_id=9, ga_seed=1, budget_level=0,
+                    f1=.04, f2=1., **dict.fromkeys(('g1', 'g2', 'g3', 'g4', 'g5'), 0.))]
+    calls = []
+    ev = GridEvaluator(lambda g: calls.append(g) or .04)
+    trace = []
+    chosen = s4.hill_climb(ev, DOM_PID7, nodes, [start], history, trace, 1)
+    assert chosen['x'] == x
+    expected = [[1., 3.], [2., 3.], [2.], [2.], [1., 3.], [1., 3.], [1., 3.]]
+    assert [(r['factor'], float(np.float32(r[r['factor']]))) for r in trace] == [
+        (name, v) for name, ns in zip(names, expected) for v in ns]
+    assert trace[0]['origin'] == 'GA' and trace[0]['budget_level'] == 0 and len(calls) == len(trace) - 1
+    assert all(r['stopped'] == 'theo_luat' and r['lan_thu'] == 1 for r in trace)
+    assert 'không lân cận nào chưa thăm' in chosen['hill_note']
+
+
+def test_v78_hill_adrc_triangle_never_runs(monkeypatch):
+    g = dict(G_ADRC, omega_c_xy=100., omega_o_xy=48.)
+    nodes = {n: [g[n]] for n in s3.FACTORS['ADRC']}
+    nodes['omega_c_xy'].append(104.)
+    monkeypatch.setattr(s4, 'safe_run_gate', lambda *args: pytest.fail('outside triangle was simulated'))
+    ev = s4.Evaluator(None, '', 'ADRC', [.2], [.5], '')
+    trace = []
+    s4.hill_climb(ev, DOM_ADRC7, nodes, [P(.01, 1., g.values())], [], trace, 0)
+    assert [(r['status'], r['feasible'], r['stopped']) for r in trace] == [('ngoai_bang', False, 'theo_luat')]
+    assert not ev.evals
+
+
+def test_v78_hill_keeps_new_incumbent_on_second_step_tie():
+    names = s3.FACTORS['PID']
+    nodes = dict.fromkeys(names, [1., 2., 3.])
+    x = [2.] * 7
+    y = [2., 3., *x[2:]]
+    ev = GridEvaluator(lambda g: .01 if g[names[1]] == 3. else .04)
+    trace = []
+    winner = s4.hill_climb(ev, DOM_PID7, nodes, [P(.04, 1., x)], [], trace, 0)
+    assert winner['x'] == y and max(r['step'] for r in trace) == 2
+    assert len([r for r in trace if r['step'] == 1]) == 14
+    assert not any(r['chosen'] for r in trace if r['step'] == 2)
+
+
+@pytest.mark.parametrize('prefix', [0, 1])
+def test_v78_hill_T_GA_selects_only_finished_prefix(monkeypatch, prefix):
+    names = s3.FACTORS['PID']
+    nodes = {n: [1., 2., 3.] for n in names}
+    x = [2.] * 7
+    clock = [0.]
+    monkeypatch.setattr(s4.time, 'monotonic', lambda: clock[0])
+    def score(g):
+        clock[0] += 2.
+        return .01 if g[names[0]] == 1. else .001
+    ev = GridEvaluator(score)
+    trace = []
+    winner = s4.hill_climb(ev, DOM_PID7, nodes, [P(.04, 1., x)], [], trace, 1, deadline=1 + 2 * prefix)
+    assert winner['x'] == ([1., *x[1:]] if prefix else x)
+    assert winner['hill_stop'] == 'T_GA' and trace[-1]['n_scored'] == prefix
+    assert all(r['stopped'] == 'T_GA' and json.loads(r['winner']) == winner['x'] for r in trace)
+    assert 'leo đồi dừng vì T_GA' in winner['hill_note'] and 'chưa chấm đủ lân cận' in winner['hill_note']
+
+
+def test_v78_control_comparison_replays_lan_thu_1_prefix():
+    names = s3.FACTORS['PID']
+    x = [2.] * 7
+    p = P(.04, 1., x)
+    y = [1., *x[1:]]
+    row = dict(zip(names, y), step=1, start=json.dumps(x), f1=.02, f2=2., ga_seed=2,
+               chosen=True, feasible=True, stopped='T_GA', lan_thu=1)
+    later = dict(row, lan_thu=2, start='[]')
+    nodes = {n: [1., 2., 3.] for n in names}
+    s4.control_comparison(GridEvaluator(None), nodes, [], [p], y, [later, row])
+
+
+def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
+    import s03_sangloc as sl
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, dll=dll)
+    out = tmp_path / 'run'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    lock['common']['T_S3'] = 1
+    (out / 'lock.yaml').write_text(json.dumps(lock))
+    first = dict(kind='send_to_HIL', controller='PID', feasible=True, lan_thu=1, **G_PID)
+    s4.write_rows(out / 'selected.csv', [dict(first, lan_thu=2, kp_xy=2.), first])
+    s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
+                                           gains=json.dumps(list(G_PID.values())))])
+    s4.write_rows(out / 'leo_doi.csv', [], ['controller', 'lan_thu', 'step'])
+    (out / 'post_checks').mkdir()
+    (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
+        post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'))))
+    def blob(args, **kwargs):
+        return 'abc' if args[-1] == 'HEAD' else (out / args[-1].split(':./')[1]).read_bytes()
+    monkeypatch.setattr(s4, 'subprocess', types.SimpleNamespace(check_output=blob))
+    monkeypatch.setattr(sl, 'parse_screen_u', lambda text: {'S3': []})
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    assert s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll))) == 0
+    report = json.loads((out / 'doi_chung_s3' / 'notes.json').read_text(encoding='utf-8'))
+    assert report['PID']['union_selected']['x'] == list(G_PID.values())
+
+
+class _TimedHillGrid(GridEvaluator):
+    def __init__(self, work, jobs):
+        super().__init__(None)
+        self.work, self.jobs = str(work), jobs
+        self.dll, self.speeds, self.mus = '', [.2], [.5]
+        self.now = 0.
+
+    def candidate(self, gains, seed, gen, cand):
+        import time
+        if self.jobs == 2 and cand == 1:
+            limit = time.perf_counter() + 10
+            while not (Path(self.work) / 'done_2').exists():
+                assert time.perf_counter() < limit, 'third neighbour never ran ahead of the second'
+                time.sleep(.01)
+        (Path(self.work) / f'done_{cand}').touch()
+        self.now = 11. if cand == 1 else 2.
+        self.objective = lambda g: .01 if cand == 0 else .001
+        return super().candidate(gains, seed, gen, cand)
+
+
+def _init_timed_hill(dll, ctrl, speeds, mus, work):
+    ev = _TimedHillGrid(work, 2)
+    s4._hill_ev = ev
+    s4.time = types.SimpleNamespace(monotonic=lambda: ev.now)
+
+
+@pytest.mark.parametrize('jobs', [1, 2])
+def test_v78_hill_T_GA_workers_finish_out_of_order(tmp_path, monkeypatch, jobs):
+    names = s3.FACTORS['PID']
+    ev = _TimedHillGrid(tmp_path, jobs)
+    monkeypatch.setattr(s4, 'time', types.SimpleNamespace(monotonic=lambda: ev.now))
+    monkeypatch.setattr(s4, '_init_hill_worker', _init_timed_hill, raising=False)
+    trace, history = [], []
+    x = [2.] * 7
+    chosen = s4.hill_climb(ev, DOM_PID7, dict.fromkeys(names, [1., 2., 3.]), [P(.04, 1., x)],
+                           history, trace, 0, deadline=10.)
+    assert (tmp_path / 'done_2').exists() == (jobs == 2)
+    assert [r['cand_id'] for r in trace] == [0] and trace[0]['n_scored'] == 1
+    assert [r['cand_id'] for r in history if r['hill_accepted']] == [0] and chosen['x'] == [1., *x[1:]]
+
+
+def test_v78_lan_thu_retry_after_failed_hil(tmp_path, monkeypatch):
+    dll = _fake_dll(tmp_path)
+    s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
+    out = tmp_path / 'out'
+    lock = _c3_lock(out, s03, True, dll=dll)
+    L = lock['controllers']['PID']
+    dom = L['domain']
+    names = s3.FACTORS['PID']
+    x = [d['nodes'][0] for d in dom]
+    y = [dom[0]['nodes'][1], *x[1:]]
+    z = [x[0], dom[1]['nodes'][1], *x[2:]]
+    def objective(g):
+        coords = list(g.values())
+        return .01 if coords == y else .02 if coords == z else .03 if coords == x else .05
+    start = dict(P(.03, 1., x), xga=list(map(math.log, x)), budget_level=1)
+    ev = GridEvaluator(objective)
+    run = s4.ControllerBudget(ev, L, [1])
+    run.finals = {1: [start]}
+    run.selections, run.stats = s4.summarise('PID', dom, run.finals)
+    run.stats.update(budget_level=1, budget_note='đủ')
+    run.history.append(dict(zip(names, x), **{k: start[k] for k in
+                            ('ga_seed', 'gen', 'cand_id', 'budget_level', 'f1', 'f2', 'g1', 'g2', 'g3', 'g4', 'g5')},
+                            controller='PID'))
+    args = types.SimpleNamespace(out=str(out), jobs=1, machine={})
+    monkeypatch.setattr(s4, 'write_meta', lambda *a: None)
+    assert s4.finish_main(args, None, None, run, math.inf) == 0
+    p = out / 'selected.csv'
+    rows1 = s4.read_csv(p)
+    first = rows1[-1]
+    assert first['lan_thu'] == '1' and [float(first[n]) for n in names] == y
+    # Same DUT vector, different binary64 spelling in the HIL record.
+    first[names[0]] = repr(math.nextafter(y[0], math.inf))
+    s4.write_rows(p, rows1)
+    original = p.read_bytes().replace(b'\r\n', b'\n')
+    p.write_bytes(original)
+    trace_path = out / 'leo_doi.csv'
+    original_trace = trace_path.read_bytes().replace(b'\r\n', b'\n')
+    trace_path.write_bytes(original_trace)
+    before = s4.read_csv(out / 'leo_doi.csv')
+    monkeypatch.setattr(fwsim, 'FirmwareSim', lambda dll: None)
+    monkeypatch.setattr(s4, 'Evaluator', lambda *args, **kw: GridEvaluator(objective))
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'retry_hil', '--failed-attempt', '1',
+                                      '--controller', 'PID', '--out', str(out), '--dll', str(dll)])
+    assert s4.main() == 0
+    assert p.read_bytes().startswith(original)
+    assert trace_path.read_bytes().startswith(original_trace)
+    sends = [r for r in s4.read_csv(p) if r['kind'] == 'send_to_HIL']
+    assert [r['lan_thu'] for r in sends] == ['1', '2'] and sends[0] == first
+    assert [float(sends[1][n]) for n in names] == z
+    after = s4.read_csv(out / 'leo_doi.csv')
+    assert [r for r in after if r['lan_thu'] == '1'] == before
+    second = [r for r in after if r['lan_thu'] == '2']
+    assert json.loads(second[0]['start']) == z and second[-1]['stopped'] == 'theo_luat'
+    assert any(r['origin'] == 'leo_doi' for r in second)
+    assert all(r['chosen'] == 'false' for r in second)
+    assert next(r for r in second if [float(r[n]) for n in names] == x)['visited'] == 'true'
+    saved = p.read_bytes()
+    with pytest.raises(SystemExit, match='lan_thu'):
+        s4.main()
+    assert p.read_bytes() == saved
+
+
+def test_v78_lan_thu_post_preserves_first_checks(tmp_path, monkeypatch):
+    rc, first, out, _ = _fake_post(tmp_path, monkeypatch)
+    assert rc == 0 and first['lan_thu'] == {'PID': 1}
+    path = out / 'selected.csv'
+    row, = s4.read_csv(path)
+    s4.write_rows(path, [dict(row, lan_thu=1), dict(row, lan_thu=2, kp_xy=1.6)])
+    pc = out / 'post_checks'
+    before = (pc / 'three_mu.csv').read_bytes()
+    assert s4.main() == 0
+    latest = json.loads((pc / 'notes.json').read_text(encoding='utf-8'))
+    assert latest['lan_thu'] == {'PID': 2} and latest['selected_sha256'] == s3.sha256_file(path)
+    assert (pc / 'three_mu.csv').read_bytes() == before
+    snapshots = [json.loads(p.read_text(encoding='utf-8')) for p in pc.glob('*/notes.json')]
+    assert first in snapshots and latest in snapshots
+    assert {r['lan_thu'] for p in pc.rglob('determinism.csv') for r in s4.read_csv(p)} == {'1', '2'}
+
+
 def test_v610_hill_climb_off_node_boundaries_and_selected_gain(tmp_path):
     dom = s4.read_domain(str(_s03_dir(tmp_path)), 'PID')
     nodes = {r['name']: s3.w_nodes('PID', r['name'], 1.) for r in dom}
