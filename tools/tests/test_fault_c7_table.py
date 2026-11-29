@@ -1134,12 +1134,14 @@ def _data_line_of_seq(log, seq):
         return next(i for i, r in enumerate(csv.DictReader(fh), start=1) if int(r['log_seq']) == seq)
 
 
-@pytest.mark.parametrize('variant', ['ok', 'short'])
-def test_bench_ibus_loss_with_marked_esp_copies(tmp_path, fake_check, capsys, variant):
+@pytest.mark.parametrize('variant,after', [('ok', 1), ('short', 1), ('ok', 2), ('short', 2)])
+def test_bench_ibus_loss_with_marked_esp_copies(tmp_path, fake_check, capsys, variant, after):
     """GF2-5 (Codex Sol, trial merge 489b593 onto f5b67e4): L92 and the iBUS loss reading together. A logger-marked
     copy of the row at the +4 edge after the '#run_end' footer (the first 10 Hz row with the motors off; 'short':
     the first row back on, no row while off) and, for 'ok', of one 10 Hz row is dropped before esp_gap_rows reads
-    the rows: the table is unchanged but esp_dup_dropped, and the report names the copied log_seq."""
+    the rows: the table is unchanged but esp_dup_dropped, and the report names the copied log_seq. after 2
+    (GF2R2-1, Sol round 2): the copy comes after one more data row, so keeping the last occurrence instead of the
+    first would put the rows out of order and refuse the run."""
     d = str(tmp_path)
     bench_ibus(d, variant)
     log = tmp_path / 'pi' / 'PID_enc_FL.csv'
@@ -1158,8 +1160,8 @@ def test_bench_ibus_loss_with_marked_esp_copies(tmp_path, fake_check, capsys, va
     dests = []
     for seq in seqs:
         i = _data_line_of_seq(log, seq)
-        insert_esp_copy(log, i, i + 1)
-        dests.append(i + 1)
+        insert_esp_copy(log, i, i + after)
+        dests.append(i + after)
     write_esp_segments(log, dests)
     write_esp_summary(log, [len(dests)])
     assert ct.main([d]) == 0
@@ -1172,16 +1174,23 @@ def test_bench_ibus_loss_with_marked_esp_copies(tmp_path, fake_check, capsys, va
                       f'(log_seq {", ".join(str(q) for q in seqs)})']
 
 
-def test_bench_ibus_loss_unmarked_esp_copy_refused(tmp_path, fake_check, capsys):
-    """GF2-5: the same copy at the +4 edge without the L92 mark stays in the rows and the run is refused."""
+@pytest.mark.parametrize('sidecar', [False, True])
+def test_bench_ibus_loss_unmarked_esp_copy_refused(tmp_path, fake_check, capsys, sidecar):
+    """GF2-5: the same copy at the +4 edge without the L92 mark stays in the rows and the run is refused. sidecar
+    (GF2R2-2, Sol round 2): a valid segments.csv (SHA in the logger summary, 0 duplicates) marks the copy 'ok', so
+    it is not dropped either; the refusal is the one of esp_gap_rows (timestamp_us not rising)."""
     d = str(tmp_path)
     bench_ibus(d)
     log = tmp_path / 'pi' / 'PID_enc_FL.csv'
     rows, firsts, ends = gap_rows(esp_rows(True), [(OFF0, OFF1)])
     i = _data_line_of_seq(log, min(ends) + 4)    # the stop of the window, not the switch-off after the run
     insert_esp_copy(log, i, i + 1)
+    if sidecar:
+        write_esp_segments(log)
+        write_esp_summary(log, [0])
     assert ct.main([d]) == 2
-    assert 'cannot table' in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert 'cannot table' in err and 'timestamp_us not rising' in err
 
 
 @pytest.mark.parametrize('variant,want', [('late', (8.99, None)), ('late_short', (8.98, None))])
