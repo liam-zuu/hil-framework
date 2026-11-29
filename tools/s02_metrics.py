@@ -936,17 +936,19 @@ def _sha256(path):
 NOT_RUN = ('chua_chay', 'chua_dien')   # --den-khoi: a row not run yet (block after N), a row of 1..N not filled in
 
 
-def not_run_status(r, den_khoi):
-    """(status, reason) of a row whose result is empty in a score after one session (den_khoi = N; CODE 29/11, Devin
-    S02 (c) CAN QUYET 1): chua_chay for a planned block after N (not run yet), chua_dien for a block up to N (should
-    have a result: s02_plan.py check --den-khoi reports it); None when the row has a result or den_khoi is None."""
-    if den_khoi is None or (r.get('result') or '').strip():
+def not_run_status(r, den_khoi, scope=None):
+    """(status, reason) of a row in a score after one session (den_khoi = N; CODE 29/11, Devin S02 (c) CAN QUYET 1),
+    or None (score the row as before). scope: s02_plan.pham_vi of the row (S2C-2, the same scope as check
+    --den-khoi): a planned block after N, or a later block with the key of one, is chua_chay whatever is filled in
+    (its log is not read); in scope, a battery_rerun row is history as before (S2C-1), and a row without a result
+    is chua_dien (s02_plan.py check --den-khoi reports it)."""
+    if den_khoi is None:
         return None
-    try:
-        b = int(str(r.get('block', '')).strip())
-    except ValueError:
-        return 'chua_dien', 'block not a number'
-    return ('chua_chay', f'block {b} after --den-khoi {den_khoi}') if b > den_khoi else ('chua_dien', 'no result')
+    if scope in ('sau', 'sau_khoa'):
+        return 'chua_chay', f'block {str(r.get("block", "")).strip()} after --den-khoi {den_khoi}'
+    if (r.get('block_status') or '').strip() == 'battery_rerun' or (r.get('result') or '').strip():
+        return None
+    return 'chua_dien', 'no result'
 
 
 def run_dir_metrics(d, out_name='metrics.csv', den_khoi=None):
@@ -955,10 +957,17 @@ def run_dir_metrics(d, out_name='metrics.csv', den_khoi=None):
     read); None: every row is scored as before."""
     with open(os.path.join(d, 'runs.csv'), newline='') as f:
         runs = list(csv.DictReader(f))
+    scope = [None] * len(runs)
+    if den_khoi is not None:
+        # S2C-2: the scope of s02_plan.py check --den-khoi (planned blocks 1..N and their later blocks)
+        import json as _json
+        import s02_plan
+        with open(os.path.join(d, 's02_plan.json'), encoding='utf-8') as f:
+            scope = s02_plan.pham_vi(runs, _json.load(f)['blocks'], den_khoi)
     out = []
-    for r in runs:
+    for r, sc in zip(runs, scope):
         ids = {k: r.get(k, '') for k in ID_FIELDS}
-        nr = not_run_status(r, den_khoi)
+        nr = not_run_status(r, den_khoi, sc)
         if nr is not None:
             out.append(dict(ids, status=nr[0], status_reason=nr[1]))
             continue

@@ -236,7 +236,8 @@ def test_battery_rerun_needs_one_whole_block():
            _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), v=('12.4', '12.0'))]
     b = _rows(('A-L1', 1, 'completed', '', ''), block='2', v=('12.4', '12.2'))
     c = _rows(('A-L2', 1, 'completed', '', ''), block='3', v=('12.2', '12.0'))
-    assert any('replaced by 2 blocks' in p for p in sp.check(old + b + c))
+    # S2C-3: the re-run is the first later block of the key and must run the whole block again
+    assert any("the re-run block 2 of" in p and "does not run again ['A-L2']" in p for p in sp.check(old + b + c))
     whole = _rows(('A-L1', 1, 'completed', '', ''), ('A-L2', 1, 'completed', '', ''), block='2', v=('12.4', '12.2'))
     assert sp.check(old + whole) == []
 
@@ -564,7 +565,11 @@ def test_a_pre_v122_manifest_is_not_main_numbers(tmp_path, capsys):
     assert 'not the plan of its own arguments' not in out          # it is the plan of its own (old) arguments
     assert sp.main(['check', str(d), '--trial']) == 0
     (d / 's02_plan.json').write_text(json.dumps(dict(pj, conditions='floor,lifted')), encoding='utf-8')
+    _lock(d)                                                # S2C-7: the manifest lock passes, the order alone refuses
+    capsys.readouterr()
     assert sp.main(['check', str(d)]) == 1 and sp.main(['check', str(d), '--trial']) == 0
+    out = capsys.readouterr().out
+    assert 'conditions floor,lifted, S02 v1.22 P2-2' in out and 'S2K-3' not in out, out
 
 
 # Sol round 1 (S2K-1..7, 29/11): 03_CODE/docs/review/raw/2026-11-29_Sol_s02_plan_ke_banh_truoc/tra_loi.md
@@ -721,7 +726,7 @@ def test_s2k3_main_numbers_need_meta_yaml_with_the_manifest_sha(tmp_path, capsys
     js.write_bytes(raw)
     (d / 'meta.yaml').write_text('spec: S02\n', encoding='utf-8')
     assert sp.main(['check', str(d)]) == 1
-    assert 'meta.yaml has no s02_plan_json_sha256' in capsys.readouterr().out
+    assert 'meta.yaml has no cau_hinh.s02_plan_json_sha256' in capsys.readouterr().out
     (d / 'meta.yaml').unlink()
     assert sp.main(['check', str(d)]) == 1
     assert 'no meta.yaml' in capsys.readouterr().out
@@ -831,3 +836,116 @@ def test_metrics_den_khoi_does_not_score_rows_not_run(tmp_path):
     assert res[0]['status'] == 'chua_dien'
     line = sm.cell_line(('A-L1', 'real', 'PID'), {'chua_chay': 5})
     assert 'not scored (--den-khoi): chua_chay 5' in line and 'ok 0 / 5' in line
+
+
+# Sol round 1 of fix/s02-check-tung-buoi (S2C-1..8): 03_CODE/docs/review/raw/2026-11-29_Sol_s02_check_tung_buoi/tra_loi.md
+
+def test_s2c1_s2c2_metrics_scope_is_the_scope_of_check(tmp_path):
+    import s02_metrics as sm
+    d, pj, rr = _real_plan_dir(tmp_path)
+    plan_t = pj['blocks'][0]['tests']
+    rows = _after(_rerun_rows(rr, plan_t), 10)
+    for r in rows:                                       # every run broken: no log is needed to score
+        if r['result']:
+            r['result'], r['reason'] = 'broken', 'thu'
+    rows[0]['result'] = ''                               # S2C-1: an empty battery_rerun history row is history
+    i11 = next(i for i, r in enumerate(rows) if r['block'] == '11')
+    rows[i11]['result'] = 'completed'                    # S2C-2: a block after N with a result: not scored
+    _write(d / 'runs.csv', rows)
+    res = sm.run_dir_metrics(str(d), 'm.csv', den_khoi=10)
+    assert res[0]['status'] == 'battery_rerun', res[0]
+    assert res[i11]['status'] == 'chua_chay', res[i11]
+    p = sp.check([dict(r) for r in rows], pj['blocks'], sp.REPS_MAIN, 10)
+    assert any('is after --den-khoi 10 but has results' in x for x in p), p
+    # a later block with the key of block 1, its row not filled in: in scope, chua_dien (as check reports)
+    j = next(i for i, r in enumerate(rows) if r['block'] == '21')
+    rows[i11]['result'] = ''
+    rows[j]['result'] = ''
+    _write(d / 'runs.csv', rows)
+    res = sm.run_dir_metrics(str(d), 'm2.csv', den_khoi=10)
+    assert res[j]['status'] == 'chua_dien', res[j]
+    p = sp.check([dict(r) for r in rows], pj['blocks'], sp.REPS_MAIN, 10)
+    assert any("result '' not in" in x for x in p), p
+
+
+def test_s2c3_rerun_then_replacements_and_a_sagged_replacement(tmp_path):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    plan_t = pj['blocks'][0]['tests']
+    rows = _rerun_rows(rr, plan_t)                       # block 1 sagged, block 21 its re-run in order
+    j21 = [i for i, r in enumerate(rows) if r['block'] == '21']
+    for i in j21[:2]:
+        rows[i] = dict(rows[i], result='replaced', cause_group='1', reason='camera_lost (gap)')
+    by = {rows[i]['test_id']: rows[i] for i in j21}
+    rep = [dict(by[plan_t[1]], block='22', run_id='y1', result='completed', cause_group='', reason=''),
+           dict(by[plan_t[0]], block='22', run_id='y0', result='completed', cause_group='', reason='')]
+    for r in rep:
+        r['v_batt_start'] = r['v_batt_end'] = ''
+    rep[0]['v_batt_start'], rep[-1]['v_batt_end'] = '12.4', '12.3'
+    k = j21[-1] + 1
+    ok = rows[:k] + rep + rows[k:]                        # replacement block 22 in reverse order: no order rule
+    assert sp.check([dict(r) for r in ok], pj['blocks'], sp.REPS_MAIN) == [], sp.check(ok, pj['blocks'], sp.REPS_MAIN)
+    sag = [dict(r, block_status='battery_rerun') if r['block'] == '22' else dict(r) for r in ok]
+    i22 = [i for i, r in enumerate(sag) if r['block'] == '22']
+    sag[i22[-1]]['v_batt_end'] = '12.0'                   # the replacement block sagged: run it again as block 23
+    again = [dict(sag[i], block='23', block_status='', run_id=sag[i]['run_id'] + '_c') for i in reversed(i22)]
+    for r in again:
+        r['v_batt_start'] = r['v_batt_end'] = ''
+    again[0]['v_batt_start'], again[-1]['v_batt_end'] = '12.4', '12.3'
+    k = i22[-1] + 1
+    chain = sag[:k] + again + sag[k:]
+    assert sp.check(chain, pj['blocks'], sp.REPS_MAIN) == [], sp.check(chain, pj['blocks'], sp.REPS_MAIN)
+
+
+def test_s2c4_the_meta_field_itself(tmp_path):
+    import hashlib, json
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', rr)
+    js = d / 's02_plan.json'
+    good = hashlib.sha256(js.read_bytes()).hexdigest()
+    (d / 'meta.yaml').write_text(f'cau_hinh:\n  s02_plan_json_sha256: "{good}"\n', encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 0                                 # quoted: read as YAML
+    edited = json.dumps(dict(pj, argv=['x']))
+    bad = hashlib.sha256(edited.encode('utf-8')).hexdigest()
+    js.write_text(edited, encoding='utf-8')
+    (d / 'meta.yaml').write_text(f'notes: |\n  s02_plan_json_sha256: {bad}\ncau_hinh:\n  s02_plan_json_sha256: {good}\n',
+                                 encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1                                 # a look-alike line above is not the field
+    (d / 'meta.yaml').write_text('cau_hinh: [1, 2\n', encoding='utf-8')
+    assert sp.main(['check', str(d)]) == 1                                 # not YAML: reported, no traceback
+
+
+def test_s2c5_work_left_for_a_later_session(tmp_path, capsys):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = _after(rr, 14)
+    b14 = [i for i, r in enumerate(rows) if r['block'] == '14']
+    for i in b14:
+        rows[i]['block_status'] = 'battery_rerun'
+    rows[b14[-1]]['v_batt_end'] = '12.0'                                   # block 14 sagged at the end of S1
+    rows[b14[0] - 1] = dict(rows[b14[0] - 1], result='replaced', cause_group='3', reason='operator')
+    _write(d / 'runs.csv', rows)
+    capsys.readouterr()
+    assert sp.main(['check', str(d), '--den-khoi', '14']) == 0
+    out = capsys.readouterr().out
+    assert '#cho block 14: battery_rerun' in out and 'replaced, its later run' in out, out
+    assert sp.main(['check', str(d)]) == 1                                 # the final check: still missing
+
+
+def test_s2c6_partial_with_a_manifest_of_another_type(tmp_path):
+    import json
+    d, pj, rr = _real_plan_dir(tmp_path)
+    _write(d / 'runs.csv', _after(rr, 10))
+    pj['blocks'][10]['condition'] = ['floor']
+    (d / 's02_plan.json').write_text(json.dumps(pj), encoding='utf-8')
+    assert sp.main(['check', str(d), '--den-khoi', '10']) == 1             # reported, no traceback
+
+
+@pytest.mark.parametrize('v0,bad', [('12.0', True), ('12.7', True), ('12.1', False), ('12.6', False)])
+def test_s2c8_a_block_starts_at_12_1_to_12_6_v(tmp_path, v0, bad):
+    d, pj, rr = _real_plan_dir(tmp_path)
+    rows = [dict(r) for r in rr]
+    i = next(k for k, r in enumerate(rows) if r['block'] == '1')
+    rows[i]['v_batt_start'] = v0
+    last = max(k for k, r in enumerate(rows) if r['block'] == '1')
+    rows[last]['v_batt_end'] = str(min(float(v0), 12.6) - 0.1)
+    p = sp.check(rows, pj['blocks'], sp.REPS_MAIN)
+    assert any('outside 12.1..12.6 V' in x for x in p) == bad, p

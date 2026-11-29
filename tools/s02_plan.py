@@ -246,12 +246,19 @@ def _block_problems(rows, blocks, planned):
     # S2K2-1 (Sol round 2; THESIS 29/11, reading of v1.22 P2-5): a later block with the key of a battery_rerun
     # block is that block run again, so the same walk with the planned order of the original block; a later block
     # of replacement runs only has to hold tests of its block (checked above), no order rule
-    rerun_keys = {key[b] for b, rs in blocks.items() if all(r['block_status'].strip() == 'battery_rerun' for r in rs)}
+    # S2C-3 (Sol round 1 of this branch): the re-run of a battery_rerun block X is the first block after X with its
+    # key (_reruns); it keeps the planned order when X is a planned block or itself a re-run; any other later block
+    # of the key is a replacement block (no order rule)
     pkey_b = {k: b2 for b2, k in pkey.items() if all(isinstance(x, (str, int)) for x in k)}   # S2K2-3: hashable keys
+    rr = _reruns(blocks, key)
+    walked = set()
+    for x in blocks:                                  # file order: a chain X -> R(X) -> R(R(X)) in order
+        if x in rr and (x in pb or x in walked):
+            walked.add(rr[x])
     for b, rs in blocks.items():
         if b in pb:
             plan_t = list(pb[b]['tests'])
-        elif key[b] in rerun_keys and key[b] in pkey_b:
+        elif b in walked and key[b] in pkey_b:
             plan_t = list(pb[pkey_b[key[b]]]['tests'])
         else:
             continue
@@ -301,6 +308,47 @@ def _sync_fail_streaks(rows):
     return out
 
 
+def _reruns(blocks, key):
+    """{battery_rerun block X: its re-run, the first block after X (file order) with the key of X} (S2C-3). blocks:
+    block -> rows in file order; key: block -> (controller, condition, rep)."""
+    names = list(blocks)
+    out = {}
+    for j, x in enumerate(names):
+        if all(r['block_status'].strip() == 'battery_rerun' for r in blocks[x]):
+            nxt = next((y for y in names[j + 1:] if key.get(y) == key.get(x)), None)
+            if nxt is not None:
+                out[x] = nxt
+    return out
+
+
+def _hashable(k):
+    return all(isinstance(x, (str, int)) or x is None for x in k)
+
+
+def pham_vi(rows, planned, den_khoi):
+    """Scope of a check or score after one session (den_khoi = N), one entry per row: None = in scope (planned blocks
+    1..N and later blocks with the key of one of them), 'sau' = a planned block after N, 'sau_khoa' = a later block
+    with the key of a planned block after N. s02_metrics --den-khoi uses the same scope (S2C-2)."""
+    pb = {str(bl['block']).strip(): bl for bl in planned}
+    late = {b for b, bl in pb.items() if _num(bl.get('block')) is not None and int(bl['block']) > den_khoi}
+    late_keys = set()
+    for b in late:
+        rep = _num(pb[b].get('rep'))
+        k = (pb[b].get('controller'), pb[b].get('condition'), int(rep) if rep is not None and rep == int(rep) else None)
+        if _hashable(k):                              # S2C-6: a manifest of another type is reported elsewhere
+            late_keys.add(k)
+    out = []
+    for r in rows:
+        b = r['block'].strip()
+        if b in late:
+            out.append('sau')
+            continue
+        v = _num(r['rep'])
+        k = (r['controller'].strip(), r['condition'].strip(), int(v) if v is not None and v == int(v) else None)
+        out.append('sau_khoa' if b not in pb and k in late_keys else None)
+    return out
+
+
 def _partial(rows, planned, den_khoi):
     """(rows to check, planned blocks to check, problems) of a check after one session (den_khoi = N): the
     planned blocks 1..N have run (with their later blocks: battery re-run, replacements), the planned blocks after N
@@ -312,31 +360,34 @@ def _partial(rows, planned, den_khoi):
     if not 1 <= den_khoi <= top:
         return rows, planned, [f'--den-khoi {den_khoi}: the plan has blocks 1..{top}']
     late = {b for b, bl in pb.items() if int(bl['block']) > den_khoi}
-    late_keys = {(pb[b]['controller'], pb[b]['condition'], int(pb[b]['rep'])) for b in late}
     keep = []
     filled = ('v_batt_start', 'v_batt_end', 'block_status', 'aborted', 'result', 'reason', 'cause_group',
               'missing_pct', 'gen_pause_n')
-    for i, r in enumerate(rows, start=2):
+    for i, (r, sc) in enumerate(zip(rows, pham_vi(rows, planned, den_khoi)), start=2):
         b = r['block'].strip()
-        if b in late:
+        if sc == 'sau':
             if any((r.get(c) or '').strip() for c in filled):
                 out.append(f'line {i} {r["run_id"]}: block {b} is after --den-khoi {den_khoi} but has results')
             continue
-        v = _num(r['rep'])
-        k = (r['controller'].strip(), r['condition'].strip(), int(v) if v is not None and v == int(v) else None)
-        if b not in pb and k in late_keys:
-            out.append(f'line {i} {r["run_id"]}: block {b} has the key {k} of a block after --den-khoi {den_khoi}')
+        if sc == 'sau_khoa':
+            out.append(f'line {i} {r["run_id"]}: block {b} has the key of a block after --den-khoi {den_khoi}')
             continue
         keep.append(r)
     return keep, [bl for bl in planned if str(bl['block']).strip() not in late], out
 
 
-def check(rows, planned=None, n_reps=None, den_khoi=None):
+V_START = (Decimal('12.1'), Decimal('12.6'))  # P2-5: a REAL block starts only at a rest voltage in 12.1..12.6 V
+
+
+def check(rows, planned=None, n_reps=None, den_khoi=None, pending=None):
     """Problems of a filled-in runs.csv (module docstring). planned: the s02_plan.json block list, when the
     folder has it: the exact set of cells (test x controller x repetition) the session must cover. n_reps: the
     planned repetitions must be exactly 1..n_reps (main numbers: REPS_MAIN; None for a declared trial).
-    den_khoi: check after one session, only the planned blocks 1..den_khoi (_partial); None: the whole plan."""
+    den_khoi: check after one session, only the planned blocks 1..den_khoi (_partial); None: the whole plan.
+    pending: a list that gets the work left for a later session (den_khoi only, S2C-5): a battery_rerun block
+    without its re-run yet, a replaced run without its later run yet; these are not problems then."""
     out = []
+    pend = pending if pending is not None else []
     if not rows:
         return ['runs.csv has no row']
     miss = [c for c in COLUMNS if c not in rows[0]]
@@ -363,8 +414,10 @@ def check(rows, planned=None, n_reps=None, den_khoi=None):
     blocks = {}
     for r in rows:
         blocks.setdefault(r['block'].strip(), []).append(r)
-    order = {b: rows.index(rs[0]) for b, rs in blocks.items()}
     out += _block_problems(rows, blocks, planned)
+    bkey = {b: (rs[0]['controller'].strip(), rs[0]['condition'].strip(), rs[0]['_rep']) for b, rs in blocks.items()}
+    reruns = _reruns(blocks, bkey)
+    pend_cells = set()
     for b, rs in blocks.items():
         st = {r['block_status'].strip() for r in rs}
         if 'battery_rerun' in st and st != {'battery_rerun'}:
@@ -380,25 +433,28 @@ def check(rows, planned=None, n_reps=None, den_khoi=None):
                 out.append(f'block {b}: battery_rerun without its own sag > {SAG_MAX_V} V ({why}; P2-5)')
             key = (rs[0]['condition'], rs[0]['_rep'], rs[0]['controller'])
             tests = {r['test_id'] for r in rs}
-            later = [b2 for b2, r2 in blocks.items() if order[b2] > order[b]
-                     and {x['block_status'].strip() for x in r2} != {'battery_rerun'}
-                     and (r2[0]['condition'], r2[0]['_rep'], r2[0]['controller']) == key]
-            if not later:
-                out.append(f'block {b}: battery_rerun but no later block of {key}')
-            elif len(later) > 1:
-                # S2P3-4 (Codex round 3): one whole replacement block, its own battery checked as a block; small
-                # blocks whose union covers the tests would each pass the sag rule while the whole re-run sags
-                out.append(f'block {b}: battery_rerun replaced by {len(later)} blocks {sorted(later)}: one whole '
-                           'block of the same condition, repetition and controller (P2-5)')
+            # S2C-3: the re-run is the first later block of the key and runs every test of b again (S2P3-4: one whole
+            # block, its own battery checked as a block, so small blocks cannot cover the tests); later blocks of the
+            # key after it are replacement blocks
+            rb = reruns.get(b)
+            if rb is None:
+                if den_khoi is not None:
+                    pend.append(f'block {b}: battery_rerun, its re-run of {key} is due in a later session (P2-5)')
+                    pend_cells |= {(t, rs[0]['controller'], rs[0]['_rep']) for t in tests}
+                else:
+                    out.append(f'block {b}: battery_rerun but no later block of {key}')
             else:
-                again = {x['test_id'] for x in blocks[later[0]]}
+                again = {x['test_id'] for x in blocks[rb]}
                 if not tests <= again:
-                    out.append(f'block {b}: the later block {later[0]} of {key} does not run again '
-                               f'{sorted(tests - again)}')
+                    out.append(f'block {b}: the re-run block {rb} of {key} does not run again '
+                               f'{sorted(tests - again)} (one whole block, P2-5)')
         if not real:
             continue
         if v0 is None or v1 is None:
             out.append(f'block {b}: rest voltage before / after the block missing (P2-5)')
+        elif not V_START[0] <= v0 <= V_START[1]:
+            # S2C-8 (Sol round 1 of this branch): P2-5 starts a block only at a rest voltage in 12.1..12.6 V
+            out.append(f'block {b}: rest voltage {v0} V before the block, outside {V_START[0]}..{V_START[1]} V (P2-5)')
         elif sagged and st != {'battery_rerun'}:
             out.append(f'block {b}: battery sagged {v0 - v1} V > {SAG_MAX_V} V: mark the block battery_rerun '
                        'and run it again (P2-5)')
@@ -416,7 +472,11 @@ def check(rows, planned=None, n_reps=None, den_khoi=None):
             if r['cause_group'].strip() not in ('1', '2', '3'):
                 out.append(f'line {i} {r["run_id"]}: replaced needs cause_group 1, 2 or 3 (P2-5)')
             if not any((x['test_id'], x['controller'], x['_rep']) == cell for x in live[j + 1:]):
-                out.append(f'line {i} {r["run_id"]}: replaced but no later run of {cell}')
+                if den_khoi is not None:                  # S2C-5: its later run is due in a later session
+                    pend.append(f'line {i} {r["run_id"]}: replaced, its later run of {cell} is due in a later session')
+                    pend_cells.add(cell)
+                else:
+                    out.append(f'line {i} {r["run_id"]}: replaced but no later run of {cell}')
             continue
         if res == 'broken' and not r['reason'].strip():
             out.append(f'line {i} {r["run_id"]}: broken needs a reason (P2-5)')
@@ -446,7 +506,7 @@ def check(rows, planned=None, n_reps=None, den_khoi=None):
     out += _sync_fail_streaks(rows)
     if planned is not None:
         want = {(t, bl['controller'], int(bl['rep'])) for bl in planned for t in bl['tests']}
-        for c in sorted(want - set(done), key=str):
+        for c in sorted(want - set(done) - pend_cells, key=str):
             out.append(f'cell {c}: planned, no completed or broken run (P2-4)')
         for c in sorted(set(done) - want, key=str):
             out.append(f'cell {c}: not in s02_plan.json')
@@ -477,9 +537,17 @@ def _manifest_lock(run_dir, js):
     mp = os.path.join(run_dir, 'meta.yaml')
     if not os.path.isfile(mp):
         return ['no meta.yaml: the main numbers need it, with s02_plan_json_sha256 of s02_plan.json (S2K-3)']
-    m = META_SHA.search(open(mp, encoding='utf-8', errors='replace').read())
-    if not m:
-        return ['meta.yaml has no s02_plan_json_sha256 (64 hex): the main numbers need it (S2K-3)']
+    # S2C-4 (Sol round 1 of this branch): the field itself, cau_hinh.s02_plan_json_sha256, read as YAML (quoted or
+    # not), never the first line that looks like it (a block scalar, a comment)
+    try:
+        import yaml
+        meta = yaml.safe_load(open(mp, encoding='utf-8'))
+    except Exception as exc:                          # noqa: BLE001 (ImportError, a YAML error: reported)
+        return [f'meta.yaml cannot be read as YAML ({type(exc).__name__}: {exc})'.splitlines()[0]]
+    val = (meta.get('cau_hinh') or {}).get('s02_plan_json_sha256') if isinstance(meta, dict) else None
+    m = META_SHA.match(f's02_plan_json_sha256: {val}') if isinstance(val, str) else None
+    if not m or len(val.strip()) != 64:
+        return ['meta.yaml has no cau_hinh.s02_plan_json_sha256 (64 hex): the main numbers need it (S2K-3)']
     raw = open(js, 'rb').read()
     lf = raw.replace(b'\r\n', b'\n')
     shas = {hashlib.sha256(x).hexdigest() for x in (raw, lf, lf.replace(b'\n', b'\r\n'))}
@@ -578,7 +646,10 @@ def main(argv=None) -> int:
         pre.append('no s02_plan.json: the planned cells cannot be checked; main numbers need it (P2-4)')
     if not a.trial and planned is not None:
         pre += _manifest_lock(a.run_dir, js)
-    probs = pre + check(rows, planned, None if a.trial else REPS_MAIN, a.den_khoi)
+    pending = []
+    probs = pre + check(rows, planned, None if a.trial else REPS_MAIN, a.den_khoi, pending)
+    for x in pending:
+        print('#cho ' + x)
     if a.den_khoi is not None:
         print(f'#den_khoi={a.den_khoi}: blocks 1..{a.den_khoi} only, a provisional check (the final check has no flag)')
     for x in probs:
