@@ -2409,22 +2409,50 @@ def control_size(remaining_s, seconds_per_set):
     return 10000 if 10000 * seconds_per_set <= remaining_s else 3000
 
 
-def replay_hill(nodes, pareto, selected, hill=()):
+def replay_hill(nodes, pareto, selected, hill=None):
     """§13 item 1: P from pareto.csv, the section 5 rule, then the lan_thu 1 steps of leo_doi.csv replayed
     on their recorded results; the result must be the lan_thu 1 send_to_HIL row (float32), else S03Stop.
-    Returns (x*, the feasible hill nodes of lan_thu 1 in file order)."""
+    Returns (x*, the feasible hill nodes of lan_thu 1 in file order). hill None: no trace given (unit
+    use, x* = the section 5 pick); a trace given (the rows of leo_doi.csv) must hold the lan_thu 1 steps
+    (X5S-15)."""
     winner = select(list(pareto))
     if winner is None:
         raise s3.S03Stop('S3 needs a feasible GA winner')
+    names = list(nodes)
     visited = {gain_key(winner['x'])}
     hill_points = []
-    first_hill = (r for r in hill if int(r.get('lan_thu', 1)) == 1)
-    for step, records in itertools.groupby(first_hill, lambda r: int(r['step'])):
-        records = list(records)
+    first_hill = (r for r in (hill or ()) if int(r.get('lan_thu', 1)) == 1)
+    steps = [(step, list(records)) for step, records in itertools.groupby(first_hill, lambda r: int(r['step']))]
+    # X5S-15 (S04 v6.11 13.1, 5b): the trace must hold every step from 1, a declared stop on the last
+    # step only, and on each step the scored prefix of the W-node neighbours of the incumbent, in order
+    if hill is not None and not steps:
+        raise s3.S03Stop('hill replay: leo_doi.csv has no lan_thu 1 step')
+    if [step for step, _ in steps] != list(range(1, len(steps) + 1)):
+        raise s3.S03Stop('hill replay: the lan_thu 1 steps are not 1, 2, ... in order')
+    for i, (step, records) in enumerate(steps):
+        last = i == len(steps) - 1
+        if any(gain_key(json.loads(r['start'])) != gain_key(winner['x']) for r in records):
+            raise s3.S03Stop('hill replay: inconsistent incumbent')
+        neighbors = list(hill_neighbors(names, nodes, winner['x']))
+        stops = {r.get('stopped') or '' for r in records}
+        counts = {str(r.get('n_scored')) for r in records}
+        if len(stops) != 1 or len(counts) != 1:
+            raise s3.S03Stop(f'hill replay: step {step} has mixed stopped / n_scored fields')
+        stopped, n_scored = stops.pop(), int(counts.pop())
+        if (stopped != '') != last or stopped not in ('', 'theo_luat', 'T_GA'):
+            raise s3.S03Stop(f'hill replay: step {step} stop {stopped!r} (a stop is declared on the last '
+                             'step only: theo_luat or T_GA)')
+        scored = [r for r in records if r.get('factor')]
+        if len(scored) != n_scored or n_scored > len(neighbors) or (not scored and len(records) != 1):
+            raise s3.S03Stop(f'hill replay: step {step} records {len(scored)} neighbours, n_scored {n_scored}')
+        if stopped != 'T_GA' and n_scored != len(neighbors):
+            raise s3.S03Stop(f'hill replay: step {step} scored {n_scored} of {len(neighbors)} neighbours '
+                             'without a T_GA stop')
+        for r, (factor, x) in zip(scored, neighbors):
+            if r['factor'] != factor or gain_key(float(r[n]) for n in names) != gain_key(x):
+                raise s3.S03Stop(f'hill replay: step {step} is not the neighbour prefix of the incumbent')
         options = [winner]
         for r in records:
-            if gain_key(json.loads(r['start'])) != gain_key(winner['x']):
-                raise s3.S03Stop('hill replay: inconsistent incumbent')
             if r['feasible'] not in (True, 'true'):
                 continue
             x = [float(r[n]) for n in nodes]
@@ -2436,6 +2464,8 @@ def replay_hill(nodes, pareto, selected, hill=()):
         chosen = [r for r in records if r['chosen'] in (True, 'true')]
         if ([list(next_point['x'])] if next_point is not winner else []) != [[float(r[n]) for n in nodes] for r in chosen]:
             raise s3.S03Stop('hill replay: wrong chosen neighbour')
+        if stopped == '' and next_point is winner or stopped == 'theo_luat' and next_point is not winner:
+            raise s3.S03Stop(f'hill replay: step {step} stop {stopped!r} does not match its move')
         winner = next_point
         visited.add(gain_key(winner['x']))
     if gain_key(winner['x']) != gain_key(selected):
@@ -2474,7 +2504,7 @@ def union_select(pareto, new_points, x_star, ga_keys=None):
     return out
 
 
-def control_comparison(ev, nodes, U, pareto, selected, hill=(), *, replayed=None, ga_keys=None,
+def control_comparison(ev, nodes, U, pareto, selected, hill=None, *, replayed=None, ga_keys=None,
                        s1_threshold=None, screening=None):
     """§13: score each S3 row with the shared scoring path and compare it with x* (the lan_thu 1 send row).
     replayed: (x*, hill nodes) from replay_hill when the caller already replayed every controller (item 1).
@@ -2518,7 +2548,8 @@ def control_comparison(ev, nodes, U, pareto, selected, hill=(), *, replayed=None
                   n_feasible=sum(r['feasible'] for r in rows), upper95=upper, statement=statement,
                   events=[{k: r[k] for k in ('row', *nodes, 'f1', 'f2')} for r in rows if r['event']],
                   x_star=dict(x=winner['x'], f1=winner['f1'], f2=winner['f2']),
-                  union_selected=a_union['chosen'], union_6a=a_union)
+                  union_selected=a_union['chosen'], union_6a=a_union,
+                  khoa_dong_mau=dict(ga_seed=seed, gen=0, cand_id='row of points_<controller>.csv'))
     if s1_threshold is not None:                 # item 6 (b)
         f1_p = min(p['f1'] for p in pareto)
         report['s1_6b'] = dict(f1_min_S1=s1_threshold['f1_min'], tau=s1_threshold['tau'], f1_min_P=f1_p,
@@ -2666,9 +2697,13 @@ def random_control(a):
         os.mkdir(output)
         for ctrl, (L, nodes, pareto, x_send, replayed) in plans.items():
             ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], work)
+            t_ctrl = time.monotonic()
             rows, report[ctrl] = control_comparison(ev, nodes, U[:n], pareto, x_send, replayed=replayed,
                                                     **extra[ctrl])
-            report[ctrl]['n_runs_actual'] = len(ev.evals)
+            # X5S-15 (S04 v6.11 8, 13.8): first-attempt runs, diagnosis reruns and machine seconds per controller
+            report[ctrl]['n_runs_actual'] = sum(int(e['attempt']) == 1 for e in ev.evals)
+            report[ctrl]['n_chay_lai_chan_doan'] = sum(int(e['attempt']) != 1 for e in ev.evals)
+            report[ctrl]['giay_may'] = time.monotonic() - t_ctrl
             report[ctrl]['che_do_mu'] = control_mode(L)
             write_rows(os.path.join(output, f'points_{ctrl}.csv'), rows)
             write_rows(os.path.join(output, f'evals_{ctrl}.csv'), ev.evals, EVAL_COLS)

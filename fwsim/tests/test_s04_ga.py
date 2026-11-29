@@ -4138,13 +4138,19 @@ def test_v78_hill_T_GA_selects_only_finished_prefix(monkeypatch, prefix):
     assert 'leo đồi dừng vì T_GA' in winner['hill_note'] and 'chưa chấm đủ lân cận' in winner['hill_note']
 
 
+def _t_ga_step(ctrl, x):
+    """X5S-15: the smallest valid lan_thu 1 trace, one step opened after T_GA (no neighbour scored)."""
+    return dict(controller=ctrl, lan_thu=1, step=1, start=json.dumps(list(x)), factor='', origin='',
+                feasible=False, chosen=False, stopped='T_GA', n_scored=0)
+
+
 def test_v78_control_comparison_replays_lan_thu_1_prefix():
     names = s3.FACTORS['PID']
     x = [2.] * 7
     p = P(.04, 1., x)
     y = [1., *x[1:]]
     row = dict(zip(names, y), step=1, start=json.dumps(x), f1=.02, f2=2., ga_seed=2,
-               chosen=True, feasible=True, stopped='T_GA', lan_thu=1)
+               chosen=True, feasible=True, stopped='T_GA', lan_thu=1, factor=names[0], n_scored=1)
     later = dict(row, lan_thu=2, start='[]')
     nodes = {n: [1., 2., 3.] for n in names}
     s4.control_comparison(GridEvaluator(None), nodes, [], [p], y, [later, row])
@@ -4162,7 +4168,7 @@ def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
     s4.write_rows(out / 'selected.csv', [dict(first, lan_thu=2, kp_xy=2.), first])
     s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
                                            gains=json.dumps(list(G_PID.values())))])
-    s4.write_rows(out / 'leo_doi.csv', [], ['controller', 'lan_thu', 'step'])
+    s4.write_rows(out / 'leo_doi.csv', [_t_ga_step('PID', G_PID.values())])
     (out / 'post_checks').mkdir()
     (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
         post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'),
@@ -4175,6 +4181,9 @@ def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
     assert s4.random_control(types.SimpleNamespace(out=str(out), dll=str(dll))) == 0
     report = json.loads((out / 'doi_chung_s3' / 'notes.json').read_text(encoding='utf-8'))
     assert report['PID']['union_selected']['x'] == list(G_PID.values())
+    # X5S-15: the S3 ledger per controller (first attempts, diagnosis reruns, seconds, sample row key)
+    assert report['PID']['n_runs_actual'] == 0 and report['PID']['n_chay_lai_chan_doan'] == 0
+    assert report['PID']['giay_may'] >= 0 and report['PID']['khoa_dong_mau']['gen'] == 0
 
 
 class _TimedHillGrid(GridEvaluator):
@@ -4425,7 +4434,7 @@ def test_v79_every_controller_replayed_before_first_S3_set(tmp_path, monkeypatch
         for c, g in (('PID', G_PID), ('ADRC', G_ADRC))])
     bad = dict(controller='ADRC', lan_thu=1, step=1, start=json.dumps([9.] * 7), feasible=True, chosen=True,
                ga_seed=1, f1=.02, f2=1., **G_ADRC)
-    s4.write_rows(out / 'leo_doi.csv', [bad], list(bad))
+    s4.write_rows(out / 'leo_doi.csv', [_t_ga_step('PID', G_PID.values()), bad])
     (out / 'post_checks').mkdir()
     (out / 'post_checks' / 'notes.json').write_text(json.dumps(dict(
         post_trang_thai=s4.POST_DONE, selected_sha256=s3.sha256_file(out / 'selected.csv'),
@@ -4657,7 +4666,7 @@ def test_x5s13_random_control_uses_the_two_form_hash_check(tmp_path, monkeypatch
     crlf = lf.replace(b'\n', b'\r\n')
     s4.write_rows(out / 'pareto.csv', [dict(controller='PID', feasible=True, f1=.03, f2=1., ga_seed=1,
                                            gains=json.dumps(list(G_PID.values())))])
-    s4.write_rows(out / 'leo_doi.csv', [], ['controller', 'lan_thu', 'step'])
+    s4.write_rows(out / 'leo_doi.csv', [_t_ga_step('PID', G_PID.values())])
     (out / 'post_checks').mkdir()
     hashes = (dict(selected_sha256=hashlib.sha256(crlf).hexdigest(), selected_sha256_lf=hashlib.sha256(lf).hexdigest())
               if case == 'lf_checkout' else {})
@@ -4703,3 +4712,21 @@ def test_x5s14_child_stderr_is_decoded_as_utf8(tmp_path, monkeypatch):
     with pytest.raises(s3.S03Stop, match='Á'):
         s3.run_in_new_process('x.dll', [], str(tmp_path))
     assert all(not kw.get('text') and kw['env'].get('PYTHONIOENCODING') == 'utf-8' for kw in seen)
+
+
+@pytest.mark.parametrize('case', ['header_only', 'gap', 'no_stop', 'not_prefix', 'stop_mid'])
+def test_x5s15_replay_refuses_a_broken_trace(case):
+    """X5S-15 (S04 v6.11 13.1, 5b): a trace given from leo_doi.csv must hold the steps from 1, the
+    declared stop on the last step only, and the neighbour prefix of the incumbent."""
+    names = s3.FACTORS['PID']
+    nodes = {n: [1., 2., 3.] for n in names}
+    x = [2.] * 7
+    p = P(.04, 1., x)
+    one = dict(zip(names, [1., *x[1:]]), step=1, start=json.dumps(x), f1=.05, f2=2., ga_seed=2,
+               chosen=False, feasible=True, stopped='T_GA', lan_thu=1, factor=names[0], n_scored=1)
+    trace = {'header_only': [], 'gap': [dict(one, step=2)], 'no_stop': [dict(one, stopped='')],
+             'not_prefix': [dict(one, factor=names[1])],
+             'stop_mid': [dict(one, stopped=''), dict(one, step=2)]}[case]
+    assert s4.replay_hill(nodes, [p], x, [one])[0]['x'] == x            # the valid one-step trace
+    with pytest.raises(s3.S03Stop, match='hill replay'):
+        s4.replay_hill(nodes, [p], x, trace)
