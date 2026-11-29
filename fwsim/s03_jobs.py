@@ -42,7 +42,7 @@ def pool(jobs, initializer=None, initargs=()):
                     max_workers=min(61, jobs - offset), mp_context=multiprocessing.get_context('spawn'),
                     initializer=initializer, initargs=initargs)))
 
-            def ordered(fn, items):
+            def ordered(fn, items, stats=None):
                 work = iter(items)
                 executors = cycle(pools)
                 pending = deque(next(executors).submit(fn, item) for item in islice(work, jobs))
@@ -53,8 +53,16 @@ def pool(jobs, initializer=None, initargs=()):
                             pending.append(next(executors).submit(fn, item))
                             break
                 finally:
+                    # X5S-7 (S03 v8.10 4, 7): on a stop the tasks already handed to a worker are waited
+                    # for and counted (they cost machine time), the others are cancelled
                     for future in pending:
-                        future.cancel()
+                        if not future.cancel():
+                            try:
+                                future.result()
+                            except Exception:       # noqa: BLE001 (only counted, never recorded)
+                                pass
+                            if stats is not None:
+                                stats['ran_not_received'] = stats.get('ran_not_received', 0) + 1
 
             yield ordered
     finally:
@@ -87,8 +95,10 @@ def simulate(task):
     return key, s3.safe_run(firmware, path, ctrl, gains, v, mu)
 
 
-def run_batch(tasks, jobs, dll, fw, path, diag=None):
-    """Sort by run identifier before evaluation and yield in that order for every worker count."""
+def run_batch(tasks, jobs, dll, fw, path, diag=None, stats=None):
+    """Sort by run identifier before evaluation and yield in that order for every worker count.
+    stats (dict): ran_not_received counts the runs a worker made that were not taken when the caller
+    stopped (X5S-7); close the generator (contextlib.closing) so the count is final before it is read."""
     import s03_doe as s3
     tasks = sorted(tasks, key=lambda task: task[0])
     if jobs == 1:
@@ -96,4 +106,4 @@ def run_batch(tasks, jobs, dll, fw, path, diag=None):
             yield key, s3.safe_run(fw, path, ctrl, gains, v, mu)
     else:
         with pool(jobs, init_sim, (dll, diag)) as ordered:
-            yield from ordered(simulate, tasks)
+            yield from ordered(simulate, tasks, stats)

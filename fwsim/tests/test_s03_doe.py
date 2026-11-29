@@ -960,8 +960,8 @@ def _run_main(tmp_path, monkeypatch, capsys, error_in_test=False, argv=None, run
     # This harness instruments calls in the parent. The process tests exercise real spawn.
     batch = s3.s03_jobs.run_batch
     base_batch = getattr(batch, 'original', batch)
-    def batch_in_process(tasks, jobs, dll, fw, path, diag=None):
-        return base_batch(tasks, 1, dll, fw, path, diag)
+    def batch_in_process(tasks, jobs, dll, fw, path, diag=None, stats=None):
+        return base_batch(tasks, 1, dll, fw, path, diag, stats=stats)
     batch_in_process.original = base_batch
     monkeypatch.setattr(s3.s03_jobs, 'run_batch', batch_in_process)
     # These DOE fixtures use the full table downstream. Exercise the XF fallback in-process.
@@ -4179,3 +4179,40 @@ def test_c3_48_screening_rows_checked(tmp_path, monkeypatch, capsys):
         stop = _json.load(open(out / 'sealed' / 'stop.json', encoding='utf-8'))
         assert stop['pha'] == 'sang_loc' and 'kep' in stop['stop']
 
+
+
+@pytest.mark.parametrize('jobs', [1, 4])
+def test_x5s7_runs_handed_to_workers_are_counted_when_s03_stops(monkeypatch, jobs):
+    """X5S-7 (S03 v8.10 4, 7): with --jobs 4 the first run returns run_error after three later runs went
+    to workers. Closing the batch waits for them and counts them as ran_not_received (cost only); with
+    --jobs 1 none ran. The design data are the runs taken in both cases."""
+    from concurrent.futures import Future
+    import s03_jobs
+    ran = []
+
+    class Pool:
+        def __init__(self, max_workers, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, item):
+            f = Future()
+            ran.append(item[0])
+            f.set_result((item[0], 'row'))
+            return f
+
+    monkeypatch.setattr(s03_jobs, 'ProcessPoolExecutor', Pool)
+    monkeypatch.setattr(s3, 'safe_run', lambda fw, path, ctrl, g, v, mu: ran.append(g) or 'row')
+    stats = {}
+    tasks = [(k, 'PID', k, .2, .5) for k in range(8)]
+    b = s03_jobs.run_batch(tasks, jobs, '', None, None, stats=stats)
+    taken = [next(b)]                       # the first run; S03 stops here (run_error)
+    b.close()
+    assert taken[0][0] == 0
+    assert stats.get('ran_not_received', 0) == (3 if jobs == 4 else 0)
+    assert len(ran) == (4 if jobs == 4 else 1)

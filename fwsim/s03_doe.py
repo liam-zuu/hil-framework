@@ -1312,6 +1312,23 @@ def main():
     kiem_rows, kiem_sum = [], {}
     stop_before, stop_public, stop_sealed = None, None, None   # before the sweep / sweep / sealed window
     stop_w_budget = None                              # S03 v8.9 3.1a: the public stop before the W search
+    # X5S-7 (S03 v8.10 4, 7): runs a worker made but S03 did not take when it stopped, per window; cost
+    # only, never design data. Every batch is closed (its pending tasks waited for) before a count is read.
+    unreceived = dict(quet={}, niem_phong={}, tap_kiem={})
+    open_batches = []
+
+    def batch(tasks, window, diag=None):
+        b = s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path, diag, stats=unreceived[window])
+        open_batches.append(b)
+        return b
+
+    def close_batches():
+        while open_batches:
+            open_batches.pop().close()
+
+    def n_unreceived(window):
+        close_batches()
+        return unreceived[window].get('ran_not_received', 0)
     worker_tree_stopped = True
     stop_test, test_rows, test_notes, test_s = None, [], [], None
     t_sweep_end = None
@@ -1468,6 +1485,7 @@ kiem_ngoai_mien: {json.dumps(kiem_sum, ensure_ascii=False)}   # S03 v8.4 section
 gate: {json.dumps(gate_meta())}   # S03 v8.2 section 7: G1-G5 per run (o1_gate.gate), U = 0 on fwsim
 evaluator_sha256: {json.dumps(EVAL_SHA_AT_IMPORT)}   # S03 v8.2 section 8 condition 8: S03 and S04 on the same evaluator; the files as hashed when the script was imported (S3G-1, S3G2-1)
 sweep_run_error_reruns: {json.dumps([n for n in rerun_notes if n['point'] is None], default=str)}
+sweep_runs_ran_not_received: {json.dumps(unreceived['quet'].get('ran_not_received', 0))}   # X5S-7: run by a worker after the stop point, cost only (S03 4, 7)
 planned_runs_per_controller: {json.dumps(PLANNED_RUNS)}   # S03 v8 3.2, 7 (rows actually run: sealed/, sealed_test/)
 test_points: {json.dumps(tp_meta)}   # S03 v8 3.2, 7, 8.7 (S3V8-3): read once at the start; sha256 of the bytes read, sha256_lf after CRLF -> LF, matches_head_blob_lf, generation from <name>.gen.json beside the file
 test_set: {json.dumps(tset)}
@@ -1610,7 +1628,7 @@ files:
                     d_node = dflt[name]
                     ok = []
                     tasks = [((x, v), ctrl, dict(dflt, **{name: x}), v, mu_mid) for x in grid for v in SPEEDS]
-                    results = s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path)
+                    results = batch(tasks, 'quet')
                     for x in grid:
                         g = dict(dflt, **{name: x})
                         done = True
@@ -1665,6 +1683,7 @@ files:
             stop_case = getattr(exc, 'case', None)
             sweep_message(f'[STOP] {exc}', flush=True)
 
+    close_batches()                                   # X5S-7: the sweep count is final
     # S03 v8.4 section 3.1: the out-of-range check, from the public sweep only, before the main design
     if stop_before is not None:
         kiem_rows, kiem_sum = [], {}                 # stopped before the sweep: nothing to check
@@ -1850,7 +1869,7 @@ files:
                         tasks = [((pid, box, mu, v), ctrl, gains_at(codes), v, mu)
                                  for pid, box, codes in points for mu in mu_levels for v in SPEEDS]
                         gains = {pid: gains_at(codes) for pid, _, codes in points}
-                        for key, result in s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path, sealed):
+                        for key, result in batch(tasks, 'niem_phong', sealed):
                             pid, box, mu, v = key
                             g = gains[pid]
                             row, log = checked(ctrl, g, v, mu, ids=(pid, box), result=result)
@@ -2014,6 +2033,7 @@ files:
                 json.dump(dict(inner_rule_speeds=inner_rule, no_conclusion_speeds=no_concl,
                                stop=stop_sealed['ly_do'] if stop_sealed else None,
                                run_error_reruns=[n for n in rerun_notes if n['point'] is not None],
+                               n_luot_chay_chua_nhan=n_unreceived('niem_phong'),     # X5S-7: cost only
                                ngoai_tam_giac_points=({c: sum(1 for r in design_rows
                                                              if r['controller'] == c
                                                              and r['box'] in ('centre', 'outer', 'inner',
@@ -2075,7 +2095,7 @@ files:
                     gains_at, test_pts = plan[ctrl][0], plan[ctrl][5]
                     gains = {pid: gains_at(codes) for pid, codes in test_pts}
                     tasks = [((pid, v), ctrl, g, v, mu_mid) for pid, g in gains.items() for v in SPEEDS]
-                    for (pid, v), result in s03_jobs.run_batch(tasks, a.jobs, a.dll, fw, path, sealed_test):
+                    for (pid, v), result in batch(tasks, 'tap_kiem', sealed_test):
                         g = gains[pid]
                         row, log = checked(ctrl, g, v, mu_mid, ids=(pid, 'test'), sink=test_rows,
                                            work=work_test, notes_to=test_notes, result=result)
@@ -2113,7 +2133,9 @@ files:
                 if stop_test:
                     put('stop.json', lambda f_: json.dump(dict(stop=stop_test), f_, indent=1))
                 put('runs_test.csv', lambda f_: _write_csv_to(f_, test_rows, RUNS_FILE_COLS))
+                n_test_unreceived = n_unreceived('tap_kiem')
                 put('notes.json', lambda f_: json.dump(dict(stop=stop_test, rows_run=len(test_rows),
+                                                            n_luot_chay_chua_nhan=n_test_unreceived,
                                                             run_error_reruns=test_notes, elapsed_s_test=test_s,
                                                             ngoai_tam_giac_points={
                                                                 c: sum(1 for r in design_rows
