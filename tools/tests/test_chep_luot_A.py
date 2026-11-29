@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 
 import pytest
@@ -13,6 +14,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 import chep_luot_A as C  # noqa: E402
+import gain_table  # noqa: E402
 
 README = ('# Hộp thư\n\n- dòng giới thiệu\n\n'
           '| File | Nguồn | Commit repo luận văn | SHA-256 (16 ký tự đầu) | Ngày chép |\n'
@@ -338,14 +340,14 @@ def test_luot_readme_failure_rolls_back(world, capsys, monkeypatch):
 def test_luot_marks_gain_out_of_domain(world, capsys):
     w = world
     wcsv(w['hop'] / 'mien_A.csv', C.MIEN_COLS,
-         [dict(controller_s03='PID', controller='PID', gain='kp_xy', lo='0.0', hi='1.5', n_diem='5', co_diem_0='true',
+         [dict(controller_s03='PID', controller='PID', gain='kp_xy', lo='0.15', hi='1.5', n_diem='4', co_diem_0='false',
                nguon_hi='b'),
           dict(controller_s03='PID', controller='PID', gain='ki_xy', lo='0.0', hi='1.0', n_diem='5', co_diem_0='true',
                nguon_hi='b')])
     assert C.main(args(w)) == 0
     assert 'ngoài miền' in capsys.readouterr().out
     info = json.loads((w['hop'] / 'luot' / 'A-PID__A1__007' / 'luot.json').read_text(encoding='utf-8'))
-    assert info['ngoai_mien'] == [dict(gain='kp_xy', value=2.0, lo=0.0, hi=1.5)]
+    assert info['ngoai_mien'] == [dict(gain='kp_xy', value=2.0, lo=0.15, hi=1.5)]
 
 
 def test_readme_refuses_pipe_in_cell(world):
@@ -396,8 +398,8 @@ def test_them_bad_reason_changes_nothing(world, capsys):
 
 # ── mien ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-SCOLS = ['controller', 'factor', 'value', 'v', 'mu', 'luoi', 'completed']
-LCOLS = ['controller', 'factor', 'L', 'H', 'default', 'a', 'b', 'b_n', 'L_nguon', 'H_nguon']
+SCOLS = ['controller', 'factor', 'value', 'v', 'mu', 'tran', 'completed']
+LCOLS = ['controller', 'factor', 'L', 'H', 'default', 'a', 'T', 'L_nguon', 'H_nguon']
 PID_G = ['kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_psi']
 ADRC_G = ['omega_c_xy', 'omega_o_xy', 'omega_c_wz', 'omega_o_wz', 'pos_kp', 'pos_ki', 'k_psi']
 
@@ -406,15 +408,19 @@ KCOLS = ['dong', 'controller', 'factor', 'value', 'luoi', 'can', 'can_value', 'k
          'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co']
 
 
+def sweep_points(ctrl, gain, omega_hi):
+    pts = [gain_table.positive_lower(ctrl, gain), 0.5, 1.0, 2.0, gain_table.upper(ctrl, gain)]
+    return [0.0] + pts if gain_table.lower(ctrl, gain) == 0.0 else pts
+
+
 def kiem_ok_rows(omega_hi=48.0):
-    """S03 v8.4 kiem_ngoai_mien.csv of the fixture: every grid point outside [L, H] = [0.5, 2] (0 against L; 4, 8 or
-    the omega_o top against H), 'không cờ'; one total per controller, 'đã kiểm đủ', with its counts (S84-5)."""
+    """One unflagged row per fixture point outside [0.5, 2], plus a matching summary per controller."""
     rows, tot = [], []
     for c, gs in (('PID', PID_G), ('ADRC', ADRC_G)):
         n = 0
         for g in gs:
             om = g.startswith('omega_o')
-            for x in [0.0, 0.5, 1.0, 2.0] + ([omega_hi] if om else [4.0, 8.0]):
+            for x in sweep_points(c, g, omega_hi):
                 if 0.5 <= x <= 2.0:
                     continue
                 rows.append(dict(dong='diem', controller=c, factor=g, value=repr(x),
@@ -427,29 +433,33 @@ def kiem_ok_rows(omega_hi=48.0):
 
 
 def s03_run(tmp, name='2026-11-20_run03', meta=None, speeds=('0.2', '0.5', '0.8'), drop=None, extra=None,
-            omega_hi=48.0, lev_edit=None, sw_edit=None, kiem_edit=None):
+            omega_hi=48.0, lev_edit=None, sw_edit=None, kiem_edit=None, lcols=None, scols=None):
     run = tmp / '05_DATA' / 'results' / 'S03' / name
     run.mkdir(parents=True)
     sw, lv = [], []
     for c, gs in (('PID', PID_G), ('ADRC', ADRC_G)):
         for v in speeds:
-            sw.append(dict(controller=c, factor='(default check)', value='', v=v, mu='0.5', luoi='mac_dinh',
+            sw.append(dict(controller=c, factor='(default check)', value='', v=v, mu='0.5', tran='false',
                            completed='true'))
         for g in gs:
             om = g.startswith('omega_o')
-            pts = [0.0, 0.5, 1.0, 2.0] + ([omega_hi] if om else [4.0, 8.0])
+            pts = sweep_points(c, g, omega_hi)
             for x in pts:
                 for v in speeds:
                     if drop and drop(c, g, x, v):
                         continue
-                    lu = '0' if x == 0 else ('noi' if (not om and x == 8.0) else 'log')
-                    sw.append(dict(controller=c, factor=g, value=repr(x), v=v, mu='0.5', luoi=lu, completed='true'))
-            lv.append(dict(controller=c, factor=g, L='0.5', H='2.0', default='1.0', a='0.5',
-                           b=repr(omega_hi) if om else '4.0', b_n='' if om else '8.0', L_nguon='0',
-                           H_nguon='trần ω_o' if om else 'điểm kế tiếp không hoàn thành'))
+                    lu = {0.0: '0', 1.0: 'mac_dinh'}.get(x, 'log')
+                    if not om and x == 8.0:
+                        lu = 'noi'
+                    sw.append(dict(controller=c, factor=g, value=repr(x), v=v, mu='0.5', tran=str(x == gain_table.upper(c, g)).lower(),
+                                   completed='true' if 0.5 <= x <= 2.0 else 'false'))
+            lv.append(dict(controller=c, factor=g, L='0.5', H='2.0', default='1.0',
+                           a=repr(gain_table.positive_lower(c, g)), T=repr(gain_table.upper(c, g)),
+                           L_nguon='điểm kế tiếp không hoàn thành' if pts[0] == 0 else 'hết lưới dưới',
+                           H_nguon='điểm kế tiếp không hoàn thành'))
         for mu in ('0.4', '0.6'):                         # S84-4: S03 also runs the default gains at the low, high mu
             for v in speeds:
-                sw.append(dict(controller=c, factor='(default)', value='', v=v, mu=mu, luoi='mac_dinh',
+                sw.append(dict(controller=c, factor='(default)', value='', v=v, mu=mu, tran='false',
                                completed='true'))
     if extra:
         sw.append(extra)
@@ -457,8 +467,9 @@ def s03_run(tmp, name='2026-11-20_run03', meta=None, speeds=('0.2', '0.5', '0.8'
         lev_edit(lv)
     if sw_edit:
         sw_edit(sw)
-    wcsv(run / 'sweep.csv', SCOLS, sw)
-    wcsv(run / 'levels.csv', LCOLS, lv)
+    lcols = lcols or LCOLS
+    wcsv(run / 'sweep.csv', scols or SCOLS, sw)
+    wcsv(run / 'levels.csv', lcols, [{k: r.get(k, '') for k in lcols} for r in lv])
     kr = kiem_ok_rows(omega_hi)
     if kiem_edit:
         kr = kiem_edit(kr)
@@ -489,16 +500,31 @@ def test_mien_domain(w0, capsys):
     rows = list(csv.DictReader(open(w0['tmp'] / 'A' / 'mien_A.csv', encoding='utf-8')))
     d = {(r['controller'], r['gain']): r for r in rows}
     assert len(rows) == 14
-    # S03 v8.4 / S05 v3.41: the original grid up to b; the extension point 8.0 (luoi noi) is not in the domain
-    assert (d[('PID', 'kp_xy')]['lo'], d[('PID', 'kp_xy')]['hi'], d[('PID', 'kp_xy')]['nguon_hi']) == ('0.0', '4.0', 'b')
-    assert d[('PID', 'kp_xy')]['n_diem'] == '5' and {r['nguon_hi'] for r in rows} == {'b', 'tran_omega_o'}
-    assert d[('LADRC', 'omega_o_xy')]['hi'] == '48.0' and d[('LADRC', 'omega_o_xy')]['nguon_hi'] == 'tran_omega_o'
+    for (_, gain), row in d.items():
+        c = row['controller_s03']
+        assert float(row['lo']) == gain_table.lower(c, gain)
+        assert float(row['hi']) == gain_table.upper(c, gain)
+        assert row['nguon_hi'] == 'T'
+        assert (row['co_diem_0'] == 'true') == (gain_table.lower(c, gain) == 0)
     js = json.load(open(w0['tmp'] / 'A' / 'mien_A.json', encoding='utf-8'))
     assert js['sha256']['sweep.csv'] == sha(run / 'sweep.csv') and js['s03_run'] == '05_DATA/results/S03/2026-11-20_run03'
-    assert js['sha256']['kiem_ngoai_mien.csv'] == sha(run / 'kiem_ngoai_mien.csv') and 'S03 v8.4' in js['spec']
+    assert js['sha256']['kiem_ngoai_mien.csv'] == sha(run / 'kiem_ngoai_mien.csv')
+    assert 'S03 v8.8' in js['spec'] and 'S05 v3.51' in js['spec']
     assert C.main(mien_args(w0, run)) == 2                                   # no overwrite without --thay
     assert C.main(mien_args(w0, run, None, '--thay')) == 0
     assert len([n for n in os.listdir(w0['tmp'] / 'A') if '__cu_' in n]) == 2
+
+
+@pytest.mark.parametrize('ctrl, factor', [('PID', 'kp_xy'), ('ADRC', 'pos_kp')])
+def test_mien_refuses_firmware_rejected_zero_in_source_sweep(w0, capsys, monkeypatch, ctrl, factor):
+    """S03 v8.7 / S05 v3.50 §2.5: even a fully checked older sweep may include a rejected zero."""
+    points = sweep_points
+    monkeypatch.setattr(sys.modules[__name__], 'sweep_points',
+                        lambda c, g, hi: ([0.0] if (c, g) == (ctrl, factor) else []) + points(c, g, hi))
+    run = s03_run(w0['tmp'])
+    assert C.main(mien_args(w0, run)) == 2
+    assert f'{ctrl} {factor}: sweep.csv contains a value outside the firmware gain table' in capsys.readouterr().out
+    assert not (w0['tmp'] / 'A' / 'mien_A.csv').exists()
 
 
 def rename_gain(sw):
@@ -517,57 +543,36 @@ def rename_gain(sw):
     (dict(drop=lambda c, g, x, v: (c, g, x, v) == ('PID', 'kp_xy', 1.0, '0.5')), 'speeds'),
     (dict(drop=lambda c, g, x, v: v == '0.8'), 'speeds'),                          # SA-15
     (dict(speeds=('0.2', '0.5')), 'speeds'),                                       # SA-15: gone everywhere
-    (dict(extra=dict(controller='PID', factor='extra_g', value='1.0', v='0.2', luoi='log', completed='true')),
+    (dict(extra=dict(controller='PID', factor='extra_g', value='1.0', v='0.2', tran='false', completed='true')),
      'need exactly'),
     (dict(sw_edit=rename_gain, lev_edit=lambda lv: lv[0].update(factor='gain_la')), 'need exactly'),   # SA-14
     (dict(sw_edit=lambda sw: sw[:] if False else [sw.remove(r) for r in list(sw) if r['controller'] == 'ADRC']),
      'controllers'),                                                                # SA-14
-    (dict(omega_hi=60.0), '> 48'),
+
     (dict(lev_edit=lambda lv: lv[0].update(default='99')), 'default'),
     (dict(lev_edit=lambda lv: lv[0].update(H='50')), '[L, H]'),
-    # S03 v8.4: hi = b, the extension is not the domain
-    (dict(lev_edit=lambda lv: lv[1].update(b='8.0', b_n='')), 'is not b'),
-    (dict(lev_edit=lambda lv: lv[0].update(H='8.0')), '[L, H]'),                    # a level on the extension
-    (dict(sw_edit=lambda sw: [r.update(luoi='log') for r in sw if r['factor'] == 'kp_xy' and r['value'] == '8.0']),
-     'is not b'),
-    (dict(sw_edit=lambda sw: [r.update(luoi='noi') for r in sw if r['factor'] == 'kp_xy' and r['value'] == '4.0']),
-     'is not b'),
-    (dict(sw_edit=lambda sw: next(r for r in sw if r['factor'] == 'kp_xy' and r['value'] == '8.0').update(luoi='log')),
-     'differs'),
-    (dict(sw_edit=lambda sw: sw.extend(dict(controller='PID', factor='kp_xy', value='3.0', v=v, luoi='noi',
-                                            completed='true') for v in ('0.2', '0.5', '0.8'))), 'not above b'),
-    (dict(sw_edit=lambda sw: sw.extend(dict(controller='ADRC', factor='omega_o_xy', value='96.0', v=v, luoi='noi',
-                                            completed='true') for v in ('0.2', '0.5', '0.8'))), 'never extended'),
+    (dict(lev_edit=lambda lv: lv[0].update(T='40.0')), 'differ from the campaign table'),
+    (dict(lev_edit=lambda lv: lv[0].update(a='0.0')), 'differ from the campaign table'),
+    (dict(meta=dict(status='ran to the end'), lev_edit=lambda lv: lv.pop()), 'no row in levels.csv'),
+    (dict(lcols=[c for c in LCOLS if c != 'T']), 'columns missing'),
+    (dict(sw_edit=lambda sw: next(r for r in sw if r['tran'] == 'true').update(tran='false')), 'tran'),
     # S03 v8.4 out-of-range check
     (dict(kiem_edit=lambda kr: None), 'kiem_ngoai_mien.csv: no file'),
-    (dict(kiem_edit=lambda kr: [dict(r, ket_qua='kiểm dở') if r['controller'] == 'ADRC' and r['dong'] == 'tong'
-                                else r for r in kr]), 'checked in full'),
-    (dict(kiem_edit=lambda kr: [dict(r, ket_qua='không kiểm') if r['dong'] == 'tong' else r for r in kr]),
-     'checked in full'),
-    (dict(kiem_edit=lambda kr: [dict(kr[0], ket_qua='cờ')] + kr[1:]), 'flagged'),
     (dict(kiem_edit=lambda kr: [r for r in kr if not (r['dong'] == 'tong' and r['controller'] == 'ADRC')]),
      'total rows for'),
     (dict(kiem_edit=lambda kr: kr + [dict(dong='tong', controller='PID', ket_qua='đã kiểm đủ')]), 'two total rows'),
     (dict(kiem_edit=lambda kr: [dict(kr[0], ket_qua='co')] + kr[1:]), 'not in'),
+    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], ket_qua='?')]), 'not in'),
+    (dict(kiem_edit=lambda kr: [dict(kr[0], controller='')] + kr[1:]), 'controller'),
     (dict(kiem_edit=lambda kr: [dict(kr[0], dong='x')] + kr[1:]), 'is not diem or tong'),
-    # S84-5: the point rows must be exactly the points outside [L, H] of the sweep, the totals must agree
-    (dict(kiem_edit=lambda kr: [r for r in kr if r['dong'] == 'tong']), 'do not match'),
-    (dict(kiem_edit=lambda kr: [r for r in kr if not (r['dong'] == 'diem' and r['controller'] == 'PID'
-                                                     and r['factor'] == 'kp_xy' and r['can'] == 'L')]), 'do not match'),
-    (dict(kiem_edit=lambda kr: [kr[0]] + kr), 'twice'),
-    (dict(kiem_edit=lambda kr: [dict(kr[0], can='H')] + kr[1:]), 'wrong side'),
-    # S84V2-2: can_value is the L or H of levels.csv, finite, present
-    (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='1.0')] + kr[1:]), 'can_value is not'),          # L side
-    (dict(kiem_edit=lambda kr: [dict(r, can_value='4.0') if r['dong'] == 'diem' and r['can'] == 'H' else r
-                                for r in kr]), 'can_value is not'),                                  # H side: b, not H
     (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='nan')] + kr[1:]), 'not finite'),
     (dict(kiem_edit=lambda kr: [dict(kr[0], can_value='')] + kr[1:]), 'not a number'),
-    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_khong_co=int(kr[-1]['n_khong_co']) - 1)]), 'do not agree'),
-    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_chua_kiem=1)]), 'do not agree'),
+    (dict(kiem_edit=lambda kr: [dict(kr[0], value='?')] + kr[1:]), 'not a number'),
+    (dict(kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_da_kiem='?')]), 'n_da_kiem'),
     # S84-4: the default rows are complete per mu
     (dict(sw_edit=lambda sw: sw.remove(next(r for r in sw if r['factor'] == '(default)' and r['mu'] == '0.4'))),
      "at mu '0.4'"),
-    (dict(sw_edit=lambda sw: sw.append(dict(controller='PID', factor='kp_xy', value='1', v='0.2', luoi='log',
+    (dict(sw_edit=lambda sw: sw.append(dict(controller='PID', factor='kp_xy', value='1', v='0.2', tran='false',
                                             completed='true'))), 'once each'),       # SA-16
 ])
 def test_mien_refuses(w0, capsys, kw, msg):
@@ -577,11 +582,33 @@ def test_mien_refuses(w0, capsys, kw, msg):
     assert not (w0['tmp'] / 'A' / 'mien_A.csv').exists()
 
 
+@pytest.mark.parametrize('edit, diagnostic', [
+    (lambda kr: kr[1:], "missing [('PID', 'kp_xy'"),
+    (lambda kr: [dict(kr[0], value='1.0')] + kr, "extra [('PID', 'kp_xy', 1.0)"),
+    (lambda kr: [kr[0]] + kr, 'twice'),
+    (lambda kr: [dict(kr[0], can='H')] + kr[1:], 'wrong side'),
+    (lambda kr: [dict(r, can_value='1.0') if r.get('can') == 'L' else r for r in kr], 'can_value'),
+    (lambda kr: [dict(r, can_value='4.0') if r.get('can') == 'H' else r for r in kr], 'can_value'),
+    (lambda kr: kr[:-1] + [dict(kr[-1], n_khong_co=0)], 'n_khong_co'),
+    (lambda kr: kr[:-1] + [dict(kr[-1], n_chua_kiem=1)], 'n_chua_kiem'),
+], ids=['missing', 'extra', 'duplicate', 'side', 'L', 'H', 'count', 'unchecked'])
+def test_mien_reports_check_disagreement(w0, edit, diagnostic):
+    run = s03_run(w0['tmp'])
+    assert C.main(mien_args(w0, run)) == 0
+    domain = w0['tmp'] / 'A' / 'mien_A.csv'
+    original = domain.read_bytes()
+    wcsv(run / C.KIEM_FILE, KCOLS, edit(kiem_ok_rows()))
+    assert C.main(mien_args(w0, run, None, '--thay')) == 0
+    assert domain.read_bytes() == original
+    report = json.loads(domain.with_suffix('.json').read_text(encoding='utf-8'))['kiem_ngoai_mien']
+    assert any(diagnostic in message for message in report['sai_khac'])
+
+
 def test_kiem_c13_item8_sees_a_changed_check_file(w0, capsys, monkeypatch):
     """S84-6: the check file is hashed in mien_A.json, so kiem-c13 item 8 fails when kiem_ngoai_mien.csv changes
     after the domain was made (here one blank line: the domain computed again is the same). S84V2-3: the mailbox
     holds mien_A.csv, sweep.csv, levels.csv of that run, so item 8 passes first and only the check file fails it."""
-    run = s03_run(w0['tmp'])
+    run = s03_run(w0['tmp'], kiem_edit=lambda kr: kr[:-1] + [dict(kr[-1], n_chua_kiem=1)])
     assert C.main(mien_args(w0, run)) == 0
     hop = w0['sa'] / 'HOP_THU'
     shutil.copy(w0['tmp'] / 'A' / 'mien_A.csv', hop / 'mien_A.csv')
@@ -644,7 +671,7 @@ def test_mien_refuses_sealed_link_and_old_columns(w0, capsys, tmp_path):
     rows = list(csv.DictReader(open(run / 'levels.csv', encoding='utf-8')))
     wcsv(run / 'levels.csv', ['controller', 'factor', 'L', 'H', 'default'],
          [{k: r[k] for k in ('controller', 'factor', 'L', 'H', 'default')} for r in rows])
-    assert C.main(mien_args(w0, run)) == 2 and 'v8.3' in capsys.readouterr().out
+    assert C.main(mien_args(w0, run)) == 2 and 'v8.8' in capsys.readouterr().out
 
 
 def test_mien_refuses_after_first_A_run(w0, capsys):
@@ -657,6 +684,51 @@ def test_mien_refuses_after_first_A_run(w0, capsys):
     assert C.main(mien_args(w0, run)) == 2 and 'no column' in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('total, unchecked', [('đã kiểm đủ', 0), ('kiểm dở', 3)])
+def test_mien_reports_flag_and_check_status(w0, total, unchecked):
+    def flag(kr):
+        out = [dict(kr[0], ket_qua='cờ')] + kr[1:]
+        for r in out:
+            if r['dong'] == 'tong' and r['controller'] == kr[0]['controller']:
+                r.update(ket_qua=total, n_chua_kiem=unchecked, n_co=1, n_khong_co=int(r['n_khong_co']) - 1)
+        return out
+    run = s03_run(w0['tmp'], kiem_edit=flag)
+    assert C.main(mien_args(w0, run)) == 0
+    assert (w0['tmp'] / 'A' / 'mien_A.csv').is_file()
+    report = json.loads((w0['tmp'] / 'A' / 'mien_A.json').read_text(encoding='utf-8'))['kiem_ngoai_mien']
+    pid = report['tong']['PID']
+    assert (pid['ket_qua'], pid['n_chua_kiem'], pid['n_co']) == (total, unchecked, 1)
+    assert report['diem_co'] == [dict(controller='PID', factor='kp_xy', value=gain_table.lower('PID', 'kp_xy'))]
+    assert report['sai_khac'] == []
+
+
+@pytest.mark.parametrize('total', ['kiểm dở', 'không kiểm', 'đã kiểm đủ'])
+def test_v351_domain_before_sweep_finishes(w0, total):
+    def incomplete(rows):
+        return [dict(r, ket_qua=total, n_diem_ngoai=0, n_da_kiem=0, n_khong_co=0)
+                for r in rows if r['dong'] == 'tong']
+    run = s03_run(w0['tmp'], sw_edit=lambda rows: rows.clear(), lev_edit=lambda rows: rows.clear(),
+                  kiem_edit=incomplete)
+    assert C.main(mien_args(w0, run)) == 0
+    with (w0['tmp'] / 'A' / 'mien_A.csv').open(encoding='utf-8') as f:
+        domain = list(csv.DictReader(f))
+    assert len(domain) == 14
+    for r in domain:
+        assert (float(r['lo']), float(r['hi'])) == (gain_table.lower(r['controller_s03'], r['gain']),
+                                                   gain_table.upper(r['controller_s03'], r['gain']))
+    report = json.loads((w0['tmp'] / 'A' / 'mien_A.json').read_text(encoding='utf-8'))['kiem_ngoai_mien']
+    assert {c: r['ket_qua'] for c, r in report['tong'].items()} == dict(PID=total, ADRC=total)
+    assert bool(report['sai_khac']) == (total == 'đã kiểm đủ')
+
+
+def test_mien_check_status_after_last_level_before_last_default(w0):
+    def stop_in_defaults(rows):
+        rows[:] = [r for r in rows if not (r['controller'] == 'ADRC' and r['factor'] == '(default)'
+                                           and r['mu'] == '0.6' and r['v'] == '0.8')]
+    run = s03_run(w0['tmp'], meta=dict(status='stopped in the sweep: run_error'), sw_edit=stop_in_defaults)
+    assert C.main(mien_args(w0, run)) == 0
+
+
 def test_them_mien_A(w0, capsys):
     run = s03_run(w0['tmp'])
     assert C.main(mien_args(w0, run)) == 0
@@ -665,7 +737,9 @@ def test_them_mien_A(w0, capsys):
     assert C.main(base) == 2 and '--tuning-log' in capsys.readouterr().out
     base += ['--tuning-log', str(w0['tl0'])]
     t = p.read_bytes()
-    p.write_bytes(t.replace(b'4.0', b'5.0', 1))
+    rows, cols = C.read_csv(p)
+    rows[0]['hi'] = rows[0]['lo']
+    wcsv(p, cols, rows)
     assert C.main(base) == 2 and 'differs' in capsys.readouterr().out
     p.write_bytes(t)
     assert C.main(base) == 0
@@ -868,3 +942,58 @@ def test_baseline_name_case(world, monkeypatch, capsys):
     capsys.readouterr()
     assert C.main(['--stra-a', str(sa), 'ke-khai', '--out', a2, '--truoc', str(kk / 'HOP_THU_A_0.YAML')]) == 2
     assert 'follows' in capsys.readouterr().out
+
+
+
+def test_v351_mien_check_uses_firmware_precision(tmp_path):
+    from math import nextafter, inf
+    import gain_table
+    for ctrl, campaign in [('PID', 'PID'), ('ADRC', 'LADRC')]:
+        for gain, col in C.GAIN_COL.items():
+            if gain not in gain_table.NAMES[ctrl]:
+                continue
+            lo, hi = gain_table.lower(ctrl, gain), gain_table.upper(ctrl, gain)
+            wcsv(tmp_path / 'mien_A.csv', C.MIEN_COLS,
+                 [dict(controller_s03=ctrl, controller=campaign, gain=gain, lo=lo, hi=hi)])
+            for x in (nextafter(lo, -inf), nextafter(hi, inf)):
+                out, error = C.mien_check(dict(campaign="A-" + campaign, **{col: str(x)}), tmp_path)
+                assert (out, error) == ([], None), (ctrl, gain, x)
+
+
+def test_mien_check_send_bounds_from_generated_csv(w0):
+    def neighbor(x, step):
+        bits, = struct.unpack('<I', struct.pack('<f', x))
+        return struct.unpack('<f', struct.pack('<I', bits + step))[0]
+
+    run = s03_run(w0['tmp'])
+    assert C.main(mien_args(w0, run)) == 0
+    folder = w0['tmp'] / 'A'
+    for ctrl, campaign in [('PID', 'A-PID'), ('ADRC', 'A-LADRC')]:
+        for gain in gain_table.NAMES[ctrl]:
+            lo, hi = gain_table.lower(ctrl, gain), gain_table.upper(ctrl, gain)
+            accepted = [gain_table._f32(lo), gain_table._f32(hi)]
+            outside = [neighbor(hi, 1)]
+            if gain in ('ki_xy', 'ki_wz', 'pos_ki'):
+                assert lo == 0
+                accepted.append(gain_table.positive_lower(ctrl, gain) / 2)
+            else:
+                assert lo > 0
+                outside.append(neighbor(lo, -1))
+            # RG-2 (RAX5): the other gains of the row hold a value inside their bounds; an empty cell
+            # is reported 'thieu' since RX5-19
+            others = {C.GAIN_COL[g]: str(gain_table.upper(ctrl, g)) for g in gain_table.NAMES[ctrl]
+                      if g != gain and g in C.GAIN_COL}
+            for x in accepted + outside:
+                row = dict(campaign=campaign, **others, **{C.GAIN_COL[gain]: str(x)})
+                expected = [dict(gain=gain, value=x, lo=lo, hi=hi)] if x in outside else []
+                assert C.mien_check(row, folder) == (expected, None), (ctrl, gain, x)
+
+
+def test_rx5_19_mien_check_reports_an_empty_gain_cell(tmp_path):
+    """RX5-19: an empty gain cell of the controller is reported (thieu), not taken as inside the domain."""
+    import gain_table
+    gain, col = next((g, c) for g, c in C.GAIN_COL.items() if g in gain_table.NAMES['PID'])
+    lo, hi = gain_table.lower('PID', gain), gain_table.upper('PID', gain)
+    wcsv(tmp_path / 'mien_A.csv', C.MIEN_COLS, [dict(controller_s03='PID', controller='PID', gain=gain, lo=lo, hi=hi)])
+    out, error = C.mien_check(dict(campaign='A-PID', **{col: ''}), tmp_path)
+    assert error is None and out == [dict(gain=gain, value=None, lo=float(lo), hi=float(hi), thieu=True)]

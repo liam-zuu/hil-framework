@@ -54,7 +54,7 @@ def bench(monkeypatch, tmp_path, runs=RUNS, ack_for=None, on_first_ssh=None, **k
     a, calls, timers = _bench_env(monkeypatch, tmp_path, reply, run=list(runs), gain_query=True,
                                   esp32_ip='1.2.3.4', **kw)
 
-    def fake_set(ip, gain_file, path, run=None):
+    def fake_set(ip, gain_file, path, run=None, *, source):
         import gain_line_check as glc
         name = os.path.basename(path)[:-len('_gain_ack.txt')]
         ev.append(('set', name))
@@ -298,7 +298,7 @@ def _full(monkeypatch, tmp_path, after_boot='4753dc47', **kw):
                                   gain_query=True, esp32_ip='1.2.3.4', campaign_env=False, **kw)
     holder['a'] = a
 
-    def fake_set(ip, gain_file, path, run=None):
+    def fake_set(ip, gain_file, path, run=None, *, source):
         import gain_line_check as glc
         with open(path, 'x', encoding='utf-8') as f:
             f.write(ACK)

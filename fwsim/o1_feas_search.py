@@ -18,7 +18,8 @@ imported, never changed. --a-r sets the module attribute o1_feasibility.A_R at r
 in every child (the file is not touched; recorded in meta.yaml).
 
 Search (design 4):
-  domain   per gain the S03 3.1 sweep box [a, b]: the ends of s03_doe.sweep_grid without the 0 point; log
+  domain   per gain the C12 witness box [a, b] of box_of / c12_bounds (O1 v11.43 3.9: the S03 v8.7 box, cut
+           to the campaign gain table with campaign=True), not the S03 v8.8 sweep grid; log
            coding when b/a >= 4 (s03_doe.scale_of), else linear; GA variable ln g or g on [xl, xu].
   GA       pymoo GA (single objective), pop 24, 20 generations, seed 20261113, default operators; first
            population: the firmware default + 23 points drawn uniform in the coded box with
@@ -54,7 +55,7 @@ Information fence (O1 3.9 (5), dossier 4 (6)):
 Sub-commands:
   python fwsim/o1_feas_search.py search  --out 05_DATA/results/O1_FEAS/<date>_runNN --expect-fw 16702ff [--dll D] [--jobs 6]
   python fwsim/o1_feas_search.py recheck --from <search run> --out <new> --levels 0.2,0.8 --a-r A --expect-fw C [--dll D]
-  python fwsim/o1_feas_search.py inbox   --from <search run> --out <new> --s03 <S03 main run>
+  python fwsim/o1_feas_search.py inbox   --from <search run> --out <new> --s03 <S03 main run> --s03-unsealed
   recheck (after C8): --levels is any non-empty subset of {0.2, 0.5, 0.8} (the C8 set is an intersection,
   O1 3.9 (2), C12-2); every set T among T1..T3 whose levels hold it is run (witness, or default gains when
   none: fixed schedule); a controller is 'con_dat' when a witness of such a T passes at every C8 level.
@@ -68,6 +69,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -88,6 +90,7 @@ import o1_feasibility as o1                             # noqa: E402
 import o1_gate as G                                     # noqa: E402
 import o1_gate_eval as E                                # noqa: E402
 import s03_doe as s3                                    # noqa: E402
+import s04_ga as s4                                     # noqa: E402
 import tune_ga                                          # noqa: E402
 
 SCRIPT_VERSION = 'o1_feas_search_v2'
@@ -118,7 +121,14 @@ class LevelCheckError(FeasStop, ValueError):
 
 # ── domain ────────────────────────────────────────────────────────────────────────────
 
-def box_of(ctrl, default):
+def c12_bounds(name, default, lo, hi):
+    """O1 v11.43 §3.9 keeps the S03 v8.7 C12 witness search box."""
+    a = default / 10 if lo == 0 else min(default / 10, lo)
+    b = max(10 * default, hi)
+    return a, min(b, 48.0) if name.startswith('omega_o') else b
+
+
+def box_of(ctrl, default, campaign=False):
     """[{name, default, a, b, scale, xl, xu}] for the 7 gains (design 4.1). default: {name: value}."""
     lo_b, hi_b = tune_ga.BOUNDS[ctrl]
     out = []
@@ -126,9 +136,10 @@ def box_of(ctrl, default):
         d = float(default[name])
         if not (d > 0.0 and math.isfinite(d)):
             raise FeasStop(f'{ctrl} {name}: default {d!r} is not > 0, the box needs a > 0 (dossier 4 (2))')
-        grid = s3.sweep_grid(name, d, lo, hi)
-        pos = [x for x in grid if x > 0.0]
-        a, b = float(min(pos)), float(max(pos))
+        a, b = c12_bounds(name, d, lo, hi)
+        if campaign:  # O1 v11.43: repeat C12 on the original box intersected with the campaign table.
+            a = max(a, s3.gain_table.lower(ctrl, name))
+            b = min(b, s3.gain_table.upper(ctrl, name))
         if not (0.0 < a <= d <= b):
             raise FeasStop(f'{ctrl} {name}: default {d} outside its box [{a}, {b}]')
         scale = s3.scale_of(a, b)[0]
@@ -249,6 +260,7 @@ class Runner:
         self.fw = fwsim.FirmwareSim(dll)
         self.path = o1.Path8()
         self._cmd = {}
+        self.campaign = False
 
     def defaults(self, ctrl):
         try:
@@ -264,6 +276,10 @@ class Runner:
 
     def level(self, ctrl, g, v, mu, keep_log=False):
         """(level result, log or None). A DLL / numeric failure is a run_error level."""
+        if self.campaign:
+            verdict = s3.gain_table.classify(ctrl, g)
+            if not (verdict.trong_bang and verdict.trong_tam_giac):
+                return error_level(v, mu, 'ngoai_bang'), None
         try:
             kw = s3.sim_kwargs(self.fw, ctrl, g)
         except s3.S03Stop as e:
@@ -381,6 +397,7 @@ def job_main(job_path):
         o1.A_R = float(job['a_r'])
     t0 = time.time()
     runner = Runner(job['dll'])
+    runner.campaign = job.get('campaign', False)
     kind = job['kind']
     if kind == 'search':
         hist, wit, notes = ga_search(runner, job['controller'], tuple(job['levels']), job['mu'], job['box'],
@@ -487,9 +504,10 @@ def write_csv(path, rows, cols=None):
     s3.write_csv(path, clean_json(rows), cols)
 
 
-def sealed_manifest(sealed):
+def sealed_manifest(sealed, extra=None):
     """manifest.json (per-file SHA-256, sealed) and the public commitment: SHA-256 of witness.csv (if any)
-    and of manifest.json; both files hold the nonce (C12-1)."""
+    and of manifest.json; both files hold the nonce (C12-1). extra: top-level keys merged into the
+    manifest (C3-43: the S03 levels commitment of inbox)."""
     files = {}
     for root, _, names in os.walk(sealed):
         for n in sorted(names):
@@ -499,7 +517,8 @@ def sealed_manifest(sealed):
                 files[rel] = s3.sha256_file(p)
     with open(os.path.join(sealed, 'nonce.txt'), encoding='utf-8') as f:
         nonce = f.read().strip()
-    dump_json(dict(nonce=nonce, files=files), os.path.join(sealed, 'manifest.json'), indent=1, sort_keys=True)
+    dump_json(dict(nonce=nonce, files=files, **(extra or {})),
+              os.path.join(sealed, 'manifest.json'), indent=1, sort_keys=True)
     pub = {'manifest.json': s3.sha256_file(os.path.join(sealed, 'manifest.json'))}
     if 'witness.csv' in files:
         pub['witness.csv'] = files['witness.csv']
@@ -633,7 +652,8 @@ def cmd_search(a):
         say(f'o1_feas_search search: {"TOOL-CHECK, " if tool else ""}mu {mu}, a_r {o1.A_R}, '
             f'firmware {src["build"].get("esp32", {}).get("commit")}, out {a.out}')
         runner = Runner(a.dll)
-        boxes = {c: box_of(c, runner.defaults(c)) for c in CONTROLLERS}
+        runner.campaign = a.a_r is not None
+        boxes = {c: box_of(c, runner.defaults(c), runner.campaign) for c in CONTROLLERS}
         write_csv(os.path.join(a.out, 'box.csv'), [d for c in CONTROLLERS for d in boxes[c]])
         # default gains at the middle mu, every level: sealed until the end (C12-10)
         dflt, t_runs = [], []
@@ -647,7 +667,7 @@ def cmd_search(a):
                 dflt.append(dict(controller=c, **r))
         write_csv(os.path.join(sealed, 'default_runs.csv'), dflt)
         jobs = [dict(name=f'search_{c}_{sn}', kind='search', dll=os.path.abspath(a.dll), controller=c,
-                     levels=list(lv), mu=mu, box=boxes[c], pop=pop, n_gen=n_gen, seed=GA_SEED, a_r=o1.A_R)
+                     levels=list(lv), mu=mu, box=boxes[c], pop=pop, n_gen=n_gen, seed=GA_SEED, a_r=o1.A_R, campaign=runner.campaign)
                 for c in CONTROLLERS for sn, lv in zip(SET_NAMES, LEVEL_SETS)]
         res = run_jobs(jobs, os.path.join(sealed, 'jobs'), a.jobs, say)
         wit, history = {}, []
@@ -662,7 +682,7 @@ def cmd_search(a):
         pjobs = [dict(name=f'post_{e["key"][0]}_{e["key"][1]}', kind='levels', dll=os.path.abspath(a.dll),
                       controller=e['key'][0], tag=e['key'][1],
                       runs=[(e['gains'], v, m) for m in (mu,) + mus for v in e['levels']],
-                      log_dir=os.path.join(sealed, 'logs'), a_r=o1.A_R) for e in sched]
+                      log_dir=os.path.join(sealed, 'logs'), a_r=o1.A_R, campaign=runner.campaign) for e in sched]
         pres = run_jobs(pjobs, os.path.join(sealed, 'jobs'), a.jobs)
         rc_rows, mu_rows, bad = [], [], []
         for e, pr in zip(sched, pres):
@@ -797,7 +817,7 @@ def cmd_recheck(a):
     configuration (a_r, binary) at every C8 level, with its witness or, without one, the default gains
     (fixed schedule); console: 'con_dat' / 'khong_con_dat' per controller."""
     levels = parse_levels(a.levels)
-    wit, _ = read_source(getattr(a, 'from'))
+    wit, search_meta = read_source(getattr(a, 'from'))
     new_out(a.out)
     say = Console(a.out)
     sealed = os.path.join(a.out, 'sealed')
@@ -814,16 +834,18 @@ def cmd_recheck(a):
         sched = post_schedule(wit, dflts, [(sn, levels) for sn, _ in sets])
         jobs = [dict(name=f'recheck_{e["key"][0]}_{e["key"][1]}', kind='levels', dll=os.path.abspath(a.dll),
                      controller=e['key'][0], tag=e['key'][1], runs=[(e['gains'], v, MU_MID) for v in levels],
-                     log_dir=os.path.join(sealed, 'logs'), a_r=o1.A_R) for e in sched]
+                     log_dir=os.path.join(sealed, 'logs'), a_r=o1.A_R, campaign=True) for e in sched]
         res = run_jobs(jobs, os.path.join(sealed, 'jobs'), a.jobs)
         rows, out = [], []
         passed = {c: False for c in CONTROLLERS}
         for e, r in zip(sched, res):
             lv = by_level(r['levels'], levels, MU_MID)
-            ok = all(gate_pass(x) for x in lv.values())
+            verdict = s3.gain_table.classify(e['key'][0], e['gains'])
+            in_range = verdict.trong_bang and verdict.trong_tam_giac
+            ok = in_range and all(gate_pass(x) for x in lv.values())
             for x in lv.values():
                 rows.append(dict(controller=e['key'][0], witness_of=e['key'][1], real=e['real'], **x,
-                                 gate_pass=gate_pass(x)))
+                                 gate_pass=in_range and gate_pass(x)))
             if e['real'] and ok:
                 passed[e['key'][0]] = True
         write_csv(os.path.join(sealed, 'recheck_c8.csv'), rows or [dict(controller='')])
@@ -833,7 +855,8 @@ def cmd_recheck(a):
         write_csv(os.path.join(a.out, 'labels_recheck.csv'), out)
         dump_json(dict(elapsed_s=time.time() - t0, source=getattr(a, 'from')), os.path.join(sealed, 'notes.json'))
         _drop_job_results(sealed)
-        write_meta(a.out, 'recheck', 'complete', a, src, dict(source_run=getattr(a, 'from'), levels=list(levels),
+        write_meta(a.out, 'recheck', 'complete', a, src, dict(source_run=os.path.abspath(getattr(a, 'from')), levels=list(levels),
+                                                              source_manifest_sha256=search_meta['sealed_sha256']['manifest.json'],
                                                               interpretations=INTERPRETATIONS), sealed_manifest(sealed))
     except FeasStop as e:
         if not os.path.isfile(os.path.join(a.out, 'meta.yaml')):
@@ -850,26 +873,93 @@ def inside(g, L, H):
     return bool(math.isfinite(g) and L - tol <= g <= H + tol)
 
 
+S03_INBOX_LEVELS = 'sealed/levels_sangloc.csv'   # S04 v6.7 9.6: B's domain is the sealed file
+
+
+def s03_unsealed_gate(a):
+    """C3-43 (L56; as s04_ga.py for a main run): checked on the command line and the PUBLIC
+    <s03>/meta.yaml only, BEFORE anything under <s03>/sealed/ is looked at. FeasStop: without
+    --s03-unsealed (campaign A may not have ended); a missing meta.yaml; a status other than 'ran to
+    the end'; a trial line that is not exactly the bool false (inbox needs the main S03 run)."""
+    if not getattr(a, 's03_unsealed', False):
+        raise FeasStop('L56: inbox reads sealed/levels_sangloc.csv of the S03 run; give --s03-unsealed only '
+                       'after campaign A ended (nothing under sealed/ was opened)')
+    mp = os.path.join(a.s03, 'meta.yaml')
+    try:
+        meta = s4.s03_text(a.s03, 'meta.yaml', closed_dirs=('sealed', 'sealed_test'))
+    except SystemExit as e:
+        raise FeasStop(str(e)) from None
+    if meta is None:
+        raise FeasStop(f'{mp} missing: inbox needs the public meta.yaml of the S03 run (C3-43)')
+    try:
+        status = s4.meta_value(meta, 'status')
+    except KeyError:
+        status = None
+    if status != 'ran to the end':
+        raise FeasStop(f'{mp}: status {status!r} is not "ran to the end": inbox needs the finished main '
+                       f'S03 run (C3-43)')
+    try:
+        trial = s4.meta_value(meta, 'trial')
+    except KeyError:
+        raise FeasStop(f'{mp}: missing trial: inbox needs the main S03 run with trial set to the bool false '
+                       f'(C3-43)') from None
+    if trial is not False:
+        raise FeasStop(f'{mp}: trial is {trial!r}, not the bool false: inbox needs the main S03 run '
+                       f'(C3-43)')
+
+
 def cmd_inbox(a):
-    """After the S03 main run: is each witness inside the [L, H] of S03 levels.csv (B's domain)? sealed only."""
+    """After the S03 main run (--s03-unsealed, C3-43): is each witness inside the [L, H] of S03
+    sealed/levels_sangloc.csv (B's domain; S04 v6.7 9.6: the sealed levels of the v8.5 screening,
+    never the public levels.csv)? sealed only; a missing sealed levels file stops (FeasStop)."""
+    s03_unsealed_gate(a)                          # C3-43: BEFORE read_source / new_out: a refused call writes nothing
     wit, _ = read_source(getattr(a, 'from'))
+    try:
+        raw = s4.s03_read(a.s03, S03_INBOX_LEVELS, closed_dirs=('sealed_test',))
+    except SystemExit as e:
+        raise FeasStop(str(e)) from None
+    if raw is None:
+        lp = os.path.join(a.s03, *S03_INBOX_LEVELS.split('/'))
+        raise FeasStop(f'{lp} missing: the sealed levels of the S03 v8.5 screening (S04 v6.7 section 9 item 6)')
+    from s03_v88 import W_SHA_KEY
+    meta = strict_yaml(s4.s03_text(a.s03, 'meta.yaml'))
+    w_sha = meta.get(W_SHA_KEY)
+    bounds = {}
+    if W_SHA_KEY in meta or 'T' in next(csv.reader(io.StringIO(raw.decode('utf-8')))):
+        import s03_w
+        try:
+            box = s03_w.read_locked(a.s03)
+            bounds = {(ctrl, name): (ns[0], ns[-1]) for ctrl, data in box.items()
+                      for name, ns in s03_w.selected_nodes(ctrl, data).items()}
+        except (ValueError, KeyError, TypeError, SystemExit) as exc:
+            raise FeasStop(str(exc)) from exc
     new_out(a.out)
     say = Console(a.out)
     sealed = os.path.join(a.out, 'sealed')
-    with open(os.path.join(a.s03, 'levels.csv'), encoding='utf-8') as f:
-        lv = {(r['controller'], r['factor']): (float(r['L']), float(r['H'])) for r in csv.DictReader(f)}
+    # Parse the same bytes whose sha256 goes into the manifest.
+    lv = {(r['controller'], r['factor']): (float(r['L']), float(r['H']))
+          for r in csv.DictReader(io.StringIO(raw.decode('utf-8'), newline=''))}
     rows = []
     for (c, sn), w in sorted(wit.items()):
         if w is None:
             continue
         for n, g in w['gains'].items():
-            rows.append(dict(controller=c, set=sn, factor=n, inside=inside(g, *lv[(c, n)])))
+            row = dict(controller=c, set=sn, factor=n, inside=inside(g, *lv[(c, n)]))
+            if bounds:
+                l, h = bounds[c, n]
+                f32 = s3.gain_table._f32
+                row['inside_W'] = f32(l) <= f32(g) <= f32(h)
+            rows.append(row)
     write_csv(os.path.join(sealed, 'inbox.csv'), rows or [dict(controller='', set='', factor='', inside='')])
-    pub = sealed_manifest(sealed)
+    extra = dict(s03_levels=dict(file=S03_INBOX_LEVELS, sha256=hashlib.sha256(raw).hexdigest()))
+    if bounds:
+        extra['W_sha256'] = w_sha
+    pub = sealed_manifest(sealed, extra=extra)
     with open(os.path.join(a.out, 'meta.yaml'), 'w', encoding='utf-8') as f:
         f.write(f'kind: inbox\nstatus: complete\nscript_version: {SCRIPT_VERSION}\ndate: {time.strftime("%Y-%m-%d")}\n'
                 f'source_run: {json.dumps(getattr(a, "from"))}\ns03_run: {json.dumps(a.s03)}\n'
-                f's03_levels_sha256: {s3.sha256_file(os.path.join(a.s03, "levels.csv"))}\n'
+                f's03_levels_file: "sealed/levels_sangloc.csv"\n'
+                f's03_unsealed: true\n'
                 f'sealed_sha256: {json.dumps(pub, sort_keys=True)}\n')
     say('inbox written (sealed)')
 
@@ -900,6 +990,8 @@ def main(argv=None):
     i.add_argument('--from', required=True)
     i.add_argument('--out', required=True)
     i.add_argument('--s03', required=True)
+    i.add_argument('--s03-unsealed', action='store_true',
+                  help='campaign A has ended (L56): the sealed levels of the S03 main run may be read')
     a = ap.parse_args(args)
     try:
         dict(search=cmd_search, recheck=cmd_recheck, inbox=cmd_inbox)[a.cmd](a)
