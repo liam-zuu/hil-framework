@@ -10,7 +10,8 @@ s06_load_activity.py — tải của một lượt S06 theo lịch (spec mục 2
       relay: cửa sổ 100 ms có ít nhất một frame cờ NEW;
       IMU: cửa sổ 1 s có report cả 3 loại trong luồng log H7 (cần bản ghi REPORT; không có thì để trống).
 
-Đây chỉ là chỉ báo phía Pi. **Chưa làm** "điều kiện đủ tải" của Z8 theo cửa sổ 10 ms: số count ESP32 cần đồng
+Đây chỉ là chỉ báo phía Pi. "Điều kiện đủ tải" của Z8 theo cửa sổ (encoder 10 ms, PWM, relay) ở `tools/s06_z8_check.py`
+(29/11). Câu cũ: "Chưa làm" điều kiện đủ tải theo cửa sổ 10 ms: số count ESP32 cần đồng
 hồ ESP32 → Pi (chân đánh dấu, chờ G2), số cạnh PWM mỗi 10 ms H7 chưa xuất.
 
 Usage:
