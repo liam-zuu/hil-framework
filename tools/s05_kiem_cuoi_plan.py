@@ -6,7 +6,7 @@ round 1, 01_THESIS/review/2026-11-30_Review_S05_khoa_vong1.md table row KS-2). L
 local_fba6243b: "Cho lam" (write the final-session order tool before the first freeze, A-PID 3/12).
 
     python tools/s05_kiem_cuoi_plan.py plan --platform hil|real --seed-file <lock dossier> --seed-key <key>
-                                            --xep tron|khoi_con --init-pid <gain_set_id>=<gain file>
+                                            [--xep khoi_con|tron] --init-pid <gain_set_id>=<gain file>
                                             --init-ladrc <gain_set_id>=<gain file> --out <run_dir> [--dataset DS]
     python tools/s05_kiem_cuoi_plan.py plan ... --trial --order-seed N          (tool test, never the session)
     python tools/s05_kiem_cuoi_plan.py next <run_dir> [--dataset DS]
@@ -21,12 +21,13 @@ change the plan.
 
 Blocks (KS-2): a block is one repetition, every cell once (30 runs); five blocks (rq3_log.FINAL_N) per platform. One
 random.Random(seed) stream; inside each block (with --xep khoi_con: inside each controller sub-block) the cells,
-sorted by label, are shuffled with rng.shuffle, block 1 to 5 in run order. --xep is required (no default):
+sorted by label, are shuffled with rng.shuffle, block 1 to 5 in run order. --xep (default khoi_con):
   tron      the 30 cells of a block shuffled together (KS-2 as written);
   khoi_con  two sub-blocks of 15 cells, one per controller, PID first in odd repetitions and LADRC first in even
             ones (as tools/s02_plan.py alternates); one ESP32 binary change inside a block (the controller is set
             at build time, AGV 58b08be src/controller/vel_ctrl.h CTRL_MODE; vel_ctrl_set_mode is never called).
-THESIS chooses (DOEGA answer, KS-2); the choice is written in the plan file.
+Chosen: khoi_con (Liam 30/11 ~12:5x at CODE local_fba6243b, "Duyet ca hai", for "xao trong tung controller");
+tron stays for a test only. The choice is written in the plan file and in meta.yaml.
 
 The seed is read from the lock dossier (--seed-file, JSON or YAML, top-level key --seed-key), never typed: an
 integer in [0, 2**32) (secrets.randbits(32)). Only --trial takes --order-seed. plan writes, never over an existing
@@ -390,7 +391,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('plan')
     p.add_argument('--platform', choices=tuple(STAGE), required=True)
-    p.add_argument('--xep', choices=XEP, required=True)
+    p.add_argument('--xep', choices=XEP, default='khoi_con', help='khoi_con (chosen, Liam 30/11) or tron')
     p.add_argument('--seed-file')
     p.add_argument('--seed-key')
     p.add_argument('--trial', action='store_true', help='tool test only: --order-seed allowed, trial: true')

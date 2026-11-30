@@ -321,3 +321,13 @@ def test_plan_csv_tamper_refused(tmp_path, ds, capsys):
         f.write('\n')
     assert kc.main(['next', run, '--dataset', ds]) == 2
     assert 'differs from the SHA-256' in capsys.readouterr().out
+
+
+def test_default_is_khoi_con(tmp_path, ds):
+    """Liam 30/11 at CODE: shuffle inside each controller (khoi_con) is the session order."""
+    sf = seed_file(tmp_path, {'k': 11})
+    assert kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'k',
+                    '--out', str(tmp_path / 'r'), '--dataset', ds] + init_args(ds)) == 0
+    info = json.load(open(tmp_path / 'r' / kc.PLAN_JSON, encoding='utf-8'))
+    assert info['xep'] == 'khoi_con'
+    assert [r['sub_block'] for r in plan_csv(str(tmp_path / 'r'))][:16] == ['1'] * 15 + ['2']
