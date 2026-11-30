@@ -454,7 +454,19 @@ def _confirm_block(ds, tmp_path, block, outcomes):
 
 def _freeze_ok(ds, tmp_path, at=''):
     return rl.freeze(ds, 'A-LADRC', 'khoi_xac_nhan_dat', 'A-LADRC/G01',
-                     fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC')), at=at)
+                     fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC')), at=at,
+                     gate_file=_gf(ds))                                   # KS-5: the gate file is required
+
+
+def _freeze_short(ds, tmp_path):
+    """KS-5: freeze refuses a block short of 2 x |G| (it reads the gate file); the freeze row is then written by hand
+    so the summary check (Q1) is still exercised on a row the log does not back."""
+    with pytest.raises(rl.LogError, match='fewer than 2 valid runs'):
+        _freeze_ok(ds, tmp_path)
+    gf = fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC'))
+    rl.append_row(os.path.join(ds, rl.FREEZE), rl.FREEZE_COLS, dict(
+        campaign='A-LADRC', frozen_at='2030-01-01T00:00:00', stop_reason='khoi_xac_nhan_dat', stop_cause='',
+        gain_set_id='A-LADRC/G01', gain_file=gf, gain_sha256=rl.sha256_file(gf), notes='FAKE: by hand'))
 
 
 def test_c9d4_freeze_needs_the_so_h_of_the_last_block(demo_ds, tmp_path, no_moc):
@@ -597,11 +609,11 @@ def _summary_with_levels(ds, tmp_path, levels):
 
 
 def test_q1_summary_needs_two_valid_runs_per_gate_level(demo_ds, tmp_path, no_moc):
-    # S05 v3.40 4.3 Q1 (Liam 17/11 at THESIS "Nhờ C13 thêm kiểm (Recommended)"): a block with one valid run per level
-    # froze (freeze has no gate file), the summary with the gate file says mismatch; two valid runs say ok
+    # S05 v3.40 4.3 Q1 (Liam 17/11 at THESIS "Nhờ C13 thêm kiểm (Recommended)"): a block with one valid run per level;
+    # KS-5: freeze (with the gate file) refuses it; a freeze row written by hand: the summary says mismatch
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat',))
     rl.so_h(demo_ds, uids[0], _score_final(demo_ds, uids[0], 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    _freeze_short(demo_ds, tmp_path)
     assert _summary_with_levels(demo_ds, tmp_path, ['O1-F05'])['A-LADRC']['stop_reason_check'] == 'mismatch'
     with pytest.raises(rl.LogError, match='not given here'):     # O1 v11.33: rows scored with the gate file need it
         rl.summary(demo_ds)
@@ -615,7 +627,10 @@ def test_q1_lost_runs_do_not_count_and_every_level_is_needed(tmp_path, levels, w
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     for u in uids:
         rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    if want == 'ok':
+        _freeze_ok(demo_ds, tmp_path)
+    else:                                                               # KS-5: refused at freeze
+        _freeze_short(demo_ds, tmp_path)
     s = _summary_with_levels(demo_ds, tmp_path, list(levels))['A-LADRC']    # no run at O1-F08
     assert s['stop_reason_check'] == want
 
@@ -625,7 +640,7 @@ def test_q1c1_a_run_lost_from_the_start_is_not_one_of_the_two(demo_ds, tmp_path,
     _lost_confirm(demo_ds, 'K1')
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat',))
     rl.so_h(demo_ds, uids[0], _score_final(demo_ds, uids[0], 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    _freeze_short(demo_ds, tmp_path)
     assert _summary_with_levels(demo_ds, tmp_path, ['O1-F05'])['A-LADRC']['stop_reason_check'] == 'mismatch'
 
 
@@ -634,7 +649,7 @@ def test_q1c1_a_run_lost_at_so_h_is_not_one_of_the_two(demo_ds, tmp_path, no_moc
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     rl.so_h(demo_ds, uids[0], _score_final(demo_ds, uids[0], 3.0, 'hong_he_do'))
     rl.so_h(demo_ds, uids[1], _score_final(demo_ds, uids[1], 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    _freeze_short(demo_ds, tmp_path)
     assert _summary_with_levels(demo_ds, tmp_path, ['O1-F05'])['A-LADRC']['stop_reason_check'] == 'mismatch'
 
 

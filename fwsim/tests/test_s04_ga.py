@@ -4288,6 +4288,11 @@ def test_v78_control_comparison_reads_selected_lan_thu_1(tmp_path, monkeypatch):
     # X5S-15: the S3 ledger per controller (first attempts, diagnosis reruns, seconds, sample row key)
     assert report['PID']['n_runs_actual'] == 0 and report['PID']['n_chay_lai_chan_doan'] == 0
     assert report['PID']['giay_may'] >= 0 and report['PID']['khoa_dong_mau']['gen'] == 0
+    # KS-14 (S05 3.2 B-chung, Liam 30/11 at CODE): wall-clock ends of S3, per controller and for the whole step
+    import datetime as _dt
+    p0, p1, w0, w1 = (_dt.datetime.strptime(v, '%Y-%m-%dT%H:%M:%S') for v in (
+        report['PID']['moc_bat_dau'], report['PID']['moc_ket_thuc'], report['moc_bat_dau'], report['moc_ket_thuc']))
+    assert w0 <= p0 <= p1 <= w1
 
 
 class _TimedHillGrid(GridEvaluator):

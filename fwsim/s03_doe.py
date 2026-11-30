@@ -2192,7 +2192,8 @@ files:
             except Exception as exc:          # noqa: BLE001 (stays sealed)
                 stop_test = stop_test or f'{type(exc).__name__}: {exc}'
                 traceback.print_exc(file=diag)
-            test_s = round(time.time() - t_test0)
+            t_test1 = time.time()
+            test_s = round(t_test1 - t_test0)
 
             def diag_text():
                 return diag.getvalue() + ''.join(f'warning: {w_.category.__name__}: {w_.message} '
@@ -2219,6 +2220,11 @@ files:
                 put('notes.json', lambda f_: json.dump(dict(stop=stop_test, rows_run=len(test_rows),
                                                             n_luot_chay_chua_nhan=n_test_unreceived,
                                                             run_error_reruns=test_notes, elapsed_s_test=test_s,
+                                                            # KS-14 (S05 3.2 B-chung, Liam 30/11 at CODE):
+                                                            # wall-clock ends of the test-set phase, as
+                                                            # moc_* of every sealed/notes.json phase
+                                                            moc_bat_dau=sl._stamp(t_test0),
+                                                            moc_ket_thuc=sl._stamp(t_test1),
                                                             ngoai_tam_giac_points={
                                                                 c: sum(1 for r in design_rows
                                                                        if r['controller'] == c

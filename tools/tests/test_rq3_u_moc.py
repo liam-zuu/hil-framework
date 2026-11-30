@@ -1226,12 +1226,39 @@ def test_11_freeze_confirm_block(w, monkeypatch):
     monkeypatch.setattr(rl, 'now', lambda: rl.dt.datetime(2026, 11, 21, 9))
     a = w.run(1, stage='confirm', block='B1')                         # its so-h row: ghi_luc 2026-01-01
     gain = fr.write_gain_file(str(w.tmp / 'gain_A_PID_G1.json'), fr.sample_gain())
+    gf = rl.read_gate_file(w.gate, allow_fake=True)                   # KS-5: freeze reads the gate file
     with pytest.raises(rl.LogError, match='not all dat'):             # no U / premise files: chua_ket_luan
-        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00')
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
     full(w, a)
+    with pytest.raises(rl.LogError, match=r'fewer than 2 valid runs at gate level\(s\) O1-F05 1'):   # KS-5: 2 x |G|
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
+    b = w.run(2, session='S2', stage='confirm', block='B1')
+    full(w, b, session='S2')
     with pytest.raises(rl.LogError, match='u-moc / tien-de'):           # u-moc / tien-de rows written now
-        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2026-11-20T23:00:00')
-    rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00')
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2026-11-20T23:00:00', gate_file=gf)
+    rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
+
+
+def test_ks5_freeze_khoi_xac_nhan_dat_needs_the_gate_file(w, monkeypatch, capsys):
+    """KS-5 (Sol S05 lock round 1; Liam 30/11 at CODE 'Cho lam'): without the gate file freeze cannot check
+    2 x |G| (S05 4.3), so khoi_xac_nhan_dat is refused before anything is written; other stop reasons unchanged."""
+    monkeypatch.setattr(rl, 'apply_so_h', lambda tun, ds: tun)
+    a, b = w.run(1, stage='confirm', block='B1'), w.run(2, stage='confirm', block='B1')
+    full(w, a, b)
+    gain = fr.write_gain_file(str(w.tmp / 'gain_A_PID_G1.json'), fr.sample_gain())
+    with pytest.raises(rl.LogError, match='needs --gate-file'):
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00')
+    args = ['--dataset', w.ds, 'freeze', '--campaign', 'A-PID', '--stop-reason', 'khoi_xac_nhan_dat',
+            '--gain-set', 'A-PID/G1', '--gain-file', gain, '--at', '2099-01-01T00:00:00']
+    assert rl.main(args) == 2 and 'needs --gate-file' in capsys.readouterr().err
+    assert not os.path.exists(os.path.join(w.ds, rl.FREEZE))
+    g2 = rl.read_gate_file(w.gate_file(w.tmp / 'gate2.json', U_moc_dong_xy_m=0.02), allow_fake=True)
+    with pytest.raises(rl.LogError, match='scored with the gate file'):   # the gate file of the logged runs
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=g2)
+    assert rl.main(args + ['--gate-file', w.gate, '--gate-file-fake']) == 0
+    assert rl.freeze_rows(w.ds)['A-PID']['stop_reason'] == 'khoi_xac_nhan_dat'
+    rl.freeze(w.ds, 'A-LADRC', 'cham_tran_gio', 'A-LADRC/G1',                 # another reason: no gate file needed
+              fr.write_gain_file(str(w.tmp / 'gain_A_LADRC_G1.json'), fr.sample_gain('LADRC')))
 
 
 def test_12_final_table_uses_the_outcome_after_both(w, monkeypatch):

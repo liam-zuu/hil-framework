@@ -157,13 +157,68 @@ def write_queries(d: str, boot: str = BOOT, gid: int = 1, t0: float = 100.0) -> 
     return tuple(paths)
 
 
+def write_raw_packets(path: str, log: Log, ppm: float, seed: int = 5) -> str:
+    """C9 (g) (S05 8.1; Liam 30/11 at THESIS "Hoi CODE, lam du"): the logger's raw packets (<esp32.csv>.raw.jsonl,
+    one JSON line per packet: Pi receive time t_mono_ns, b64 of the ESP32 line starting with timestamp_us) of a FAKE
+    log whose ESP32 clock runs `ppm` faster than the Pi (f_ESP / f_Pi - 1, B81-20): an ESP32 span d is
+    d / (1 + ppm 1e-6) on the Pi clock, plus a floor and a WiFi delay (as tools/tests/test_hil_edge_map.py)."""
+    import base64
+    import random
+    rnd = random.Random(seed)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        for r in log.rows:
+            ts = int(r['timestamp_us'])
+            rx = ts / (1 + ppm * 1e-6) + 300.0 + rnd.expovariate(1 / 600.0)
+            f.write(json.dumps(dict(t_mono_ns=int(rx * 1e3),
+                                    b64=base64.b64encode(f"{ts},{r['tick']}".encode()).decode())) + '\n')
+    return path
+
+
+def write_hil_state_error_run(d: str, field: int = 4, value: float = float('nan'), at: int = 20,
+                              steps: int = 60) -> tuple:
+    """C9 (f) (S05 8.1, O1 3.5 B81-15; Liam 30/11 at THESIS "Hoi CODE, lam du"): a real rpi5 HILNode run on the fake
+    H7 (simulate_hw) whose plant state field `field` becomes `value` from step `at` (as rpi5/tests/test_fake_h7.py
+    _BadStatePlant), its frame log written to d/frames.npz; the Pi's check before encoding the MOSI records the field
+    in the manifest (state_out_of_range) and fails the run (run_hil.py exits 3); tools/hil_o1_score.tool_error
+    refuses the log (HIL tool error, exit 2). Returns (run_failed, manifest, frame log path, refusal text)."""
+    import sys
+    rp = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'rpi5')
+    if rp not in sys.path:
+        sys.path.insert(0, rp)
+    import numpy as np
+    import hil_o1_score
+    from hil_node import HILConfig, HILNode
+    from plant_interface import MockPlant
+
+    class BadState(MockPlant):
+        def get_state(self):
+            s = super().get_state()
+            if self._step_count >= at:
+                s[field] = value
+            return s
+
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, 'frames.npz')
+    node = HILNode(BadState(), config=HILConfig(simulate_hw=True, max_steps=steps, period_us=1_000, frame_log=p))
+    node.run()
+    manifest = json.loads(str(np.load(p)['manifest']))
+    try:
+        hil_o1_score.tool_error(manifest, None)
+        why = ''
+    except ValueError as exc:
+        why = str(exc)
+    return node.run_failed, manifest, p, why
+
+
 def write_final_run(d: str, platform: str, gain: dict, e_perp: float = 0.05, t_end: float = 10.0,
                     boot: str = BOOT, t0: str = '2026-11-20T10:00:00', log: Log = None, run_end_extra=(),
-                    score_extra: dict = None) -> dict:
+                    score_extra: dict = None, esp_ppm: float = None) -> dict:
     """A FAKE run folder with everything s05_final_table asks of a judged run (score.json, esp32.csv and its
     events, both query outputs, the ack of the gain setting); `log`: a Log already filled (default: 0.3 s off, 10 s
     + 3 ticks on, then off). run_end_extra: more '#run_end' log_seq values for the events (tests). score_extra: more
     keys of score.json (C9D-1: 'outcome' and 'gate_v3', so score.json is the scorer file given to rq3_log end).
+    esp_ppm (HIL, C9 (g)): write the raw packets of an ESP32 clock that fast and take edge_map.esp_pi_ppm from the
+    mapper's own estimate on them (hil_edge_map.esp_clock_ppm, as read_esp_log does), instead of 24.6.
     Returns the paths of the query outputs."""
     os.makedirs(d, exist_ok=True)
     if log is None:
@@ -178,6 +233,10 @@ def write_final_run(d: str, platform: str, gain: dict, e_perp: float = 0.05, t_e
     else:
         t0_log = next((int(r['timestamp_us']) for r in log.rows if r['run_active'] == '1'), None)
         score.update(t_end_union=t_end, t0_log_us=t0_log, n_back_frames=0)
+    if platform == 'HIL' and esp_ppm is not None:
+        import hil_edge_map
+        raw = write_raw_packets(os.path.join(d, 'esp32.csv.raw.jsonl'), log, esp_ppm)
+        score['edge_map'] = dict(esp_pi_ppm=hil_edge_map.esp_clock_ppm(raw), esp_ppm_FAKE_dat=esp_ppm)
     score.update(score_extra or {})
     with open(os.path.join(d, 'score.json'), 'w', encoding='utf-8', newline='\n') as f:
         json.dump(score, f)

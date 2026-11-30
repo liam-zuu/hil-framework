@@ -1,0 +1,440 @@
+"""
+s05_kiem_cuoi_plan.py: the run order of the S05 final session (S05 4.6, 4.7, 6.3), on HIL or the car.
+
+Design: CLAUDE_THESIS 03_CODE/docs/2026-11-30_Tra_loi_KS_S05_khoa_vong1.md, section DOEGA, KS-2 (Sol lock of S05,
+round 1, 01_THESIS/review/2026-11-30_Review_S05_khoa_vong1.md table row KS-2). Liam 30/11 ~12:4x at CODE
+local_fba6243b: "Cho lam" (write the final-session order tool before the first freeze, A-PID 3/12).
+
+    python tools/s05_kiem_cuoi_plan.py plan --platform hil|real --seed-file <lock dossier> --seed-key <key>
+                                            [--xep khoi_con|tron] --init-pid <gain_set_id>=<gain file>
+                                            --init-ladrc <gain_set_id>=<gain file> --out <run_dir> [--dataset DS]
+    python tools/s05_kiem_cuoi_plan.py plan ... --trial --order-seed N          (tool test, never the session)
+    python tools/s05_kiem_cuoi_plan.py next <run_dir> [--dataset DS]
+    python tools/s05_kiem_cuoi_plan.py check <run_dir> [--dataset DS]
+
+Cells: the six gain sets of the final session in the fixed label order of rq3_log.GAIN_OWNERS (A-PID, A-LADRC, B-PID,
+B-LADRC, RQ2-INIT-PID, RQ2-INIT-LADRC) x the five conditions in O1 order (rq3_log.FINAL_SPEEDS: O1-F02, O1-F05, O1-F08,
+O1-K1, O1-K2), 30 cells. The list is built from these labels, never from gain values; the four frozen sets come from
+S05_freeze.csv (rq3_log.freeze_rows: gain_set_id, gain file, SHA-256 checked), the two initial sets from --init-pid,
+--init-ladrc (file read and its controller checked by rq3_log.read_gain), so the order of the input rows does not
+change the plan.
+
+Blocks (KS-2): a block is one repetition, every cell once (30 runs); five blocks (rq3_log.FINAL_N) per platform. One
+random.Random(seed) stream; inside each block (with --xep khoi_con: inside each controller sub-block) the cells,
+sorted by label, are shuffled with rng.shuffle, block 1 to 5 in run order. --xep (default khoi_con):
+  tron      the 30 cells of a block shuffled together (KS-2 as written);
+  khoi_con  two sub-blocks of 15 cells, one per controller, PID first in odd repetitions and LADRC first in even
+            ones (as tools/s02_plan.py alternates); one ESP32 binary change inside a block (the controller is set
+            at build time, AGV 58b08be src/controller/vel_ctrl.h CTRL_MODE; vel_ctrl_set_mode is never called).
+Chosen: khoi_con (Liam 30/11 ~12:5x at CODE local_fba6243b, "Duyet ca hai", for "xao trong tung controller");
+tron stays for a test only. The choice is written in the plan file and in meta.yaml.
+
+The seed is read from the lock dossier (--seed-file, JSON or YAML, top-level key --seed-key), never typed: an
+integer in [0, 2**32) (secrets.randbits(32)). Only --trial takes --order-seed. plan writes, never over an existing
+file: <run_dir>/ke_hoach.csv (one row per planned run), <run_dir>/s05_kiem_cuoi_plan.json (arguments, seed and its
+source with the dossier SHA-256, the six sets with their gain SHA-256, Python version, script commit, SHA-256 of
+ke_hoach.csv) and the block 'thu_tu:' in <run_dir>/meta.yaml (created, or appended when the file has no 'thu_tu:';
+S05 6.3: meta.yaml holds the random order and the seed).
+
+The runs themselves are logged by tools/rq3_log.py (stage final on the car, final_hil on HIL) in m7_tuning_log.csv;
+next and check read those rows (live rows, after the clip H comparison and the session premise: rq3_log.apply_after),
+so the operator writes each run once. A logged run belongs to the cell (owner of gain_set_id, trajectory); its plan
+item is the earliest item of that cell not yet filled by a valid run (dat, khong_dat, chua_ket_luan). Rows marked
+rq3_log.RETRO_FLAG are left out (as in rq3_log._final_stops).
+  next   the earliest pending replacement (an item whose last attempt was hong_he_do) if any, else the earliest
+         item never tried; cells stopped after FINAL_LOST_N lost runs in a row (rq3_log._final_stops) are skipped.
+         So a replacement runs right after the lost run when the loss is known then, and first in the next session
+         when the loss shows only at the clip H comparison at the end of a session. An open run
+         (rq3_open_run.json) is reported and nothing else is proposed.
+  check  every final row of the platform maps to a planned cell; first attempts follow the plan order; a run that
+         starts a new session (session_id) after a session that left a pending replacement must be a pending
+         replacement; reports done, stopped ('khong thu du luot', S05 4.6) and missing items. Counting rules of
+         S05 4.7 (more than 5 valid runs, replaces_run_uid) stay in rq3_log (check_finals); check runs them too.
+Interpretation (written, not in S05): "3 lost runs in a row in one condition of one gain set" counts the runs of
+that cell in log order, other cells in between do not reset it (as rq3_log._final_stops).
+Prints the problems; exit 0 none, 1 some, 2 error; last line '#ket_qua,ma=<code>'.
+"""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import platform as _platform
+import random
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import rq3_log as R  # noqa: E402
+
+OWNERS = R.GAIN_OWNERS                      # A-PID, A-LADRC, B-PID, B-LADRC, RQ2-INIT-PID, RQ2-INIT-LADRC
+CONDITIONS = tuple(R.FINAL_SPEEDS)          # O1-F02, O1-F05, O1-F08, O1-K1, O1-K2
+REPS = R.FINAL_N
+ENV = {'PID': 'esp32-s3-devkitc-1', 'LADRC': 'ladrc'}      # the two campaign envs (one binary each, QD 6)
+STAGE = {'hil': 'final_hil', 'real': 'final'}
+LOG_PLATFORM = {'hil': 'HIL', 'real': 'HW'}
+XEP = ('tron', 'khoi_con')
+PLAN_CSV, PLAN_JSON, META = 'ke_hoach.csv', 's05_kiem_cuoi_plan.json', 'meta.yaml'
+PLAN_COLS = ['order', 'block', 'sub_block', 'order_in_block', 'cell', 'gain_set_id', 'owner', 'controller', 'env',
+             'trajectory', 'speed_mps', 'rep', 'stage', 'log_campaign', 'gain_file', 'gain_sha256']
+VALID = R.VALID
+LOST = 'hong_he_do'
+
+
+class PlanError(Exception):
+    pass
+
+
+def controller_of(owner):
+    return owner.rsplit('-', 1)[1]
+
+
+def cell_id(owner, trajectory):
+    return f'{owner}|{trajectory}'
+
+
+# ── plan ────────────────────────────────────────────────────────────────────────────────────────────────────────
+def order_cells(seed, xep, reps=REPS):
+    """The run order: list of (block, sub_block, owner, trajectory). One random.Random(seed) stream, block by block."""
+    if xep not in XEP:
+        raise PlanError(f'--xep one of {XEP}')
+    rng = random.Random(seed)
+    cells = [(o, c) for o in OWNERS for c in CONDITIONS]            # label order, never gain values
+    out = []
+    for rep in range(1, reps + 1):
+        if xep == 'tron':
+            groups = [(0, cells)]
+        else:
+            first = ('PID', 'LADRC') if rep % 2 == 1 else ('LADRC', 'PID')
+            groups = [(i, [x for x in cells if controller_of(x[0]) == ctrl]) for i, ctrl in enumerate(first, 1)]
+        for sub, group in groups:
+            lst = list(group)
+            rng.shuffle(lst)
+            out += [(rep, sub, o, c) for o, c in lst]
+    return out
+
+
+def read_seed(path, key):
+    """The seed of the lock dossier: top-level key of a JSON or YAML file, an integer in [0, 2**32)."""
+    with open(path, 'rb') as f:
+        raw = f.read()
+    text = raw.decode('utf-8')
+    try:
+        data = json.loads(text)
+    except ValueError:
+        import yaml
+        data = yaml.safe_load(io.StringIO(text))
+    if not isinstance(data, dict) or key not in data:
+        raise PlanError(f'{path}: no top-level key {key!r} (the order seed of the lock dossier)')
+    seed = data[key]
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2 ** 32:
+        raise PlanError(f'{path}: {key} = {seed!r} is not an integer in [0, 2**32) (secrets.randbits(32))')
+    return seed, hashlib.sha256(raw).hexdigest()
+
+
+def parse_init(text, owner, ds):
+    gs, sep, path = (text or '').partition('=')
+    if not sep or not gs or not path:
+        raise PlanError(f'--init for {owner}: write <gain_set_id>=<gain file>')
+    try:
+        if R.gain_owner(gs) != owner:
+            raise PlanError(f'{gs}: the initial set of {controller_of(owner)} is written {owner}/<id>')
+    except R.LogError as exc:
+        raise PlanError(str(exc)) from exc
+    try:
+        p, _, sha = R.read_gain(path, controller_of(owner), ds)
+    except ValueError as exc:
+        raise PlanError(str(exc)) from exc
+    return dict(gain_set_id=gs, gain_file=path.replace('\\', '/'), gain_sha256=sha, resolved=p)
+
+
+def gain_sets(ds, init_pid, init_ladrc):
+    """The six sets: four from S05_freeze.csv (checked by rq3_log.freeze_rows), two initial ones."""
+    try:
+        frozen = R.freeze_rows(ds)
+    except R.LogError as exc:
+        raise PlanError(str(exc)) from exc
+    missing = [c for c in R.TUNED if c not in frozen]
+    if missing:
+        raise PlanError(f'{R.FREEZE}: {missing} not frozen; the final session runs after all four freezes (S05 4.6)')
+    sets = {c: dict(gain_set_id=frozen[c]['gain_set_id'], gain_file=frozen[c]['gain_file'].replace('\\', '/'),
+                    gain_sha256=frozen[c]['gain_sha256']) for c in R.TUNED}
+    sets['RQ2-INIT-PID'] = parse_init(init_pid, 'RQ2-INIT-PID', ds)
+    sets['RQ2-INIT-LADRC'] = parse_init(init_ladrc, 'RQ2-INIT-LADRC', ds)
+    return sets
+
+
+def plan_rows(platform, sets, seed, xep, reps=REPS):
+    rows, n_in_block, last_block = [], 0, None
+    for i, (rep, sub, owner, traj) in enumerate(order_cells(seed, xep, reps), 1):
+        n_in_block = 1 if rep != last_block else n_in_block + 1
+        last_block = rep
+        ctrl = controller_of(owner)
+        s = sets[owner]
+        rows.append(dict(order=i, block=rep, sub_block=sub, order_in_block=n_in_block, cell=cell_id(owner, traj),
+                         gain_set_id=s['gain_set_id'], owner=owner, controller=ctrl, env=ENV[ctrl], trajectory=traj,
+                         speed_mps=repr(R.FINAL_SPEEDS[traj]), rep=rep, stage=STAGE[platform],
+                         log_campaign='RQ2' if platform == 'hil' else owner,
+                         gain_file=s['gain_file'], gain_sha256=s['gain_sha256']))
+    return rows
+
+
+def script_commit():
+    try:
+        sha = subprocess.run(['git', '-C', HERE, 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                             timeout=10).stdout.strip()
+        dirty = subprocess.run(['git', '-C', HERE, 'status', '--porcelain', '--', os.path.basename(__file__)],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        return dict(commit=sha or None, dirty=bool(dirty))
+    except (OSError, subprocess.SubprocessError):
+        return dict(commit=None, dirty=None)
+
+
+def write_plan(out, platform, sets, seed, seed_src, xep, trial):
+    os.makedirs(out, exist_ok=True)
+    for name in (PLAN_CSV, PLAN_JSON):
+        if os.path.exists(os.path.join(out, name)):
+            raise PlanError(f'{os.path.join(out, name)} exists; a plan is never written over')
+    meta_path = os.path.join(out, META)
+    meta_text = ''
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding='utf-8') as f:
+            meta_text = f.read()
+        if any(line.startswith('thu_tu:') for line in meta_text.splitlines()):
+            raise PlanError(f'{meta_path} already has thu_tu:')
+    rows = plan_rows(platform, sets, seed, xep)
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=PLAN_COLS, lineterminator='\n')
+    w.writeheader()
+    w.writerows(rows)
+    data = buf.getvalue().encode('utf-8')
+    with open(os.path.join(out, PLAN_CSV), 'wb') as f:
+        f.write(data)
+    plan_sha = hashlib.sha256(data).hexdigest()
+    info = dict(platform=platform, stage=STAGE[platform], xep=xep, reps=REPS, trial=trial, seed=seed,
+                seed_source=seed_src, rng='random.Random(seed).shuffle, one stream, block by block',
+                python=_platform.python_version(), script=script_commit(), ke_hoach_sha256=plan_sha,
+                owners=list(OWNERS), conditions=list(CONDITIONS),
+                sets={o: {k: v for k, v in s.items() if k != 'resolved'} for o, s in sets.items()}, n_runs=len(rows))
+    with open(os.path.join(out, PLAN_JSON), 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(info, f, indent=1, ensure_ascii=False)
+    block = (f"thu_tu:     # S05 6.3: written by tools/s05_kiem_cuoi_plan.py plan\n"
+             f"  seed: {seed}\n  seed_source: {json.dumps(seed_src, ensure_ascii=False)}\n"
+             f"  xep: {xep}\n  trial: {str(trial).lower()}\n  ke_hoach_sha256: {plan_sha}\n"
+             f"  script_commit: {info['script']['commit']}\n")
+    sep = '' if not meta_text or meta_text.endswith('\n') else '\n'
+    with open(meta_path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(meta_text + sep + block)
+    return rows, info
+
+
+# ── logged runs ─────────────────────────────────────────────────────────────────────────────────────────────────
+def load_plan(run_dir):
+    with open(os.path.join(run_dir, PLAN_JSON), encoding='utf-8') as f:
+        info = json.load(f)
+    with open(os.path.join(run_dir, PLAN_CSV), 'rb') as f:
+        raw = f.read()
+    if hashlib.sha256(raw).hexdigest() != info['ke_hoach_sha256']:
+        raise PlanError(f'{PLAN_CSV} differs from the SHA-256 in {PLAN_JSON}')
+    rows = list(csv.DictReader(io.StringIO(raw.decode('utf-8'))))
+    return info, rows
+
+
+def owner_of_row(r):
+    gs = r.get('gain_set_id', '')
+    if gs:
+        return R.gain_owner(gs)
+    return r.get('campaign', '')         # historical floor rows of RQ2-INIT-* carry the set by campaign only
+
+
+def final_rows(ds, info):
+    """The final rows of the plan's platform, in log order, as every rq3_log rule sees them."""
+    tun = R.apply_after(R.live_rows(R.read_rows(os.path.join(ds, R.TUNING))), ds)
+    return tun, [r for r in tun if r.get('stage') == info['stage'] and r.get('platform') == LOG_PLATFORM[info['platform']]
+                 and not r.get(R.RETRO_FLAG)]
+
+
+def stopped_cells(tun, info):
+    out = set()
+    for key in R._final_stops(tun):
+        if key[0] != info['stage'] or key[3] != LOG_PLATFORM[info['platform']]:
+            continue
+        owner = key[2].partition('/')[0] if key[2] else key[1]
+        out.add(cell_id(owner, key[4]))
+    return out
+
+
+def replay(plan, rows, stopped):
+    """Walk the logged rows over the plan: per item 'state' never | lost | done; problems of order and mapping."""
+    by_cell = {}
+    for p in plan:
+        by_cell.setdefault(p['cell'], []).append(p)
+    state = {p['order']: 'never' for p in plan}
+    lost_uid = {}                       # item order -> run_uid of its last lost attempt
+    problems = []
+    must_first = set()                  # replacements left pending when a session ended: they open the next one
+    last_session = None
+    for r in rows:
+        uid = r.get('run_uid', '?')
+        try:
+            cell = cell_id(owner_of_row(r), r.get('trajectory', ''))
+        except R.LogError as exc:
+            problems.append(f'{uid}: {exc}')
+            continue
+        items = by_cell.get(cell)
+        if not items:
+            problems.append(f'{uid}: cell {cell} is not in the plan')
+            continue
+        open_items = [p for p in items if state[p['order']] != 'done']
+        if not open_items:
+            problems.append(f'{uid}: cell {cell} has every planned run done already')
+            continue
+        item = open_items[0]
+        session = r.get('session_id', '')
+        if last_session is not None and session != last_session:
+            must_first = {p['order'] for p in plan if state[p['order']] == 'lost' and p['cell'] not in stopped}
+        if must_first and item['order'] not in must_first:
+            names = ', '.join(p['cell'] for p in plan if p['order'] in must_first)
+            problems.append(f'{uid}: session {session} runs {cell} while replacements left by the last session '
+                            f'are pending ({names}); they run first (S05 4.6, KS-2)')
+            must_first = set()          # reported once
+        if state[item['order']] == 'never':
+            first = next((p for p in plan if state[p['order']] == 'never' and p['cell'] not in stopped), None)
+            if first is not None and first['order'] != item['order']:
+                problems.append(f'{uid}: {cell} rep {item["rep"]} (order {item["order"]}) run before order '
+                                f'{first["order"]} ({first["cell"]} rep {first["rep"]}); plan order broken')
+        outcome = r.get('run_outcome')
+        if outcome in VALID:
+            state[item['order']] = 'done'
+            must_first.discard(item['order'])
+        elif outcome == LOST:
+            state[item['order']] = 'lost'
+            lost_uid[item['order']] = uid
+        else:
+            problems.append(f'{uid}: run_outcome {outcome!r} is not a judged final run')
+        last_session = session
+    return state, problems, lost_uid
+
+
+def next_item(plan, state, stopped):
+    lost = [p for p in plan if state[p['order']] == 'lost' and p['cell'] not in stopped]
+    if lost:
+        return lost[0], True
+    fresh = [p for p in plan if state[p['order']] == 'never' and p['cell'] not in stopped]
+    return (fresh[0], False) if fresh else (None, False)
+
+
+def describe(p, replacement):
+    kind = 'LUOT THAY' if replacement else 'luot moi'
+    return (f"{kind}: order {p['order']}, block {p['block']}" + (f"/{p['sub_block']}" if p['sub_block'] != '0' else '')
+            + f", {p['gain_set_id']} ({p['controller']}, env {p['env']}), {p['trajectory']} @ {p['speed_mps']} m/s, "
+              f"rep {p['rep']}, gain {p['gain_file']}")
+
+
+def cmd_next(run_dir, ds):
+    info, plan = load_plan(run_dir)
+    if R._load_open(ds) is not None:
+        print('a run is open (rq3_open_run.json): end it with rq3_log.py end first')
+        return 1
+    tun, rows = final_rows(ds, info)
+    stopped = stopped_cells(tun, info)
+    state, problems, lost_uid = replay(plan, rows, stopped)
+    for p in problems:
+        print('PROBLEM', p)
+    item, repl = next_item(plan, state, stopped)
+    if item is None:
+        print('plan finished: no planned run left' + (f'; stopped cells: {sorted(stopped)}' if stopped else ''))
+        return 1 if problems else 0
+    if rows:
+        try:
+            was = controller_of(owner_of_row(rows[-1]))
+        except (R.LogError, IndexError):
+            was = None
+        if was and was != item['controller']:
+            print(f"doi binary ESP32: {was} -> {item['controller']} (env {item['env']})")
+    print(describe(item, repl) + (f", replaces_run_uid {lost_uid[item['order']]}" if repl else ''))
+    return 1 if problems else 0
+
+
+def cmd_check(run_dir, ds):
+    info, plan = load_plan(run_dir)
+    tun, rows = final_rows(ds, info)
+    problems = []
+    try:
+        R.check_finals(tun)
+    except R.LogError as exc:
+        problems.append(f'rq3_log: {exc}')
+    try:
+        stopped = stopped_cells(tun, info)
+    except R.LogError as exc:            # a run after a stopped cell: already a problem above
+        stopped = set()
+        problems.append(f'rq3_log: {exc}')
+    state, more, _ = replay(plan, rows, stopped)
+    problems += more
+    done = sum(1 for v in state.values() if v == 'done')
+    skipped = [p for p in plan if state[p['order']] != 'done' and p['cell'] in stopped]
+    left = [p for p in plan if state[p['order']] != 'done' and p['cell'] not in stopped]
+    print(f'{info["platform"]}: {done}/{len(plan)} planned runs done, {len(left)} left, '
+          f'{len(skipped)} dropped in stopped cells')
+    for c in sorted(stopped):
+        print(f'khong thu du luot: {c} (S05 4.6, {R.FINAL_LOST_N} lost runs in a row)')
+    for p in problems:
+        print('PROBLEM', p)
+    return 1 if problems else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.encode('ascii', 'replace').decode(),
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('plan')
+    p.add_argument('--platform', choices=tuple(STAGE), required=True)
+    p.add_argument('--xep', choices=XEP, default='khoi_con', help='khoi_con (chosen, Liam 30/11) or tron')
+    p.add_argument('--seed-file')
+    p.add_argument('--seed-key')
+    p.add_argument('--trial', action='store_true', help='tool test only: --order-seed allowed, trial: true')
+    p.add_argument('--order-seed', type=int)
+    p.add_argument('--init-pid', required=True, help='<RQ2-INIT-PID/id>=<gain file>')
+    p.add_argument('--init-ladrc', required=True, help='<RQ2-INIT-LADRC/id>=<gain file>')
+    p.add_argument('--out', required=True)
+    for name in ('next', 'check'):
+        q = sub.add_parser(name)
+        q.add_argument('run_dir')
+    for q in (p, sub.choices['next'], sub.choices['check']):
+        q.add_argument('--dataset', default=os.environ.get('RQ3_DATASET', R.DEFAULT_DATASET))
+    a = ap.parse_args(argv)
+    code = 2
+    try:
+        if a.cmd == 'plan':
+            if a.trial:
+                if a.order_seed is None or a.seed_file or a.seed_key:
+                    raise PlanError('--trial takes --order-seed only (no --seed-file / --seed-key)')
+                if not 0 <= a.order_seed < 2 ** 32:
+                    raise PlanError('--order-seed in [0, 2**32)')
+                seed, src = a.order_seed, dict(order_seed='--order-seed (trial)')
+            else:
+                if a.order_seed is not None:
+                    raise PlanError('--order-seed only with --trial: the seed comes from the lock dossier (S05 6.3)')
+                if not a.seed_file or not a.seed_key:
+                    raise PlanError('--seed-file and --seed-key are required (the lock dossier)')
+                seed, sha = read_seed(a.seed_file, a.seed_key)
+                src = dict(file=a.seed_file.replace('\\', '/'), key=a.seed_key, sha256=sha)
+            sets = gain_sets(a.dataset, a.init_pid, a.init_ladrc)
+            rows, info = write_plan(a.out, a.platform, sets, seed, src, a.xep, a.trial)
+            print(f"plan {a.platform} xep {a.xep}: {len(rows)} runs, seed {seed}, ke_hoach.csv {info['ke_hoach_sha256']}")
+            code = 0
+        elif a.cmd == 'next':
+            code = cmd_next(a.run_dir, a.dataset)
+        else:
+            code = cmd_check(a.run_dir, a.dataset)
+    except (PlanError, R.LogError, OSError, ValueError, KeyError) as exc:
+        print('ERROR', exc)
+        code = 2
+    print(f'#ket_qua,ma={code}')
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

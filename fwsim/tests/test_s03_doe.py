@@ -2619,6 +2619,12 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
     n_test = sum(1 for r in design if r['box'] == 'test' and r['ngoai_tam_giac'] == 'true')
     notes_t = _json.load(open(out / 'sealed_test' / 'notes.json'))
     assert notes_t['ngoai_tam_giac_points'] == {'PID': 0, 'ADRC': n_test}
+    # KS-14 (S05 3.2 B-chung, Liam 30/11 at CODE): the test-set phase has wall-clock ends, as every phase of
+    # sealed/notes.json; start <= end, both after the last sealed phase ended
+    import datetime as _dt
+    t0, t1 = (_dt.datetime.strptime(notes_t[k], '%Y-%m-%dT%H:%M:%S') for k in ('moc_bat_dau', 'moc_ket_thuc'))
+    last_sealed = max(_dt.datetime.strptime(e['moc_ket_thuc'], '%Y-%m-%dT%H:%M:%S') for e in notes['pha'])
+    assert last_sealed <= t0 <= t1
     meta = (out / 'meta.yaml').read_text(encoding='utf-8')
     # S03 v8.6: the counts are in the notes files only, not a meta.yaml field (the files: block
     # only documents the notes key)

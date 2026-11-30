@@ -4048,12 +4048,15 @@ def sha256_file(path: str) -> str:
 
 
 def freeze(ds: str, campaign: str, stop_reason: str, gain_set: str, gain_file: str, at: str = '',
-           notes: str = '', stop_cause: str = '') -> dict:
+           notes: str = '', stop_cause: str = '', gate_file=None) -> dict:
     """S05_freeze.csv (S05 v3.6 §4.7): one row per campaign when its gains freeze. The gain file is
     the bit-exact copy of the frozen set; its sha256 is computed here, never typed. gate_result is
     not written by hand: summary() computes it from the final runs. S05 v3.7: stop_cause (the root
     cause) only with khong_co_bo_danh_gia_du, and then required (§4.1, EA-2); gain_set_id carries
-    the campaign as prefix, '<campaign>/<id>' (§6.3, EA-5)."""
+    the campaign as prefix, '<campaign>/<id>' (§6.3, EA-5). KS-5 (Sol S05 lock round 1; Liam 30/11 at CODE "Cho
+    lam"): khoi_xac_nhan_dat needs gate_file (read_gate_file, the locked C8 gate), checked
+    by its SHA against the logged runs of the campaign, so the 2 x |G| valid runs per gate level (S05 4.3 Q1) are
+    checked before the row is written."""
     if campaign not in TUNED:
         raise LogError(f'--campaign one of {TUNED}')
     if stop_reason not in STOP_REASONS:
@@ -4086,8 +4089,17 @@ def freeze(ds: str, campaign: str, stop_reason: str, gain_set: str, gain_file: s
         raise LogError(f'--at {at!r}: invalid frozen_at') from exc
     at = t.isoformat(timespec='microseconds')
     if stop_reason == 'khoi_xac_nhan_dat':                                         # C9D-4
-        why = confirm_block_problem(apply_after(live_rows(read_rows(os.path.join(ds, TUNING))), ds), ds, campaign,
-                                    gain_set, at)
+        if gate_file is None:                                                      # KS-5
+            raise LogError('--stop-reason khoi_xac_nhan_dat needs --gate-file (the locked C8 gate: 2 x |G| valid '
+                           'runs of the block, S05 4.3; KS-5)')
+        live = live_rows(read_rows(os.path.join(ds, TUNING)))
+        other = sorted({r['gate_file_sha256'] for r in live if r.get('campaign') == campaign
+                        and r.get('gate_file_sha256') and r['gate_file_sha256'] != gate_file.sha256})
+        if other:                                                                  # a wrong file, not its levels
+            raise LogError(f'--gate-file {gate_file.sha256[:12]}...: runs of {campaign} were scored with the gate '
+                           f'file {other[0][:12]}... (KS-5)')
+        why = confirm_block_problem(apply_after(live, ds), ds, campaign, gain_set, at,
+                                    levels=list(gate_file.levels))
         if why:
             raise LogError(f'--stop-reason khoi_xac_nhan_dat: {why} (C9D-4)')
     row = {'campaign': campaign, 'frozen_at': at, 'stop_reason': stop_reason,
@@ -4942,16 +4954,18 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         def run_dir(name):
             return os.path.abspath(os.path.join(out_dir, 'luot', name))
 
-        def judged(name, platform, outcome, g, ask=True):
-            """C9D-1, C9D-6: the run's folder with its scorer file score.json (outcome, gate_v3); kwargs of end."""
+        def judged(name, platform, outcome, g, ask=True, score_more=None, esp_ppm=None):
+            """C9D-1, C9D-6: the run's folder with its scorer file score.json (outcome, gate_v3); kwargs of end.
+            score_more: more scorer keys (C9 (e): a quantity that is not finite). esp_ppm: C9 (g), the ESP32 clock
+            that much faster than the Pi in the raw packets, esp_pi_ppm estimated by the mapper."""
             d = run_dir(name)
-            extra = dict(outcome=outcome, gate_v3=g)
+            extra = dict(outcome=outcome, gate_v3=g, **(score_more or {}))
             if platform == 'HW':                       # C8b v3 §5: the frames of the car scoring (design 3.0)
                 extra.update(fake_run_inputs(), task=_require_open(out_dir)['row']['trajectory'])
                 frames = fake_frames(d, name)
                 extra['frames_sha256'] = sha256_file(frames)
                 extra['khung_tuong_doi_v1'] = fake_moc_block(d, frames, moc_common, task=extra['task'])
-            qp = fr.write_final_run(d, platform, gain, score_extra=extra)
+            qp = fr.write_final_run(d, platform, gain, score_extra=extra, esp_ppm=esp_ppm)
             sp = os.path.join(d, 'score.json')
             kw = dict(results_dir=d, gate=read_gate_json(sp), gate_sha256=sha256_file(sp), gate_file=gf,
                       gain_file=gfile)
@@ -5050,12 +5064,31 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         end(out_dir, 'dat', completed=1, e_perp_max=0.04, **judged('b1_2', 'HIL', 'dat', fake_gate(
             gate_file=gf, platform='HIL', stage='hil_check', campaign='B-PID'), ask=False))
         hwfail(out_dir, '2026-11-20', 'FAKE-B1', 'B-PID', 'HW', 'FAKE: tuot banh', 'phan_cung_ngau_nhien', 0.5)
+        # C9 (f) (O1 3.5 B81-15): the first final HIL run is a real HILNode run whose plant state turns NaN: the Pi
+        # fails it before encoding the MOSI (manifest state_out_of_range), hil_o1_score refuses it (HIL tool error);
+        # logged lost with that cause, then replaced
+        d_f = run_dir('fh_loi_cong_cu')
+        failed, man_f, _, why_f = fr.write_hil_state_error_run(d_f)
+        if not failed or not man_f.get('state_out_of_range') or not why_f:
+            raise LogError(f'C9 (f): the plant state check did not fail the run ({man_f.get("state_out_of_range")})')
+        begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00')
+        step(out_dir, 'run')
+        tick(5)
+        lost_f = end(out_dir, 'hong_he_do', completed=0, fail_cause='loi_cong_cu_hil', results_dir=d_f,
+                     notes=f"B81-15 manifest state_out_of_range {man_f['state_out_of_range']}; hil_o1_score: {why_f}"
+                     )['run_uid']
         for k in range(2):                              # final on HIL: account RQ2, joined by gain set
-            begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00')
+            begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00',
+                  replaces_run_uid='' if k else lost_f)
             step(out_dir, 'run')
             tick(75)
+            # C9 (e) (S05 §8.1; Liam 30/11 at THESIS "Hoi CODE, lam du"): the second final HIL run has a table
+            # quantity and an appendix quantity that are not finite in its scorer file: no number in the table
+            nf = dict(e_bao_max=float('nan'), stop_x=float('inf')) if k else None
+            # C9 (g): the first one's esp_pi_ppm is the mapper's estimate on raw packets of an ESP32 clock 35 ppm fast
             end(out_dir, 'dat', completed=1, e_perp_max=0.05,
-                **judged(f'fh_{k}', 'HIL', 'dat', fake_gate()))            # B81-2: final_hil asks the boot too
+                **judged(f'fh_{k}', 'HIL', 'dat', fake_gate(), score_more=nf,
+                         esp_ppm=None if k else 35.0))                 # B81-2: final_hil asks the boot too
         lost, fin = None, []
         # final on the car; the lost run is replaced. The chua_ket_luan run: one way of using the frames did not
         # complete (suspect frames as gaps), so G1 is inconclusive and the two frame domains differ (B81-3)
@@ -5167,6 +5200,8 @@ def main(argv=None) -> int:
     for name in ('at', 'notes'):
         z.add_argument('--' + name, default='')
     z.add_argument('--stop-cause', default='', choices=('',) + STOP_CAUSES)
+    z.add_argument('--gate-file', default='', help='locked C8 gate file; required with khoi_xac_nhan_dat (KS-5)')
+    z.add_argument('--gate-file-fake', action='store_true', help='accept a FAKE gate file (tests, demo; GC6-14)')
     o = sub.add_parser('summary')
     o.add_argument('--out', default='')
     o.add_argument('--gain-ack-name', default='gain_ack.txt', help='ACK for final rows without a logged ACK path')
@@ -5274,7 +5309,9 @@ def main(argv=None) -> int:
                    dut=a.dut, buoc=a.buoc, lap_lai=a.lap_lai)
             print('row written')
         elif a.cmd == 'freeze':
-            row = freeze(ds, a.campaign, a.stop_reason, a.gain_set, a.gain_file, a.at, a.notes, a.stop_cause)
+            gf = read_gate_file(a.gate_file, a.gate_file_fake) if a.gate_file else None
+            row = freeze(ds, a.campaign, a.stop_reason, a.gain_set, a.gain_file, a.at, a.notes, a.stop_cause,
+                         gate_file=gf)
             print('frozen', a.campaign, row['gain_sha256'])
         elif a.cmd == 'summary':
             gf = read_gate_file(a.gate_file, a.gate_file_fake) if a.gate_file else None
