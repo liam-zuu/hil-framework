@@ -32,13 +32,42 @@ def test_x3_1_c9h_phase_totals_and_s3(tmp_path):
     summary = {r['campaign']: r for r in rl.demo(ds)}
     rows = rl.read_rows(str(Path(ds) / rl.TUNING))
     grouped = {(r['script_run_id'], r['campaign'], r['controller']): r for r in rows if r['script_run_id']}
-    assert len(grouped) == 6
-    assert sum(float(r['t_machine_s']) for k, r in grouped.items() if k[0] == 'FAKE-S03') == pytest.approx(10801)
+    assert len(grouped) == 14                     # S03 4, S3 2, S04 8 (C9 (i))
+    assert sum(float(r['t_machine_s']) for k, r in grouped.items() if k[0] == 'FAKE-S03') == pytest.approx(11221)
     assert sum(float(r['t_machine_s']) for k, r in grouped.items() if k[0] == 'FAKE-S3') == 1800
     assert all(k[1] == 'RQ2' for k in grouped if k[0] == 'FAKE-S3')
     assert summary['B-chung']['N_SIM_diagnostic'] == '7'
     with pytest.raises(rl.LogError, match='controller/account'):
         rl.machine_phases(ds, 'S3', 'bad-S3', 'r', [P1])
+
+
+def test_c9_i_v3_51_phases_levels_hill_each_once(tmp_path):
+    """S05 v3.51 8.1 C9 (i): the demo has the new S03 phases (sweep, W, screening into B; main design into
+    RQ2), two GA budget levels and one hill climb; the summary adds every phase exactly once."""
+    ds = str(tmp_path / 'demo')
+    summary = {r['campaign']: r for r in rl.demo(ds)}
+    rows = [r for r in rl.read_rows(str(Path(ds) / rl.TUNING)) if r['script_run_id']]
+    s03 = {(r['campaign'], r['controller']): r for r in rows if r['script_run_id'] == 'FAKE-S03'}
+    w = '2026-11-20T09:26:37..2026-11-20T09:31:37 PID 60/0 LADRC 60/0'          # the W phase
+    design = '2026-11-20T10:22:38..2026-11-20T11:52:38 PID 2313/0 LADRC 2313/0'  # centre and two boxes
+    for ctrl in ('PID', 'LADRC'):
+        assert w in s03['B-chung', ctrl]['notes'] and w not in s03['RQ2', ctrl]['notes']
+        assert design in s03['RQ2', ctrl]['notes'] and design not in s03['B-chung', ctrl]['notes']
+    s04 = [r for r in rows if r['script_kind'] == 'S04']
+    assert sorted((r['campaign'], r['script_run_id']) for r in s04) == sorted(
+        (f'B-{c}', f'FAKE-S04:{p}') for c in ('PID', 'LADRC') for p in ('trial', 'muc1', 'muc2', 'leo_doi'))
+    n = {(r['campaign'], r['script_run_id']): int(r['n_sim_evals']) for r in s04}
+    assert all(n[f'B-{c}', 'FAKE-S04:muc2'] == 2 * n[f'B-{c}', 'FAKE-S04:muc1'] for c in ('PID', 'LADRC'))
+    # each phase once: the machine seconds of every account add up to the whole fake machine time
+    total = sum(float(summary[c]['T_machine_h']) for c in ('B-PID', 'B-LADRC', 'RQ2')) * 3600
+    assert total == pytest.approx(23221, abs=2)
+    for c in ('PID', 'LADRC'):
+        mine = [r for r in rows if r['controller'] == c and r['campaign'] in ('B-chung', f'B-{c}')]
+        assert int(summary[f'B-{c}']['N_SIM']) == sum(int(r['n_sim_evals']) for r in mine)
+    assert int(summary['B-chung']['N_SIM']) == sum(int(r['n_sim_evals']) for r in s03.values()
+                                                   if r['campaign'] == 'B-chung')
+    rq2 = [r for r in rows if r['campaign'] == 'RQ2']
+    assert int(summary['RQ2']['N_SIM']) == sum(int(r['n_sim_evals']) for r in rq2) == 7498
 
 
 P1 = ('B-chung', '2026-11-20T09:00:00', '2026-11-20T09:10:00', '100', '200', '1', '2',

@@ -4915,7 +4915,8 @@ def fake_tien_de(path: str, session: str, ngay: str, records: list, common: dict
 
 
 def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
-    """A made-up A-PID, B-chung, B-PID, final session, written through the same commands, then
+    """A made-up A-PID, B-chung (S03 phases, S3, S04 levels and hill climb), B-PID, final session, written
+    through the same commands, then
     the summary. Every number is invented (labelled FAKE); nothing here is a measurement.
     levels: the gate levels of the FAKE C8 gate file (FAKE_gate_c8.json in out_dir, O1 v11.33)."""
     global now
@@ -5004,21 +5005,39 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
                     (clock[0] + dt.timedelta(seconds=end_)).isoformat(), pid, ladrc, pid_diag, ladrc_diag,
                     f'FAKE/console.txt@{(clock[0] + dt.timedelta(seconds=start)):%H:%M:%S}', 'FAKE/sealed/notes.json:1')
 
+        # S05 v3.51 3.2, C9 (i): the S03 phases of section 7 in order; sweep, W, S0, screening and its
+        # determinism check go to B (B-chung, split by controller), the main design (centre, two boxes), axis,
+        # determinism check 3.4 and test set to RQ2
         machine_phases(out_dir, 'S03', 'FAKE-S03', 'results/S03/FAKE', [
-            phase('B-chung', 0, 900, 100, 200),             # overlapping sweep: a single 15-minute interval
-            phase('B-chung', 900, 901, 0, 0),               # aborted before the first run (bo)
-            phase('B-chung', 901, 1501, 50, 100, 1, 2),   # replacement S0
-            phase('B-chung', 1501, 3901, 90, 120, 3, 1),  # screening
-            phase('B-chung', 3901, 9301, 2313, 2313),     # 257 design points per controller
-            phase('RQ2', 9301, 9901, 126, 126),           # axis
-            phase('RQ2', 9901, 10801, 300, 300),         # test set
-        ], 'FAKE: quet, S0 bo va thay, sang loc, thiet ke, truc, tap kiem')
+            phase('B-chung', 0, 900, 100, 200),             # sweep, overlapping: a single 15-minute interval
+            phase('B-chung', 900, 1200, 60, 60),            # W (S03 3.1a)
+            phase('B-chung', 1200, 1201, 0, 0),             # S0 aborted before the first run (bo)
+            phase('B-chung', 1201, 1801, 50, 100, 1, 2),    # replacement S0
+            phase('B-chung', 1801, 4201, 90, 120, 3, 1),    # screening S1, S2, S2b
+            phase('B-chung', 4201, 4261, 10, 10),           # determinism check of the screening
+            phase('RQ2', 4261, 9661, 2313, 2313),           # main design: centre and two boxes
+            phase('RQ2', 9661, 10261, 126, 126),            # axis
+            phase('RQ2', 10261, 10321, 10, 10),             # determinism check 3.4
+            phase('RQ2', 10321, 11221, 300, 300),           # test set
+        ], 'FAKE: quet, W, S0 bo va thay, sang loc, kiem tat dinh sang loc, tam va hai hop, truc, '
+           'kiem tat dinh 3.4, tap kiem')
         machine_phases(out_dir, 'S3', 'FAKE-S3', 'results/S04/FAKE/doi_chung_s3', [
-            phase('RQ2', 10801, 12601, 1000, 1000, 1, 2),
+            phase('RQ2', 11221, 13021, 1000, 1000, 1, 2),
         ], 'FAKE: doi chung S3')
+        # S05 v3.51 3.2 (B-PID, B-LADRC), C9 (i): S04 per controller, trial, two GA budget levels (the second
+        # doubles the first, S04 4.3) and one hill climb (S04 5b); one machine row each, into that B
+        t_s04 = 13021
+        for ctrl, n_hill in (('PID', 150), ('LADRC', 120)):
+            for part, secs, n in (('trial', 300, 200), ('muc1', 1500, 1000), ('muc2', 3000, 2000),
+                                  ('leo_doi', 300, n_hill)):
+                machine(out_dir, 'B-' + ctrl, ctrl, f'FAKE-S04:{part}', f'results/S04/FAKE/{part}', n, secs,
+                        (clock[0] + dt.timedelta(seconds=t_s04)).isoformat(),
+                        (clock[0] + dt.timedelta(seconds=t_s04 + secs)).isoformat(),
+                        notes=f'FAKE: S04 {part} {ctrl}', script_kind='S04')
+                t_s04 += secs
         effort(out_dir, '2026-11-20', '13:00', '14:00', campaign='B-chung', ghi_chu='FAKE: doc S03 chung')
         effort(out_dir, '2026-11-20', '14:00', '14:30', khoan='C_chung', ghi_chu='FAKE: script video')
-        tick(7200)
+        tick(t_s04)                                     # the B-PID HIL check comes after the GA
         begin(out_dir, 'FAKE-B1', 'B-PID', 'HIL', 'PID', 'O1-F05', '0.5', 'hil_check', gain_set='B-PID/GA1')
         step(out_dir, 'run')
         tick(90)                                        # S05 v3.15 4.5 step 2: mapping refused, run again
