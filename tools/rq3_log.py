@@ -4942,10 +4942,11 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         def run_dir(name):
             return os.path.abspath(os.path.join(out_dir, 'luot', name))
 
-        def judged(name, platform, outcome, g, ask=True):
-            """C9D-1, C9D-6: the run's folder with its scorer file score.json (outcome, gate_v3); kwargs of end."""
+        def judged(name, platform, outcome, g, ask=True, score_more=None):
+            """C9D-1, C9D-6: the run's folder with its scorer file score.json (outcome, gate_v3); kwargs of end.
+            score_more: more scorer keys (C9 (e): a quantity that is not finite)."""
             d = run_dir(name)
-            extra = dict(outcome=outcome, gate_v3=g)
+            extra = dict(outcome=outcome, gate_v3=g, **(score_more or {}))
             if platform == 'HW':                       # C8b v3 §5: the frames of the car scoring (design 3.0)
                 extra.update(fake_run_inputs(), task=_require_open(out_dir)['row']['trajectory'])
                 frames = fake_frames(d, name)
@@ -5054,8 +5055,11 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
             begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00')
             step(out_dir, 'run')
             tick(75)
+            # C9 (e) (S05 §8.1; Liam 30/11 at THESIS "Hoi CODE, lam du"): the second final HIL run has a table
+            # quantity and an appendix quantity that are not finite in its scorer file: no number in the table
+            nf = dict(e_bao_max=float('nan'), stop_x=float('inf')) if k else None
             end(out_dir, 'dat', completed=1, e_perp_max=0.05,
-                **judged(f'fh_{k}', 'HIL', 'dat', fake_gate()))            # B81-2: final_hil asks the boot too
+                **judged(f'fh_{k}', 'HIL', 'dat', fake_gate(), score_more=nf))   # B81-2: final_hil asks the boot too
         lost, fin = None, []
         # final on the car; the lost run is replaced. The chua_ket_luan run: one way of using the frames did not
         # complete (suspect frames as gaps), so G1 is inconclusive and the two frame domains differ (B81-3)
