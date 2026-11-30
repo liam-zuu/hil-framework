@@ -259,6 +259,18 @@ int main(int argc, char **argv)
     ui_ota("Receiving firmware", "IP 192.168.1.80", 42);
     dump(dir, "23_ota_receiving");
 
+    /* PIN MAP (Liam 30/11): HOME entry, overview, the three pair pages */
+    base(); A.cursor = (uint8_t)(C.profile_count + 1);
+    shot(dir, "24_home_pin_map");
+    base(); A.pinmap = true; A.pin_page = 0; A.pin_sel = 1;
+    shot(dir, "25_pinmap_overview");
+    for (int p = 1; p <= APP_PIN_PAIRS; p++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "%d_pinmap_pair%d", 25 + p, p);
+        base(); A.pinmap = true; A.pin_page = (uint8_t)p;
+        shot(dir, nm);
+    }
+
     printf("missing_glyphs %d\n", TFT_eSPI::missing_glyphs());
 
     /* every frame must start from a clean screen (bench 05/11: the right third kept old

@@ -11,12 +11,22 @@ static int profile_n(const app_t *a)
 
 int app_home_n(const app_t *a)
 {
-    return profile_n(a) + 1;
+    return profile_n(a) + 2;
 }
 
 bool app_is_update(const app_t *a, int i)
 {
     return i == profile_n(a);
+}
+
+bool app_is_pinmap(const app_t *a, int i)
+{
+    return i == profile_n(a) + 1;
+}
+
+static bool local_entry(const app_t *a, int i)
+{
+    return app_is_update(a, i) || app_is_pinmap(a, i);
 }
 
 bool app_profile_ok(const app_t *a, int i)
@@ -38,7 +48,7 @@ static bool reset_profile(const pp_client_t *c, int profile)
 static const char *start_problem(const app_t *a, int profile, uint32_t now)
 {
     const pp_client_t *c = a->c;
-    if (app_is_update(a, profile))
+    if (local_entry(a, profile))
         return NULL;                            /* local: needs no RPi5, no H7 */
     bool ready = reset_profile(c, profile) ? c->sid && pp_client_link(c, now) : app_ready(a, now);
     if (!ready)
@@ -53,15 +63,17 @@ bool app_start_allowed(const app_t *a, int profile, uint32_t now)
     return start_problem(a, profile, now) == NULL;
 }
 
+static app_screen_t base_screen(const app_t *a, uint32_t now);
+
 bool app_proto_mismatch(const app_t *a, uint32_t now)
 {
     return a->proto_foreign_recent && now - a->proto_foreign_ms < PP_NO_LINK_MS &&
-           app_screen(a, now) == APP_SCR_NOLINK;
+           base_screen(a, now) == APP_SCR_NOLINK;
 }
 
 bool app_link_led(const app_t *a, uint32_t now)
 {
-    if (app_screen(a, now) != APP_SCR_NOLINK)
+    if (base_screen(a, now) != APP_SCR_NOLINK)  /* the link, also under the PIN MAP */
         return true;
     return (now / APP_LED_BLINK_MS) % 2u == 0u;
 }
@@ -77,7 +89,8 @@ static bool closed(const app_t *a)
     return a->c->has_st && a->closed_valid && a->closed_run == a->c->st.run_no;
 }
 
-app_screen_t app_screen(const app_t *a, uint32_t now)
+/* the screen of the RPi5's state, the PIN MAP left out */
+static app_screen_t base_screen(const app_t *a, uint32_t now)
 {
     const pp_client_t *c = a->c;
     if (!c->sid || !c->has_st || !pp_client_link(c, now))
@@ -89,6 +102,25 @@ app_screen_t app_screen(const app_t *a, uint32_t now)
     if (c->st.run_state == PP_ST_END && !closed(a))
         return APP_SCR_RESULT;
     return APP_SCR_HOME;
+}
+
+static bool pinmap_over(app_screen_t s)
+{
+    return s == APP_SCR_HOME || s == APP_SCR_NOLINK;
+}
+
+app_screen_t app_screen(const app_t *a, uint32_t now)
+{
+    app_screen_t s = base_screen(a, now);
+    return a->pinmap && pinmap_over(s) ? APP_SCR_PINMAP : s;
+}
+
+static void pinmap_open(app_t *a)
+{
+    a->pinmap = true;
+    a->pin_page = 0;
+    a->pin_sel = 0;
+    snprintf(a->msg, sizeof a->msg, "PIN MAP: STOP = exit");
 }
 
 app_result_t app_result(const app_t *a)
@@ -181,9 +213,25 @@ void app_update(app_t *a, uint32_t now)
     }
     if (c->has_st && a->closed_valid && c->st.run_no != a->closed_run)
         a->closed_valid = false;                /* another run seen: the closed one is over (S4) */
-    int n = profile_n(a);                       /* P3: keep the cursor in the list; a list that */
-    if (a->cursor > n)                          /* shrank puts it on its last test, not on UPDATE PANEL */
+    /* P3: keep the cursor in the list. When the number of tests changes, a cursor on a test that
+     * is gone goes to the last test (not onto a local entry), a cursor on a local entry (UPDATE
+     * PANEL, PIN MAP) stays on the same entry. */
+    int n = profile_n(a);
+    if (a->has_list_n && a->list_n != n) {
+        int old = a->list_n;
+        if (old == 0)
+            a->cursor = 0;                      /* a list arrives: start on its first test */
+        else if (a->cursor >= old)
+            a->cursor = (uint8_t)(n + (a->cursor - old));
+        else if (a->cursor >= n)
+            a->cursor = (uint8_t)(n > 0 ? n - 1 : 0);
+    }
+    a->has_list_n = true;
+    a->list_n = (uint8_t)n;
+    if (a->cursor > n + 1)
         a->cursor = (uint8_t)(n > 0 ? n - 1 : 0);
+    if (a->pinmap && !pinmap_over(base_screen(a, now)))
+        a->pinmap = false;                      /* a run, RESULT or FAULT of the RPi5 takes the glass */
 }
 
 app_view_t app_view(const app_t *a, uint32_t now)
@@ -202,6 +250,10 @@ app_view_t app_view(const app_t *a, uint32_t now)
         v.start_reset = reset_profile(a->c, p);
         v.start_ok = app_start_allowed(a, p, now);
     }
+    if (v.screen == APP_SCR_PINMAP) {
+        v.pin_page = a->pin_page;
+        v.pin_sel = a->pin_sel;
+    }
     return v;
 }
 
@@ -216,7 +268,8 @@ bool app_view_same(const app_view_t *x, const app_view_t *y)
 {
     return x->screen == y->screen && x->cursor == y->cursor && x->sid == y->sid &&
            x->profiles_gen == y->profiles_gen && x->result_profile == y->result_profile &&
-           x->result_run == y->result_run && x->start_reset == y->start_reset && x->start_ok == y->start_ok;
+           x->result_run == y->result_run && x->start_reset == y->start_reset && x->start_ok == y->start_ok &&
+           x->pin_page == y->pin_page && x->pin_sel == y->pin_sel;
 }
 
 void app_drawing(app_t *a)
@@ -258,13 +311,14 @@ void app_buttons(app_t *a, uint8_t ev, uint32_t now)
         pp_client_press(a->c, PP_CMD_STOP, 0, now);
         if (s == APP_SCR_RESULT || (a->drawn_valid && a->drawn.screen == APP_SCR_RESULT))
             close_result(a);
+        a->pinmap = false;                      /* also closes the PIN MAP */
         return;
     }
     app_view_t v = app_view(a, now);
     if (!a->drawn_valid || a->drawn.screen != v.screen || a->drawn.sid != v.sid ||
         a->drawn.profiles_gen != v.profiles_gen || a->drawn.result_profile != v.result_profile ||
         a->drawn.result_run != v.result_run || a->drawn.start_reset != v.start_reset ||
-        a->drawn.start_ok != v.start_ok) {
+        a->drawn.start_ok != v.start_ok || a->drawn.pin_page != v.pin_page) {
         a->start_feedback = false;
         snprintf(a->msg, sizeof a->msg, "Screen changing: press again");   /* P2, Q3, R5 */
         return;
@@ -279,6 +333,8 @@ void app_buttons(app_t *a, uint8_t ev, uint32_t now)
         if (ev & (APP_EV_SELECT | APP_EV_START)) {
             if (a->cursor != a->drawn.cursor) {         /* P2: the cursor moved, not drawn yet */
                 snprintf(a->msg, sizeof a->msg, "Cursor moved: press again");
+            } else if (app_is_pinmap(a, a->cursor)) {   /* local, nothing to the RPi5 */
+                pinmap_open(a);
             } else if (app_is_update(a, a->cursor)) {   /* design 7: local, nothing to the RPi5 */
                 if (ev & APP_EV_START) {
                     a->ota_request = true;
@@ -306,6 +362,31 @@ void app_buttons(app_t *a, uint8_t ev, uint32_t now)
         if (ev & APP_EV_SELECT_HOLD) {
             a->ota_request = true;
             snprintf(a->msg, sizeof a->msg, "Panel update: starting WiFi");
+        } else if (ev & APP_EV_NAV) {
+            pinmap_open(a);                     /* PIN MAP without the RPi5 */
+        }
+        break;
+    case APP_SCR_PINMAP:
+        if (a->pin_page == 0) {                 /* overview */
+            if (ev & APP_EV_NAV)
+                a->pin_sel = (uint8_t)((a->pin_sel + 1) % APP_PIN_PAIRS);
+            if (ev & APP_EV_NAV_BACK)
+                a->pin_sel = (uint8_t)((a->pin_sel + APP_PIN_PAIRS - 1) % APP_PIN_PAIRS);
+            if (ev & (APP_EV_SELECT | APP_EV_START)) {
+                if (a->pin_sel != a->drawn.pin_sel)     /* P2: open the pair the glass shows */
+                    snprintf(a->msg, sizeof a->msg, "Cursor moved: press again");
+                else
+                    a->pin_page = (uint8_t)(a->pin_sel + 1);
+            }
+        } else {                                /* a pair page */
+            if (ev & APP_EV_NAV)
+                a->pin_page = (uint8_t)(a->pin_page % APP_PIN_PAIRS + 1);
+            else if (ev & APP_EV_NAV_BACK)
+                a->pin_page = (uint8_t)((a->pin_page + APP_PIN_PAIRS - 2) % APP_PIN_PAIRS + 1);
+            else if (ev & APP_EV_SELECT) {
+                a->pin_sel = (uint8_t)(a->pin_page - 1);
+                a->pin_page = 0;
+            }
         }
         break;
     default:                                    /* RUN, FAULT: only STOP does something */

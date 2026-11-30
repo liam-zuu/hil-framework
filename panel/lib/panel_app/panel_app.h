@@ -50,7 +50,15 @@ enum {
     APP_EV_SELECT_HOLD = 1 << 5,
 };
 
-typedef enum { APP_SCR_NOLINK, APP_SCR_HOME, APP_SCR_RUN, APP_SCR_RESULT, APP_SCR_FAULT } app_screen_t;
+/* APP_SCR_PINMAP: the HIL box pin map, local, needs no RPi5 (Liam 30/11 at CODE_HOPHIL: "để tôi có thể
+ * nhìn ảnh phân bố chân này trên màn hình Panel luôn"; at CODE_PANEL: overview first, then three pages
+ * of two bars each, 1 + 5, 2 + 4, 3 + 6, drawn turned as the box is seen from the panel). Opened by
+ * PIN MAP on HOME (after UPDATE PANEL) or NAV on NO LINK; shown only over HOME or NO LINK: a run, a
+ * RESULT or a FAULT of the RPi5 closes it. Overview: NAV / NAV held moves the pair, SELECT or START
+ * opens it; a pair page: NAV next pair, NAV held previous, SELECT back to the overview; STOP closes. */
+typedef enum { APP_SCR_NOLINK, APP_SCR_HOME, APP_SCR_RUN, APP_SCR_RESULT, APP_SCR_FAULT,
+               APP_SCR_PINMAP } app_screen_t;
+#define APP_PIN_PAIRS 3   /* pages after the overview: bars 1 + 5, 2 + 4, 3 + 6 */
 typedef enum { APP_RES_NOT_VERIFIED, APP_RES_WAITING, APP_RES_FRESH } app_result_t;
 
 /* what the glass shows: the inputs a button is read against */
@@ -63,6 +71,8 @@ typedef struct {
     uint16_t result_run;         /* run (st.run_no) of the RESULT shown; 0 elsewhere (R5) */
     bool     start_reset;        /* START here is RESET DUT (EXTRA reset_index; Sol PDS-7) */
     bool     start_ok;           /* START here would be sent (app_start_allowed) */
+    uint8_t  pin_page;           /* PIN MAP: 0 overview, 1..APP_PIN_PAIRS a pair (0 elsewhere) */
+    uint8_t  pin_sel;            /* PIN MAP overview: pair under the cursor, 0..APP_PIN_PAIRS-1 */
 } app_view_t;
 
 typedef struct {
@@ -81,6 +91,9 @@ typedef struct {
     uint32_t proto_foreign_seen, proto_foreign_ms;
     bool     proto_foreign_recent;
     bool     ota_request;            /* START on UPDATE PANEL: main.cpp enters the OTA mode (design 7) */
+    bool     pinmap;                 /* PIN MAP open (shown only over HOME or NO LINK) */
+    bool     has_list_n;  uint8_t list_n;   /* number of RPi5 tests at the last app_update (cursor rule) */
+    uint8_t  pin_page, pin_sel;      /* as app_view_t */
     char     msg[56];                /* feedback line */
 } app_t;
 
@@ -92,8 +105,9 @@ bool app_ready(const app_t *a, uint32_t now);       /* link + H7 answering */
 bool app_start_allowed(const app_t *a, int profile, uint32_t now);
 /* UPDATE PANEL (Liam 29/11, design 7): a local entry after the RPi5's tests on HOME; START on it
  * asks main.cpp for the OTA mode, nothing is sent to the RPi5 */
-int app_home_n(const app_t *a);               /* HOME entries: the RPi5's tests + UPDATE PANEL */
+int app_home_n(const app_t *a);               /* HOME entries: the RPi5's tests + UPDATE PANEL + PIN MAP */
 bool app_is_update(const app_t *a, int i);
+bool app_is_pinmap(const app_t *a, int i);    /* the PIN MAP entry (last on HOME) */
 /* the test START would act on: cursor on HOME, the test shown on RESULT; -1 elsewhere */
 int app_start_profile(const app_t *a, uint32_t now);
 bool app_proto_mismatch(const app_t *a, uint32_t now);

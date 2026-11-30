@@ -30,12 +30,14 @@ def test_all_screens_render_without_missing_glyphs(rendered):
     # bench 05/11: fillScreen on the sprite cleared only x < 320, old pixels stayed on the right
     assert 'stale_pixels 0' in log
     pngs = sorted(p.name for p in out.glob('*.png') if p.name != 'sheet.png')
-    assert len(pngs) == 23 and (out / 'sheet.png').exists()
+    assert len(pngs) == 28 and (out / 'sheet.png').exists()
     assert pngs[12:] == ['13_home_sha_ok.png', '14_home_sha_wrong_cursor_reset.png',
                          '15_run_fault_banner.png', '16_nolink_proto_mismatch.png',
                          '17_result_track_clean.png', '18_result_track_bad.png',
                          '19_result_track_partial.png', '20_result_other_run_track.png',
-                         '21_home_update_panel.png', '22_ota_waiting.png', '23_ota_receiving.png']
+                         '21_home_update_panel.png', '22_ota_waiting.png', '23_ota_receiving.png',
+                         '24_home_pin_map.png', '25_pinmap_overview.png', '26_pinmap_pair1.png',
+                         '27_pinmap_pair2.png', '28_pinmap_pair3.png']
 
 
 @pytest.fixture
