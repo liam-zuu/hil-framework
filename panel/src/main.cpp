@@ -107,10 +107,17 @@ static void frame_cb(void *ctx, const uint8_t *frame, size_t len)
 /* LINK LED dimmed by PWM (Liam 29/11 at CODE_PANEL: "độ sáng giảm còn 60% hiện tại đi", then
  * "cho đèn link tối miếng nữa đi, bằng 50% hiện tại xem sao"): duty 30 % of the full-on level it
  * had (digitalWrite HIGH). LEDC channel 0 = timer 0; the buzzer
- * has channel 6 (timer 3), nothing else uses LEDC. 5 kHz: no visible flicker. */
+ * has channel 6 (timer 3). 5 kHz: no visible flicker. */
 #define LINK_CH      0
 #define LINK_BITS    8
 #define LINK_DUTY  ((30u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 77 of 255 */
+
+/* START (green) and STOP (red) LEDs dimmed by PWM (Liam 29/11 at CODE_PANEL: "đèn xanh và đỏ,
+ * giảm độ sáng còn 80% hiện tại"): duty 80 % of the full-on level they had (digitalWrite HIGH).
+ * LEDC channels 2 and 3 = timer 1 (core 2.0.17: timer = (ch / 2) % 4), same 5 kHz, 8 bits. */
+#define START_CH     2
+#define STOP_CH      3
+#define SS_DUTY    ((80u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 204 of 255 */
 
 static void leds(uint32_t now)
 {
@@ -118,8 +125,15 @@ static void leds(uint32_t now)
     int p = app_start_profile(&g_app, now);    /* Sol PDS-14: the same rule as the START button */
     bool start_on = (s == APP_SCR_HOME || s == APP_SCR_RESULT) && p >= 0 && app_start_allowed(&g_app, p, now);
     bool stop_on = s == APP_SCR_RUN || s == APP_SCR_FAULT || g_c.stop.active;
-    digitalWrite(PIN_LED_START, start_on ? HIGH : LOW);
-    digitalWrite(PIN_LED_STOP, stop_on ? HIGH : LOW);
+    static int start_last = -1, stop_last = -1; /* write LEDC only on a change */
+    if ((int)start_on != start_last) {
+        ledcWrite(START_CH, start_on ? SS_DUTY : 0);
+        start_last = start_on;
+    }
+    if ((int)stop_on != stop_last) {
+        ledcWrite(STOP_CH, stop_on ? SS_DUTY : 0);
+        stop_last = stop_on;
+    }
     static int link_last = -1;                 /* write LEDC only on a change */
     int link_on = app_link_led(&g_app, now) ? 1 : 0;
     if (link_on != link_last) {
@@ -209,8 +223,12 @@ void setup()
 #else
     LINK.begin(PI_BAUD, SERIAL_8N1, PIN_PI_RX, PIN_PI_TX);
 #endif
-    pinMode(PIN_LED_START, OUTPUT);
-    pinMode(PIN_LED_STOP, OUTPUT);
+    ledcSetup(START_CH, 5000, LINK_BITS);
+    ledcWrite(START_CH, 0);
+    ledcAttachPin(PIN_LED_START, START_CH);
+    ledcSetup(STOP_CH, 5000, LINK_BITS);
+    ledcWrite(STOP_CH, 0);
+    ledcAttachPin(PIN_LED_STOP, STOP_CH);
     ledcSetup(LINK_CH, 5000, LINK_BITS);
     ledcWrite(LINK_CH, 0);
     ledcAttachPin(PIN_LED_LINK, LINK_CH);
