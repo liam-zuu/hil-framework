@@ -4942,9 +4942,10 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         def run_dir(name):
             return os.path.abspath(os.path.join(out_dir, 'luot', name))
 
-        def judged(name, platform, outcome, g, ask=True, score_more=None):
+        def judged(name, platform, outcome, g, ask=True, score_more=None, esp_ppm=None):
             """C9D-1, C9D-6: the run's folder with its scorer file score.json (outcome, gate_v3); kwargs of end.
-            score_more: more scorer keys (C9 (e): a quantity that is not finite)."""
+            score_more: more scorer keys (C9 (e): a quantity that is not finite). esp_ppm: C9 (g), the ESP32 clock
+            that much faster than the Pi in the raw packets, esp_pi_ppm estimated by the mapper."""
             d = run_dir(name)
             extra = dict(outcome=outcome, gate_v3=g, **(score_more or {}))
             if platform == 'HW':                       # C8b v3 §5: the frames of the car scoring (design 3.0)
@@ -4952,7 +4953,7 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
                 frames = fake_frames(d, name)
                 extra['frames_sha256'] = sha256_file(frames)
                 extra['khung_tuong_doi_v1'] = fake_moc_block(d, frames, moc_common, task=extra['task'])
-            qp = fr.write_final_run(d, platform, gain, score_extra=extra)
+            qp = fr.write_final_run(d, platform, gain, score_extra=extra, esp_ppm=esp_ppm)
             sp = os.path.join(d, 'score.json')
             kw = dict(results_dir=d, gate=read_gate_json(sp), gate_sha256=sha256_file(sp), gate_file=gf,
                       gain_file=gfile)
@@ -5051,15 +5052,31 @@ def demo(out_dir: str, seed: int = 1, levels=('O1-F05',)) -> List[dict]:
         end(out_dir, 'dat', completed=1, e_perp_max=0.04, **judged('b1_2', 'HIL', 'dat', fake_gate(
             gate_file=gf, platform='HIL', stage='hil_check', campaign='B-PID'), ask=False))
         hwfail(out_dir, '2026-11-20', 'FAKE-B1', 'B-PID', 'HW', 'FAKE: tuot banh', 'phan_cung_ngau_nhien', 0.5)
+        # C9 (f) (O1 3.5 B81-15): the first final HIL run is a real HILNode run whose plant state turns NaN: the Pi
+        # fails it before encoding the MOSI (manifest state_out_of_range), hil_o1_score refuses it (HIL tool error);
+        # logged lost with that cause, then replaced
+        d_f = run_dir('fh_loi_cong_cu')
+        failed, man_f, _, why_f = fr.write_hil_state_error_run(d_f)
+        if not failed or not man_f.get('state_out_of_range') or not why_f:
+            raise LogError(f'C9 (f): the plant state check did not fail the run ({man_f.get("state_out_of_range")})')
+        begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00')
+        step(out_dir, 'run')
+        tick(5)
+        lost_f = end(out_dir, 'hong_he_do', completed=0, fail_cause='loi_cong_cu_hil', results_dir=d_f,
+                     notes=f"B81-15 manifest state_out_of_range {man_f['state_out_of_range']}; hil_o1_score: {why_f}"
+                     )['run_uid']
         for k in range(2):                              # final on HIL: account RQ2, joined by gain set
-            begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00')
+            begin(out_dir, 'FAKE-FH', 'RQ2', 'HIL', 'PID', 'O1-F05', '0.5', 'final_hil', gain_set='A-PID/G00',
+                  replaces_run_uid='' if k else lost_f)
             step(out_dir, 'run')
             tick(75)
             # C9 (e) (S05 §8.1; Liam 30/11 at THESIS "Hoi CODE, lam du"): the second final HIL run has a table
             # quantity and an appendix quantity that are not finite in its scorer file: no number in the table
             nf = dict(e_bao_max=float('nan'), stop_x=float('inf')) if k else None
+            # C9 (g): the first one's esp_pi_ppm is the mapper's estimate on raw packets of an ESP32 clock 35 ppm fast
             end(out_dir, 'dat', completed=1, e_perp_max=0.05,
-                **judged(f'fh_{k}', 'HIL', 'dat', fake_gate(), score_more=nf))   # B81-2: final_hil asks the boot too
+                **judged(f'fh_{k}', 'HIL', 'dat', fake_gate(), score_more=nf,
+                         esp_ppm=None if k else 35.0))                 # B81-2: final_hil asks the boot too
         lost, fin = None, []
         # final on the car; the lost run is replaced. The chua_ket_luan run: one way of using the frames did not
         # complete (suspect frames as gaps), so G1 is inconclusive and the two frame domains differ (B81-3)
