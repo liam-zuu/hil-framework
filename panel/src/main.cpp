@@ -326,6 +326,7 @@ static const char *scr_name(app_screen_t s)
     case APP_SCR_RUN:    return "RUN";
     case APP_SCR_RESULT: return "RESULT";
     case APP_SCR_FAULT:  return "FAULT";
+    case APP_SCR_PINMAP: return "PINMAP";
     }
     return "?";
 }

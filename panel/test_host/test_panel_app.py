@@ -24,6 +24,7 @@ lib.app_run.restype, lib.app_run.argtypes = ct.c_uint16, [ct.c_void_p]
 lib.app_host_ota_request.restype, lib.app_host_ota_request.argtypes = ct.c_bool, [ct.c_void_p]
 lib.app_home_n.restype, lib.app_home_n.argtypes = ct.c_int, [ct.c_void_p]
 lib.app_is_update.restype, lib.app_is_update.argtypes = ct.c_bool, [ct.c_void_p, ct.c_int]
+lib.app_is_pinmap.restype, lib.app_is_pinmap.argtypes = ct.c_bool, [ct.c_void_p, ct.c_int]
 lib.app_update.restype, lib.app_update.argtypes = None, [ct.c_void_p, ct.c_uint32]
 lib.app_screen.restype, lib.app_screen.argtypes = ct.c_int, [ct.c_void_p, ct.c_uint32]
 lib.app_buttons.restype, lib.app_buttons.argtypes = None, [ct.c_void_p, ct.c_uint8, ct.c_uint32]
@@ -34,7 +35,7 @@ lib.app_result.restype, lib.app_result.argtypes = ct.c_int, [ct.c_void_p]
 class AppView(ct.Structure):
     _fields_ = [('screen', ct.c_int), ('cursor', ct.c_uint8), ('sid', ct.c_uint32),
                 ('profiles_gen', ct.c_uint32), ('result_profile', ct.c_uint8), ('result_run', ct.c_uint16),
-                ('start_reset', ct.c_bool), ('start_ok', ct.c_bool)]
+                ('start_reset', ct.c_bool), ('start_ok', ct.c_bool), ('pin_page', ct.c_uint8), ('pin_sel', ct.c_uint8)]
 
 
 lib.app_view.restype, lib.app_view.argtypes = AppView, [ct.c_void_p, ct.c_uint32]
@@ -43,7 +44,7 @@ lib.app_drawing.restype, lib.app_drawing.argtypes = None, [ct.c_void_p]
 NOT_VERIFIED, WAITING, FRESH = range(3)
 
 NAV, NAV_BACK, SELECT, START, STOP = 1, 2, 4, 8, 16
-NOLINK, HOME, RUN, RESULT, FAULT = range(5)
+NOLINK, HOME, RUN, RESULT, FAULT, PINMAP = range(6)
 
 
 class AppBench:
@@ -404,6 +405,10 @@ def test_buttons_do_nothing_on_run_and_no_link_except_stop(ev):
     b = AppBench()
     b.step(1)
     assert b.screen == NOLINK and b.press(ev) == []         # frames of the press itself (Q7)
+    if ev == NAV:                                       # NAV on NO LINK opens the PIN MAP (Liam 30/11)
+        assert b.screen == PINMAP
+        b.press(STOP)
+        assert b.screen == NOLINK
     b.step(150)
     b.press(START)
     b.step(30)
@@ -957,16 +962,18 @@ def _to_update(b):
     for _ in range(3):
         b.press(NAV)
         b.draw()
-    assert b.cursor == 3 and lib.app_is_update(b.app, 3) and lib.app_home_n(b.app) == 4
+    assert b.cursor == 3 and lib.app_is_update(b.app, 3) and lib.app_home_n(b.app) == 5
 
 
-def test_update_panel_is_the_last_home_entry_and_nav_wraps_through_it():
+def test_update_panel_then_pin_map_end_the_home_list_and_nav_wraps_through_them():
     b = ready()
     _to_update(b)
     b.press(NAV)
+    assert b.cursor == 4 and lib.app_is_pinmap(b.app, 4)
+    b.press(NAV)
     assert b.cursor == 0
     b.press(NAV_BACK)
-    assert b.cursor == 3
+    assert b.cursor == 4
 
 
 def test_start_on_update_panel_asks_for_ota_and_sends_nothing_to_the_pi():
@@ -1015,3 +1022,116 @@ def test_update_panel_press_waits_for_the_drawn_cursor():
     assert b.cursor == 3
     assert b.press(START) == [] and not lib.app_host_ota_request(b.app)
     assert b.msg in ('Cursor moved: press again', 'Screen changing: press again')
+
+
+# ---- PIN MAP (Liam 30/11 at CODE_HOPHIL and CODE_PANEL) ---------------------------------
+
+def _drawn_press(b, ev):
+    out = b.press(ev)
+    b.draw()
+    return out
+
+
+def test_pin_map_is_the_last_home_entry_and_opens_locally():
+    b = ready()
+    b.run.h7 = False                                     # local: needs neither the H7 nor a test
+    b.step(10)
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    assert b.cursor == 4 and lib.app_is_pinmap(b.app, 4) and lib.app_start_allowed(b.app, 4, b.t)
+    assert _drawn_press(b, SELECT) == [] and b.screen == PINMAP     # nothing sent to the Pi
+    v = b.view()
+    assert (v.screen, v.pin_page, v.pin_sel) == (PINMAP, 0, 0)
+    out = b.press(STOP)                                  # P1: STOP still goes to the Pi, and closes
+    assert [f[8] for f in out] == [pp.CMD_STOP] and b.screen == HOME
+
+
+def test_start_on_pin_map_entry_opens_it_too():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    assert _drawn_press(b, START) == [] and b.screen == PINMAP and not lib.app_host_ota_request(b.app)
+
+
+def test_nav_on_no_link_opens_pin_map_without_the_pi():
+    b = AppBench()
+    b.drop = lambda f: True                              # no RPi5 at all
+    b.step(10)
+    assert b.screen == NOLINK
+    _drawn_press(b, NAV)
+    assert b.screen == PINMAP
+    assert _drawn_press(b, SELECT_HOLD) == [] and not lib.app_host_ota_request(b.app)   # no OTA from the map
+    b.press(STOP)
+    assert b.screen == NOLINK
+
+
+def test_link_led_still_blinks_under_pin_map_on_no_link():
+    b = AppBench()
+    b.drop = lambda f: True
+    b.step(10)
+    _drawn_press(b, NAV)
+    assert b.screen == PINMAP
+    states = {lib.app_link_led(b.app, t) for t in range(b.t, b.t + 1000, 100)}
+    assert states == {True, False}
+
+
+def test_overview_pair_choice_waits_for_the_drawn_cursor_then_pages_wrap():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    _drawn_press(b, SELECT)
+    b.press(NAV)                                         # pair 1, not drawn yet
+    b.press(SELECT)
+    assert b.view().pin_page == 0 and b.msg == 'Cursor moved: press again'
+    b.draw()
+    _drawn_press(b, SELECT)
+    assert b.view().pin_page == 2                        # bars 2 + 4
+    _drawn_press(b, NAV)
+    assert b.view().pin_page == 3                        # bars 3 + 6
+    _drawn_press(b, NAV)
+    assert b.view().pin_page == 1                        # wraps to bars 1 + 5
+    _drawn_press(b, NAV_BACK)
+    assert b.view().pin_page == 3
+    _drawn_press(b, SELECT)                              # back to the overview, on that pair
+    v = b.view()
+    assert (v.pin_page, v.pin_sel) == (0, 2)
+    _drawn_press(b, NAV_BACK)
+    assert b.view().pin_sel == 1
+
+
+def test_page_change_not_drawn_takes_no_other_button():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    _drawn_press(b, SELECT)
+    _drawn_press(b, SELECT)                              # open pair 0 (drawn)
+    b.press(NAV)                                         # page 2, not drawn
+    b.press(NAV)
+    assert b.view().pin_page == 2 and b.msg == 'Screen changing: press again'
+
+
+def test_a_run_of_the_pi_closes_the_pin_map():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    _drawn_press(b, SELECT)
+    assert b.screen == PINMAP
+    assert b.run.start(0) == pp.RES_OK                   # e.g. START from the web page
+    b.step(80)
+    assert b.screen in (RUN, RESULT) and not b.view().pin_page
+    b.step(300)
+    assert b.screen == RESULT
+    _drawn_press(b, NAV)                                 # close the RESULT
+    b.step(2)
+    assert b.screen == HOME                              # the map stays closed after the run
+
+
+def test_cursor_on_a_local_entry_stays_on_it_when_the_list_changes():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    assert lib.app_is_pinmap(b.app, b.cursor)
+    f = pp.encode_profile(b.panel.sid, 0, 1, 'X')       # same session, list of one
+    lib.pp_client_on_frame(b.panel._c, f, len(f), b.t)
+    lib.app_update(b.app, b.t)
+    assert b.panel.profile_count == 1 and b.cursor == 2 and lib.app_is_pinmap(b.app, 2)

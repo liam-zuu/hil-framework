@@ -23,6 +23,7 @@
 #include "fonts/ui_font_bold.h"
 #include "fonts/ui_font_head.h"
 #include "fonts/ui_font_small.h"
+#include "pin_map_data.h"
 #include "pins.h"
 
 namespace {
@@ -278,7 +279,7 @@ void firmware_line(const pp_client_t *c)
  * here: elsewhere a profile index is always one of the RPi5's tests. */
 const char *home_name(const app_t *a, int i)
 {
-    return app_is_update(a, i) ? "UPDATE PANEL" : ui_profile_name(a->c, i);
+    return app_is_update(a, i) ? "UPDATE PANEL" : app_is_pinmap(a, i) ? "PIN MAP" : ui_profile_name(a->c, i);
 }
 
 void scr_home(const PanelView &v)
@@ -295,6 +296,8 @@ void scr_home(const PanelView &v)
     int n = app_home_n(v.a);                    /* + UPDATE PANEL (design 7) */
     if (app_is_update(v.a, v.a->cursor))
         text_r(468, 56, "START = update panel", ui_font_small, BLUE_T, BG);
+    else if (app_is_pinmap(v.a, v.a->cursor))
+        text_r(468, 56, "SELECT = open pin map", ui_font_small, BLUE_T, BG);
     else if (v.a->cursor < n_pi && c->has_extra && v.a->cursor == c->extra.reset_index)
         text_r(468, 56, "START = reset DUT", ui_font_small, BLUE_T, BG);
     bool ready = app_start_allowed(v.a, v.a->cursor, v.now);
@@ -593,6 +596,154 @@ void scr_fault(const PanelView &v)
     text_c(240, 250, "STOP  Acknowledge", ui_font_small, RED_PALE, RED_BG);
 }
 
+/* ---- PIN MAP (Liam 30/11) ------------------------------------------------------------
+ * The six 2 x 14 bars of the HIL box (data: pin_map_data.h, generated from the assembly record).
+ * Drawn turned as seen from the panel: the panel sits left of bars 1, 2, 3 with the top of the
+ * screen facing them (Liam 30/11 at CODE_PANEL). On the box a bar runs top -> bottom with hole 1
+ * at the top, odd holes on its left: turned, a bar runs left -> right, hole 1 at the left, odd
+ * holes on the lower line, even holes on the upper line; the near column (1, 2, 3) is the lower
+ * row, the far column (5, 4, 6) the upper row. Colours (Liam 30/11, first PC render: "cho xám
+ * hết, nguồn 3.3V, 5V và GND giữ màu"): every signal pin grey, power red / orange / black, an
+ * empty hole dark grey; a 4-colour legend on the overview; the pin name only, no board place
+ * ("bỏ luôn cái 12.57 xám xám đi"); about 90 % of the first size ("nhìn muốn tràn ra ngoài"). */
+
+const uint16_t PM_SIG_COL = rgb(0x9CA3AF), PM_3V3_COL = rgb(0xD62728), PM_5V_COL = rgb(0xFF7F0E),
+               PM_GND_COL = rgb(0x111111), PM_FREE_COL = rgb(0x4B5563), PM_BODY = rgb(0x2B2F36),
+               PM_RING = rgb(0xD1D5DB);
+const int PM_NEAR[APP_PIN_PAIRS] = {1, 2, 3}, PM_FAR[APP_PIN_PAIRS] = {5, 4, 6};
+const char *const PM_BAR_NAME[6] = {"Bar 1", "Bar 2", "Bar 3", "Bar 4", "Bar 5 Pi", "Bar 6 power"};
+
+uint16_t pm_fill(const PmHole &h)
+{
+    switch (h.kind) {
+    case PM_3V3: return PM_3V3_COL;
+    case PM_5V:  return PM_5V_COL;
+    case PM_GND: return PM_GND_COL;
+    case PM_FREE: return PM_FREE_COL;
+    default:     return PM_SIG_COL;                /* H7 and RPi5 pins alike */
+    }
+}
+
+/* a dot; GND gets a light ring so black shows on the dark bar */
+void pm_dot(int x, int y, int r, const PmHole &h)
+{
+    if (h.kind == PM_GND) {
+        g->fillSmoothCircle(x, y, r, PM_RING, PM_BODY);
+        g->fillSmoothCircle(x, y, r - 1, PM_GND_COL, PM_RING);
+    } else {
+        g->fillSmoothCircle(x, y, r, pm_fill(h), PM_BODY);
+    }
+}
+
+uint16_t pm_name_col(const PmHole &h)
+{
+    switch (h.kind) {
+    case PM_3V3: return rgb(0xFCA5A5);
+    case PM_5V:  return rgb(0xFDBA74);
+    case PM_GND: return MUTED;
+    case PM_FREE: return DIM;
+    default:     return TXT;
+    }
+}
+
+/* small bar of the overview: 14 columns x 2 lines of dots, hole 1 at the left */
+void pm_mini_bar(int bar, int x0, int yc)
+{
+    card(x0, yc - 13, 133, 26, 6, PM_BODY, BG);
+    for (int hole = 1; hole <= 28; hole++) {
+        int x = x0 + 8 + ((hole - 1) / 2) * 9, y = hole % 2 ? yc + 5 : yc - 5;
+        pm_dot(x, y, 3, PM_BARS[bar - 1][hole - 1]);
+    }
+}
+
+void pm_legend(int x, int y, uint16_t fill, bool ring, const char *s)
+{
+    if (ring)
+        card(x - 1, y - 12, 16, 16, 4, PM_RING, BG);
+    card(x, y - 11, 14, 14, 3, fill, ring ? PM_RING : BG);
+    text(x + 20, y, s, ui_font_body, TXT, BG);
+}
+
+void scr_pinmap_overview(const PanelView &v)
+{
+    text(12, 26, "PIN MAP", ui_font_head, TXT, BG);
+    text_r(468, 24, "NAV pair  " DOT "  SELECT open  " DOT "  STOP exit", ui_font_small, MUTED, BG);
+    for (int p = 0; p < APP_PIN_PAIRS; p++) {
+        int cx = 80 + p * 160, x0 = cx - 66;
+        if (p == v.a->pin_sel)
+            card_line(cx - 71, 52, 142, 182, 10, ROW_SEL, BLUE, BG);
+        uint16_t bg = p == v.a->pin_sel ? ROW_SEL : BG;
+        int far = PM_FAR[p], near = PM_NEAR[p];
+        text_c(cx, 76, PM_BAR_NAME[far - 1], ui_font_bold, TXT, bg);
+        pm_mini_bar(far, x0, 100);
+        text_c(cx, 158, PM_BAR_NAME[near - 1], ui_font_bold, TXT, bg);
+        pm_mini_bar(near, x0, 182);
+        if (p == v.a->pin_sel)
+            text_c(cx, 222, "SELECT = open", ui_font_small, BLUE_T, bg);
+    }
+    /* legend (Liam 30/11: "để 4 ô màu, mỗi ô ghi ví dụ 5V, GND, 3.3V, GPIO") */
+    pm_legend(56, 280, PM_5V_COL, false, "5V");
+    pm_legend(156, 280, PM_GND_COL, true, "GND");
+    pm_legend(266, 280, PM_3V3_COL, false, "3.3V");
+    pm_legend(376, 280, PM_SIG_COL, false, "GPIO");
+}
+
+/* label of one hole: the pin name only (Liam 30/11: "bỏ luôn cái 12.57 xám xám đi ... có tên của
+ * GPIO là được rồi"), centred on x, kept inside the glass */
+void pm_label(int x, int base, const PmHole &h)
+{
+    int w = width_of(h.name, ui_font_small);
+    int cx = std::min(std::max(x, w / 2 + 2), W - 2 - w / 2);
+    text_c(cx, base, h.name, ui_font_small, pm_name_col(h), BG);
+}
+
+/* one bar across the glass: band from y0, about 100 px high (two label levels above, the bar,
+ * two below). Columns 29 px apart; a name is up to ~45 px wide, so neighbouring columns put
+ * theirs on two levels (zigzag). */
+void pm_bar(int bar, int y0)
+{
+    const int lab_h = 15, body_top = y0 + 30, dot_top = y0 + 41, dot_bot = y0 + 60;
+    char num[2] = {(char)('0' + bar), 0};
+    text(26, dot_bot + 1, num, ui_font_head, TXT, BG);
+    card(48, body_top, 411, 41, 9, PM_BODY, BG);
+    for (int j = 0; j < 14; j++) {
+        int x = 64 + 29 * j;
+        int lv = j % 2;
+        const PmHole &even = PM_BARS[bar - 1][2 * j + 1], &odd = PM_BARS[bar - 1][2 * j];
+        pm_label(x, y0 + 10 + (1 - lv) * lab_h, even);           /* upper line: labels above */
+        pm_label(x, y0 + 85 + lv * lab_h, odd);                  /* lower line: labels below */
+        for (int k = 0; k < 2; k++) {
+            int hole = 2 * j + 2 - k, y = k ? dot_bot : dot_top;
+            const PmHole &h = PM_BARS[bar - 1][hole - 1];
+            pm_dot(x, y, 9, h);
+            char s[4];
+            snprintf(s, sizeof s, "%d", hole);
+            uint16_t fill = pm_fill(h);
+            text_c(x, y + 5, s, ui_font_small, fill == PM_SIG_COL ? BG : WHITE, fill);   /* dark on light grey */
+        }
+    }
+}
+
+void scr_pinmap_pair(const PanelView &v)
+{
+    int p = v.a->pin_page - 1, far = PM_FAR[p], near = PM_NEAR[p];
+    char t[32];
+    snprintf(t, sizeof t, "Bar %d + Bar %d", near, far);
+    text(26, 18, t, ui_font_bold, TXT, BG);
+    text_r(459, 18, "NAV next  " DOT "  SELECT back  " DOT "  STOP exit", ui_font_small, MUTED, BG);
+    pm_bar(far, 46);
+    g->drawFastHLine(26, 164, 433, DIV);        /* which labels belong to which bar */
+    pm_bar(near, 176);
+}
+
+void scr_pinmap(const PanelView &v)
+{
+    if (v.a->pin_page == 0)
+        scr_pinmap_overview(v);
+    else
+        scr_pinmap_pair(v);
+}
+
 }  // namespace
 
 const char *ui_profile_name(const pp_client_t *c, int i)
@@ -679,6 +830,9 @@ uint32_t ui_signature(const PanelView &v)
         }
     } else if (s == APP_SCR_NOLINK && app_proto_mismatch(v.a, v.now)) {
         fnv(&v.a->proto_foreign_ver, sizeof v.a->proto_foreign_ver);
+    } else if (s == APP_SCR_PINMAP) {
+        fnv(&v.a->pin_page, sizeof v.a->pin_page);
+        fnv(&v.a->pin_sel, sizeof v.a->pin_sel);
     }
     /* field by field: struct padding is not hashed (data age alone is not worth a redraw) */
     if (c->has_st) {
@@ -734,15 +888,21 @@ void ui_draw(const PanelView &v)
         g_spr.fillSprite(BG);
     else
         g->fillScreen(BG);
-    health_bar(v);
-    switch (app_screen(v.a, v.now)) {
-    case APP_SCR_NOLINK: scr_nolink(v); break;
-    case APP_SCR_HOME:   scr_home(v); break;
-    case APP_SCR_RUN:    scr_run(v); break;
-    case APP_SCR_RESULT: scr_result(v); break;
-    case APP_SCR_FAULT:  scr_fault(v); break;
+    app_screen_t s = app_screen(v.a, v.now);
+    if (s == APP_SCR_PINMAP) {
+        scr_pinmap(v);                          /* the whole glass: no health bar, no footer */
+    } else {
+        health_bar(v);
+        switch (s) {
+        case APP_SCR_NOLINK: scr_nolink(v); break;
+        case APP_SCR_HOME:   scr_home(v); break;
+        case APP_SCR_RUN:    scr_run(v); break;
+        case APP_SCR_RESULT: scr_result(v); break;
+        case APP_SCR_FAULT:  scr_fault(v); break;
+        case APP_SCR_PINMAP: break;
+        }
+        footer(v);
     }
-    footer(v);
     if (g_spr_ok)
         g_spr.pushSprite(0, 0);
 }
