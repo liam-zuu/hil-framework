@@ -70,11 +70,19 @@ def _o1_panel() -> Tuple[str, ...]:
 
 O1_PANEL = _o1_panel()
 DEMO_BASE = 'O1-F05'
-DEMO_NAMES = ('DEMO-ENC', 'DEMO-IMU', 'DEMO-GYRO', 'DEMO-JAM')
+# All 11 faults of fault_schedule.FAULTS (Liam 30/11 at CODE: "vậy giờ chốt sẽ dùng đủ 11 lỗi trên panel"):
+# signal faults, then plant faults; levels and their sources in each panel_faults/<name>.csv.
+DEMO_NAMES = ('DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO', 'DEMO-IBUS',
+              'DEMO-JAM', 'DEMO-SLIP', 'DEMO-SLIP-ZONE', 'DEMO-BATT', 'DEMO-DRAG', 'DEMO-LOAD')
+# DEMO-IBUS needs the H7 part of the iBUS loss: run_hil.py refuses ibus_loss on the bench until
+# fault_schedule.IBUS_LOSS_H7 is True, so the panel lists it only from then on (panel_tests).
+DEMO_NEEDS_IBUS_H7 = ('DEMO-IBUS',)
 # run_hil.py --mock refuses the others (IMU source, traction plant needed: Sol PDS-10, 28/11)
 DEMO_MOCK = ('DEMO-ENC',)
 # RUN banner text, English like the panel screens (Liam 28/11 at CODE_PANEL: "dùng tiếng anh full nhé")
-FAULT_NAMES = {'enc_loss': 'ENC LOSS', 'imu_loss': 'IMU LOSS', 'gyro_scale': 'GYRO SCALE', 'wheel_jam': 'WHEEL JAM'}
+FAULT_NAMES = {'enc_loss': 'ENC LOSS', 'imu_loss': 'IMU LOSS', 'imu_delay': 'IMU DELAY', 'gyro_scale': 'GYRO SCALE',
+               'ibus_loss': 'RC LOSS', 'wheel_jam': 'WHEEL JAM', 'mu_time': 'LOW GRIP', 'mu_zone': 'SLIP ZONE',
+               'batt_sag': 'BATT SAG', 'body_drag': 'BODY DRAG', 'load_dist': 'LOAD PUSH'}
 _WHEEL_TARGET = ('enc_loss', 'wheel_jam')   # the wheel is named; imu / gz targets are implied by the name
 RESET_DUT = 'RESET DUT'
 DUT_RESET_GPIO = 27
@@ -125,8 +133,10 @@ def panel_tests(mock: bool = False) -> List[Tuple[str, List[str]]]:
     from trajectory_pub import GROUP_A
     tests = [(tid, ['--test', tid]) for tid in GROUP_A]
     tests += [(tid, ['--o1', tid]) for tid in O1_PANEL]
+    names = DEMO_MOCK if mock else tuple(n for n in DEMO_NAMES
+                                         if fault_schedule.IBUS_LOSS_H7 or n not in DEMO_NEEDS_IBUS_H7)
     tests += [(name, ['--o1', DEMO_BASE, '--faults', os.path.join(HERE, 'panel_faults', name + '.csv')])
-              for name in (DEMO_MOCK if mock else DEMO_NAMES)]
+              for name in names]
     tests.append((RESET_DUT, []))
     return tests
 

@@ -35,6 +35,15 @@ def daemon(tmp_path, **kwargs):
     ('DEMO-IMU', 'imu_loss', 'imu', 7000, {}),
     ('DEMO-GYRO', 'gyro_scale', 'gz', 9000, {'s': Fraction('0.3')}),
     ('DEMO-JAM', 'wheel_jam', 'FL', 7000, {'b': Fraction('0.04'), 'tc': Fraction('0.20')}),
+    # Liam 30/11 at CODE: all 11 faults on the panel; levels from FAULT_C7 (sources in each CSV)
+    ('DEMO-IMU-DELAY', 'imu_delay', 'imu', 9000, {'d_ms': 100}),
+    ('DEMO-SLIP', 'mu_time', 'all', 9000, {'mu': Fraction('0.0545')}),
+    ('DEMO-SLIP-ZONE', 'mu_zone', 'all', 12000, {'x0': Fraction('-0.7'), 'x1': Fraction(0), 'y0': Fraction('0.55'),
+                                                  'y1': Fraction('1.1'), 'mu': Fraction('0.0545')}),
+    ('DEMO-BATT', 'batt_sag', 'batt', 13000, {'v1': Fraction('7.44'), 'ramp_ms': 7000}),
+    ('DEMO-DRAG', 'body_drag', 'body', 13000, {'F': Fraction('3.3')}),
+    ('DEMO-LOAD', 'load_dist', 'body', 13000, {'F0': Fraction('2.5'), 'rate': Fraction('0.8'), 'Fmax': Fraction('1.5'),
+                                               'sigma': Fraction('1.6'), 'seed': 0, 'dir_deg': Fraction(0)}),
 ])
 def test_schedules_load_on_default_o1_plant(monkeypatch, name, fault, target, end_ms, params):
     args = dict(hd.panel_tests())[name]
@@ -55,7 +64,8 @@ def test_mock_lists_only_the_demos_run_hil_mock_accepts(monkeypatch, tmp_path):
     # Sol PDS-10: --mock refuses DEMO-IMU, DEMO-GYRO (IMU source) and DEMO-JAM (traction plant)
     mock_names = [name for name, _ in hd.panel_tests(mock=True)]
     assert [n for n in mock_names if n.startswith('DEMO-')] == list(hd.DEMO_MOCK) == ['DEMO-ENC']
-    assert [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')] == list(hd.DEMO_NAMES)
+    assert [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')] == [
+        n for n in hd.DEMO_NAMES if n not in hd.DEMO_NEEDS_IBUS_H7]
     args = dict(hd.panel_tests(mock=True))['DEMO-ENC']
     monkeypatch.setattr(sys, 'argv', ['run_hil.py', *args, '--finite-run', '--mock', '--frame-log', 'frames.npz',
                                      '--step-log', 'steps.csv'])
@@ -530,3 +540,40 @@ def test_without_ip_no_logger_and_both_starts_refused_until_check_finishes(tmp_p
     finally:
         release.set()
         assert d.shutdown()
+
+
+def test_every_fault_has_one_demo_and_a_banner_name():
+    # Liam 30/11 at CODE: "vậy giờ chốt sẽ dùng đủ 11 lỗi trên panel"
+    faults = []
+    for name in hd.DEMO_NAMES:
+        path = Path(hd.HERE) / 'panel_faults' / (name + '.csv')
+        rows = fault_schedule.parse(path.read_text(encoding='utf-8'))
+        assert len(rows) == 1 and rows[0].id == name and rows[0].start_ms == 4000
+        faults.append(rows[0].fault)
+    assert sorted(faults) == sorted(fault_schedule.FAULTS) and len(faults) == 11
+    assert set(hd.FAULT_NAMES) == set(fault_schedule.FAULTS)
+    assert all(len(n) <= pp.NAME_LEN and n.isascii() for n in hd.DEMO_NAMES)
+
+
+def test_banner_fits_for_every_fault():
+    d = hd.HilDaemon.__new__(hd.HilDaemon)
+    d.state = pp.ST_RUN
+    for name in hd.DEMO_NAMES:
+        path = Path(hd.HERE) / 'panel_faults' / (name + '.csv')
+        row, = fault_schedule.parse(path.read_text(encoding='utf-8'))
+        d._fault_rows = (row,)
+        d._run_ns = time.monotonic_ns() - row.start_ms * 1_000_000
+        text = d._fault_text()
+        assert text.startswith(hd.FAULT_NAMES[row.fault]) and text.endswith('s left') and len(text) <= 22, text
+
+
+def test_ibus_demo_listed_only_with_the_h7_part(monkeypatch):
+    assert fault_schedule.IBUS_LOSS_H7 is False
+    assert 'DEMO-IBUS' not in dict(hd.panel_tests())
+    monkeypatch.setattr(fault_schedule, 'IBUS_LOSS_H7', True)
+    args = dict(hd.panel_tests())['DEMO-IBUS']
+    names = [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')]
+    assert names == list(hd.DEMO_NAMES)
+    duration, _ = o1_tasks.task('O1-F05')
+    row, = fault_schedule.load(args[args.index('--faults') + 1], round(duration * 1000), 'plant', 'traction').rows
+    assert (row.fault, row.target, row.start_ms, row.end_ms) == ('ibus_loss', 'ibus', 4000, 5000)
