@@ -148,6 +148,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -2844,10 +2845,71 @@ def load_rel(a, frames, track, fsha, esha, task, hs, nhieu=False):
     return rel
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else list(argv)
-    if argv and argv[0] in ('cua-so', 'tham-chieu'):
-        return main_rel(argv)
+def campaign_node(a, score, track, events, track_sha):
+    """Record the scoring inputs needed by the campaign grid while the scorer has them."""
+    block = score['khung_tuong_doi_v1']
+    if not track or track.get('frames_sha256') != score['frames_sha256']:
+        raise ValueError('campaign scoring needs track.json of the scored frames')
+    src = block['nguon']
+    names = {'tham_chieu_v1': 'tham_chieu', 'cua_so_v1': 'cua_so', 'c8b_a6_v2': 'a6',
+             'xoay_v1': 'xoay_q', 'lan_lap_v1': 'lan_lap', 'truc_xe_v1': 'truc_xe', 'c8b_khoa_v5': 'khoa'}
+    refs = {names[k]: v for k, v in src.items()}
+    base = os.path.dirname(os.path.abspath(a.frames))
+    session = os.path.join(base, track['session'])
+    lich = os.path.join(base, track['lich_file'])
+    tap = a.tap_moc or os.path.join(os.path.dirname(lich), 'tap_moc.json')
+    refs['track'] = dict(duong_dan=os.path.join(base, 'track.json'), sha256=track_sha)
+    if a.sender:
+        refs['sender'] = dict(duong_dan=os.path.abspath(a.sender), sha256=score['sender_sha256'])
+    for role, path, expected in (
+            ('session', session, track['session_sha256']), ('lich_moc', lich, track['lich_file_sha256']),
+            ('u_so', a.u_so, track['u_so_sha256']), ('tap_moc', tap, ctd.read_json(lich)['tap_moc_file_sha256']),
+            ('frames', a.frames, score['frames_sha256']), ('esp32', a.esp32, score['esp32_sha256']),
+            ('esp32_events', events, score['events_sha256']), ('gio', a.gio_c8b, block['gio_sha256']),
+            ('cau_hinh_cham', a.hang_so, score['hang_so']['sha256'])):
+        if not path or cm.sha256(path) != expected:
+            raise ValueError(f'campaign source {role} differs from the scoring')
+        refs[role] = dict(duong_dan=os.path.abspath(path), sha256=expected)
+    ses = ctd.read_json(session)
+    t0 = score['t0_log_us']
+    if not float(t0).is_integer() or not _hex64(track.get('video_sha256')):
+        raise ValueError('campaign scoring needs an integral t0_log_us and the tracked video SHA')
+    calibration = {'a6', 'xoay_q', 'truc_xe', 'khoa', 'session', 'cau_hinh_cham'}
+    run = dict(task=a.task, lan_cham=a.lan_cham, cung_buoi_12b=a.cung_buoi_12b == 'true',
+               t0_log_us=int(t0), frames_sha256=score['frames_sha256'], esp32_sha256=score['esp32_sha256'],
+               video_sha256=track['video_sha256'])
+    if a.doan_buoi:
+        import c7_kiem_cheo as kc
+        kc_file, tk_file = a.doan_buoi
+        result, kc_sha = kc.load_json_sha(kc_file)
+        tk, tk_sha = kc.load_json_sha(tk_file)
+        if result.get('version') != kc.VERSION or result.get('thu') or tk.get('kiem_cheo_sha256') != kc_sha:
+            raise ValueError('--doan-buoi needs matching kiem_cheo and tung_khung results')
+        kc.check_ident(result, tk)
+        segment, opening, closing = kc.campaign_segment(result, kc.checked_plan(tk), a.luot_id)
+        checked = tk['luot'][a.luot_id]
+        base_track, base_sha = kc.load_json_sha(checked['duong_dan']['track'])
+        if (base_sha != checked['nguon']['track_sha256'] or base_track['video_sha256'] != run['video_sha256']
+                or track['u_so_sha256'] != tk['u_so_sha256'] or (a.lan_cham == 'H0' and base_sha != track_sha)):
+            raise ValueError('campaign track differs from the planned run')
+        session_sha, clip_sha = ((opening, segment['h_mo_sha256']) if a.lan_cham == 'H0'
+                                 else (closing, segment['h_dong_sha256']))
+        if track['session_sha256'] != session_sha or ses.get('video_sha256') != clip_sha:
+            raise ValueError('campaign session differs from the planned calibration clip')
+        run['doan_buoi'] = segment
+        for role, path, digest in (('kiem_cheo', kc_file, kc_sha), ('tung_khung', tk_file, tk_sha),
+                                   ('ke_hoach', tk['ke_hoach']['file'], tk['ke_hoach']['sha256'])):
+            refs[role] = dict(duong_dan=os.path.abspath(path), sha256=digest)
+            calibration.add(role)
+    block.update(luot=run,
+                 cau_hinh_cham_sha256=score['hang_so']['sha256'],
+                 nguon_chien_dich=[dict(vai_tro=r, pham_vi='hieu_chuan' if r in calibration else 'luot', **ref)
+                                   for r, ref in sorted(refs.items())],
+                 car_pose=dict(tag_offset=track['tag_offset'], side_m=ses['car_side_m'], h_m=ses['tag_h_m'],
+                               kappa=ses['kappa'], phien_ban=ses['car_pose_version']))
+
+
+def scoring_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--frames', required=True)
     ap.add_argument('--esp32', required=True, help='agv_logger CSV of the run (segments file beside it)')
@@ -2877,8 +2939,26 @@ def main(argv=None):
                     help='u_moc_khung.jsonl: score the frames moved to their worst refit (c7_u_moc manifest, '
                          'dependence check; never a scoring of the run: write it outside the C8 folder)')
     ap.add_argument('--khung-nhieu-loai', default=None, choices=('xy', 'psi'))
-    a = ap.parse_args(argv)
+    ap.add_argument('--lan-cham', choices=('H0', 'H1'), help='record the identity inputs of a campaign grid node')
+    ap.add_argument('--doan-buoi', nargs=2, metavar=('KIEM_CHEO', 'TUNG_KHUNG'),
+                    help='identify the calibration clips of --luot-id from the checked session plan (H0 and H1)')
+    ap.add_argument('--cung-buoi-12b', choices=('true', 'false'), help='whether 12b was in the session of the run')
+    ap.add_argument('--u-so', help='u_so.json used to track the campaign frames')
+    ap.add_argument('--tap-moc', help='defaults to tap_moc.json beside the final schedule')
+    return ap
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ('cua-so', 'tham-chieu'):
+        return main_rel(argv)
+    a = scoring_parser().parse_args(argv)
     try:
+        if a.doan_buoi and not a.luot_id:
+            raise ValueError('--doan-buoi needs --luot-id')
+        if any((a.lan_cham, a.cung_buoi_12b, a.u_so, a.tap_moc, a.doan_buoi)) and not all(
+                (a.lan_cham, a.cung_buoi_12b, a.u_so, a.gio_c8b, a.tuong_doi)):
+            raise ValueError('campaign nodes need --lan-cham, --cung-buoi-12b, --u-so, --gio-c8b and --tuong-doi')
         if (a.khung_nhieu or a.khung_nhieu_loai) and not (a.khung_nhieu and a.khung_nhieu_loai and a.tuong_doi):
             raise ValueError('--khung-nhieu and --khung-nhieu-loai go together, with --tuong-doi')
         for p in (a.out, a.rows):
@@ -2890,10 +2970,13 @@ def main(argv=None):
             x0, y0, h = cm._pair(a.k_start, 3, '--k-start')
             ks = (x0, y0, math.radians(h))
         tj = os.path.join(os.path.dirname(os.path.abspath(a.frames)), 'track.json')
-        track_info = None
+        track_info = track_sha = None
         if os.path.isfile(tj):
-            with open(tj, encoding='utf-8') as f:
-                track_info = json.load(f)
+            with open(tj, 'rb') as f:
+                track_bytes = f.read()
+            track_info = json.loads(track_bytes.decode('utf-8'))
+            if a.lan_cham:
+                track_sha = hashlib.sha256(track_bytes).hexdigest()
         fsha = cm.sha256(a.frames)
         if (a.gio_c8b is None) != (a.nut is None):
             raise ValueError('--gio-c8b and --nut go together')
@@ -2946,6 +3029,8 @@ def main(argv=None):
                    events_file=os.path.basename(evp) if evp else None, events_sha256=cm.sha256(evp) if evp else None)
         if nhieu is not None:
             out['khung_nhieu'] = nhieu
+        if a.lan_cham and not nhieu and (out.get('khung_tuong_doi_v1') or {}).get('mien_phai_phu'):
+            campaign_node(a, out, track_info, evp, track_sha)
     except Exception as exc:            # CS1-6: any error ends with exit 2, never a traceback without a verdict
         print(f'c7_score: {type(exc).__name__}: {exc}', file=sys.stderr)
         print('#ket_qua,ma=2')

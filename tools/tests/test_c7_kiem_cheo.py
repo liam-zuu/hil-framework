@@ -3139,6 +3139,28 @@ def test_segment_plan_order_and_roles():
     assert kc.vai_tro({}) == kc.CLIPS_REQUIRED and kc.vai_tro(dict(doan=dict(vai_tro_co=['H_b', 'H_a']))) == ('H_a', 'H_b')
 
 
+def test_x3v2_1_tung_khung_mid_clip_changes_the_scoring_interval(tmp_path):
+    args, out = _tk_two(tmp_path)
+    kcp = tmp_path / 'kiem_cheo.json'
+    result = json.loads(kcp.read_bytes())
+    for i, role in enumerate(kc.CLIPS_REQUIRED, 1):
+        result['sessions'][role] = dict(sha256=str(i) * 64, video_sha256=str(i + 4) * 64)
+    kcp.write_text(json.dumps(result))
+    track = tmp_path / 'r2/track.json'
+    tr = json.loads(track.read_bytes())
+    tr['session_sha256'] = result['sessions']['H_m']['sha256']
+    track.write_text(json.dumps(tr))
+    assert kc.main(args) == 0
+    events = kc.checked_plan(json.loads(out.read_bytes()))
+    for rid, opening, closing in [('r1', 'H_a', 'H_m'), ('r2', 'H_m', 'H_z')]:
+        a, b = (result['sessions'][n] for n in (opening, closing))
+        assert kc.campaign_segment(result, events, rid) == (
+            dict(h_mo_sha256=a['video_sha256'], h_dong_sha256=b['video_sha256']), a['sha256'], b['sha256'])
+    (tmp_path / 'plan.txt').write_text('H_a\nH_b\nr2\nH_m\nr1\nH_z\n')
+    with pytest.raises(kc.KCError, match='plan'):
+        kc.checked_plan(json.loads(out.read_bytes()))
+
+
 def test_segment_tien_de_dat_without_H_m_and_three_roles(monkeypatch):
     monkeypatch.setattr(kc, 'ID_KHOA', tuple(ALL8))                     # the 8-mark fixture
     """A segment with H_a, H_b, H_z: dat, roles dau1, dau2, cuoi only, the limit written; the H_z comparison still

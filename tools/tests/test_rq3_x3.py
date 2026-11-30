@@ -226,7 +226,18 @@ def test_x3_11_k_speed_and_n3_share_condition_key(tmp_path):
     rl._check_replacements([rows[0], dict(rows[3], replaces_run_uid=rows[0]['run_uid'])])
 
 
-def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
+def _old_slip(tmp_path, uid):
+    """The clock columns of a counted kiem_gio_c8b row. M2 direction (i) (Liam 29/11): a count is recomputed from a
+    real capture (test_x3_m2r); these tests check the rerun-stop rule only, with the count stubbed (_stub_count)."""
+    return dict(fail_cause=rl.C8B_GIO_FAIL, dem_truot_kiem_gio='true', c8b_gio_sha256='3' * 64)
+
+
+def _stub_count(monkeypatch):
+    monkeypatch.setattr(rl, '_clock_slip', lambda r, ds: r.get('fail_cause') == rl.C8B_GIO_FAIL)
+
+
+def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     # enough kiem_gio_c8b refusals to stop the level (> C8B_RERUNS_MAX), but each set only after frozen_at (screen)
     # or in explore: neither is history of the block; the same refusals before frozen_at in screen do stop it
     ds = str(tmp_path)
@@ -238,8 +249,8 @@ def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
         rl.append_row(str(tmp_path / rl.SO_H), rl.SO_H_COLS, dict(run_uid=r['run_uid'], ghi_luc='2026-11-20T09:10:00'))
 
     def refused(stage, hour, tag):
-        return [dict(common, stage=stage, run_uid=f'{tag}:{i}', run_outcome='hong_he_do', fail_cause=rl.C8B_GIO_FAIL,
-                     wall_end=f'2026-11-20T{hour:02d}:{i:02d}:00') for i in range(n)]
+        return [dict(common, stage=stage, run_uid=f'{tag}:{i}', run_outcome='hong_he_do',
+                     wall_end=f'2026-11-20T{hour:02d}:{i:02d}:00', **_old_slip(tmp_path, f'{tag}:{i}')) for i in range(n)]
 
     frz = '2026-11-20T10:00:00'
     for extra in (refused('screen', 11, 'S'), refused('explore', 8, 'E')):
@@ -248,7 +259,8 @@ def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
     assert why and 'stopped after' in why
 
 
-def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path):
+def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     ds = str(tmp_path)
     common = dict(campaign='A-PID', platform='HW', trajectory='O1-F05', speed_mps='0.5', gain_set_id='A-PID/G')
     runs = [dict(common, stage='confirm', block_id='B', run_uid=f'B:{i}', run_outcome='dat',
@@ -256,7 +268,7 @@ def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path):
     for r in runs:
         rl.append_row(str(tmp_path / rl.SO_H), rl.SO_H_COLS, dict(run_uid=r['run_uid'], ghi_luc='2026-11-20T09:10:00'))
     runs += [dict(common, stage='explore' if i < 2 else 'screen', run_uid=f'E:{i}', run_outcome='hong_he_do',
-                  fail_cause=rl.C8B_GIO_FAIL, wall_end=f'2026-11-20T{9 if i < 2 else 11:02d}:00:00') for i in range(4)]
+                  wall_end=f'2026-11-20T{9 if i < 2 else 11:02d}:00:00', **_old_slip(tmp_path, f'E:{i}')) for i in range(4)]
     assert rl.confirm_block_problem(runs, ds, 'A-PID', 'A-PID/G', '2026-11-20T10:00:00', ['O1-F05']) is None
 
 
@@ -304,7 +316,7 @@ def test_x3_18_so_h_requires_h1_for_heading_or_missing_quantity(tmp_path, headin
     d = json.loads(path.read_text(encoding='utf-8'))
     cd = d['calib_drift']
     del cd['version']  # historical gop omitted both version and heading evidence
-    cd.update(D_H_mm=.5, s0_session_sha256='0' * 64, s1_session_sha256='1' * 64)
+    cd['D_H_mm'] = .5
     path.write_text(json.dumps(d), encoding='utf-8')
     drift = {k: cd[k] for k in ('s0_session_sha256', 's1_session_sha256', 'D_H_mm', 'eps_H_mm', 'thieu_H1', 'vuot')}
     drift.update(kind='c7_calib_drift', version='c7_calib_drift_v2', tasks=['O1-F08'], tag_offset=[0, 0, 0],
@@ -1051,9 +1063,15 @@ def test_x3v5_2_round6_session_ack(tmp_path, borrow):
 def test_x3v4_3_round5_lost_after_so_h(tmp_path):
     ds = str(tmp_path)
     row = write_run(tmp_path, 'r', 'HW', 'final', 'PID', 'O1-F05', 'RQ2-INIT-PID/G1', 'dat', .03)
-    rl._write_all(str(tmp_path / rl.TUNING), rl.TUNING_COLS, [row])
     d = Path(row['results_dir'])
-    rl.so_h(ds, 'r', rl.fake_score_final(str(d), 3., h1=dict(outcome='hong_he_do')))
+    score = d / 'score.json'
+    h0 = json.loads(score.read_bytes())
+    h0['khung_tuong_doi_v1'] = rl.fake_h_score_block(d, 'H0', row['trajectory'])
+    score.write_text(json.dumps(h0), encoding='utf-8')
+    row['gate_json_sha256'] = rl.sha256_file(score)
+    rl._write_all(str(tmp_path / rl.TUNING), rl.TUNING_COLS, [row])
+    h1 = dict(outcome='hong_he_do', khung_tuong_doi_v1=rl.fake_h_score_block(d, 'H1', row['trajectory']))
+    rl.so_h(ds, 'r', rl.fake_score_final(str(d), 3., h1=h1))
     for name in ('gain_ack.txt', 'esp32.csv', 'esp32.csv.events.txt'):
         (d / name).unlink()
     assert LR(ds, init_gain={})[0][0]['outcome'] == 'hong_he_do'

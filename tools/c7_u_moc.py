@@ -528,6 +528,30 @@ def mien_nhieu(kept, nhieu, goc):
     return ids, n
 
 
+def write_new_bytes(path, data):
+    f = open(path, 'xb')
+    try:
+        with f:
+            f.write(data)
+    except OSError:
+        os.remove(path)
+        raise
+
+
+def campaign_u(man, manifest_path, manifest_bytes):
+    inputs, src = man['dau_vao'], man['nguon']
+    refs = {k: inputs[k] for k in ('frames', 'dets', 'session', 'u_so', 'tap_moc', 'gio')}
+    digest = hashlib.sha256(manifest_bytes).hexdigest()
+    refs.update(lich=src['lich'], manifest=dict(duong_dan=os.path.abspath(manifest_path), sha256=digest))
+    values = {k: man[k] for k in (*U_KEYS, 'U_moc_hieu_xy_m', 'U_moc_hieu_psi_rad')}
+    if values['U_moc_hieu_psi_rad'] is not None:
+        values['U_moc_hieu_psi_rad'] = min(math.pi, values['U_moc_hieu_psi_rad'])
+    return dict(format='u_moc_luot_v2', task=man['task'], ok=man['ok'], ly_do=man['ly_do'],
+                sha256=dict(frames=inputs['frames']['sha256']), manifest_sha256=digest,
+                nguon=[dict(vai_tro=k, **ref) for k, ref in refs.items()], truoc_le=True,
+                bo_lay_mau=src['bo_lay_mau'], car_pose=src['car_pose'], **values)
+
+
 def run_manifest(a):
     import c7_tuong_doi as ctd
     t_start = time.time()
@@ -538,7 +562,10 @@ def run_manifest(a):
     fpath = _doc_ref(ng['frames'], goc, 'khung nguon.frames')
     for k in ('session', 'u_so', 'lich', 'hang_so'):
         _doc_ref(ng[k], goc, f'khung nguon.{k}')
-    luoi = _json(a.luoi)
+    with open(a.luoi, 'rb') as f:
+        raw = f.read()
+    luoi = json.loads(raw)
+    grid_ref = dict(duong_dan=os.path.abspath(a.luoi), sha256=hashlib.sha256(raw).hexdigest())
     kept = nut_cham(luoi, goc)
     if not kept:
         raise ValueError('luoi.json: no node the scoring relies on (no manifest for a scoring without one)')
@@ -686,7 +713,7 @@ def run_manifest(a):
         gh.append('q qua delta_c_B tho (NHACTAM cach (i), Liam chot 23/11 o NHACTAM: gia dinh tam khong doi cao): vi tri '
                   'lech them khoang dh*|P - F|/(H - h), 0,2*dh o goc toi 0,6*dh o K1; khong cong vao U')
     gh.append('can thuc nghiem (lon nhat quan sat duoc tren 8 huong va 200 to hop), khong phai can chung minh (v3 2)')
-    man = dict(format=FORMAT_MANIFEST, ok=not bad, ly_do=bad, file_cham_sha256=sha256(a.luoi), file_cham=_ref(a.luoi),
+    man = dict(format=FORMAT_MANIFEST, ok=not bad, ly_do=bad, file_cham_sha256=grid_ref['sha256'], file_cham=grid_ref,
                lan_cham=a.lan_cham, luot_id=head.get('luot_id'), task=task, mien_da_tinh=mien, **U,
                phu_thuoc_t_done=td or False, ket_luan_luoi_khac=klk or False, f8_rong=f8_ok,
                nguon=dict(bo_lay_mau=head['bo_lay_mau'],
@@ -706,9 +733,41 @@ def run_manifest(a):
                script=cm.script_state(('tools/c7_u_moc.py', 'tools/c7_chuoi_khung.py', 'tools/c7_tuong_doi.py',
                                        'tools/c7_measure.py', 'tools/c8b_a6.py')),
                giay=round(time.time() - t_start, 1))
-    text = json.dumps(cm._json(man), ensure_ascii=False, indent=1, allow_nan=False)
-    with open(a.out, 'x', encoding='utf-8') as f:
-        f.write(text + '\n')
+    block = luoi.get('khung_tuong_doi_v1') or {}
+    if a.u_out or 'lan_cham_id' in block:
+        from rq3_log import canonical_sha256, written_scoring_id
+        sid = written_scoring_id(block)
+        if not sid or block['luot']['lan_cham'] != a.lan_cham or block['luot']['task'] != task:
+            raise ValueError('manifest needs the written identity of this grid and --lan-cham')
+        man['lan_cham_id'] = sid
+        if a.lan_cham == 'H1':
+            man['file_cham_sha256'] = canonical_sha256(luoi)
+        refs = {r['vai_tro']: r for r in block['nguon']}
+        for role, key in (('frames', 'frames'), ('session', 'session'), ('u_so', 'u_so'), ('lich_moc', 'lich')):
+            if refs[role]['sha256'] != ng[key]['sha256']:
+                raise ValueError(f'grid {role} differs from the frame file')
+    if a.u_out:
+        for role, want in (('gio', luoi['gio_sha256']), ('tap_moc', lich['tap_moc_file_sha256'])):
+            ref = refs[role]
+            if ref['sha256'] != want:
+                raise ValueError(f'grid {role} differs from the manifest')
+            p = _doc_ref(ref, os.path.dirname(grid_ref['duong_dan']), role)
+            man['dau_vao'][role] = dict(duong_dan=os.path.abspath(p), sha256=want)
+        for role in ('frames', 'dets', 'session', 'u_so'):
+            p = _doc_ref(ng[role], goc, role)
+            man['dau_vao'][role] = dict(duong_dan=os.path.abspath(p), sha256=ng[role]['sha256'])
+    man = cm._json(man)
+    data = (json.dumps(man, ensure_ascii=False, indent=1, allow_nan=False) + '\n').encode('utf-8')
+    if a.u_out:
+        u = campaign_u(man, a.out, data)
+        u_data = (json.dumps(u, ensure_ascii=False, indent=1, allow_nan=False) + '\n').encode('utf-8')
+    write_new_bytes(a.out, data)
+    if a.u_out:
+        try:
+            write_new_bytes(a.u_out, u_data)
+        except OSError:
+            os.remove(a.out)
+            raise
     print(f"{head.get('luot_id')} {a.lan_cham}: ok {man['ok']}, U dong/tham xy {U['U_moc_dong_xy_m']} / "
           f"{U['U_moc_tham_xy_m']} m, psi {U['U_moc_dong_psi_rad']} / {U['U_moc_tham_psi_rad']} rad"
           + ('' if not bad else '; ' + '; '.join(bad[:4])))
@@ -827,6 +886,7 @@ def main(argv=None):
     m.add_argument('--goc', default=None, help='folder the relative paths of the score files are relative to '
                                                '(default: the folder of --luoi)')
     m.add_argument('--out', required=True)
+    m.add_argument('--u-out', help='also write u_moc_luot_v2 of the identified campaign grid')
     lu = sub.add_parser('luot', help='u_moc_luot_v1: the six U_moc fields of one run before scoring (run_luot)')
     lu.add_argument('--khung', required=True, help='u_moc_khung.jsonl of the run (step khung)')
     lu.add_argument('--tham-chieu', dest='tham_chieu', required=True, help='tham_chieu_v1 of the run (T11)')

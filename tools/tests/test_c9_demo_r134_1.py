@@ -265,7 +265,8 @@ def _score_final(ds, uid, d_h, o1=None, h1_gate=None, name='sf_test.json', edit=
     folder = folder or _row(ds, uid)['results_dir']
     h1 = None
     if o1 is not None:
-        h1 = dict(FAKE=True, outcome=o1)
+        task = _row(ds, uid)['trajectory']
+        h1 = dict(FAKE=True, outcome=o1, khung_tuong_doi_v1=rl.fake_h_score_block(folder, 'H1', task))
         if h1_gate is not None or o1 in GATES:
             h1['gate_v3'] = h1_gate if h1_gate is not None else GATES[o1](_gf(ds))
     p = rl.fake_score_final(folder, d_h, h1=h1, name=name)
@@ -341,8 +342,10 @@ def test_b8s2_1_end_refuses_a_score_final_file(demo_ds, tmp_path):
 def _judged_run(ds, d, campaign, ctrl, stage, outcome, gain_set, block_id='', platform='HW'):
     """A judged run with its folder and scorer file score.json (outcome, gate_v3) given to end with its sha256."""
     gain = fr.sample_gain(ctrl)
-    qs = tuple(T.glc.read_query(p) for p in fr.write_final_run(
-        d, platform, gain, score_extra=dict(outcome=outcome, gate_v3=GATES[outcome](_gf(ds)))))
+    score = dict(outcome=outcome, gate_v3=GATES[outcome](_gf(ds)))
+    if platform == 'HW':
+        score['khung_tuong_doi_v1'] = rl.fake_h_score_block(d, 'H0', 'O1-F05')
+    qs = tuple(T.glc.read_query(p) for p in fr.write_final_run(d, platform, gain, score_extra=score))
     trial = fr.write_gain_file(os.path.join(d, 'gain_trial.json'), gain)
     sp = os.path.join(d, 'score.json')
     rl.begin(ds, 'FAKE-' + stage, campaign, platform, ctrl, 'O1-F05', '0.5', stage, gain_set=gain_set,
@@ -497,22 +500,31 @@ def test_c9d4_lost_runs_of_the_block_are_out_of_the_denominator(demo_ds, tmp_pat
     assert {r['campaign']: r for r in _summary(demo_ds)}['A-LADRC']['stop_reason_check'] == 'ok'
 
 
+def _stub_count(monkeypatch):
+    """M2 direction (i) (Liam 29/11): a kiem_gio_c8b count is recomputed from a real capture (test_x3_m2r); these
+    tests check the stop rule of the confirmation with FAKE captures, so the recount is stubbed: the time file is
+    read for its SHA and counted."""
+    monkeypatch.setattr(rl, '_read_clock_evidence',
+                        lambda path, task, rd, *, boot, row=None: (rl.sha256_file(path), not boot, None))
+    monkeypatch.setattr(rl, '_clock_slip', lambda r, ds: r.get('fail_cause') == rl.C8B_GIO_FAIL)
+
+
 def _fake_gio(folder, task, run):
-    """A FAKE c8b_gio_v1 file (ok false) and the two FAKE inputs it names, in the run folder (GT1-8)."""
-    sha = {}
-    for k in ('esp32', 'frames'):
-        q = os.path.join(folder, f'{k}.csv')
-        with open(q, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'FAKE,{k},{folder}\n')
-        sha[k] = rl.sha256_file(q)
-    p = os.path.join(folder, 'c8b_gio.json')
-    with open(p, 'w', encoding='utf-8') as f:
-        json.dump(dict(format='c8b_gio_v1', ok=False, ket_luan='hong_he_do', kiem_gio_d1=dict(trang_thai='truot'), dem_truot_kiem_gio=True, FAKE=True, run=run, task=task, sha256=sha),
-                  f)
-    return p
+    """Give each capture its own IMU lead so that its D1 lower bound exceeds its upper bound."""
+    import c8b_gio
+    from test_c8b import make_run
+
+    frames, log = make_run(folder, lam_g=-0.010 - run * 0.001, lam_r=-0.012)
+    score = os.path.join(folder, 'score.json')
+    with open(score, 'w', encoding='utf-8') as f:
+        json.dump(dict(FAKE=True, esp32_sha256=rl.sha256_file(log), thao_tac=[]), f)
+    clock = os.path.join(folder, 'c8b_gio.json')
+    assert c8b_gio.main(['--task', task, '--frames', frames, '--esp32', log, '--score', score, '--out', clock]) == 0
+    return clock
 
 
-def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path):
+def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     # GT1-2 (Codex round 1 of CODE_GATE; Liam 17/11 at CODE_GATE "Sửa theo bảng (Recommended)"): two dat confirmed at
     # so-h, then four runs that failed the C8b time check at the same level: the level is chua_ket_luan (O1 3.5
     # v11.37), so neither freeze nor the summary takes khoi_xac_nhan_dat
@@ -526,7 +538,8 @@ def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, t
         rl.begin(demo_ds, 'FAKE-confirm', 'A-LADRC', 'HW', 'LADRC', 'O1-F05', '0.5', 'confirm',
                  gain_set='A-LADRC/G01', block_id='K1')
         rl.step(demo_ds, 'run')
-        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder)
+        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder,
+               queries=rl.fake_queries())                               # M2R-5
     with pytest.raises(rl.LogError, match='C8b time check'):
         _freeze_ok(demo_ds, tmp_path)
     gfile = fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC'))
@@ -537,7 +550,9 @@ def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, t
     assert s['stop_reason_check'] == 'mismatch' and s['san_gio_c8b_dung'] == 'A-LADRC/G01 O1-F05@0.5'
 
 
-def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirmation(demo_ds, tmp_path, no_moc):
+def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirmation(demo_ds, tmp_path, no_moc,
+                                                                                         monkeypatch):
+    _stub_count(monkeypatch)
     # GT2-2 (Codex round 2 of CODE_GATE; Liam 17/11 at CODE_GATE "Sửa 4 + Codex vòng 3 (Recommended)"): the gate of
     # the demo has O1-F05 only; O1-F08 of the set stopped in explore runs; the F05 block confirms
     for i in range(4):
@@ -546,7 +561,8 @@ def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirma
         p = _fake_gio(folder, 'O1-F08', i)
         rl.begin(demo_ds, 'FAKE-explore', 'A-LADRC', 'HW', 'LADRC', 'O1-F08', '0.8', 'explore', gain_set='A-LADRC/G01')
         rl.step(demo_ds, 'run')
-        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder)
+        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder,
+               queries=rl.fake_queries())                               # M2R-5
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     for u in uids:
         rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))
@@ -693,8 +709,10 @@ def test_c9d7_first_seq_near_the_wrap_in_the_events_is_evidence(tmp_path):
 # ── C9D2-1…6 (Codex C9 demo round 2; Liam 17/11 at CODE_C13 "Sửa cả 6 + vòng 3 (Recommended)") ─────────────────────
 def test_c9d2_1_lost_h1_with_a_null_gate(demo_ds):
     _drop_so_h(demo_ds, 'FAKE-A1:2')
-    p = _score_final(demo_ds, 'FAKE-A1:2', 3.0, 'hong_he_do',
-                     edit=lambda d: d['calib_drift']['h1_score'].update(gate_v3=None))
+    folder = _row(demo_ds, 'FAKE-A1:2')['results_dir']
+    block = rl.fake_h_score_block(folder, 'H1', 'O1-F05')
+    p = rl.fake_score_final(folder, 3.0, h1=dict(FAKE=True, outcome='hong_he_do', gate_v3=None,
+                                                khung_tuong_doi_v1=block), name='sf_test.json')
     r = rl.so_h(demo_ds, 'FAKE-A1:2', p)
     assert (r['outcome_sau'], r['flags']) == ('hong_he_do', 'calib_drift')
 

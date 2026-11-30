@@ -39,19 +39,21 @@ Checks that BLOCK (section 7, C8B4-13; O1 v11.34 3.5, Liam 17/11 at THESIS Q2 "H
 reruns, at most 3 per gain set and level, is kept outside this script): fewer than PAIR_MIN (95 % [DE XUAT]) of the
 consecutive line pairs of the log window valid, a log hole above LOG_HOLE_S (100 ms [DE XUAT]), and the per-run
 checks of section 3: a channel fit not ok (correlation, start / end thirds, o1_time_sync limits), L > U~, the
-start-up estimate not meeting the scoring interval, and, with a C8 lock file, the width U~ - L or the gyro - RV
-difference outside the range of the C8 runs of the same level (at C8 itself only the first two). No finite clock
+start-up estimate not meeting the scoring interval (khong_nhat_quan: a D1 slip, kiem_gio_d1, M2R-7). With an explicit diagnostic lock the C8 width and gyro - RV
+ranges also decide D1. Campaign runs record the two values (S05 C15). No finite clock
 bound (ket_luan chua_ket_luan: G1-G5 not concluded; design 7): reset_n not constant (the IMU chip reset count,
 AGV logger.c 147 / main.c 299, NOT a firmware boot: the IMU report counters restart; the scorer loses the run to the
 command path, J v6 5 (1)), g_valid or r_valid 0 in the log
-window, a lock file without the range of the level (no negative age limit: J v6 J4-14, item 12(f); the ages
+window, or an explicit lock without the range for the level (no negative age limit: J v6 J4-14, item 12(f); the ages
 are recorded only). F11 (design C8B v7 section 7a): kiem_gio_d1 / cap_dem / ho_log split the lost-run reasons;
-M2 (J v6 J5-9): kiem_gio_d1.truoc_boot and dem_truot_kiem_gio say whether a failed clock check counts; the operator
-kinds (boot, khoa_sieu_am, loi_nap_gain) come from ONE source, the scorer's score.json of the run (--score, field
-thao_tac; CODE 19/11, CT3-6). The log rows are of one boot (times increase), so the time of a boot is not in them:
-t_boot_log_s null, du_cua_so false, a run with a boot does not count (J5-9: no independent evidence). Refused
+M2 (Liam 29/11, direction (i) + P-A; plan 03_CODE/docs/2026-11-29_Ke_hoach_sua_X3_M2_huong_i_v1.md): a failed D1
+check counts (dem_truot_kiem_gio) only on a run without any operation (boot, khoa_sieu_am, loi_nap_gain); a run with a
+boot ID change never counts (J5-9 exception dropped). The counters recompute the run with kiem_lai_luot from its own
+capture (CSV + .events.txt + .raw.jsonl), frames and task and only compare the fields of the time file (doi_chieu).
+Scope (Liam 29/11): the slip counter guards against a wrong file and tool faults (a thesis tool run by its author).
+--score gives the scorer's operations, kept as a cross-check. Refused
 (exit 2): duplicate log lines not marked by the logger segments file (a repeated log_seq, L92), a log_seq jump in the
-run window (o1_time_sync.log_window), times not increasing.
+run window (o1_time_sync.log_window), non-increasing times within a single clock.
 Start-up check (F5; C8B4R2-3; a consistency check only, never narrows the interval): from standstill, over the
 first STARTUP_S after the car leaves its place, a lower estimate from the wheel path (D >= t_enc(s_k) - t_cam,k:
 the tag does not go farther than the wheels rolled) and an upper estimate from the RV yaw (D <= t_rv - t_cam(dpsi):
@@ -66,18 +68,25 @@ intervals reported), and the drift rate of this run on the two bound channels (|
 third centres; the bound used is the largest over the C8 runs x 1.25, c8b_u.py).
 
   python tools/c8b_gio.py --frames <run>/frames.csv --esp32 <run>.csv --task O1-F08 --out gio.json \
-      [--khoa c8b_khoa.json (troi_ppm, U_p_m, U_psi_deg, dai)] [--startup-s 0.5]
+      [--startup-s 0.5]
+The campaign command omits --khoa (S05 C15). An explicit lock can supply the drift rate and pose errors, and applies the diagnostic range checks.
 Last line: #ket_qua,ma=0,ok=1|0 written (ok = 0: written, the run has no finite clock bound) / 2 refused or error.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
+import hashlib
+import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -108,8 +117,8 @@ STARTUP_LEAVE_M = 0.005    # [DE XUAT] the car has left when the tag is 5 mm fro
 STARTUP_MIN_S_M = 0.030    # [DE XUAT] lower estimate only with at least 30 mm of tag path in the window
 STARTUP_USE_S_M = 0.010    # [DE XUAT] frames with less tag displacement are below the camera noise: not used
 STARTUP_MIN_PSI_DEG = 1.0  # [DE XUAT] upper estimate only with at least 1 deg turned one way
-STARTUP_E_P_M = 0.005      # [DE XUAT] O1 v11.36: allowed error of a camera displacement before C8 (2 U_p after C8)
-STARTUP_E_PSI_DEG = 0.5    # [DE XUAT] O1 v11.36: allowed error of a camera angle change before C8 (2 U_psi after C8)
+STARTUP_E_P_M = 0.005      # S05 C15: 5 mm displacement
+STARTUP_E_PSI_DEG = 0.5    # S05 C15: 0.5 degree angle change
 PRE_S = (1.0, 0.1)         # s before t0: standing place from the frames in [t0 - 1.0, t0 - 0.1] (camera clock)
 KIEM_SG_HALF = 6           # frames: c7_measure.SG_HALF, the half window of the camera wz column (design 3.8; a test
                            # holds the two equal). The judged correlation of the turn channels (L157)
@@ -173,11 +182,143 @@ def repo_state(path_in_repo=None):
 
 # ── log ──────────────────────────────────────────────────────────────────────────────────────
 
-def read_log(path):
-    """Data lines of an agv_logger CSV (string dicts), duplicates the logger marked in <log>.segments.csv dropped
-    (c8_u_imu._drop_duplicates, the c5_lifted_check rule); a repeated log_seq left after that is refused (L92)."""
+class BootBoundary(NamedTuple):
+    row_count: int
+    pi_upper_s: float | None
+    hashes: dict
+    old_id: int
+    new_id: int
+
+
+class EventTransition(NamedTuple):
+    old_id: int
+    new_event: str
+    digest: str
+
+
+def _boot_id(line):
+    if not line.startswith('#') or line.startswith('#logger,'):
+        return None
+    fields = re.findall(r'(?:^#|[,\s])boot=([^,\s]*)', line)
+    if len(fields) == 1 and re.fullmatch(r'[0-9A-Fa-f]{1,8}', fields[0]):
+        return int(fields[0], 16)
+    return None
+
+
+def _event_transition(path):
+    """First pair of different DUT boot IDs in the logger's timestamped event transcript."""
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    old = None
+    for line in data.decode('utf-8').splitlines():
+        event = line.strip()
+        if not event.startswith('#'):
+            event = event.partition(' ')[2].lstrip()
+        boot = _boot_id(event)
+        if boot is not None:
+            if old is not None and old != boot:
+                return EventTransition(old, event, hashlib.sha256(data).hexdigest())
+            old = boot
+    return None
+
+
+def _raw_packets(raw_path, raw):
+    for index, record in enumerate(raw.splitlines(), 1):
+        try:
+            packet = json.loads(record)
+            payload = base64.b64decode(packet['b64'], validate=True)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GioError(f'{raw_path}:{index}: invalid raw packet: {exc}') from exc
+        try:
+            line = payload.decode('utf-8-sig').rstrip('\r\n')
+        except UnicodeDecodeError:
+            continue  # agv_logger saved the rejected datagram only in raw
+        if '\n' in line or '\r' in line:
+            continue  # multi-line datagram rejected by agv_logger
+        yield packet, line
+
+
+def _check_query_boot(field, reply, proven):
+    if reply is None or reply == '':
+        return
+    if not isinstance(reply, str) or not re.fullmatch(r'[0-9a-fA-F]{1,8}', reply) or int(reply, 16) != proven:
+        raise GioError(f'{field} {reply!r} disagrees with capture boot ID {proven:08x}')
+
+
+def _boot_boundary(path, rows, boot_queries=(None, None)):
+    """Bind the old CSV prefix to the first changed DUT boot ID in raw receive order."""
+    raw_path = Path(path + '.raw.jsonl')
+    if not raw_path.is_file():
+        return None  # events.txt alone has no interleaved data rows
+    raw = raw_path.read_bytes()
+    transcript = _event_transition(Path(path + '.events.txt'))
+    count = 0
+    mismatched_ips = set()
+    data_ips = set()
+    first_ids = {}
+    offset_ns = None
+    packets = _raw_packets(raw_path, raw)
+    for packet, line in packets:
+        ns = packet.get('t_mono_ns')
+        ip = packet.get('ip')
+        boot_id = _boot_id(line)
+        if boot_id is not None:
+            if data_ips and ip not in data_ips:
+                continue
+            first = first_ids.setdefault(ip, boot_id)
+            hashes = {}
+            if transcript and transcript.old_id != first:
+                # Only the transcript has the earlier ID. Its first changed event must be locatable
+                # at the first boot-bearing packet in raw, independent of any clock conversion.
+                if transcript.new_event != line:
+                    raise GioError(f'{raw_path}: first changed event disagrees with the event transcript')
+                hashes['boot_events'] = transcript.digest
+                first = transcript.old_id
+            elif boot_id == first:
+                continue
+            elif transcript and _boot_id(transcript.new_event) != boot_id:
+                raise GioError(f'{raw_path}: changed boot ID disagrees with the event transcript')
+            if ip in mismatched_ips or len(data_ips) > 1:
+                raise GioError(f'{raw_path}: pre-boot data packets do not match the ESP32 CSV in receive order')
+            pi = (ns - offset_ns) / 1e9 if type(ns) is int and offset_ns is not None else None
+            hashes['boot_raw'] = hashlib.sha256(raw).hexdigest()
+            boundary = BootBoundary(count, pi, hashes, first, boot_id)
+            before, after = boot_queries
+            _check_query_boot('boot_before', before, boundary.old_id)
+            if after is not None and after != '':
+                final_id = boundary.new_id
+                for later, payload in packets:
+                    if later.get('ip') == ip:
+                        later_id = _boot_id(payload)
+                        if later_id is not None:
+                            final_id = later_id
+                _check_query_boot('boot_after', after, final_id)
+            return boundary
+        if line.split(',', 1)[0].isdigit():
+            if count >= len(rows) or line.split(',') != list(rows[count].values()):
+                mismatched_ips.add(ip)
+                continue
+            data_ips.add(ip)
+            if type(ns) is int:
+                offset = ns - int(rows[count]['timestamp_us']) * 1000
+                offset_ns = offset if offset_ns is None else min(offset, offset_ns)
+            count += 1
+
+    return None
+
+
+def read_log_evidence(path, *, scored_boot=False, expected_sha=None, allow_unlocated_reset=False,
+                      boot_queries=(None, None)):
+    """Return validated rows, the duplicate count and the boot boundary. A scored, unlocated clock reset
+    can return an empty window to the generator when allow_unlocated_reset is set."""
+    path = os.fspath(path)
     cu.check_path(path)
-    with open(path, newline='', encoding='utf-8') as f:
+    data = Path(path).read_bytes()
+    digest = hashlib.sha256(data).hexdigest() if scored_boot or expected_sha is not None else None
+    if expected_sha is not None and digest != expected_sha:
+        raise GioError(f'the time file does not name the ESP32 log of the run: {path}')
+    with io.TextIOWrapper(io.BytesIO(data), encoding='utf-8-sig', newline='') as f:
         rows = [r for r in csv.DictReader(l for l in f if not l.startswith('#'))]
     rows = [r for r in rows if r.get('timestamp_us') not in (None, '')]
     if not rows:
@@ -188,17 +329,45 @@ def read_log(path):
     miss = [c for c in need if c not in rows[0]]
     if miss:
         raise GioError(f'{path}: no column {miss}')
+    boundary = _boot_boundary(path, rows, boot_queries) if scored_boot else None
     try:
-        rows, n_dup = cu._drop_duplicates(path, rows)
+        kept, n_dup = cu._drop_duplicates(path, rows)
     except cu.InputError as exc:
         raise GioError(str(exc))
+    if boundary is not None:
+        boundary.hashes['esp32'] = digest
+        old = rows[:boundary.row_count]
+        # _drop_duplicates returns the original kept rows. Post-boot duplicates cannot move the cut.
+        kept_ids = {id(row) for row in kept}
+        kept = [r for r in old if id(r) in kept_ids]
+        n_dup = len(old) - len(kept)
+        if old and old[-1]['timestamp_us'] != kept[-1]['timestamp_us']:
+            raise GioError(f'{path}: timestamp_us does not increase up to the last old-boot packet')
+    rows = kept
+    t = np.array([float(r['timestamp_us']) for r in rows])
+    dt = np.diff(t)
+    if scored_boot and boundary is None and allow_unlocated_reset and np.all(np.isfinite(t)) and np.any(dt < 0):
+        # Mixing two clocks cannot establish a D1 window. A timestamp reset alone cannot locate the boot.
+        return [], int(n_dup or 0), None
     seq = [int(float(r['log_seq'])) for r in rows]
     if len(set(seq)) != len(seq):
         raise GioError(f'{path}: repeated log_seq without the logger segments file marking it (L92): run lost')
-    t = np.array([float(r['timestamp_us']) for r in rows])
-    if np.any(np.diff(t) <= 0):
+    if not np.all(np.isfinite(t)) or np.any(dt <= 0):
         raise GioError(f'{path}: timestamp_us does not increase')
-    return rows, int(n_dup or 0)
+    return rows, int(n_dup or 0), boundary
+
+
+def read_log(path, thao_tac=()):
+    """Read the run's old-boot rows with the logger's marked duplicates removed (L92)."""
+    rows, dropped, _ = read_log_evidence(path, scored_boot='boot' in thao_tac)
+    return rows, dropped
+
+
+def check_capture_paths(log_path, root):
+    folder = Path(root).resolve()
+    for suffix in ('', '.events.txt', '.raw.jsonl', '.segments.csv'):
+        if not Path(log_path + suffix).resolve().is_relative_to(folder):
+            raise GioError(f'{log_path + suffix}: capture evidence outside the run folder')
 
 
 def controller_of(log_path):
@@ -275,7 +444,7 @@ def imu_reports(rows, tl, ncol, agecol, valcol):
     tr = tl[idx] - age[idx] * 1e-3
     o = np.argsort(tr, kind='stable')
     tr, vr, ar = tr[o], val[idx][o], age[idx][o]
-    keep = np.r_[True, np.diff(tr) > 0]
+    keep = np.diff(tr, prepend=-np.inf) > 0
     return tr[keep], vr[keep], ar[keep]
 
 
@@ -482,9 +651,12 @@ def match(t_cam, v_cam, valid, t_log, v_log, window_log, coarse, kiem=None):
 
 # ── frames ───────────────────────────────────────────────────────────────────────────────────
 
-def read_frames(path):
+def read_frames(path, expected_sha=None):
     cu.check_path(path)
-    with open(path, newline='', encoding='utf-8') as f:
+    data = Path(path).read_bytes()
+    if expected_sha is not None and hashlib.sha256(data).hexdigest() != expected_sha:
+        raise GioError('the frames differ from the SHA in the time file')
+    with io.TextIOWrapper(io.BytesIO(data), newline='', encoding='utf-8') as f:
         fr = list(csv.DictReader(f))
     if not fr:
         raise GioError(f'{path}: no frame')
@@ -528,7 +700,7 @@ def startup(F, t0_log, D_guess, tm, vel, br, t_rv, yaw_rv, startup_s=STARTUP_S, 
     crossing by about 60 ms): lower D >= t_enc(d_k - e_p) - t_k (the true tag displacement is at least the measured
     one minus e_p); upper D <= t_rv - t_cam(a - e_psi) (the true camera angle change reaches a no earlier than the
     measured one reaches a - e_psi). e_p, e_psi bound the error of a DIFFERENCE of two camera poses (the standing place
-    and the frame; C8BS-5): before C8 the [DE XUAT] 5 mm, 0.5 deg of O1 v11.36, after C8 2 U_p, 2 U_psi.
+    and the frame; C8BS-5): 5 mm, 0.5 deg on campaign runs (S05 C15); 2 U_p, 2 U_psi with explicit lock values.
     Nothing bridged (C8BS-3): the wheel path only over count pairs without a break from t0 - 0.5 s to the end of the
     window; the camera crossing only over valid frames next to each other; else 'khong_xac_dinh' for that side."""
     t = F['t_s']
@@ -639,7 +811,7 @@ def nodes(c, h, step=STEP_S):
         k += 1
 
 
-def u_tu_luot_f(files, controller):
+def u_tu_luot_f(files, controller, *, expected_shas=None):
     """K upper bound from F runs of the SAME camera part (Liam 22/11, Fable (ii)(b) b3): the largest
     U~ - D(speed_cnt) over the given clock files, each a c8b_gio_v1 file with ket_luan ok of an F task and of the same
     controller as this run (the caller gives the F runs of the same part; the controller is the check of that).
@@ -647,28 +819,61 @@ def u_tu_luot_f(files, controller):
     if not files:
         return None, []
     src = []
-    for p in files:
+    for i, p in enumerate(files):
         cu.check_path(p)
-        with open(p, encoding='utf-8') as f:
-            g = json.load(f)
-        if g.get('format') != FORMAT or g.get('ket_luan') != 'ok' or not str(g.get('task', '')).startswith('O1-F'):
+        data = Path(p).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if expected_shas is not None and digest != expected_shas[i]:
+            raise GioError(f'{p}: F clock SHA differs from the time file')
+        g = json.loads(data)
+        if (not isinstance(g, dict) or g.get('format') != FORMAT or g.get('ket_luan') != 'ok'
+                or not str(g.get('task', '')).startswith('O1-F')):
             raise GioError(f'{p}: not a c8b_gio_v1 file of an F run with ket_luan ok (--u-tu-luot-F)')
         if g.get('controller') != controller:
             raise GioError(f'{p}: controller {g.get("controller")!r} is not {controller!r} of this run: not the same '
                            f'camera part (--u-tu-luot-F)')
         d = g['U_s'] - g['kenh']['speed_cnt']['D_s']
-        src.append(dict(file=os.path.abspath(p), sha256=cu.sha256(p), task=g['task'], U_tru_D_speed_s=float(d)))
+        src.append(dict(file=os.path.abspath(p), sha256=digest, task=g['task'], U_tru_D_speed_s=float(d)))
     return max(x['U_tru_D_speed_s'] for x in src), src
 
 
-def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_tac=(), u_tu_f=None):
+def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_tac=(), u_tu_f=None, *,
+            expected_sha=None, boot_queries=(None, None)):
     """u_tu_f: (delta_s, sources) of u_tu_luot_f, for a task without an IMU channel judged (K)."""
-    F = read_frames(frames_path)
-    rows, n_dup = read_log(log_path)
+    F = read_frames(frames_path, expected_sha['frames'] if expected_sha is not None else None)
+    scored_boot = 'boot' in thao_tac
+    rows, n_dup, boundary = read_log_evidence(log_path, scored_boot=scored_boot,
+                                             allow_unlocated_reset=True, boot_queries=boot_queries,
+                                             expected_sha=expected_sha['esp32'] if expected_sha is not None else None)
+    kiem = dict(n_dup_dropped=n_dup, t_boot_log_s=None)
+    out = dict(format=FORMAT, task=task, kiem=kiem)
+    if boundary is not None:
+        kiem['t_boot_pi_tren_s'] = boundary.pi_upper_s
+        out['sha256'] = boundary.hashes
+    loai = dict(kiem_gio_d1=[], cap_dem=[], ho_log=[], khac=[])
+    fails = []          # no finite clock bound
+    hong = []           # run lost to the measurement system
+
+    def missing_preboot_window(reason):
+        channels = {ch: dict(D_s=None, ok=False, why=reason) for ch in CHANNELS}
+        fails.append(reason)
+        out.update(ok=False, ket_luan='hong_he_do' if hong else 'chua_ket_luan', ly_do=hong + fails,
+                   ly_do_hong=hong, ly_do_chua=fails, nodes_s=[], kenh=channels, kenh_xet=list(kenh_theo_bai(task)),
+                   cua_so_ghep_log_s=None)
+        out.update(f11(out, channels, kiem, loai, fails, khoa, None, thao_tac))
+        return out, F, None
+
+    if not rows:
+        if boundary is None:
+            return missing_preboot_window('log clock restarted without a boot transition tied to the CSV rows')
+        return missing_preboot_window('no data before the changed boot ID')
     tl = np.array([float(r['timestamp_us']) for r in rows]) * 1e-6
     try:
         win = ts.log_window(rows)
     except ValueError as exc:
+        if scored_boot and (boundary is None or not any(a['run_active'] != '1' and b['run_active'] == '1'
+                                                        for a, b in zip(rows, rows[1:]))):
+            return missing_preboot_window(f'pre-boot log window: {exc}')
         raise GioError(f'log window: {exc}')
     if win is None:
         raise GioError('log without run_active')
@@ -676,11 +881,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     i0 = [i for i in range(1, len(ra)) if ra[i] and not ra[i - 1]][0]
     t0 = float(tl[i0])
     inw = (tl >= win[0]) & (tl <= win[1])
-    fails = []          # the run has no finite clock bound: G1-G5 not concluded (design 3, 7)
-    hong = []           # run lost to the measurement system, run again (design 7; O1 v11.34 3.5 Q2: the per-run checks)
-    kiem = {}
     # section 7 checks on the log window
-    kiem['n_dup_dropped'] = n_dup
     rn = {rows[k]['reset_n'] for k in np.flatnonzero(inw)}
     kiem['reset_n_const'] = len(rn) == 1
     kiem['g_valid_all'] = all(rows[k]['g_valid'] == '1' for k in np.flatnonzero(inw))
@@ -695,15 +896,10 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     kiem['n_age_neg'] = int(np.sum(ag < 0))
     # J v6 section 5 (J4-14, item 12(f)): no negative age limit any more; an invalid IMU sample is told by the flags of
     # the same row (r_valid, g_valid above), not by the age value. The ages are recorded only.
-    # J v6 M2, J5-9: the time of a firmware boot in the log. reset_n is the IMU chip reset count, not a boot (CODE
-    # 19/11; the previous code took its change for a boot, an error of ours). The rows read here are of one boot (times
-    # increase, read_log), so no boot time is in them: null (a boot comes from the scorer's thao_tac only)
-    kiem['t_boot_log_s'] = None
     tm, rate, br, pair_ok, ip = count_pairs(rows, tl)
     pw = inw[1:] & inw[:-1]
     kiem['pairs_window'] = int(pw.sum())
     kiem['pairs_valid_share'] = float(pair_ok[pw].mean()) if pw.any() else 0.0
-    loai = dict(kiem_gio_d1=[], cap_dem=[], ho_log=[], khac=[])      # F11: the kind of every lost-run reason
     if kiem['pairs_valid_share'] < PAIR_MIN:
         hong.append(f'valid count pairs {kiem["pairs_valid_share"]:.3f} < {PAIR_MIN} in the log window')
         loai['cap_dem'].append(hong[-1])
@@ -735,13 +931,21 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     # L157: the judged correlation of the turn channels on the log brought to the camera band (module text)
     kk, kk_mo_ta = kenh_kiem(tl, ip, rate, tg, gz, tr, yru, float(np.median(np.diff(F['t_s']))), win)
     try:
-        coarse = _onset(tm, np.hypot(vel[:, 0], vel[:, 1])) - _onset(F['t_s'], F['speed'])
+        start_log = _onset(tm, np.hypot(vel[:, 0], vel[:, 1]))
+    except GioError as exc:
+        if scored_boot:
+            return missing_preboot_window(f'pre-boot log onset: {exc}')
+        raise GioError(f'coarse guess: {exc}')
+    try:
+        coarse = start_log - _onset(F['t_s'], F['speed'])
     except GioError as exc:
         raise GioError(f'coarse guess: {exc}')
     kenh = {}
     xet = kenh_theo_bai(task)
     for ch in CHANNELS:
         try:
+            if boundary is not None and not len(series[ch][0]):
+                raise GioError(f'no pre-boot samples for {ch}')
             kenh[ch] = match(F['t_s'], cam[ch], F['valid'], series[ch][0], series[ch][1], win, coarse,
                              kiem=kk.get(ch) if ch in xet else None)     # a channel not judged: as before
         except GioError as exc:
@@ -753,8 +957,13 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
         if not kenh[ch]['ok']:
             hong.append(f'{ch}: {kenh[ch]["why"]}')
             loai['kiem_gio_d1'].append(hong[-1])
-    out = dict(format=FORMAT, task=task, t0_log_s=t0, window_log_s=list(win), coarse_s=coarse, kenh=kenh, kiem=kiem,
-               moc_mau=True, step_s=STEP_S, le=LE, kenh_xet=list(xet), kiem_tuong_quan=kk_mo_ta)
+    # S05 C15 / JK-11: campaign commands omit the lock. Keep the explicit-lock startup calibration for other callers.
+    lock = khoa or {}
+    e_p = 2.0 * lock['U_p_m'] if 'U_p_m' in lock else STARTUP_E_P_M
+    e_psi_deg = 2.0 * lock['U_psi_deg'] if 'U_psi_deg' in lock else STARTUP_E_PSI_DEG
+    out.update(t0_log_s=t0, window_log_s=list(win), coarse_s=coarse, kenh=kenh,
+               moc_mau=True, step_s=STEP_S, le=LE, kenh_xet=list(xet), kiem_tuong_quan=kk_mo_ta,
+               khoi_dong=dict(ket_qua='khong_xac_dinh', e_p_m=e_p, e_psi_deg=e_psi_deg))
     if any(kenh[c]['D_s'] is None for c in xet):
         out.update(ok=False, ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails, nodes_s=[],
                    ket_luan='hong_he_do' if hong else 'chua_ket_luan')
@@ -820,12 +1029,8 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
     out['pts'] = dict(median_s=per, min_s=float(dts.min()), max_s=float(dts.max()),
                       n_over_1_5=int(np.sum(dts > 1.5 * per)), n_under_0_5=int(np.sum(dts < 0.5 * per)))
     # start-up check
-    kk = khoa or {}
-    # C8BS-5: the allowance bounds the DIFFERENCE of two poses (standing place and frame): 2 U_p, 2 U_psi after C8
-    e_p = 2.0 * kk['U_p_m'] if 'U_p_m' in kk else STARTUP_E_P_M
-    e_psi = math.radians(2.0 * kk['U_psi_deg'] if 'U_psi_deg' in kk else STARTUP_E_PSI_DEG)
-    st = startup(F, t0, c, tm, vel, br, tr, yr, startup_s, e_p, e_psi)
-    rate_b = ((khoa or {}).get('troi_ppm') or 0.0) * 1e-6 or out['rate_luot'] or 0.0
+    st = startup(F, t0, c, tm, vel, br, tr, yr, startup_s, e_p, math.radians(e_psi_deg))
+    rate_b = (lock.get('troi_ppm') or 0.0) * 1e-6 or out['rate_luot'] or 0.0
     wid = 0.0
     if st['t_start_log_s'] is not None:
         mid = 0.5 * (cw[0] + cw[1])
@@ -840,10 +1045,12 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
         meet = max(c - h, lo_b) <= min(c + h, hi_b) + 1e-12
         st['ket_qua'] = 'nhat_quan' if meet else 'khong_nhat_quan'
         if not meet:
+            # M2R-7 (THESIS F-M2-7, Liam 29/11): a start-up estimate that does not meet the scoring interval is a D1
+            # slip (counted), not another loss; khong_xac_dinh stays a non-blocking result
             hong.append('start-up estimate does not meet the scoring interval')
-            loai['khac'].append(hong[-1])
+            loai['kiem_gio_d1'].append(hong[-1])
     out['khoi_dong'] = st
-    # C8 range of the same level (campaign runs)
+    # The diagnostic lock checks the two ranges of this level.
     if khoa is not None:
         rg = (khoa.get('dai') or {}).get(task)
         if rg is None:
@@ -859,7 +1066,7 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
                     hong.append(f'{k_} {v_ * 1e3:.1f} ms outside the C8 range [{lo_ * 1e3:.1f}, {hi_ * 1e3:.1f}] ms')
                     loai['kiem_gio_d1'].append(hong[-1])
     else:
-        kiem['c8_range'] = 'khong kiem (luot C8 hay chua khoa)'
+        kiem['c8_range'] = 'khong kiem (khong co dai cho muc nay)'
     out.update(ok=not (fails or hong), ly_do=hong + fails, ly_do_hong=hong, ly_do_chua=fails,
                ket_luan='hong_he_do' if hong else ('chua_ket_luan' if fails else 'ok'))
     out.update(f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac))
@@ -867,29 +1074,177 @@ def analyse(frames_path, log_path, task, khoa=None, startup_s=STARTUP_S, thao_ta
 
 
 THAO_TAC = ('boot', 'khoa_sieu_am', 'loi_nap_gain')    # J v6 section 5: runs lost to an operation
+GIOI_HAN_M2 = 'bo dem truot kiem gio chong nham file va loi cong cu (cong cu luan van, tac gia van hanh; Liam 29/11)'
+
+
+def _raw_holds_csv(log_path):
+    """X3V5-4: the first data line of the CSV is a packet of the raw file next to it (agv_logger writes every data
+    datagram to both); False for the raw file of another run."""
+    first = None
+    with open(log_path, encoding='utf-8-sig', newline='') as f:
+        header = None
+        for line in f:
+            if line.startswith('#'):
+                continue
+            if header is None:
+                header = line
+                continue
+            first = line.rstrip('\r\n')
+            break
+    if first is None:
+        return False
+    raw_path = Path(log_path + '.raw.jsonl')
+    return any(line == first for _, line in _raw_packets(raw_path, raw_path.read_bytes()))
+
+
+def thao_tac_capture(log_path, boot_queries=None):
+    """M2R-1, M2R-3 (Liam 29/11, direction (i)): (operations, reasons) of the run from its own capture, never from a
+    self-declared field: c7_score.thao_tac_of on the CSV and its '#' events (boot, khoa_sieu_am, loi_nap_gain), plus a
+    boot when the event transcript or the raw receive order shows a changed DUT boot ID. boot_queries (before, after),
+    when given (the tuning log): a missing or differing answer is a boot (P-A: such a run never counts)."""
+    import c7_score as cs
+    import o1_cmd_path as ocp
+    rows, ev_in, _, _ = cs.read_esp32(log_path)
+    i_edge, _, _ = ocp.find_edge(rows)
+    events = ev_in + ocp.read_events(log_path + '.events.txt')
+    kinds, why = cs.thao_tac_of(rows, events, i_edge)
+    kinds, why = set(kinds), list(why)
+    if _event_transition(Path(log_path + '.events.txt')) is not None:
+        kinds.add('boot')
+        why.append('boot: doi ma boot trong .events.txt')
+    try:
+        _, _, boundary = read_log_evidence(log_path, scored_boot=True)
+    except GioError as exc:
+        raise GioError(f'M2: the capture cannot be read in raw receive order: {exc}') from exc
+    if boundary is not None:
+        kinds.add('boot')
+        why.append('boot: doi ma boot trong .raw.jsonl')
+    elif not _raw_holds_csv(log_path):
+        raise GioError(f'X3V5-4: {log_path}.raw.jsonl does not hold the data lines of this CSV (the raw file of '
+                       'another run?)')
+    if boot_queries is not None:
+        before, after = ((x or '').strip().lower() for x in boot_queries)
+        ids = {b for b in (_boot_id(e) for e in events) if b is not None}
+        if not before or not after:
+            kinds.add('boot')
+            why.append('boot: thieu cau truy van boot truoc hay sau luot (M2R-5)')
+        elif before != after:
+            kinds.add('boot')
+            why.append(f'boot: truy van truoc {before} khac sau {after}')
+        elif ids and int(before, 16) not in ids:
+            # X3V5-5: the two answers of another run (another boot ID than the capture's)
+            kinds.add('boot')
+            why.append(f'boot: truy van {before} khong phai ma boot cua capture')
+    return sorted(kinds), why
+
+
+def kiem_lai_luot(clock, log_path, root, find_input, *, score_path=None, boot_queries=None, score_frames_sha=None):
+    """M2 (Liam 29/11, direction (i)): the run recomputed from the hashed files of the run itself. The time file is
+    used only for its pointers (sha256 of the ESP32 log and the frames, the F runs of a K task); the operations come
+    from the capture (thao_tac_capture), the D1 check from analyse with no lock (S05 C15; M2R-9). Returns
+    dict(trang_thai, dem, thao_tac, ly_do_thao_tac, out) where out is the recomputed time file; the counters take dem
+    from here and compare the time file with doi_chieu. root: the run folder the capture must lie under (None: not
+    checked). find_input(sha256) -> path of an input of that SHA (the caller's search, under its own folder).
+    M2R-4: the capture needs its .events.txt and .raw.jsonl next to the CSV (a missing one is refused, never read as
+    no boot). score_path: the scorer's score.json, cross-checked against the capture (M2R-3); its frames_sha256 (or
+    score_frames_sha) must be the frames of the time file (X3V3-3: a time file made from other frames is a wrong file)."""
+    if root is not None:
+        check_capture_paths(log_path, root)
+    for suffix in ('.events.txt', '.raw.jsonl'):
+        if not os.path.isfile(log_path + suffix):
+            raise GioError(f'M2R-4: {log_path + suffix} missing: a counted run needs the events and raw files of its '
+                           'capture next to the ESP32 log (agv_logger writes both)')
+    sh = clock.get('sha256') if isinstance(clock, dict) else None
+    if not isinstance(sh, dict) or not all(isinstance(sh.get(k), str) and re.fullmatch(r'[0-9a-f]{64}', sh[k])
+                                           for k in ('esp32', 'frames')):
+        raise GioError('the time file names no sha256 {esp32, frames} of its run')
+    esp = cu.sha256(log_path)
+    if esp != sh['esp32']:
+        raise GioError(f'{log_path}: not the ESP32 log the time file was made from (sha256.esp32)')
+    ops, why = thao_tac_capture(log_path, boot_queries)
+    if score_path is not None:
+        sops, _ = score_thao_tac(score_path, log_path)
+        if sorted(set(sops)) != ops:
+            raise GioError(f'M2R-3: the score.json states the operations {sorted(set(sops))}, the capture gives {ops}')
+        with open(score_path, encoding='utf-8') as f:
+            score_frames_sha = json.load(f).get('frames_sha256') or ''
+    if score_frames_sha is not None and not (isinstance(score_frames_sha, str)
+                                             and re.fullmatch(r'[0-9a-f]{64}', score_frames_sha)):
+        raise GioError('X3V5-3: the score.json names no frames_sha256: the frames of the run cannot be told')
+    if score_frames_sha is not None and score_frames_sha != sh['frames']:
+        raise GioError('X3V3-3: the frames of the time file are not the frames of the scoring source of the run '
+                       '(score.json frames_sha256)')
+    task = clock.get('task')
+    u_tu_f = None
+    if task in KENH_KHONG_QUAY:
+        sources = (clock.get('uoc_luong_gia_dinh') or {}).get('nguon')
+        if not isinstance(sources, list) or not sources:
+            raise GioError(f'{task}: no F runs named for the upper clock bound (uoc_luong_gia_dinh.nguon)')
+        shas = [ref['sha256'] for ref in sources]
+        controller, _ = controller_of(log_path)
+        u_tu_f = u_tu_luot_f([find_input(x) for x in shas], controller, expected_shas=shas)
+    frames = find_input(sh['frames'])
+    out, _, _ = analyse(frames, log_path, task, khoa=None, thao_tac=ops, u_tu_f=u_tu_f,
+                        expected_sha=dict(esp32=esp, frames=sh['frames']),
+                        boot_queries=tuple(boot_queries) if boot_queries is not None else (None, None))
+    out = _clean(out)
+    return dict(trang_thai=out['kiem_gio_d1']['trang_thai'], dem=out['dem_truot_kiem_gio'], thao_tac=ops,
+                ly_do_thao_tac=why, out=out)
+
+
+def doi_chieu(clock, res):
+    """M2R-2: the time file agrees with the recomputed run res (kiem_lai_luot) on what decides the count: ok, ket_luan,
+    D1 state and count flag, L and U~, the judged channels and their fit, the operations. Raises GioError."""
+    out = res['out']
+
+    def same(a, b):
+        if a is None or b is None:
+            return a is None and b is None
+        return type(a) in (int, float) and type(b) in (int, float) and math.isclose(a, b, rel_tol=0, abs_tol=1e-9)
+
+    k1 = clock.get('kiem_gio_d1') if isinstance(clock.get('kiem_gio_d1'), dict) else {}
+    tb = k1.get('truoc_boot') if isinstance(k1.get('truoc_boot'), dict) else {}
+    diff = [k for k in ('ok', 'ket_luan', 'dem_truot_kiem_gio') if clock.get(k) != out.get(k)]
+    if k1.get('trang_thai') != out['kiem_gio_d1']['trang_thai']:
+        diff.append('kiem_gio_d1.trang_thai')
+    diff += [k for k in ('L_s', 'U_s') if not same(clock.get(k), out.get(k))]
+    if clock.get('kenh_xet') != out.get('kenh_xet'):
+        diff.append('kenh_xet')
+    else:
+        for ch in out.get('kenh_xet') or []:
+            claim, fit = (clock.get('kenh') or {}).get(ch), out['kenh'][ch]
+            if (not isinstance(claim, dict) or claim.get('ok') is not fit.get('ok')
+                    or not same(claim.get('D_s'), fit.get('D_s'))):
+                diff.append(f'kenh.{ch}')
+    if sorted(set(tb.get('thao_tac') or [])) != res['thao_tac']:
+        diff.append('kiem_gio_d1.truoc_boot.thao_tac')
+    if diff:
+        raise GioError(f'M2R-2: the time file differs from the run recomputed from its capture and frames in {diff} '
+                       '(a time file of another run or of another version)')
 
 
 def score_thao_tac(score_path, log_path):
     """The operator kinds of the run from the scorer's score.json (c7_score relative mode: thao_tac [kinds], absent
     when none; esp32_sha256 must be the log given). Returns (kinds, {file, sha256})."""
     cu.check_path(score_path)
-    with open(score_path, encoding='utf-8') as f:
-        sc = json.load(f)
+    data = Path(score_path).read_bytes()
+    sc = json.loads(data)
     if not isinstance(sc, dict):
         raise GioError(f'{score_path}: not a score.json')
     if sc.get('esp32_sha256') != cu.sha256(log_path):
         raise GioError(f'{score_path}: esp32_sha256 is not the log given: the score of another run')
-    tt = sc.get('thao_tac') or []
+    tt = sc.get('thao_tac')
+    if tt is None:
+        tt = []
     if not isinstance(tt, list) or any(x not in THAO_TAC for x in tt):
         raise GioError(f'{score_path}: thao_tac {tt!r}: kinds must be in {THAO_TAC} (CODE 19/11, CT3-6)')
-    return tuple(tt), dict(file=os.path.abspath(score_path), sha256=cu.sha256(score_path))
+    return tuple(tt), dict(file=os.path.abspath(score_path), sha256=hashlib.sha256(data).hexdigest())
 
 
 def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
-    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a; O1 v11.37 D1 line 342: the per-run clock check is only
-    L <= U~, every channel matched, and the C8 range of the level). ket_luan is kept for compatibility.
-    M2 (J v6 section 5, item 12(e) approved, J5-9): a run with a firmware restart (boot) does not count as a failed
-    clock check unless the check failed on log rows before the boot and its whole window lies before the boot."""
+    """c8b_gio_v1 F11 blocks (design C8B v7 section 7a). Campaign D1 checks L <= U~, every judged channel fit (S05 C15)
+    and the start-up check (M2R-7). An explicit diagnostic lock adds the two ranges of the level.
+    M2 (Liam 29/11, P-A; replaces J5-9): a run with any operation (boot included) never counts as a failed clock check."""
     xet = out.get('kenh_xet') or CHANNELS                 # the channels judged for the task (Liam 22/11)
     have_d = all(kenh[c].get('D_s') is not None for c in xet) and out.get('U_s', 0.0) is not None
     L, U = out.get('L_s'), out.get('U_s')
@@ -897,28 +1252,23 @@ def f11(out, kenh, kiem, loai, fails, khoa, cw, thao_tac=()):
     ghep_ok = all(bool(kenh[c].get('ok')) for c in xet)
     keys = [k for k in ('width_s_in_c8_range', 'gyro_minus_rv_s_in_c8_range') if k in kiem]
     dai = None if khoa is None or len(keys) < 2 else all(kiem[k] for k in keys)
-    if l_le_u is False or (have_d and not ghep_ok) or dai is False:
+    khoi = (out.get('khoi_dong') or {}).get('ket_qua')
+    if l_le_u is False or (have_d and not ghep_ok) or dai is False or khoi == 'khong_nhat_quan':
         st = 'truot'                    # the check ran and failed (a failure found is kept even if a part is missing)
     elif not have_d or (khoa is not None and dai is None):
         st = 'khong_kiem'               # no data to check, or a lock file without the C8 range of the level
     else:
         st = 'dat'
-    # CODE 19/11 (J v6 section 5 'do thao tac' + M2, J5-9; CT3-6): the operator kinds of the run come from the
-    # scorer's score.json only (thao_tac); a run lost to ANY operation does not count, except a boot whose check failed
-    # on the rows before it over its whole window (needs the boot time in the log: t_boot_log_s)
     tt = sorted(set(thao_tac))
     bad_tt = [x for x in tt if x not in THAO_TAC]
     if bad_tt:
         raise GioError(f'unknown operation {bad_tt}: one of {THAO_TAC}')
     co_boot = 'boot' in tt
-    t_boot = kiem.get('t_boot_log_s') if co_boot else None
-    du = bool(co_boot and t_boot is not None and cw is not None and cw[1] < t_boot)   # whole window before the boot
-    truoc = dict(co_boot=co_boot, t_boot_log_s=t_boot, du_cua_so=du,
-                 trang_thai=(st if du else 'khong_kiem') if co_boot else None)
-    if co_boot and t_boot is None:
-        truoc['ly_do'] = 'thoi diem boot khong co trong log (dong log cua mot boot): khong phai bang chung doc lap'
-    truoc['thao_tac'] = tt
-    dem = st == 'truot' and (not tt or (co_boot and du and truoc['trang_thai'] == 'truot'))
+    # truoc_boot kept for the c8b_gio_v1 format: the boot time and a pre-boot result are never used (P-A)
+    truoc = dict(co_boot=co_boot, t_boot_log_s=None, du_cua_so=False, trang_thai=None, thao_tac=tt)
+    if co_boot:
+        truoc['ly_do'] = 'P-A (Liam 29/11): luot doi ma boot khong bao gio dem'
+    dem = st == 'truot' and not tt
     return dict(
         kiem_gio_d1=dict(trang_thai=st, L_le_U=l_le_u, ghep_ok=ghep_ok, trong_dai_c8=dai, ly_do=list(loai['kiem_gio_d1']),
                          truoc_boot=truoc),
@@ -969,6 +1319,13 @@ def main(argv=None):
             with open(a.khoa, encoding='utf-8') as f:
                 khoa = json.load(f)
         thao, tt_src = score_thao_tac(a.score, a.esp32) if a.score else ((), None)
+        if all(os.path.isfile(a.esp32 + s) for s in ('.events.txt', '.raw.jsonl')):
+            # X3V5-1: the operations the capture shows are always written (a boot never counts, P-A); a score.json
+            # stating fewer is refused by the counters (M2R-3)
+            try:
+                thao = tuple(sorted(set(thao) | set(thao_tac_capture(a.esp32)[0])))
+            except GioError:
+                pass               # a capture not readable in receive order: the counters refuse it (kiem_lai_luot)
         if a.so_bo and not a.score:
             raise GioError('the final clock file (--so-bo) needs --score: the operator kinds of the run come from the '
                            "scorer's score.json only (CODE 19/11)")
@@ -980,9 +1337,19 @@ def main(argv=None):
         out['thao_tac_nguon'] = tt_src
         out['controller'] = ctrl
         # contract of c7_score --gio-c8b (CODE 17/11, VG1-1): the clock file names the log and frames of ITS run
-        out['sha256'] = dict(esp32=cu.sha256(a.esp32), frames=cu.sha256(a.frames))
-        out['nguon'] = [dict(file=os.path.basename(p), sha256=cu.sha256(p)) for p in (a.frames, a.esp32)
-                        + ((a.khoa,) if a.khoa else ()) + ((ev,) if ev else ()) + tuple(a.u_tu_luot_F)]
+        hashes = out.setdefault('sha256', {})
+        if 'esp32' not in hashes:
+            hashes['esp32'] = cu.sha256(a.esp32)
+        hashes['frames'] = cu.sha256(a.frames)
+        sources = [(a.frames, hashes['frames']), (a.esp32, hashes['esp32'])]
+        if a.khoa:
+            sources.append((a.khoa, cu.sha256(a.khoa)))
+        if ev:
+            sources.append((ev, hashes.get('boot_events') or cu.sha256(ev)))
+        sources.extend((p, cu.sha256(p)) for p in a.u_tu_luot_F)
+        if 'boot_raw' in hashes:
+            sources.append((a.esp32 + '.raw.jsonl', hashes['boot_raw']))
+        out['nguon'] = [dict(file=os.path.basename(p), sha256=digest) for p, digest in sources]
         # CAM CT2-7 (CODE 19/11): the final clock file names the preliminary grid and the window built from it
         out['luoi_so_bo_sha256'] = cu.sha256(a.so_bo) if a.so_bo else None
         out['cua_so_v1_sha256'] = cu.sha256(a.cua_so) if a.cua_so else None
@@ -996,8 +1363,9 @@ def main(argv=None):
         print(f'c8b_gio: {exc}', file=sys.stderr)
         print('#ket_qua,ma=2')
         return 2
-    print(f'L {out.get("L_s", float("nan")) * 1e3:.1f} ms ({out.get("L_kenh")}), '
-          f'U~ {out.get("U_s", float("nan")) * 1e3:.1f} ms ({out.get("U_kenh")}), '
+    lower, upper = (out[k] if out.get(k) is not None else math.nan for k in ('L_s', 'U_s'))
+    print(f'L {lower * 1e3:.1f} ms ({out.get("L_kenh")}), '
+          f'U~ {upper * 1e3:.1f} ms ({out.get("U_kenh")}), '
           f'{len(out["nodes_s"])} nut; ok {out["ok"]}; {"; ".join(out["ly_do"])}')
     print(f'#ket_qua,ma=0,ok={int(out["ok"])}')
     return 0

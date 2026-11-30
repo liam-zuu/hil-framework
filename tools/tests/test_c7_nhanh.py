@@ -312,6 +312,12 @@ def test_cham_steps_and_verdict(tmp_path, monkeypatch, grid, failed):
     args = ['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(out)]
     assert fast.main(args + (['--luoi'] if grid else [])) == (2 if failed else 0)
     result = fast.read_json(out / 'ket_luan_nhanh.json')
+    clock = fast.read_json(out / 'meta.yaml')['c8b_gio']
+    expected = {'1_gio_so_bo': calls[0]}
+    if grid and not failed:
+        expected['7_gio_cuoi'] = calls[6]
+    assert clock == expected
+    assert all('--khoa' not in cmd for cmd in clock.values())
     assert len(calls) == len(result['buoc']) == (4 if failed else 8 if grid else 6)
     assert result['buoc']['3_f8_hieu_chuan']['ma'] == 1
     assert result['nhan'] == 'duong_nhanh_v1' and result['sha256']['clip'] == cm.sha256(tmp_path / 'clip')
