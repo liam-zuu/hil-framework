@@ -2844,19 +2844,21 @@ def random_control(a):
     for ctrl, (L, nodes, pareto, x_send, replayed) in plans.items():
         extra[ctrl] = control_inputs(a.out, common['s03_run'], ctrl, L, nodes, hashes)
     start = time.monotonic()
+    wall_start = time.time()           # KS-14 (S05 3.2 B-chung, Liam 30/11 at CODE): wall-clock ends of S3
     with tempfile.TemporaryDirectory(dir=a.out) as work:
         output = os.path.join(work, 'result')
         os.mkdir(output)
         s3_evals = []
         for ctrl, (L, nodes, pareto, x_send, replayed) in plans.items():
             ev = Evaluator(fw, a.dll, ctrl, L['speeds'], L['eval_mu'], work)
-            t_ctrl = time.monotonic()
+            t_ctrl, w_ctrl = time.monotonic(), time.time()
             rows, report[ctrl] = control_comparison(ev, nodes, U[:n], pareto, x_send, replayed=replayed,
                                                     **extra[ctrl])
             # X5S-15 (S04 v6.11 8, 13.8): first-attempt runs, diagnosis reruns and machine seconds per controller
             report[ctrl]['n_runs_actual'] = sum(int(e['attempt']) == 1 for e in ev.evals)
             report[ctrl]['n_chay_lai_chan_doan'] = sum(int(e['attempt']) != 1 for e in ev.evals)
             report[ctrl]['giay_may'] = time.monotonic() - t_ctrl
+            report[ctrl]['moc_bat_dau'], report[ctrl]['moc_ket_thuc'] = sl._stamp(w_ctrl), sl._stamp()
             report[ctrl]['che_do_mu'] = control_mode(L)
             write_rows(os.path.join(output, f'points_{ctrl}.csv'), rows)
             # X5S-15 (Sol round 2, S04 v6.11 8): every S3 run in one evals_s3.csv, the columns of evals.csv
@@ -2866,6 +2868,7 @@ def random_control(a):
         if len(plans) == 2 and all(report[c]['upper95'] is not None for c in plans):
             report['both'] = 'phát biểu cho cả hai controller cùng lúc: độ tin ít nhất 90 %'
         report['elapsed_s'] = time.monotonic() - start
+        report['moc_bat_dau'], report['moc_ket_thuc'] = sl._stamp(wall_start), sl._stamp()
         report['machine_hours'] = report['elapsed_s'] / 3600
         with open(os.path.join(output, 'notes.json'), 'w', encoding='utf-8') as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
