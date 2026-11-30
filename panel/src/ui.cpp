@@ -709,19 +709,58 @@ void pm_label(int x, int base, const PmHole &h)
 /* one bar across the glass: band from y0, about 104 px high (two label levels above, the bar,
  * two below). Columns 29 px apart; a name is up to ~45 px wide, so neighbouring columns put
  * theirs on two levels (zigzag). The bar number sits in a square frame at the left. */
+/* a power-only bar (the Power Bar): one square bracket over each run of columns of the same supply,
+ * one name each (Liam 30/11: "làm dạng ngoặc vuông ghi 1 chữ label thôi, ghi chít chít vậy nhìn kì") */
+bool pm_power_only(int bar)
+{
+    for (int i = 0; i < 28; i++) {
+        const PmHole &h = PM_BARS[bar - 1][i];
+        if (h.kind != PM_3V3 && h.kind != PM_5V && h.kind != PM_GND)
+            return false;
+        if (i % 2 && h.kind != PM_BARS[bar - 1][i - 1].kind)
+            return false;                           /* both holes of a column the same supply */
+    }
+    return true;
+}
+
+void pm_brackets(int bar, int y0)
+{
+    int j = 0;
+    while (j < 14) {
+        int k = j;
+        while (k + 1 < 14 && PM_BARS[bar - 1][2 * (k + 1)].kind == PM_BARS[bar - 1][2 * j].kind)
+            k++;
+        const PmHole &h = PM_BARS[bar - 1][2 * j];
+        int x1 = 62 + 29 * j - 10, x2 = 62 + 29 * k + 10, y = y0 + 20;
+        uint16_t col = pm_name_col(h);
+        g->drawFastHLine(x1, y, x2 - x1 + 1, col);
+        g->fillRect(x1, y, 1, 6, col);
+        g->fillRect(x2, y, 1, 6, col);
+        int w = width_of(h.name, ui_font_body) + 12;
+        g->fillRect((x1 + x2) / 2 - w / 2, y - 1, w, 3, BG);   /* a gap in the line for the name */
+        text_c((x1 + x2) / 2, y + 5, h.name, ui_font_body, col, BG);
+        j = k + 1;
+    }
+}
+
 void pm_bar(int bar, int y0)
 {
     const int lab_h = 15, body_top = y0 + 30, row_top = y0 + 41, row_bot = y0 + 60;
+    const bool power = pm_power_only(bar);
     card_line(8, y0 + 37, 28, 28, 6, PM_INK, PM_BADGE_EDGE, BG);
     char num[2] = {(char)('0' + bar), 0};
     text_c(22, y0 + 57, num, ui_font_bold, TXT, PM_INK);
     card_line(46, body_top, 409, 41, 8, PM_BODY, PM_BODY_EDGE, BG);
+    if (power)
+        pm_brackets(bar, y0);
     for (int j = 0; j < 14; j++) {
         int x = 62 + 29 * j;
         int lv = j % 2;
         const PmHole &even = PM_BARS[bar - 1][2 * j + 1], &odd = PM_BARS[bar - 1][2 * j];
-        pm_label(x, y0 + 10 + (1 - lv) * lab_h, even);           /* upper line: labels above */
-        pm_label(x, y0 + 85 + lv * lab_h, odd);                  /* lower line: labels below */
+        if (!power) {
+            pm_label(x, y0 + 10 + (1 - lv) * lab_h, even);       /* upper line: labels above */
+            pm_label(x, y0 + 85 + lv * lab_h, odd);              /* lower line: labels below */
+        }
         for (int k = 0; k < 2; k++) {
             int hole = 2 * j + 2 - k, y = k ? row_bot : row_top;
             const PmHole &h = PM_BARS[bar - 1][hole - 1];
@@ -737,7 +776,7 @@ void scr_pinmap_pair(const PanelView &v)
 {
     int p = v.a->pin_page - 1;
     text_c(240, 18, "NAV Next  " DOT "  SELECT Back  " DOT "  STOP Exit", ui_font_small, MUTED, BG);
-    pm_bar(PM_FAR[p], 54);
+    pm_bar(PM_FAR[p], 54 + (pm_power_only(PM_FAR[p]) ? 19 : 0));   /* no labels below: centre it */
     g->drawFastHLine(46, 169, 409, DIV);        /* which labels belong to which bar */
     pm_bar(PM_NEAR[p], 182);
 }
