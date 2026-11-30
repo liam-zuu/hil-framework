@@ -613,7 +613,7 @@ const uint16_t PM_SIG_COL = rgb(0x94A3B8), PM_3V3_COL = rgb(0xE5484D), PM_5V_COL
                PM_BODY = rgb(0x1E293B), PM_BODY_EDGE = rgb(0x334155), PM_INK = rgb(0x0F172A),
                PM_BADGE_EDGE = rgb(0x64748B);
 const int PM_NEAR[APP_PIN_PAIRS] = {1, 2, 3}, PM_FAR[APP_PIN_PAIRS] = {5, 4, 6};
-const char *const PM_BAR_NAME[6] = {"Bar 1", "Bar 2", "Bar 3", "Bar 4", "Bar 5 Pi", "Bar 6 power"};
+const char *const PM_BAR_NAME[6] = {"Bar 1", "Bar 2", "Bar 3", "Bar 4", "Bar 5", "Power Bar"};   /* Liam 30/11 */
 
 uint16_t pm_fill(const PmHole &h)
 {
