@@ -640,14 +640,15 @@ def test_ibus_demo_listed_only_with_the_h7_part(monkeypatch):
 
 
 @pytest.mark.parametrize('complete', [True, False, None])
-def test_dut_unconf_cleared_only_when_the_dut_log_reaches_the_end(tmp_path, monkeypatch, complete):
-    # CODE_BAN 01/12: quality stayed DUT_UNCONF even with a full DUT log
+def test_dut_unconf_only_after_the_check_when_the_dut_log_falls_short(tmp_path, monkeypatch, complete):
+    # Liam 01/12 at CODE_PANEL: no "DUT?" during the run, only after the check when the DUT log
+    # does not reach the end of the run
     check = dict(code=pp.CHK_CLEAN, text='clean', reason='clean')
     if complete is not None:
         check['dut_log_complete'] = complete
     monkeypatch.setattr(hd.panel_result, 'run_check', lambda *a, **kw: (dict(check), []))
     d = daemon(tmp_path)
     assert d.start(0) == pp.RES_OK
-    assert d.snapshot().quality & pp.Q_DUT_UNCONF                   # not confirmed while it runs
+    assert not d.snapshot().quality & pp.Q_DUT_UNCONF               # nothing to say while it runs
     snap = wait_for(d, (pp.ST_END,))
     assert bool(snap.quality & pp.Q_DUT_UNCONF) == (complete is not True)

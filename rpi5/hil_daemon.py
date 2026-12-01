@@ -483,7 +483,10 @@ class HilDaemon:
         self.tracks, self.check_code, self.check_text = {}, pp.CHK_NONE, ''
         self._logger_thread = None
         self._run_done.clear()
-        self.quality = pp.Q_DUT_UNCONF              # cleared after the run if the DUT log reaches its end
+        # DUT? only after the check, when the DUT log does not reach the end of the run (Liam 01/12 at
+        # CODE_PANEL: "bỏ chữ đó được không ... chỉ cần cuối nó hiện Quality ok thôi"): during the run
+        # it carried no information
+        self.quality = 0
         self.loop_us = self.overruns = None
         self._t_stop, self._stop_pending, self._seen_phase = None, False, False
         self._fw_error = self.note = ''
@@ -1224,8 +1227,8 @@ class HilDaemon:
             check = panel_result.inconclusive(f'{type(exc).__name__}: {exc}')
         with self._lock:
             self.check_code, self.check_text = check['code'], check['text']
-            if check.get('dut_log_complete') is True:   # CODE_BAN 01/12: the DUT log vouches for the run
-                self.quality &= ~pp.Q_DUT_UNCONF
+            if check.get('dut_log_complete') is not True:   # the DUT log does not vouch for the run
+                self.quality |= pp.Q_DUT_UNCONF
             self._meta.update(check=check, check_other=other, result=list(self.result))
             if errors:
                 self._meta['result_errors'] = errors
