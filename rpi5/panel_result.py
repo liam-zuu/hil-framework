@@ -157,14 +157,25 @@ def _errors(plant, ref):
     return maximum, last
 
 
-def _chunks(points):
+def _thin(points):
     if len(points) > 200:
         points = [points[i * (len(points) - 1) // 199] for i in range(200)]
-    xy = tuple((round(x), round(y)) for _, x, y in points)
+    return points
+
+
+def _chunks(points):
+    xy = tuple((round(x), round(y)) for _, x, y in _thin(points))
     return tuple(xy[i:i + pp.TRACK_POINTS_MAX] for i in range(0, len(xy), pp.TRACK_POINTS_MAX))
 
 
-def trajectory(pose_file, dut):
+def _times_ms(points):
+    # the time of each point _chunks keeps (same thinning), ms from the start of the run: the web
+    # replays the run after it ends (Liam 01/12 at CODE_BAN, relayed)
+    return tuple(round(t / 1e6) for t, _, _ in _thin(points))
+
+
+def trajectory_timed(pose_file, dut):
+    """(tracks, times, e_max, e_end): tracks as for the panel; times[series] = ms of each point."""
     ref, estimate, end = _dut_points(dut)
     try:
         plant = _plant_points(pose_file, end)
@@ -173,8 +184,14 @@ def trajectory(pose_file, dut):
     maximum, last = _errors(plant, ref)  # before decimation or int16 wire saturation
     if not dut_complete(dut):
         last = None  # no error at the end of a run the DUT log does not reach (Sol PDS-9)
-    tracks = {series: _chunks(points) for series, points in
-              ((pp.TR_REF, ref), (pp.TR_PLANT, plant), (pp.TR_DUT, estimate)) if points}
+    series = ((pp.TR_REF, ref), (pp.TR_PLANT, plant), (pp.TR_DUT, estimate))
+    tracks = {k: _chunks(points) for k, points in series if points}
+    times = {k: _times_ms(points) for k, points in series if points}
+    return tracks, times, maximum, last
+
+
+def trajectory(pose_file, dut):
+    tracks, _, maximum, last = trajectory_timed(pose_file, dut)
     return tracks, maximum, last
 
 

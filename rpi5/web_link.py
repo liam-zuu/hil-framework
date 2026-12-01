@@ -205,15 +205,20 @@ def track_json(snap) -> dict:
     ready = (snap.run_state not in pp.ST_ACTIVE and snap.check_code != pp.CHK_RUNNING
              and bool(snap.result_run) and bool(snap.tracks))
     series = {name: [] for name in TRACK_NAME.values()}
+    t_ms = {name: [] for name in TRACK_NAME.values()}
     if ready:
         for k, chunks in snap.tracks.items():
             if k in TRACK_NAME:
-                series[TRACK_NAME[k]] = [[int(x), int(y)] for chunk in chunks for x, y in chunk]
+                pts = [[int(x), int(y)] for chunk in chunks for x, y in chunk]
+                times = list((snap.track_times or {}).get(k, ()))
+                series[TRACK_NAME[k]] = pts
+                # the replay needs one time per point; a mismatch (never expected) gives none
+                t_ms[TRACK_NAME[k]] = [int(t) for t in times] if len(times) == len(pts) else []
     return {'ready': ready, 'run_no': snap.result_run if ready else 0, 'units': 'mm', 'frame': 'world',
             'rotation_deg': round(plot_rotation_deg(series), 3) if ready else 0.0,
             'check': CHK_NAME.get(snap.check_code, str(snap.check_code)) if ready else 'NONE',
             'check_text': snap.check_text if ready else '',
-            'result': list(snap.result) if ready else [], 'series': series}
+            'result': list(snap.result) if ready else [], 'series': series, 't_ms': t_ms}
 
 
 def info_json(daemon) -> dict:

@@ -52,6 +52,12 @@ def test_rotated_square_time_alignment_and_decimation(tmp_path):
             if series == pp.TR_DUT:
                 u, v = u + 100, v - 200
             assert math.hypot(x-u, y-v) < 1
+    # web replay (01/12): one time per kept point, ms from the run start, the same thinning
+    tracks2, times, _, _ = pr.trajectory_timed(pose, pr.read_dut(esp))
+    assert tracks2 == tracks and set(times) == set(tracks)
+    for series, chunks in tracks.items():
+        want = [round(i*(len(path)-1)//199 * 50) for i in range(200)]   # 50 ms between samples
+        assert list(times[series]) == want
     tracks, maximum, last = pr.trajectory(pose, None)
     assert set(tracks) == {pp.TR_PLANT} and tracks[pp.TR_PLANT][0][0] == (0, 0)
     assert tracks[pp.TR_PLANT][-1][-1] != (0, 0) and maximum is last is None

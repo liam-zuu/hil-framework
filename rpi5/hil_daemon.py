@@ -406,6 +406,7 @@ class HilDaemon:
         self._checking = False
         self.check_code, self.check_text = pp.CHK_NONE, ''
         self.tracks = {}
+        self.track_times = {}                        # series -> ms of each track point (web replay)
         self._note_at = None
         self._logger_thread = None
         self._logger_proc = None            # the UDP logger of the run, for shutdown() (Sol PDS-3)
@@ -481,6 +482,7 @@ class HilDaemon:
         self.outcome, self.error_code, self.error_text = pp.OUT_NONE, 0, ''
         self.result, self.result_run = (), 0
         self.tracks, self.check_code, self.check_text = {}, pp.CHK_NONE, ''
+        self.track_times = {}
         self._logger_thread = None
         self._run_done.clear()
         # DUT? only after the check, when the DUT log does not reach the end of the run (Liam 01/12 at
@@ -711,6 +713,7 @@ class HilDaemon:
                 loop_us=self.loop_us, overruns=self.overruns, result=self.result,
                 run_no=self.run_no, result_run=self.result_run, reset_index=self.reset_index, note=note,
                 check_run=self.result_run, check_code=self.check_code, check_text=self.check_text, tracks=self.tracks,
+                track_times=self.track_times,
                 sha_state=self.sha_state, dut_sha=self.dut_sha, dut_env=ctrl_display(self.dut_env), fault_text=self._fault_text(),
                 web_run=self.run_source == 'web')
 
@@ -1214,9 +1217,9 @@ class HilDaemon:
                 except (OSError, ValueError) as exc:
                     errors.append(str(exc))
             try:
-                tracks, maximum, last = panel_result.trajectory(folder / 'pose.csv', dut)
+                tracks, times, maximum, last = panel_result.trajectory_timed(folder / 'pose.csv', dut)
                 with self._lock:
-                    self.tracks = tracks
+                    self.tracks, self.track_times = tracks, times
                     self.result = (self.result[0], panel_result.error_line(maximum, last), self.result[2])
                     self._meta['trajectory'] = dict(e_max_mm=maximum, e_end_mm=last)
             except (OSError, ValueError) as exc:

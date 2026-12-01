@@ -652,3 +652,18 @@ def test_dut_unconf_only_after_the_check_when_the_dut_log_falls_short(tmp_path, 
     assert not d.snapshot().quality & pp.Q_DUT_UNCONF               # nothing to say while it runs
     snap = wait_for(d, (pp.ST_END,))
     assert bool(snap.quality & pp.Q_DUT_UNCONF) == (complete is not True)
+
+
+def test_track_times_reach_the_snapshot_and_reset_on_start(tmp_path, monkeypatch):
+    # web replay (01/12): the times read once after the run go with the points of the snapshot
+    tracks = {pp.TR_REF: (((0, 0), (10, 0)),)}
+    times = {pp.TR_REF: (0, 50)}
+    monkeypatch.setattr(hd.panel_result, 'trajectory_timed', lambda *a: (tracks, times, 1.0, 0.5))
+    monkeypatch.setattr(hd.panel_result, 'run_check',
+                        lambda *a, **kw: (dict(code=pp.CHK_CLEAN, text='clean', reason='clean'), []))
+    d = daemon(tmp_path)
+    assert d.start(0) == pp.RES_OK
+    assert d.snapshot().track_times == {}
+    snap = wait_for(d, (pp.ST_END,))
+    assert snap.tracks == tracks and snap.track_times == times
+

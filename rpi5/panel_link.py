@@ -84,6 +84,7 @@ class RunSnapshot:
     check_code: int = pp.CHK_NONE
     check_run: int = 0
     web_run: bool = False                # current / last run started from the web (Liam 01/12: WEB chip)
+    track_times: dict = field(default_factory=dict)   # series -> ms of each track point (web replay only)
     check_text: str = ''
     tracks: dict = field(default_factory=dict)  # series -> immutable chunks of (x_mm, y_mm)
 

@@ -756,7 +756,8 @@ def _ended(**kw):
     base = dict(run_state=pp.ST_END, outcome=pp.OUT_COMPLETED, result_run=4, run_no=4, check_run=4,
                 check_code=pp.CHK_CLEAN_NO_SPIFIX, check_text='SPIfix not checked',
                 result=('completed #4', 'e_max 12 e_end 3', 'p99 1 max 2us'),
-                tracks={pp.TR_REF: (DIAG[:6], DIAG[6:]), pp.TR_PLANT: (((5, 0), (900, 1000)),)})
+                tracks={pp.TR_REF: (DIAG[:6], DIAG[6:]), pp.TR_PLANT: (((5, 0), (900, 1000)),)},
+                track_times={pp.TR_REF: tuple(range(0, 1100, 100)), pp.TR_PLANT: (0, 7)})
     base.update(kw)
     return RunSnapshot(**base)
 
@@ -766,6 +767,10 @@ def test_track_after_the_run_is_the_panel_data_in_world_mm():
     assert body['ready'] and body['run_no'] == 4 and body['units'] == 'mm' and body['frame'] == 'world'
     assert body['series'] == {'ref': [list(p) for p in DIAG], 'plant': [[5, 0], [900, 1000]], 'dut': []}
     assert body['rotation_deg'] == 45.0 and body['check'] == 'CLEAN_NO_SPIFIX'
+    assert body['t_ms'] == {'ref': list(range(0, 1100, 100)), 'plant': [0, 7], 'dut': []}
+    # a time list that does not match the points is dropped, never misaligned
+    odd = web_link.track_json(_ended(track_times={pp.TR_REF: (0, 1)}))
+    assert odd['t_ms']['ref'] == [] and odd['series']['ref']
     assert body['result'] == ['completed #4', 'e_max 12 e_end 3', 'p99 1 max 2us']
 
 
@@ -774,7 +779,7 @@ def test_track_after_the_run_is_the_panel_data_in_world_mm():
 def test_track_is_empty_while_a_run_or_its_check_runs(kw):
     body = web_link.track_json(_ended(**kw))
     assert not body['ready'] and body['run_no'] == 0 and body['result'] == []
-    assert body['series'] == {'ref': [], 'plant': [], 'dut': []}
+    assert body['series'] == {'ref': [], 'plant': [], 'dut': []} == body['t_ms']
 
 
 @pytest.mark.parametrize('pts,deg', [
