@@ -120,8 +120,13 @@ _clock = time.monotonic   # the monotonic clock of the phase seconds, replaceabl
 
 
 def _stamp(t=None):
-    """Local wall-clock label of a phase boundary (notes.json moc_*; only a label)."""
-    return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(t))
+    """Local wall-clock label of a phase boundary (notes.json moc_*), with the UTC offset of the machine (KS-14 round
+    2, Liam 01/12 at CODE "Cho sua luon": S03 may run on a rented machine), e.g. 2026-12-02T09:00:00+07:00. Readers
+    of older files without the offset (.get, plain text) still read them."""
+    import datetime as _dt
+    off = _dt.datetime.now().astimezone().utcoffset()       # the machine's offset now (no DST at +07:00)
+    t = time.time() if t is None else t
+    return _dt.datetime.fromtimestamp(t, _dt.timezone(off)).isoformat(timespec='seconds')
 
 
 # ── items 3: the root numbers file ───────────────────────────────────────────────────

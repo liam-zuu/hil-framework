@@ -51,7 +51,8 @@ def seed_file(tmp_path, seeds, name='ho_so_khoa.json'):
 def make_plan(tmp_path, ds, platform='real', xep='khoi_con', seed=123456789, out='run'):
     sf = seed_file(tmp_path, {'seed_thu_tu_xe': seed, 'seed_thu_tu_hil': seed + 1}, f'hs_{out}.json')
     key = 'seed_thu_tu_xe' if platform == 'real' else 'seed_thu_tu_hil'
-    code = kc.main(['plan', '--platform', platform, '--xep', xep, '--seed-file', sf, '--seed-key', key,
+    src = ['--trial', '--order-seed', str(seed)] if xep == 'tron' else ['--seed-file', sf, '--seed-key', key]
+    code = kc.main(['plan', '--platform', platform, '--xep', xep] + src + [
                     '--out', str(tmp_path / out), '--dataset', ds] + init_args(ds))
     assert code == 0
     return str(tmp_path / out)
@@ -62,15 +63,16 @@ def plan_csv(run):
         return list(csv.DictReader(f))
 
 
-def log_row(ds, plan_row, outcome, session='B1', n=[0]):
+def log_row(ds, plan_row, outcome, session='B1', replaces='', n=[0]):
     """One final row in m7_tuning_log.csv, as rq3_log writes the columns these tools read."""
     n[0] += 1
     r = {k: '' for k in rl.TUNING_COLS}
     r.update(run_uid=f'U{n[0]:04d}', session_id=session, platform='HW' if plan_row['stage'] == 'final' else 'HIL',
              stage=plan_row['stage'], campaign=plan_row['log_campaign'], gain_set_id=plan_row['gain_set_id'],
              trajectory=plan_row['trajectory'], speed_mps=plan_row['speed_mps'], run_outcome=outcome,
-             controller=plan_row['controller'])
+             controller=plan_row['controller'], replaces_run_uid=replaces)
     rl.append_row(os.path.join(ds, rl.TUNING), rl.TUNING_COLS, r)
+    return r['run_uid']
 
 
 # ── plan ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -143,7 +145,7 @@ def test_seed_from_dossier_and_meta(tmp_path, ds):
                                        ({'seed_thu_tu_xe': '5'}, 'not an integer')])
 def test_bad_seed_refused(tmp_path, ds, seeds, why, capsys):
     sf = seed_file(tmp_path, seeds)
-    code = kc.main(['plan', '--platform', 'real', '--xep', 'tron', '--seed-file', sf, '--seed-key', 'seed_thu_tu_xe',
+    code = kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'seed_thu_tu_xe',
                     '--out', str(tmp_path / 'r'), '--dataset', ds] + init_args(ds))
     assert code == 2 and why in capsys.readouterr().out
 
@@ -163,10 +165,10 @@ def test_typed_seed_only_in_trial(tmp_path, ds, capsys):
 
 
 def test_missing_freeze_and_wrong_init_refused(tmp_path, ds, capsys):
-    sf = seed_file(tmp_path, {'k': 1})
+    sf = seed_file(tmp_path, {'seed_thu_tu_xe': 1})
     lines = open(os.path.join(ds, rl.FREEZE), encoding='utf-8').read().splitlines()
     open(os.path.join(ds, rl.FREEZE), 'w', encoding='utf-8', newline='\n').write('\n'.join(lines[:-1]) + '\n')
-    assert kc.main(['plan', '--platform', 'real', '--xep', 'tron', '--seed-file', sf, '--seed-key', 'k',
+    assert kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'seed_thu_tu_xe',
                     '--out', str(tmp_path / 'r'), '--dataset', ds] + init_args(ds)) == 2
     assert 'not frozen' in capsys.readouterr().out
     with pytest.raises(kc.PlanError, match='ctrl ADRC'):
@@ -178,8 +180,8 @@ def test_missing_freeze_and_wrong_init_refused(tmp_path, ds, capsys):
 def test_frozen_gain_sha_checked(tmp_path, ds, capsys):
     with open(os.path.join(ds, 'gain_A-PID.json'), 'a', encoding='utf-8') as f:
         f.write(' ')
-    sf = seed_file(tmp_path, {'k': 1})
-    assert kc.main(['plan', '--platform', 'real', '--xep', 'tron', '--seed-file', sf, '--seed-key', 'k',
+    sf = seed_file(tmp_path, {'seed_thu_tu_xe': 1})
+    assert kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'seed_thu_tu_xe',
                     '--out', str(tmp_path / 'r'), '--dataset', ds] + init_args(ds)) == 2
     assert 'gain_sha256' in capsys.readouterr().out
 
@@ -187,8 +189,8 @@ def test_frozen_gain_sha_checked(tmp_path, ds, capsys):
 def test_never_over_an_existing_plan(tmp_path, ds, capsys):
     run = make_plan(tmp_path, ds)
     before = open(os.path.join(run, kc.PLAN_CSV), 'rb').read()
-    sf = seed_file(tmp_path, {'k': 9})
-    assert kc.main(['plan', '--platform', 'real', '--xep', 'tron', '--seed-file', sf, '--seed-key', 'k',
+    sf = seed_file(tmp_path, {'seed_thu_tu_xe': 9})
+    assert kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'seed_thu_tu_xe',
                     '--out', run, '--dataset', ds] + init_args(ds)) == 2
     assert 'never written over' in capsys.readouterr().out
     assert open(os.path.join(run, kc.PLAN_CSV), 'rb').read() == before
@@ -207,10 +209,10 @@ def test_next_follows_plan_and_replacement_right_after(tmp_path, ds, capsys):
     code, out = run_next(run, ds, capsys)
     assert code == 0 and 'luot moi: order 1,' in out
     log_row(ds, plan[0], 'dat')
-    log_row(ds, plan[1], 'hong_he_do')
+    u = log_row(ds, plan[1], 'hong_he_do')
     code, out = run_next(run, ds, capsys)
-    assert 'LUOT THAY: order 2,' in out
-    log_row(ds, plan[1], 'khong_dat')
+    assert 'LUOT THAY: order 2,' in out and f'replaces_run_uid {u}' in out
+    log_row(ds, plan[1], 'khong_dat', replaces=u)
     code, out = run_next(run, ds, capsys)
     assert code == 0 and 'luot moi: order 3,' in out
 
@@ -232,9 +234,9 @@ def test_loss_seen_at_clip_H_runs_first_next_session(tmp_path, ds, capsys):
 def test_replacement_first_in_next_session_passes_check(tmp_path, ds, capsys):
     run = make_plan(tmp_path, ds)
     plan = plan_csv(run)
-    log_row(ds, plan[0], 'hong_he_do', session='B1')
+    u = log_row(ds, plan[0], 'hong_he_do', session='B1')
     log_row(ds, plan[1], 'dat', session='B1')
-    log_row(ds, plan[0], 'dat', session='B2')
+    log_row(ds, plan[0], 'dat', session='B2', replaces=u)
     log_row(ds, plan[2], 'dat', session='B2')
     assert kc.main(['check', run, '--dataset', ds]) == 0
     assert '3/150 planned runs done' in capsys.readouterr().out
@@ -244,8 +246,9 @@ def test_three_lost_in_a_row_drop_the_cell(tmp_path, ds, capsys):
     run = make_plan(tmp_path, ds)
     plan = plan_csv(run)
     first = plan[0]
+    u = ''
     for _ in range(3):
-        log_row(ds, first, 'hong_he_do')
+        u = log_row(ds, first, 'hong_he_do', replaces=u)
     code, out = run_next(run, ds, capsys)
     assert 'luot moi: order 2,' in out                    # the cell of order 1 is stopped, no replacement
     rest = [p for p in plan[1:] if p['cell'] == first['cell']]
@@ -259,9 +262,9 @@ def test_two_lost_then_valid_resets_the_count(tmp_path, ds, capsys):
     run = make_plan(tmp_path, ds)
     plan = plan_csv(run)
     first = plan[0]
-    log_row(ds, first, 'hong_he_do')
-    log_row(ds, first, 'hong_he_do')
-    log_row(ds, first, 'dat')
+    u = log_row(ds, first, 'hong_he_do')
+    u = log_row(ds, first, 'hong_he_do', replaces=u)
+    log_row(ds, first, 'dat', replaces=u)
     nxt = next(p for p in plan[1:] if p['cell'] == first['cell'])
     for p in plan[1:int(nxt['order']) - 1]:            # every run before nxt (order is 1-based)
         log_row(ds, p, 'dat')
@@ -325,9 +328,73 @@ def test_plan_csv_tamper_refused(tmp_path, ds, capsys):
 
 def test_default_is_khoi_con(tmp_path, ds):
     """Liam 30/11 at CODE: shuffle inside each controller (khoi_con) is the session order."""
-    sf = seed_file(tmp_path, {'k': 11})
-    assert kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'k',
+    sf = seed_file(tmp_path, {'seed_thu_tu_xe': 11})
+    assert kc.main(['plan', '--platform', 'real', '--seed-file', sf, '--seed-key', 'seed_thu_tu_xe',
                     '--out', str(tmp_path / 'r'), '--dataset', ds] + init_args(ds)) == 0
     info = json.load(open(tmp_path / 'r' / kc.PLAN_JSON, encoding='utf-8'))
     assert info['xep'] == 'khoi_con'
     assert [r['sub_block'] for r in plan_csv(str(tmp_path / 'r'))][:16] == ['1'] * 15 + ['2']
+
+
+# ── Sol lock round 2 (Liam 01/12 at CODE "Cho sua luon") ─────────────────────────────────────────────────────────
+def test_ks2_1_first_cell_stopped_then_next_cell_is_in_order(tmp_path, ds, capsys):
+    """KS2-1: the cell of item 1 runs in order and is lost 3 times in a row (stops there, N = 3); item 2 then runs.
+    The stop counts from its third lost run on, so the plan order holds."""
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    u = ''
+    for _ in range(3):
+        u = log_row(ds, plan[0], 'hong_he_do', replaces=u)
+    code, out = run_next(run, ds, capsys)
+    assert code == 0 and 'luot moi: order 2,' in out and 'PROBLEM' not in out
+    log_row(ds, plan[1], 'dat')
+    assert kc.main(['check', run, '--dataset', ds]) == 0
+    out = capsys.readouterr().out
+    assert f"khong thu du luot: {plan[0]['cell']}" in out and 'PROBLEM' not in out
+
+
+def test_ks2_2_late_loss_keeps_its_item_and_rep2_keeps_its_own(tmp_path, ds, capsys):
+    """KS2-2: a cell runs repetition 1 and then repetition 2 in one session; repetition 1 turns lost only at the
+    clip H comparison. The replacement of repetition 1 opens the next session; repetition 2 is not run again."""
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    cell = plan[0]['cell']
+    rep2 = next(p for p in plan[1:] if p['cell'] == cell)
+    uids = [log_row(ds, p, 'hong_he_do' if p is plan[0] else 'dat') for p in plan[:int(rep2['order'])]]
+    code, out = run_next(run, ds, capsys)
+    assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {uids[0]}' in out
+    log_row(ds, plan[0], 'dat', session='B2', replaces=uids[0])
+    code, out = run_next(run, ds, capsys)
+    assert f"luot moi: order {int(rep2['order']) + 1}," in out
+    assert kc.main(['check', run, '--dataset', ds]) == 0
+    capsys.readouterr()
+
+
+def test_ks2_2_replacement_without_replaces_run_uid_reported(tmp_path, ds, capsys):
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    log_row(ds, plan[0], 'hong_he_do')
+    log_row(ds, plan[0], 'dat')                         # a replacement typed without replaces_run_uid
+    assert kc.main(['check', run, '--dataset', ds]) == 1
+    assert 'plan order broken' in capsys.readouterr().out
+
+
+def test_ks2_2_replaces_must_point_to_a_lost_planned_run(tmp_path, ds, capsys):
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    u = log_row(ds, plan[0], 'dat')
+    log_row(ds, plan[0], 'dat', replaces=u)
+    assert kc.main(['check', run, '--dataset', ds]) == 1
+    assert 'not waiting for a replacement' in capsys.readouterr().out
+
+
+def test_ks2_7_tron_only_in_trial_and_seed_key_of_platform(tmp_path, ds, capsys):
+    sf = seed_file(tmp_path, {'seed_thu_tu_xe': 5, 'seed_thu_tu_hil': 6})
+    base = ['plan', '--seed-file', sf, '--dataset', ds] + init_args(ds)
+    assert kc.main(base + ['--platform', 'real', '--xep', 'tron', '--out', str(tmp_path / 'a')]) == 2
+    assert '--xep tron only with --trial' in capsys.readouterr().out
+    assert kc.main(base + ['--platform', 'real', '--seed-key', 'seed_thu_tu_hil', '--out', str(tmp_path / 'b')]) == 2
+    assert 'does not match --platform real' in capsys.readouterr().out
+    assert kc.main(base + ['--platform', 'hil', '--out', str(tmp_path / 'c')]) == 0       # key from the platform
+    info = json.load(open(tmp_path / 'c' / kc.PLAN_JSON, encoding='utf-8'))
+    assert info['seed'] == 6 and info['seed_source']['key'] == 'seed_thu_tu_hil'

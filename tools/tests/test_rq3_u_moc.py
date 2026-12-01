@@ -1230,7 +1230,7 @@ def test_11_freeze_confirm_block(w, monkeypatch):
     with pytest.raises(rl.LogError, match='not all dat'):             # no U / premise files: chua_ket_luan
         rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
     full(w, a)
-    with pytest.raises(rl.LogError, match=r'fewer than 2 valid runs at gate level\(s\) O1-F05 1'):   # KS-5: 2 x |G|
+    with pytest.raises(rl.LogError, match=r'not exactly 2 valid runs at gate level\(s\) O1-F05 1'):   # KS-5, KS2-14
         rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
     b = w.run(2, session='S2', stage='confirm', block='B1')
     full(w, b, session='S2')

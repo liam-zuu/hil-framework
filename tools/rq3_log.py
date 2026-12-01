@@ -231,8 +231,9 @@ MAP_RERUNS_MAX = 3
 # (Recommended)", "Tổng (Recommended)", "Bắt buộc file (Recommended)", "Luật §4.6: 3 hỏng liên tiếp (Recommended)";
 # the code: CODE_GATE design v2 section 6, Liam 17/11 at CODE_GATE "Duyệt, code luôn (Recommended)"): a floor run
 # that fails the per-run check of the C8b time file is lost to the measurement, fail cause C8B_GIO_FAIL, with that
-# file (format c8b_gio_v1, ok false, ket_luan hong_he_do) whose SHA goes to c8b_gio_sha256. M2 also counts
-# the verified independent slips on boot losses. Count in total per campaign, gain set and level (map_key), in log order (final:
+# file (format c8b_gio_v1, ok false, ket_luan hong_he_do) whose SHA goes to c8b_gio_sha256. A run lost to operation
+# (BOOT_FAIL, a boot ID change) is never counted (J v6.1 line 122; M2 note below; KS-13 round 2: the sentence here
+# before said the opposite). Count in total per campaign, gain set and level (map_key), in log order (final:
 # S05 4.6, FINAL_LOST_N lost runs in a row, every cause); the fourth one (1 + C8B_RERUNS_MAX) makes the level of that
 # gain set chua_ket_luan, a run of it after that is refused.
 C8B_GIO_FAIL = 'kiem_gio_c8b'
@@ -2026,8 +2027,8 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
     such row in log order, not empty): every run judged before the comparison has its so-h row; the valid runs after
     it (S05 4.3: a run lost to the measurement, before or at so-h, is replaced and out of the denominator) are at
     least one and all dat; frozen_at is not earlier than the latest so-h of the block. levels (the gate file, given
-    to summary, not to freeze; S05 v3.40 4.3 Q1, Liam 17/11 at THESIS "Nhờ C13 thêm kiểm (Recommended)"): at least
-    CONFIRM_PER_LEVEL valid runs at every level (trajectory) of the gate. tun_after: the live rows after apply_so_h
+    to summary and, since KS-5, to freeze through --gate-file; S05 v3.40 4.3 Q1, Liam 17/11 at THESIS "Nhờ C13 thêm
+    kiểm (Recommended)"): exactly CONFIRM_PER_LEVEL valid runs at every level (trajectory) of the gate (KS2-14). tun_after: the live rows after apply_so_h
     (a row without so-h keeps its logged outcome)."""
     try:
         t_frz = _parse_t(frozen_at)
@@ -2065,10 +2066,12 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
     if bad:
         return f"block {bid}: not all dat after the clip H comparison ({', '.join(bad)})"
     if levels is not None:                                                         # Q1: 2 x |G|
-        short = [f"{lv} {sum(r.get('trajectory') == lv for r in valid)}" for lv in levels
-                 if sum(r.get('trajectory') == lv for r in valid) < CONFIRM_PER_LEVEL]
-        if short:
-            return (f"block {bid}: fewer than {CONFIRM_PER_LEVEL} valid runs at gate level(s) {', '.join(short)} "
+        # KS2-14 (Sol lock round 2; Liam 01/12 at CODE "Cho sua luon"): exactly CONFIRM_PER_LEVEL; a block with an
+        # extra valid run at a level is an operation error too (L183)
+        off = [f"{lv} {sum(r.get('trajectory') == lv for r in valid)}" for lv in levels
+               if sum(r.get('trajectory') == lv for r in valid) != CONFIRM_PER_LEVEL]
+        if off:
+            return (f"block {bid}: not exactly {CONFIRM_PER_LEVEL} valid runs at gate level(s) {', '.join(off)} "
                     '(S05 4.3, 2 x |G|)')
     try:
         last = max(_parse_t(so[r['run_uid']]['ghi_luc']) for r in block if r.get('run_uid') in so)

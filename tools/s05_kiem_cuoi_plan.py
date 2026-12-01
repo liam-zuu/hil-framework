@@ -5,7 +5,7 @@ Design: CLAUDE_THESIS 03_CODE/docs/2026-11-30_Tra_loi_KS_S05_khoa_vong1.md, sect
 round 1, 01_THESIS/review/2026-11-30_Review_S05_khoa_vong1.md table row KS-2). Liam 30/11 ~12:4x at CODE
 local_fba6243b: "Cho lam" (write the final-session order tool before the first freeze, A-PID 3/12).
 
-    python tools/s05_kiem_cuoi_plan.py plan --platform hil|real --seed-file <lock dossier> --seed-key <key>
+    python tools/s05_kiem_cuoi_plan.py plan --platform hil|real --seed-file <lock dossier> [--seed-key <key>]
                                             [--xep khoi_con|tron] --init-pid <gain_set_id>=<gain file>
                                             --init-ladrc <gain_set_id>=<gain file> --out <run_dir> [--dataset DS]
     python tools/s05_kiem_cuoi_plan.py plan ... --trial --order-seed N          (tool test, never the session)
@@ -29,7 +29,9 @@ sorted by label, are shuffled with rng.shuffle, block 1 to 5 in run order. --xep
 Chosen: khoi_con (Liam 30/11 ~12:5x at CODE local_fba6243b, "Duyet ca hai", for "xao trong tung controller");
 tron stays for a test only. The choice is written in the plan file and in meta.yaml.
 
-The seed is read from the lock dossier (--seed-file, JSON or YAML, top-level key --seed-key), never typed: an
+KS2-7 (Liam 01/12 at CODE "Cho sua luon"): --xep tron only with --trial; the dossier key is fixed by --platform
+(seed_thu_tu_hil, seed_thu_tu_xe), --seed-key may only repeat it.
+The seed is read from the lock dossier (--seed-file, JSON or YAML, top-level key of the platform), never typed: an
 integer in [0, 2**32) (secrets.randbits(32)). Only --trial takes --order-seed. plan writes, never over an existing
 file: <run_dir>/ke_hoach.csv (one row per planned run), <run_dir>/s05_kiem_cuoi_plan.json (arguments, seed and its
 source with the dossier SHA-256, the six sets with their gain SHA-256, Python version, script commit, SHA-256 of
@@ -76,6 +78,7 @@ ENV = {'PID': 'esp32-s3-devkitc-1', 'LADRC': 'ladrc'}      # the two campaign en
 STAGE = {'hil': 'final_hil', 'real': 'final'}
 LOG_PLATFORM = {'hil': 'HIL', 'real': 'HW'}
 XEP = ('tron', 'khoi_con')
+SEED_KEY = {'hil': 'seed_thu_tu_hil', 'real': 'seed_thu_tu_xe'}   # KS2-7: the dossier key of each platform
 PLAN_CSV, PLAN_JSON, META = 'ke_hoach.csv', 's05_kiem_cuoi_plan.json', 'meta.yaml'
 PLAN_COLS = ['order', 'block', 'sub_block', 'order_in_block', 'cell', 'gain_set_id', 'owner', 'controller', 'env',
              'trajectory', 'speed_mps', 'rep', 'stage', 'log_campaign', 'gain_file', 'gain_sha256']
@@ -266,13 +269,22 @@ def stopped_cells(tun, info):
     return out
 
 
-def replay(plan, rows, stopped):
-    """Walk the logged rows over the plan: per item 'state' never | lost | done; problems of order and mapping."""
+def replay(plan, rows):
+    """Walk the logged rows over the plan: per item 'state' never | lost | done; problems of order and mapping.
+
+    KS2-2 (Sol lock round 2, Liam 01/12 at CODE "Cho sua luon"): a row without replaces_run_uid is a first attempt
+    and takes the earliest never-tried item of its cell; a row with replaces_run_uid is a replacement and takes the
+    item of the run it replaces (so a lost run seen only at the clip H comparison keeps its item, and the later
+    first attempt of the next repetition keeps its own). KS2-1: the cells stopped after FINAL_LOST_N lost runs in a
+    row are counted as the rows are replayed (as rq3_log._final_stops, cell runs in log order), so a cell counts as
+    stopped only from its stopping run on. Returns state, problems, lost_uid, stopped (the cells stopped at the end)."""
     by_cell = {}
     for p in plan:
         by_cell.setdefault(p['cell'], []).append(p)
     state = {p['order']: 'never' for p in plan}
     lost_uid = {}                       # item order -> run_uid of its last lost attempt
+    item_of = {}                        # run_uid -> item order
+    streak, stopped = {}, set()         # lost runs in a row per cell; cells stopped so far
     problems = []
     must_first = set()                  # replacements left pending when a session ended: they open the next one
     last_session = None
@@ -287,11 +299,30 @@ def replay(plan, rows, stopped):
         if not items:
             problems.append(f'{uid}: cell {cell} is not in the plan')
             continue
-        open_items = [p for p in items if state[p['order']] != 'done']
-        if not open_items:
-            problems.append(f'{uid}: cell {cell} has every planned run done already')
+        if cell in stopped:
+            problems.append(f'{uid}: cell {cell} stopped after {R.FINAL_LOST_N} lost runs in a row; no run after that')
             continue
-        item = open_items[0]
+        ref = r.get('replaces_run_uid', '')
+        if ref:
+            order = item_of.get(ref)
+            item = next((p for p in items if p['order'] == order), None)
+            if item is None:
+                problems.append(f'{uid}: replaces_run_uid {ref} is not a planned run of cell {cell}')
+                continue
+            if state[item['order']] != 'lost':
+                problems.append(f'{uid}: replaces {ref}, whose item (order {item["order"]}) is not waiting for a '
+                                'replacement')
+                continue
+        else:
+            item = next((p for p in items if state[p['order']] == 'never'), None)
+            if item is None:
+                pending = next((p for p in items if state[p['order']] == 'lost'), None)
+                if pending is None:
+                    problems.append(f'{uid}: cell {cell} has every planned run done already')
+                    continue
+                problems.append(f'{uid}: replacement of {lost_uid[pending["order"]]} without replaces_run_uid')
+                item = pending
+        item_of[uid] = item['order']
         session = r.get('session_id', '')
         if last_session is not None and session != last_session:
             must_first = {p['order'] for p in plan if state[p['order']] == 'lost' and p['cell'] not in stopped}
@@ -309,13 +340,31 @@ def replay(plan, rows, stopped):
         if outcome in VALID:
             state[item['order']] = 'done'
             must_first.discard(item['order'])
+            streak[cell] = 0
         elif outcome == LOST:
             state[item['order']] = 'lost'
             lost_uid[item['order']] = uid
+            streak[cell] = streak.get(cell, 0) + 1
+            if streak[cell] >= R.FINAL_LOST_N:
+                stopped.add(cell)
+                must_first -= {p['order'] for p in items}
         else:
             problems.append(f'{uid}: run_outcome {outcome!r} is not a judged final run')
         last_session = session
-    return state, problems, lost_uid
+    return state, problems, lost_uid, stopped
+
+
+def replay_checked(plan, rows, tun, info):
+    """replay, and the stopped cells it found compared with rq3_log._final_stops (both must give the same set)."""
+    state, problems, lost_uid, stopped = replay(plan, rows)
+    try:
+        rq3 = stopped_cells(tun, info)
+    except R.LogError as exc:            # a run after a stopped cell: replay reports it too
+        rq3 = stopped
+        problems.append(f'rq3_log: {exc}')
+    if rq3 != stopped:
+        problems.append(f'stopped cells differ: replay {sorted(stopped)}, rq3_log {sorted(rq3)}')
+    return state, problems, lost_uid, stopped
 
 
 def next_item(plan, state, stopped):
@@ -339,8 +388,7 @@ def cmd_next(run_dir, ds):
         print('a run is open (rq3_open_run.json): end it with rq3_log.py end first')
         return 1
     tun, rows = final_rows(ds, info)
-    stopped = stopped_cells(tun, info)
-    state, problems, lost_uid = replay(plan, rows, stopped)
+    state, problems, lost_uid, stopped = replay_checked(plan, rows, tun, info)
     for p in problems:
         print('PROBLEM', p)
     item, repl = next_item(plan, state, stopped)
@@ -366,12 +414,7 @@ def cmd_check(run_dir, ds):
         R.check_finals(tun)
     except R.LogError as exc:
         problems.append(f'rq3_log: {exc}')
-    try:
-        stopped = stopped_cells(tun, info)
-    except R.LogError as exc:            # a run after a stopped cell: already a problem above
-        stopped = set()
-        problems.append(f'rq3_log: {exc}')
-    state, more, _ = replay(plan, rows, stopped)
+    state, more, _, stopped = replay_checked(plan, rows, tun, info)
     problems += more
     done = sum(1 for v in state.values() if v == 'done')
     skipped = [p for p in plan if state[p['order']] != 'done' and p['cell'] in stopped]
@@ -393,7 +436,7 @@ def main(argv=None):
     p.add_argument('--platform', choices=tuple(STAGE), required=True)
     p.add_argument('--xep', choices=XEP, default='khoi_con', help='khoi_con (chosen, Liam 30/11) or tron')
     p.add_argument('--seed-file')
-    p.add_argument('--seed-key')
+    p.add_argument('--seed-key', help=f'optional; must be the key of --platform {SEED_KEY}')
     p.add_argument('--trial', action='store_true', help='tool test only: --order-seed allowed, trial: true')
     p.add_argument('--order-seed', type=int)
     p.add_argument('--init-pid', required=True, help='<RQ2-INIT-PID/id>=<gain file>')
@@ -417,10 +460,16 @@ def main(argv=None):
             else:
                 if a.order_seed is not None:
                     raise PlanError('--order-seed only with --trial: the seed comes from the lock dossier (S05 6.3)')
-                if not a.seed_file or not a.seed_key:
-                    raise PlanError('--seed-file and --seed-key are required (the lock dossier)')
-                seed, sha = read_seed(a.seed_file, a.seed_key)
-                src = dict(file=a.seed_file.replace('\\', '/'), key=a.seed_key, sha256=sha)
+                if a.xep != 'khoi_con':
+                    raise PlanError('--xep tron only with --trial: the session order is khoi_con (Liam 30/11; KS2-7)')
+                if not a.seed_file:
+                    raise PlanError('--seed-file is required (the lock dossier)')
+                key = a.seed_key or SEED_KEY[a.platform]
+                if key != SEED_KEY[a.platform]:
+                    raise PlanError(f'--seed-key {key} does not match --platform {a.platform}: '
+                                    f'the seed of that platform is {SEED_KEY[a.platform]} (KS2-7)')
+                seed, sha = read_seed(a.seed_file, key)
+                src = dict(file=a.seed_file.replace('\\', '/'), key=key, sha256=sha)
             sets = gain_sets(a.dataset, a.init_pid, a.init_ladrc)
             rows, info = write_plan(a.out, a.platform, sets, seed, src, a.xep, a.trial)
             print(f"plan {a.platform} xep {a.xep}: {len(rows)} runs, seed {seed}, ke_hoach.csv {info['ke_hoach_sha256']}")

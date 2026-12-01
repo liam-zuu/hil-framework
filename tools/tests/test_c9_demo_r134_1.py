@@ -461,7 +461,7 @@ def _freeze_ok(ds, tmp_path, at=''):
 def _freeze_short(ds, tmp_path):
     """KS-5: freeze refuses a block short of 2 x |G| (it reads the gate file); the freeze row is then written by hand
     so the summary check (Q1) is still exercised on a row the log does not back."""
-    with pytest.raises(rl.LogError, match='fewer than 2 valid runs'):
+    with pytest.raises(rl.LogError, match='not exactly 2 valid runs'):
         _freeze_ok(ds, tmp_path)
     gf = fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC'))
     rl.append_row(os.path.join(ds, rl.FREEZE), rl.FREEZE_COLS, dict(
@@ -591,7 +591,20 @@ def test_gt3_2_levels_may_be_an_iterator(demo_ds, tmp_path):
     tun = rl.apply_so_h(rl.live_rows(rl.read_rows(os.path.join(demo_ds, rl.TUNING))), demo_ds)
     why = rl.confirm_block_problem(tun, demo_ds, 'A-LADRC', 'A-LADRC/G01', '2030-01-01T00:00:00',
                                    levels=iter(['O1-F05', 'O1-F08']))
-    assert why and 'fewer than 2' in why
+    assert why and 'not exactly 2' in why
+
+
+def test_ks2_14_a_block_with_an_extra_valid_run_at_a_level_is_refused(demo_ds, tmp_path):
+    # KS2-14 (Sol lock round 2; Liam 01/12 at CODE "Cho sua luon"): exactly 2 valid runs per gate level; three at
+    # one level is refused as well (it passed the 'at least 2' check before)
+    uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat', 'dat'))
+    for u in uids:
+        rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))
+    tun = rl.apply_so_h(rl.live_rows(rl.read_rows(os.path.join(demo_ds, rl.TUNING))), demo_ds)
+    traj = {r['trajectory'] for r in tun if r.get('run_uid') in uids}
+    assert len(traj) == 1
+    why = rl.confirm_block_problem(tun, demo_ds, 'A-LADRC', 'A-LADRC/G01', '2030-01-01T00:00:00', levels=list(traj))
+    assert why and 'not exactly 2' in why and f'{traj.pop()} 3' in why
 
 
 def test_c9d4_a_block_of_lost_runs_only_is_not_confirmed(demo_ds, tmp_path):

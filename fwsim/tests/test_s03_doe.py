@@ -2622,9 +2622,10 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
     # KS-14 (S05 3.2 B-chung, Liam 30/11 at CODE): the test-set phase has wall-clock ends, as every phase of
     # sealed/notes.json; start <= end, both after the last sealed phase ended
     import datetime as _dt
-    t0, t1 = (_dt.datetime.strptime(notes_t[k], '%Y-%m-%dT%H:%M:%S') for k in ('moc_bat_dau', 'moc_ket_thuc'))
-    last_sealed = max(_dt.datetime.strptime(e['moc_ket_thuc'], '%Y-%m-%dT%H:%M:%S') for e in notes['pha'])
+    t0, t1 = (_dt.datetime.fromisoformat(notes_t[k]) for k in ('moc_bat_dau', 'moc_ket_thuc'))
+    last_sealed = max(_dt.datetime.fromisoformat(e['moc_ket_thuc']) for e in notes['pha'])
     assert last_sealed <= t0 <= t1
+    assert t0.utcoffset() is not None and t1.utcoffset() is not None   # KS-14 round 2: the UTC offset is written
     meta = (out / 'meta.yaml').read_text(encoding='utf-8')
     # S03 v8.6: the counts are in the notes files only, not a meta.yaml field (the files: block
     # only documents the notes key)
