@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import os
 import secrets
 import stat
@@ -63,7 +64,7 @@ TOKEN_MIN = 16
 TOKEN_FILE_MAX = 4096
 
 ROUTES = {'/api/hil/info': 'GET', '/api/hil/status': 'GET', '/api/hil/select': 'POST',
-          '/api/hil/start': 'POST', '/api/hil/stop': 'POST'}
+          '/api/hil/start': 'POST', '/api/hil/stop': 'POST', '/api/hil/track': 'GET'}
 
 RES_NAME = {pp.RES_NONE: 'NONE', pp.RES_OK: 'OK', pp.RES_BUSY: 'BUSY', pp.RES_BAD_PROFILE: 'BAD_PROFILE',
             pp.RES_NOT_IDLE: 'NOT_IDLE', pp.RES_UNKNOWN: 'UNKNOWN', pp.RES_FAILED: 'FAILED'}
@@ -158,6 +159,61 @@ def status_json(snap) -> dict:
         'overruns': snap.overruns, 'error_code': snap.error_code, 'error_text': snap.error_text,
         'result': result,
     }
+
+
+CHK_NAME = {pp.CHK_NONE: 'NONE', pp.CHK_CLEAN: 'CLEAN', pp.CHK_CLEAN_NO_SPIFIX: 'CLEAN_NO_SPIFIX',
+            pp.CHK_BAD: 'BAD', pp.CHK_INCONCLUSIVE: 'INCONCLUSIVE', pp.CHK_RUNNING: 'RUNNING'}
+TRACK_NAME = {pp.TR_REF: 'ref', pp.TR_PLANT: 'plant', pp.TR_DUT: 'dut'}
+
+
+def plot_rotation_deg(series: dict) -> float:
+    """Angle (deg, counterclockwise) of the long axis of the ref (else plant), the same rule as the
+    panel's RESULT plot (panel/src/ui.cpp plot_rotation): the path starts towards the right after
+    turning by minus this angle; 0 when the axis ratio is below 1.5 or the axis is within 3 deg."""
+    pts = series.get('ref') or series.get('plant') or []
+    if len(pts) < 3:
+        return 0.0
+    n = len(pts)
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    syy = sum((y - my) ** 2 for _, y in pts)
+    sxy = sum((x - mx) * (y - my) for x, y in pts)
+    x0, y0 = pts[0]
+    dx = dy = 0.0
+    for x, y in pts[1:]:
+        if math.hypot(x - x0, y - y0) > 50:
+            dx, dy = x - x0, y - y0
+            break
+    tr, det = sxx + syy, sxx * syy - sxy * sxy
+    disc = math.sqrt(max(0.0, tr * tr / 4 - det))
+    l1, l2 = tr / 2 + disc, tr / 2 - disc
+    if l1 <= 0 or l1 < 2.25 * max(l2, 0.0):
+        return 0.0
+    th = 0.5 * math.atan2(2 * sxy, sxx - syy)
+    if dx * math.cos(th) + dy * math.sin(th) < 0:
+        th += math.pi
+    if abs(math.remainder(th, 2 * math.pi)) < math.radians(3):
+        return 0.0
+    return math.degrees(math.remainder(th, 2 * math.pi))
+
+
+def track_json(snap) -> dict:
+    """RunSnapshot -> /api/hil/track (contract 3b, Liam 01/12 at CODE_BAN: the web draws the run
+    after it ends). The points the panel's RESULT screen gets (world frame, mm, at most 200 per
+    series, from pose.csv and the DUT log read once after the run): no file read here, nothing
+    while a run is active or its check runs."""
+    ready = (snap.run_state not in pp.ST_ACTIVE and snap.check_code != pp.CHK_RUNNING
+             and bool(snap.result_run) and bool(snap.tracks))
+    series = {name: [] for name in TRACK_NAME.values()}
+    if ready:
+        for k, chunks in snap.tracks.items():
+            if k in TRACK_NAME:
+                series[TRACK_NAME[k]] = [[int(x), int(y)] for chunk in chunks for x, y in chunk]
+    return {'ready': ready, 'run_no': snap.result_run if ready else 0, 'units': 'mm', 'frame': 'world',
+            'rotation_deg': round(plot_rotation_deg(series), 3) if ready else 0.0,
+            'check': CHK_NAME.get(snap.check_code, str(snap.check_code)) if ready else 'NONE',
+            'check_text': snap.check_text if ready else '',
+            'result': list(snap.result) if ready else [], 'series': series}
 
 
 def info_json(daemon) -> dict:
@@ -285,7 +341,9 @@ def _make_handler(daemon, token: str):
                 if method == 'GET':
                     if n:
                         raise _BadRequest(400, 'GET has no body')
-                    body = info_json(daemon) if path == '/api/hil/info' else status_json(daemon.snapshot())
+                    body = (info_json(daemon) if path == '/api/hil/info' else
+                            track_json(daemon.snapshot()) if path == '/api/hil/track' else
+                            status_json(daemon.snapshot()))
                     self._send(200, body)
                 elif path == '/api/hil/select':
                     self._send(200, {'res': RES_NAME.get(daemon.select(self._index(n)), 'UNKNOWN')})

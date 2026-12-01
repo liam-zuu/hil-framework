@@ -7,6 +7,7 @@ run: the second gets BUSY, also when both press at the same moment), STOP from t
 panel's run is running, meta.json source, token file rules."""
 import http.client
 import json
+import math
 import os
 import socket
 import stat
@@ -741,3 +742,54 @@ def test_epoch_error_still_closes_start_before_the_uart(monkeypatch, tmp_path):
         hil_daemon._serve_panel(a, FakeDaemon(), None, lambda *x, **k: object(), lambda p: None,
                                 lambda port, link: None)
     assert order == ['begin_close', 'port closed']
+
+
+# GET /api/hil/track (contract 3b, Liam 01/12 at CODE_BAN: the web draws the run after it ends)
+DIAG = tuple((i * 100, i * 100) for i in range(11))
+_SIDE = ([(x, 0) for x in range(0, 600, 100)] + [(600, y) for y in range(0, 400, 100)]
+         + [(x, 400) for x in range(600, 0, -100)] + [(0, y) for y in range(400, 0, -100)])
+RING30 = tuple((round(x * math.cos(math.radians(30)) - y * math.sin(math.radians(30))),
+                round(x * math.sin(math.radians(30)) + y * math.cos(math.radians(30)))) for x, y in _SIDE)
+
+
+def _ended(**kw):
+    base = dict(run_state=pp.ST_END, outcome=pp.OUT_COMPLETED, result_run=4, run_no=4, check_run=4,
+                check_code=pp.CHK_CLEAN_NO_SPIFIX, check_text='SPIfix not checked',
+                result=('completed #4', 'e_max 12 e_end 3', 'p99 1 max 2us'),
+                tracks={pp.TR_REF: (DIAG[:6], DIAG[6:]), pp.TR_PLANT: (((5, 0), (900, 1000)),)})
+    base.update(kw)
+    return RunSnapshot(**base)
+
+
+def test_track_after_the_run_is_the_panel_data_in_world_mm():
+    body = web_link.track_json(_ended())
+    assert body['ready'] and body['run_no'] == 4 and body['units'] == 'mm' and body['frame'] == 'world'
+    assert body['series'] == {'ref': [list(p) for p in DIAG], 'plant': [[5, 0], [900, 1000]], 'dut': []}
+    assert body['rotation_deg'] == 45.0 and body['check'] == 'CLEAN_NO_SPIFIX'
+    assert body['result'] == ['completed #4', 'e_max 12 e_end 3', 'p99 1 max 2us']
+
+
+@pytest.mark.parametrize('kw', [dict(run_state=pp.ST_RUN), dict(run_state=pp.ST_PREPARE),
+                                dict(check_code=pp.CHK_RUNNING), dict(result_run=0), dict(tracks={})])
+def test_track_is_empty_while_a_run_or_its_check_runs(kw):
+    body = web_link.track_json(_ended(**kw))
+    assert not body['ready'] and body['run_no'] == 0 and body['result'] == []
+    assert body['series'] == {'ref': [], 'plant': [], 'dut': []}
+
+
+@pytest.mark.parametrize('pts,deg', [
+    (DIAG, 45.0), (DIAG[::-1], -135.0),                         # the path starts to the right after turning
+    (tuple((i * 100, 0) for i in range(11)), 0.0),              # already level
+    (RING30, 0.0),                                              # long axis at 30 deg, axis ratio below 1.5
+])
+def test_track_rotation_follows_the_panel_rule(pts, deg):
+    assert web_link.plot_rotation_deg({'ref': [list(p) for p in pts]}) == pytest.approx(deg)
+
+
+def test_track_route_is_get_only_and_needs_the_token(serve):
+    spy = Spy(_ended())
+    w = serve(spy)
+    code, body = call(w, 'GET', '/api/hil/track')
+    assert code == 200 and body['ready'] and body['rotation_deg'] == 45.0
+    assert call(w, 'POST', '/api/hil/track', {})[0] == 405
+    assert call(w, 'GET', '/api/hil/track', token='x' * 32)[0] == 401
