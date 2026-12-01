@@ -312,8 +312,9 @@ def test_idle_identity_and_fresh_start_gate(tmp_path, monkeypatch, udp, quick_re
     code = d.start(0)
     assert len(udp.packets) == 3
     snap = d.snapshot()
-    assert (snap.sha_state, snap.dut_sha, snap.dut_env) == (state, answer or '', 'ladrc' if answer else '')
-    assert (snap.ctrl, snap.ctrl_src) == (('ladrc', pp.CTRL_SRC_FW) if answer else ('declared', pp.CTRL_SRC_PROFILE))
+    # names in capitals on the glass and the web (Liam 01/12): env 'ladrc' -> 'LADRC', --ctrl declared -> 'DECLARED'
+    assert (snap.sha_state, snap.dut_sha, snap.dut_env) == (state, answer or '', 'LADRC' if answer else '')
+    assert (snap.ctrl, snap.ctrl_src) == (('LADRC', pp.CTRL_SRC_FW) if answer else ('DECLARED', pp.CTRL_SRC_PROFILE))
     if state == pp.SHA_MISMATCH:
         assert code == pp.RES_BAD_PROFILE and snap.run_no == 0 and d.proc is None
         monkeypatch.setitem(sys.modules, 'lgpio', FakeLgpio())

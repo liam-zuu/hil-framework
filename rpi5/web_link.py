@@ -86,6 +86,13 @@ def ctrl_name(value: str) -> str:
     return CTRL_OF_ENV.get((value or '').strip().lower(), '')
 
 
+def ctrl_display(value: str) -> str:
+    """Controller as shown on the panel and in /api/hil/status (Liam 01/12 at CODE_BAN: "chỗ
+    LADRC và PID viết in hoa full hết lên chứ"): the contract name for a known env, else the
+    env or declared --ctrl in capitals (s06_load -> S06_LOAD)."""
+    return ctrl_name(value) or (value or '').strip().upper()
+
+
 class TokenError(Exception):
     """The token file is missing, not a regular file, badly formed, or readable by others: the
     web side does not start."""

@@ -557,6 +557,7 @@ def test_start_reply_pairs_res_and_run_no_under_one_lock(tmp_path):
 def test_ctrl_names_follow_the_contract(value, name):
     # Sol WEB-10
     assert web_link.ctrl_name(value) == name
+    assert web_link.ctrl_display(value) == (name or value.strip().upper())   # Liam 01/12: capitals
     assert web_link.status_json(RunSnapshot(ctrl=value))['ctrl'] == value      # Sol WEB2-4: as is
     spy = Spy(RunSnapshot(ctrl=value))
     assert web_link.info_json(spy)['ctrl'] == name

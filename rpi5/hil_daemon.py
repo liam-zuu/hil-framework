@@ -62,6 +62,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(HERE, '..', 'tools'))   # after rpi5/: a tools/ module never shadows one of rpi5/
 import gain_send
 import panel_result
+from web_link import ctrl_display
 
 def _o1_panel() -> Tuple[str, ...]:
     import o1_tasks                               # the figure-8 levels, never FINAL_SET (K1, K2)
@@ -700,12 +701,12 @@ class HilDaemon:
                 outcome=self.outcome, quality=self.quality, lost=0, data_age_ms=None,
                 h7_ok=self.h7_ok, esp32_ok=self._dut_ok if self.dut_ip else None,
                 error_code=self.error_code, error_text=self.error_text,
-                ctrl=self.dut_env or self.ctrl, ctrl_src=(pp.CTRL_SRC_FW if self.dut_env else
+                ctrl=ctrl_display(self.dut_env or self.ctrl), ctrl_src=(pp.CTRL_SRC_FW if self.dut_env else
                                                           pp.CTRL_SRC_PROFILE if self.ctrl else pp.CTRL_SRC_NONE),
                 loop_us=self.loop_us, overruns=self.overruns, result=self.result,
                 run_no=self.run_no, result_run=self.result_run, reset_index=self.reset_index, note=note,
                 check_run=self.result_run, check_code=self.check_code, check_text=self.check_text, tracks=self.tracks,
-                sha_state=self.sha_state, dut_sha=self.dut_sha, dut_env=self.dut_env, fault_text=self._fault_text())
+                sha_state=self.sha_state, dut_sha=self.dut_sha, dut_env=ctrl_display(self.dut_env), fault_text=self._fault_text())
 
     def _fault_text(self) -> str:
         # The flag follows the RUN schedule clock, independently of the frames exchanged with the H7.
