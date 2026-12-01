@@ -194,3 +194,11 @@ def test_plot_marks_the_start_and_the_end_of_each_complete_series(probe):
         return sum(n for y, n in rows.items() if y != line)
     assert ends(partial, plant) == 0 and ends(done, plant) > 0
     assert ends(done, swatches[0]) > 0                        # the ref ends too
+
+
+def test_controller_name_in_capitals_whatever_the_rpi5_sends(probe):
+    # Liam 01/12 at CODE_BAN: "LADRC và PID viết in hoa full"; older daemons send the env "ladrc"
+    info = pp.Info(sid=SID, flags=pp.I_RESULT_VALID, result_run=RUN, ctrl='ladrc', ctrl_src=pp.CTRL_SRC_FW,
+                   result=('completed #3', '', ''))
+    words, _, _ = probe(pp.encode_info(info))
+    assert any(w.startswith('LADRC') for w in words) and not any('ladrc' in w for w in words)
