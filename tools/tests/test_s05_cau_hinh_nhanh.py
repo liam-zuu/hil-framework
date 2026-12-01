@@ -6,13 +6,16 @@ validation, node 12) was run by hand on 141ed84: same outcome and G1-G5 as the v
 """
 import hashlib
 import json
+import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
-import gate_c8
-import s05_cau_hinh_nhanh as t1
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+import gate_c8  # noqa: E402
+import s05_cau_hinh_nhanh as t1  # noqa: E402
 
 D = Path('D:/CLAUDE_THESIS/05_DATA/results')
 GATE = D / 'C8_gate/2026-11-26_21f05e2/gate_c8.json'
