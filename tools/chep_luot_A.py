@@ -69,7 +69,8 @@ SCORE_ESP32_SHA = 'esp32_sha256'        # C8: c7_score.py keys
 SCORE_FRAMES_SHA = 'frames_sha256'
 SCORE_OUTCOME = 'outcome'
 SCORE_VERSION_KEYS = ('version', 'scorer_version', 'gate_version')
-ROWS_NEED = ('e_perp', 'e_theta_lane', 'e_theta_cmd')       # C8: c7_score.py --rows columns
+ROWS_NEED = ('e_perp', 'e_theta_lane_deg', 'e_theta_cmd_deg')   # C8: c7_score.py --rows columns (names of c7_score_v2;
+#   01/12 run-through of CODE_NHACTAM: the pre-C8 names e_theta_lane, e_theta_cmd refused every real rows.csv)
 ROLES = ('log_esp32', 'log_segments', 'score', 'sai_so', 'quy_dao', 'theo_doi', 'ghi_chu')
 ROLE_EXT = dict(log_esp32=('.csv',), log_segments=('.csv',), score=('.json',), sai_so=('.csv',), quy_dao=('.csv',),
                 theo_doi=('.json',), ghi_chu=('.txt', '.md'))                 # SA2-1: format by role
@@ -151,6 +152,55 @@ def check_parts(path, banned, what):
             raise Refused(f'{what}: path has {bad[0]!r} (S05 §2.1 fence)')
 
 
+DRIVE_TMP = os.path.join(THESIS, '05_DATA', '.tmp.driveupload')   # Google Drive's second name of every 05_DATA file
+
+
+def _other_names(path):
+    """Every other name (hard link) of the file, full paths on its volume (Windows FindFirstFileNameW /
+    FindNextFileNameW); None when they cannot be listed (not Windows, API error)."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.FindFirstFileNameW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                       wintypes.LPWSTR)
+    k32.FindFirstFileNameW.restype = wintypes.HANDLE
+    k32.FindNextFileNameW.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR)
+    k32.FindNextFileNameW.restype = wintypes.BOOL
+    k32.FindClose.argtypes = (wintypes.HANDLE,)
+    full = os.path.realpath(path)
+    drive = os.path.splitdrive(full)[0]
+    size = 32768
+    buf, n = ctypes.create_unicode_buffer(size), wintypes.DWORD(size)
+    h = k32.FindFirstFileNameW(full, 0, ctypes.byref(n), buf)
+    if h in (None, wintypes.HANDLE(-1).value):
+        return None
+    names = []
+    try:
+        while True:
+            names.append(drive + buf.value)
+            n = wintypes.DWORD(size)
+            if not k32.FindNextFileNameW(h, ctypes.byref(n), buf):
+                break
+    finally:
+        k32.FindClose(h)
+    me = os.path.normcase(full)
+    return [x for x in names if os.path.normcase(x) != me]
+
+
+def hard_link_problem(path, st):
+    """SA-9: None for a file with one name, or with exactly one other name inside DRIVE_TMP (01/12 run-through: Google
+    Drive keeps a second name of every file of 05_DATA in 05_DATA/.tmp.driveupload, so every run file had st_nlink 2
+    and luot refused every run); otherwise why it is refused. Any other second name is still refused."""
+    if st.st_nlink <= 1:
+        return None
+    others = _other_names(path) if st.st_nlink == 2 else None
+    if others is not None and len(others) == 1 and inside(others[0], DRIVE_TMP) and real(others[0]) != real(DRIVE_TMP):
+        return None
+    return 'hard link refused (one name per file; only a Google Drive name in 05_DATA/.tmp.driveupload is allowed)'
+
+
 def check_file(path, what, exts=EXTS, max_bytes=None):
     """A regular file: not a link, not a hard link (SA-9), allowed extension, size, and text of that type (SA-10)."""
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
@@ -159,8 +209,9 @@ def check_file(path, what, exts=EXTS, max_bytes=None):
     if os.path.islink(path) or real(path) != os.path.normcase(os.path.abspath(path)):
         raise Refused(f'{what}: link or junction in the path refused')
     st = os.stat(path)
-    if st.st_nlink > 1:
-        raise Refused(f'{what}: hard link refused (one name per file)')
+    why = hard_link_problem(path, st)
+    if why:
+        raise Refused(f'{what}: {why}')
     ext = os.path.splitext(path)[1].lower()
     if ext not in exts:
         raise Refused(f'{what}: extension {ext!r} not allowed (only {", ".join(exts)}; no video, no image)')
@@ -701,7 +752,7 @@ def s03_file(run, name, exts=('.csv',)):
     """A file at the root of the run, by name, checked (no link, real path in the run, SA-5)."""
     p = os.path.join(run, name)
     if os.path.splitext(name)[1] == '.yaml':
-        if not os.path.isfile(p) or os.path.islink(p) or os.stat(p).st_nlink > 1:
+        if not os.path.isfile(p) or os.path.islink(p) or hard_link_problem(p, os.stat(p)):
             raise Refused(f'{name}: missing, link or hard link')
     else:
         check_file(p, name, exts=exts)
