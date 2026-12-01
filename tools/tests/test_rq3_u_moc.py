@@ -73,7 +73,7 @@ class World:
     def save(self):
         rl._write_all(os.path.join(self.ds, rl.TUNING), rl.TUNING_COLS, self.rows)
 
-    def run(self, it, session='S1', date='2026-11-20', outcome='dat', luoi=False, stage='screen', block='',
+    def run(self, it, session='S1', date='2026-11-20', outcome='dat', luoi=False, stage='final', block='',
             so_h=True):
         uid = f'{session}:{it}'
         rd = self.tmp / 'runs' / uid.replace(':', '_')
@@ -193,6 +193,49 @@ def test_2_missing_files_never_keep_the_outcome(w):
     assert (w.after()[a]['run_outcome'], w.after()[a]['moc_flags']) == ('chua_ket_luan', 'cho_u_moc')
     w.drop_row(rl.TIEN_DE, lambda r: False)
     assert w.after()[a]['moc_flags'] == 'cho_tien_de,cho_u_moc'
+
+
+# ── Liam 01/12 at CODE local_fe7756a8 ("Bỏ hai điều kiện này cho lượt tune"): _moc_mien ────────────────────────────
+
+@pytest.mark.parametrize('stage', ['screen', 'confirm'])
+def test_mien_tune_run_keeps_outcome_without_u_or_premise(w, stage):
+    a, b = w.run(1, stage=stage), w.run(2, stage=stage, outcome='khong_dat')
+    f = w.run(3)                                                          # final run (World default)
+    got = w.after()
+    assert (got[a]['run_outcome'], got[a]['moc_flags'], got[a]['U_moc_xy_m']) == ('dat', '', '')
+    assert (got[b]['run_outcome'], got[b]['moc_flags']) == ('khong_dat', '')
+    assert (got[f]['run_outcome'], got[f]['moc_flags']) == ('chua_ket_luan', 'cho_tien_de,cho_u_moc')
+
+
+def test_mien_premise_and_u_never_lower_a_tune_run(w):
+    a = w.run(1, stage='screen')
+    rl.u_moc(w.ds, a, 'H0', w.u(a, xy=0.02, ok=True), w.gate)           # above the lock
+    rl.tien_de(w.ds, 'S1', w.td(kq='khong_dat'))
+    assert (w.after()[a]['run_outcome'], w.after()[a]['moc_flags']) == ('dat', '')
+
+
+def test_mien_tune_runs_do_not_enter_a_final_session_scope(w):
+    """RM2-2 scope of a premise: taken over the ruled runs only; a tune run of the same session id is not in it."""
+    t, f = w.run(1, stage='screen'), w.run(2)
+    rl.u_moc(w.ds, f, 'H0', w.u(f), w.gate)
+    rl.tien_de(w.ds, 'S1', w.td(luot={'L1': w.runs[f]['frames']}))
+    got = w.after()
+    assert (got[f]['run_outcome'], got[f]['moc_flags']) == ('dat', '')
+    assert (got[t]['run_outcome'], got[t]['moc_flags']) == ('dat', '')
+
+
+def test_mien_clip_h_comparison_kept_for_tune_runs(w):
+    """S05 4.3: the clip H comparison is still made for every run: a tune run without its so-h row waits."""
+    a = w.run(1, stage='screen', so_h=False)
+    assert (w.after()[a]['run_outcome'], w.after()[a]['moc_flags']) == ('chua_ket_luan', 'cho_so_h')
+    # h1_khac_doan_buoi of so-h on a tune run: test_x3cd_2_so_h_checks_h1_run_and_closing_clip[screen-missing_*]
+
+
+def test_mien_scope_is_stage_not_campaign():
+    base = dict(platform='HW', campaign='A-PID')
+    assert [rl._moc_mien(dict(base, stage=s)) for s in rl.STAGES] == [s in ('screen', 'confirm') for s in rl.STAGES]
+    assert not rl._moc_mien(dict(base, platform='HIL', stage='screen'))
+    assert not rl._moc_mien(dict(platform='HW', campaign='RQ2', stage='final'))
 
 
 def test_2_lost_and_inconclusive_runs_are_kept(w):
@@ -739,8 +782,9 @@ def h1_setup(w, uid, h1_in_luot=True, thieu=(), xy_h1=0.005):
                                    'other_segment', 'other_closing_clip', 'missing_segment', 'missing_h0_segment',
                                    'missing_closing_sha', 'missing_segment_lost_h1', 'missing_segment_split',
                                    'no_run_blocks'])
-def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault):
-    uid = w.run(1, so_h=False)
+@pytest.mark.parametrize('stage', ['final', 'screen'])              # Liam 01/12: so-h kept for tune runs too
+def test_x3cd_2_so_h_checks_h1_run_and_closing_clip(w, fault, stage):
+    uid = w.run(1, so_h=False, stage=stage)
     run = w.runs[uid]
     gf = rl.read_gate_file(w.gate, allow_fake=True)
     gate = rl.floor_gate(rl.fake_gate(gate_file=gf, stage='screen'))
@@ -1207,7 +1251,8 @@ def test_10_summary_counts_and_gate_file(w, monkeypatch):
     monkeypatch.setattr(rl, 'check_query_rows', lambda tun, ds: None)
     monkeypatch.setattr(rl, 'check_gate_rows', lambda tun, gate_file=None: None)
     monkeypatch.setattr(rl, 'apply_so_h', lambda tun, ds: tun)        # raw so-h rows (World); real ones: demo tests
-    a, b = w.run(1), w.run(2)
+    # explore car runs keep the rule (_moc_mien: tune runs exempt; final runs need a freeze row for summary)
+    a, b = w.run(1, stage='explore'), w.run(2, stage='explore')
     rl.u_moc(w.ds, a, 'H0', w.u(a, xy=0.02), w.gate)                  # lowered
     rl.tien_de(w.ds, 'S1', w.td())                                     # b waits for its U file
     for recorded in w.rows:
@@ -1227,16 +1272,17 @@ def test_11_freeze_confirm_block(w, monkeypatch):
     a = w.run(1, stage='confirm', block='B1')                         # its so-h row: ghi_luc 2026-01-01
     gain = fr.write_gain_file(str(w.tmp / 'gain_A_PID_G1.json'), fr.sample_gain())
     gf = rl.read_gate_file(w.gate, allow_fake=True)                   # KS-5: freeze reads the gate file
-    with pytest.raises(rl.LogError, match='not all dat'):             # no U / premise files: chua_ket_luan
-        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
-    full(w, a)
+    # Liam 01/12 (_moc_mien): a confirm run of the fast path needs no U / premise file; only 2 x |G| is missing here
     with pytest.raises(rl.LogError, match=r'not exactly 2 valid runs at gate level\(s\) O1-F05 1'):   # KS-5, KS2-14
         rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
-    b = w.run(2, session='S2', stage='confirm', block='B1')
-    full(w, b, session='S2')
-    with pytest.raises(rl.LogError, match='u-moc / tien-de'):           # u-moc / tien-de rows written now
-        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2026-11-20T23:00:00', gate_file=gf)
-    rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
+    b = w.run(2, session='S2', stage='confirm', block='B1', outcome='khong_dat')
+    with pytest.raises(rl.LogError, match='not all dat'):             # the outcome still decides the block
+        rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2099-01-01T00:00:00', gate_file=gf)
+    w.rows[-1]['run_outcome'] = 'dat'
+    w.save()
+    full(w, a, b)                       # rows typed for tune runs: files checked, times and numbers decide nothing
+    rl.freeze(w.ds, 'A-PID', 'khoi_xac_nhan_dat', 'A-PID/G1', gain, at='2026-11-20T23:00:00', gate_file=gf)
+    assert rl.freeze_rows(w.ds)['A-PID']['stop_reason'] == 'khoi_xac_nhan_dat'
 
 
 def test_ks5_freeze_khoi_xac_nhan_dat_needs_the_gate_file(w, monkeypatch, capsys):
@@ -1402,9 +1448,12 @@ def _table(ds, out):
 
 def test_demo_chain_keeps_every_judged_car_run(demo):
     got = _after(demo)
-    car = [r for r in got.values() if r['platform'] == 'HW' and 'moc_flags' in r]
+    car = {r['run_uid']: r for r in got.values() if r['platform'] == 'HW' and 'moc_flags' in r}
     # FAKE-A1:2 (khong_dat), the final dat run; FAKE-A1:3 is chua_ket_luan at so-h (split), not under the rule
-    assert len(car) == 2 and all(r['moc_flags'] == '' and r['U_moc_xy_m'] == '0.004' for r in car)
+    assert len(car) == 2 and all(r['moc_flags'] == '' for r in car.values())
+    # Liam 01/12 (_moc_mien): the tune run keeps its outcome without U; its U columns stay empty
+    assert {r['stage']: (r['run_outcome'], r['U_moc_xy_m']) for r in car.values()} == {
+        'screen': ('khong_dat', ''), 'final': ('dat', '0.004')}
     rows = {r['campaign']: r for r in _rows_of(os.path.join(demo, rl.SUMMARY))}
     assert all((r['moc_cho_n'], r['moc_ha_n']) == ('0', '0') for r in rows.values())
 
@@ -1457,11 +1506,13 @@ def test_demo_real_so_h_above_eps_needs_and_checks_h1(demo):
     _drop(demo, rl.SO_H, rl.SO_H_COLS, lambda x: x['run_uid'] != uid)
     rl.so_h(demo, uid, rl.fake_score_final(d, 3.0, h1=h1, name='sf_h1.json'))
     got = _after(demo)[uid]
-    assert (got['run_outcome'], got['moc_flags']) == ('chua_ket_luan', 'tien_de_khong_phu_h1,cho_u_moc')
+    # Liam 01/12 (_moc_mien): FAKE-A1:2 is a screen run: the H1 scoring is checked by so-h, no U / premise needed
+    # (before: chua_ket_luan 'tien_de_khong_phu_h1,cho_u_moc'; the final-run case is test_8b_*, test_s6_10_*)
+    assert (r['stage'], got['run_outcome'], got['moc_flags']) == ('screen', 'khong_dat', '')
     rl.u_moc(demo, uid, 'H1', rl.fake_u_moc(d, r['trajectory'], common, lan='H1', frames=f1, xy=0.02),
              os.path.join(demo, 'FAKE_gate_c8.json'))
-    got = _after(demo)[uid]
-    assert got['moc_flags'] == 'tien_de_khong_phu_h1,u_moc_vuot' and got['U_moc_xy_m'] == '0.02'
+    got = _after(demo)[uid]                            # a U above the lock typed anyway decides nothing for it
+    assert (got['run_outcome'], got['moc_flags'], got['U_moc_xy_m']) == ('khong_dat', '', '')
 
 
 # ── S05 v3.44 (O1 v11.40): caps and clip H hours (CODE 18/11) ─────────────────────────────────────────────────────
@@ -1473,12 +1524,16 @@ def _summary_rows(ds):
 
 def test_s05_h4_h5_lowered_runs_stay_in_the_caps(demo):
     """S05 v3.44 §4.3 H4-H5: a run made chua_ket_luan by the premise / anchor rule still counts in the car-run and
-    hour caps (§4.1), like any chua_ket_luan run."""
+    hour caps (§4.1), like any chua_ket_luan run. Liam 01/12 (_moc_mien): tune runs are no longer lowered by it, so
+    the tune session losing its premise changes nothing; the final run losing its premise waits, caps unchanged."""
     keep = ('N_HW', 'N_HW_tune', 'N_hong', 'T_operator_h', 'T_tune_no_hoc_h', 'cap_hit')
     before = {k: _summary_rows(demo)['A-PID'][k] for k in keep}
     _drop(demo, rl.TIEN_DE, rl.TIEN_DE_COLS, lambda r: r['session_id'] != 'FAKE-A1')
     after = _summary_rows(demo)['A-PID']
-    assert after['moc_cho_n'] == '1'                                   # FAKE-A1:2 waits for its premise file
+    assert after['moc_cho_n'] == '0' and _after(demo)['FAKE-A1:2']['run_outcome'] == 'khong_dat'
+    _drop(demo, rl.TIEN_DE, rl.TIEN_DE_COLS, lambda r: r['session_id'] != 'FAKE-F1')
+    after = _summary_rows(demo)['A-PID']
+    assert after['moc_cho_n'] == '1'                                   # the final dat run waits for its premise
     assert {k: after[k] for k in keep} == before
 
 

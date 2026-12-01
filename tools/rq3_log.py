@@ -78,7 +78,9 @@ Commands (the operator types them while working; every time stamp is the PC cloc
   tien-de --session S --file F           the premise file of a session (tien_de_buoi_v1, CODE_KIEMCHEO), appended
                                          to m7_tien_de_buoi.csv. summary, freeze and s05_final_table use the outcome
                                          after so-h, then apply_moc: a dat / khong_dat car run of a campaign without
-                                         both files, or failing any check, is chua_ket_luan (flags in moc_flags)
+                                         both files, or failing any check, is chua_ket_luan (flags in moc_flags);
+                                         a car tune run (screen, confirm: fast path) needs neither file, only so-h
+                                         (Liam 01/12, _moc_mien)
 
 Rules taken from S05 v3.7 (approved 11/11, not locked): 3.1 (time types, wait, hoc), 3.2
 (accounts, B-chung split), 3.3 (counts by platform, stages, T_sua in T), 4.1 (caps 10 h, 120 car
@@ -2079,8 +2081,9 @@ def confirm_block_problem(tun_after: List[dict], ds: str, campaign: str, gain_se
         return f'block {bid}: time stamps not readable ({exc})'
     if t_frz < last:
         return f'frozen_at {frozen_at} is earlier than the last so-h of block {bid} ({_iso(last)})'
+    ruled = [r for r in block if not _moc_mien(r)]    # a tune run's U / premise rows decide nothing (_moc_mien)
     try:                                               # design 6: and than the C8b v3 §5 rows of the block
-        mt = moc_times(ds, [r.get('run_uid') for r in block], [r.get('session_id') for r in block])
+        mt = moc_times(ds, [r.get('run_uid') for r in ruled], [r.get('session_id') for r in ruled])
     except (ValueError, TypeError, KeyError) as exc:
         return f'block {bid}: time stamps of {U_MOC} / {TIEN_DE} not readable ({exc})'
     if mt and t_frz < max(mt):
@@ -2724,11 +2727,27 @@ MOC_DK = ('dat', 'khong_dat')             # the outcomes the rule can turn into 
 MOC_FLAGS = ('cho_so_h', 'khong_gan_duoc_lan_cham', 'cho_tien_de', 'tien_de_khong_dat', 'tien_de_thieu', 'tien_de_khac_ngay',
              'tien_de_pham_vi_thieu', 'tien_de_khong_phu_h1', 'tien_de_luot_thieu', 'cho_u_moc', 'u_moc_khong_tinh',
              'u_moc_nguon_khac_khoa', 'u_moc_khac_khung', 'u_moc_khac_buoi', 'h1_khac_doan_buoi', 'u_moc_vuot')
+# the flags of a tune run (_moc_mien): the clip H comparison only. h1_khac_doan_buoi of a tune run comes from so-h
+# (apply_so_h) or from an H1 scoring whose session is not verified; never from a premise (none is read for it).
+MOC_SO_H_FLAGS = frozenset({'cho_so_h', 'h1_khac_doan_buoi'})
 
 
 def _moc_run(r: dict) -> bool:
     """A car run of a campaign: the runs the rule covers (design section 2, the runs of so-h)."""
     return r.get('platform') == 'HW' and r.get('campaign') in CAMPAIGNS
+
+
+def _moc_mien(r: dict) -> bool:
+    """A car tune run (stage screen / confirm, A and B, the confirmation block included) scored by the fast path
+    (S05 v3.53 4.3 'Cham nhanh'): exempt from the U file and the session premise of apply_moc (Liam 01/12 ~20:0x at
+    CODE local_fe7756a8, nguyen van: "Tôi chọn (1) Bỏ hai điều kiện này cho lượt tune (mình khuyên): kiểm cuối vẫn chấm
+    đầy đủ, có U và tiền đề."). The fast-path track has no converged schedule (c7_nhanh: cham_lai 1, lich_file null),
+    which c7_u_moc khung and c7_kiem_cheo tung_khung require. The clip H comparison (so-h, apply_so_h and its
+    h1_khac_doan_buoi) is kept for every run. A tune run whose H0 was rescored by the full chain after a fast-path loss
+    (S05 4.3, K20) is exempt too: same stage, same rule for every tune run (CODE recommendation). Final runs (and
+    explore, hil_check) keep every condition. U / premise rows typed for a tune run are still checked as files
+    (integrity) but do not change its outcome and its U columns stay empty."""
+    return _moc_run(r) and r.get('stage') in TUNE_STAGES
 
 
 def _nonneg(x, what: str) -> float:
@@ -3318,7 +3337,8 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
     scope_ok = {}                                      # RM2-2, RM3-1: the session's runs taken from the log
     for s, info in tinfo.items():
         if info['ket_qua'] == 'dat':
-            runs = [r for r in tun if _moc_run(r) and r.get('session_id') == s and r.get('gate_json_sha256')]
+            runs = [r for r in tun if _moc_run(r) and not _moc_mien(r) and r.get('session_id') == s
+                    and r.get('gate_json_sha256')]
             scope_ok[s] = all(key_and_session(r, 'H0')[0] in info['frames'] for r in runs)
     out = []
     loss_removed = False
@@ -3327,7 +3347,8 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
             out.append(r)
             continue
         uid = r.get('run_uid')
-        td = tinfo.get(r.get('session_id'))
+        mien = _moc_mien(r)                            # tune run: no U, no premise (so-h kept)
+        td = None if mien else tinfo.get(r.get('session_id'))
         sessions = td['sessions'] if td and td['ket_qua'] == 'dat' else None
         so_flags = (r.get('so_h_flags') or '').split(',')
         missing_segment = 'h1_khac_doan_buoi' in so_flags
@@ -3390,6 +3411,9 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
                 fl.add('u_moc_khac_buoi')
             xs.append(info['values']['U_moc_hieu_xy_m'])
             ps.append(math.degrees(info['values']['U_moc_hieu_psi_rad']))
+        if mien:                                       # only the clip H comparison flags remain (_moc_mien)
+            fl &= MOC_SO_H_FLAGS
+            xs, ps = [], []
         flags = [f for f in MOC_FLAGS if f in fl]
         um = dict(moc_flags=','.join(flags), U_moc_xy_m=_num(max(xs)) if xs else '',
                   U_moc_psi_deg=_num(max(ps)) if ps else '')       # maxima over the scorings (design 6)
