@@ -54,6 +54,30 @@ rq3_log.RETRO_FLAG are left out (as in rq3_log._final_stops).
          S05 4.7 (more than 5 valid runs, replaces_run_uid) stay in rq3_log (check_finals); check runs them too.
 Interpretation (written, not in S05): "3 lost runs in a row in one condition of one gain set" counts the runs of
 that cell in log order, other cells in between do not reset it (as rq3_log._final_stops).
+
+KS3-1, KS3-3, KS3-6 (Sol lock of S05 round 3, 01_THESIS/review/2026-12-01_Review_S05_khoa_vong3.md; S05 v3.53 8.4
+K28; Liam 01/12 ~19:3x at CODE "Dong y": fixed after the lock, on a branch from 141ed84, checked by tests):
+  KS3-1  check judges the order of each run on what was known when it was chosen: the runs of earlier sessions with
+         their outcome after the clip H comparison (that comparison closes a session), the runs of its own session
+         with the outcome as logged. The list still to replace (next, check) uses the outcomes after the comparison.
+         So a replacement that opens a session and turns lost only at the comparison at the end of that same session
+         is replaced first in the following session, and the runs after it in its own session are in order. A loss
+         known at once is replaced by the very next run (S05 4.6); a run of another item while a replacement is
+         pending is reported.
+  KS3-3  replaces_run_uid must name the last lost run of its item (the run the replacement replaces), not an
+         earlier lost run of the same item.
+  KS3-6  the IMU noise seed of a HIL run (S05 6.3 "Seed nhieu": set beforehand by (condition, repetition), the same
+         for every gain set, a replacement uses the seed of the run it replaces). The final HIL session follows S02
+         v1.2 P2-8 (S05 4.6), and S02 (v1.4 P2-2, EA-14, L84) sets the noise seed to the repetition number (1 to 5),
+         the same for every task and both controllers; so noise_seed = rep of the plan item (the same value for
+         every condition: a function of (condition, repetition) that does not use the condition). The car has no
+         noise model: empty there. ke_hoach.csv holds the column noise_seed; next prints it as 'run_hil.py --seed N'
+         (run_hil --seed is the seed of the replay start row, rpi5/run_hil.py ImuNoise(seed=args.seed)); a
+         replacement takes the item, so the same seed. run_hil writes the seed in the frame-log manifest
+         (imu_noise.seed, ImuNoise.describe), hil_o1_score copies it to the HIL score file whose SHA-256 is
+         gate_json_sha256 of the row; check reads that file (rq3_log.h0_file: the file under results_dir with that
+         SHA) and reports a HIL run whose imu_noise is off or whose seed is not that of its item, and a judged HIL
+         run without a score file to read it from.
 Prints the problems; exit 0 none, 1 some, 2 error; last line '#ket_qua,ma=<code>'.
 """
 import argparse
@@ -81,7 +105,9 @@ XEP = ('tron', 'khoi_con')
 SEED_KEY = {'hil': 'seed_thu_tu_hil', 'real': 'seed_thu_tu_xe'}   # KS2-7: the dossier key of each platform
 PLAN_CSV, PLAN_JSON, META = 'ke_hoach.csv', 's05_kiem_cuoi_plan.json', 'meta.yaml'
 PLAN_COLS = ['order', 'block', 'sub_block', 'order_in_block', 'cell', 'gain_set_id', 'owner', 'controller', 'env',
-             'trajectory', 'speed_mps', 'rep', 'stage', 'log_campaign', 'gain_file', 'gain_sha256']
+             'trajectory', 'speed_mps', 'rep', 'noise_seed', 'stage', 'log_campaign', 'gain_file', 'gain_sha256']
+NOISE_SEED_RULE = ('S05 6.3 Seed nhieu by (condition, repetition), S05 4.6 HIL after S02 v1.2 P2-8, S02 v1.4 P2-2: '
+                   'noise_seed = rep (1..5), every condition and gain set; replacement keeps it; car: none')
 VALID = R.VALID
 LOST = 'hong_he_do'
 
@@ -96,6 +122,11 @@ def controller_of(owner):
 
 def cell_id(owner, trajectory):
     return f'{owner}|{trajectory}'
+
+
+def noise_seed(platform, rep):
+    """KS3-6: the IMU noise seed of a plan item (module docstring): its repetition on HIL, none on the car."""
+    return int(rep) if platform == 'hil' else ''
 
 
 # ── plan ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -178,7 +209,8 @@ def plan_rows(platform, sets, seed, xep, reps=REPS):
         s = sets[owner]
         rows.append(dict(order=i, block=rep, sub_block=sub, order_in_block=n_in_block, cell=cell_id(owner, traj),
                          gain_set_id=s['gain_set_id'], owner=owner, controller=ctrl, env=ENV[ctrl], trajectory=traj,
-                         speed_mps=repr(R.FINAL_SPEEDS[traj]), rep=rep, stage=STAGE[platform],
+                         speed_mps=repr(R.FINAL_SPEEDS[traj]), rep=rep, noise_seed=noise_seed(platform, rep),
+                         stage=STAGE[platform],
                          log_campaign='RQ2' if platform == 'hil' else owner,
                          gain_file=s['gain_file'], gain_sha256=s['gain_sha256']))
     return rows
@@ -219,7 +251,7 @@ def write_plan(out, platform, sets, seed, seed_src, xep, trial):
     info = dict(platform=platform, stage=STAGE[platform], xep=xep, reps=REPS, trial=trial, seed=seed,
                 seed_source=seed_src, rng='random.Random(seed).shuffle, one stream, block by block',
                 python=_platform.python_version(), script=script_commit(), ke_hoach_sha256=plan_sha,
-                owners=list(OWNERS), conditions=list(CONDITIONS),
+                owners=list(OWNERS), conditions=list(CONDITIONS), noise_seed_rule=NOISE_SEED_RULE,
                 sets={o: {k: v for k, v in s.items() if k != 'resolved'} for o, s in sets.items()}, n_runs=len(rows))
     with open(os.path.join(out, PLAN_JSON), 'w', encoding='utf-8', newline='\n') as f:
         json.dump(info, f, indent=1, ensure_ascii=False)
@@ -253,10 +285,13 @@ def owner_of_row(r):
 
 
 def final_rows(ds, info):
-    """The final rows of the plan's platform, in log order, as every rq3_log rule sees them."""
-    tun = R.apply_after(R.live_rows(R.read_rows(os.path.join(ds, R.TUNING))), ds)
+    """The final rows of the plan's platform, in log order, as every rq3_log rule sees them (after the clip H
+    comparison and the session premise), and KS3-1 the outcome of every run as logged (run_uid -> run_outcome)."""
+    live = R.live_rows(R.read_rows(os.path.join(ds, R.TUNING)))
+    logged = {r.get('run_uid'): r.get('run_outcome') for r in live}
+    tun = R.apply_after(live, ds)
     return tun, [r for r in tun if r.get('stage') == info['stage'] and r.get('platform') == LOG_PLATFORM[info['platform']]
-                 and not r.get(R.RETRO_FLAG)]
+                 and not r.get(R.RETRO_FLAG)], logged
 
 
 def stopped_cells(tun, info):
@@ -269,7 +304,37 @@ def stopped_cells(tun, info):
     return out
 
 
-def replay(plan, rows):
+class _Book:
+    """The item states of the plan as one kind of outcome gives them (KS3-1): state never | lost | done per item
+    order, the last lost run of each item, lost runs in a row per cell, cells stopped (FINAL_LOST_N in a row)."""
+
+    def __init__(self, plan):
+        self.state = {p['order']: 'never' for p in plan}
+        self.lost_uid, self.streak, self.stopped = {}, {}, set()
+
+    def copy(self):
+        b = _Book([])
+        b.state, b.lost_uid, b.streak, b.stopped = (dict(self.state), dict(self.lost_uid), dict(self.streak),
+                                                    set(self.stopped))
+        return b
+
+    def apply(self, item, uid, outcome):
+        cell = item['cell']
+        if outcome in VALID:
+            self.state[item['order']] = 'done'
+            self.streak[cell] = 0
+        elif outcome == LOST:
+            self.state[item['order']] = 'lost'
+            self.lost_uid[item['order']] = uid
+            self.streak[cell] = self.streak.get(cell, 0) + 1
+            if self.streak[cell] >= R.FINAL_LOST_N:
+                self.stopped.add(cell)
+
+    def pending(self, plan):
+        return [p for p in plan if self.state[p['order']] == 'lost' and p['cell'] not in self.stopped]
+
+
+def replay(plan, rows, logged=None):
     """Walk the logged rows over the plan: per item 'state' never | lost | done; problems of order and mapping.
 
     KS2-2 (Sol lock round 2, Liam 01/12 at CODE "Cho sua luon"): a row without replaces_run_uid is a first attempt
@@ -277,19 +342,28 @@ def replay(plan, rows):
     item of the run it replaces (so a lost run seen only at the clip H comparison keeps its item, and the later
     first attempt of the next repetition keeps its own). KS2-1: the cells stopped after FINAL_LOST_N lost runs in a
     row are counted as the rows are replayed (as rq3_log._final_stops, cell runs in log order), so a cell counts as
-    stopped only from its stopping run on. Returns state, problems, lost_uid, stopped (the cells stopped at the end)."""
+    stopped only from its stopping run on.
+    KS3-1 (module docstring): two books. 'fin' takes every run with its outcome after the clip H comparison (rows);
+    'known' is what the operator knew when choosing the run: at the first run of a session a copy of fin (the
+    comparisons of earlier sessions are done), then each run of the session with its outcome as logged (`logged`,
+    run_uid -> run_outcome; missing: the outcome of the row). The order of every run is judged on 'known': a
+    pending replacement runs before any other item, a first attempt is the earliest item never tried of a cell not
+    stopped. KS3-3: replaces_run_uid names the last lost run of its item in 'known'. Returns state, problems,
+    lost_uid, stopped of fin (the list still to replace) and item_of (run_uid -> item order)."""
+    logged = logged or {}
     by_cell = {}
     for p in plan:
         by_cell.setdefault(p['cell'], []).append(p)
-    state = {p['order']: 'never' for p in plan}
-    lost_uid = {}                       # item order -> run_uid of its last lost attempt
+    fin = _Book(plan)
+    known = fin.copy()
     item_of = {}                        # run_uid -> item order
-    streak, stopped = {}, set()         # lost runs in a row per cell; cells stopped so far
     problems = []
-    must_first = set()                  # replacements left pending when a session ended: they open the next one
-    last_session = None
+    last_session, reported = object(), frozenset()
     for r in rows:
         uid = r.get('run_uid', '?')
+        session = r.get('session_id', '')
+        if session != last_session:     # KS3-1: a new session starts after the comparison of the sessions before it
+            known, last_session, reported = fin.copy(), session, frozenset()
         try:
             cell = cell_id(owner_of_row(r), r.get('trajectory', ''))
         except R.LogError as exc:
@@ -299,7 +373,7 @@ def replay(plan, rows):
         if not items:
             problems.append(f'{uid}: cell {cell} is not in the plan')
             continue
-        if cell in stopped:
+        if cell in known.stopped:
             problems.append(f'{uid}: cell {cell} stopped after {R.FINAL_LOST_N} lost runs in a row; no run after that')
             continue
         ref = r.get('replaces_run_uid', '')
@@ -309,54 +383,52 @@ def replay(plan, rows):
             if item is None:
                 problems.append(f'{uid}: replaces_run_uid {ref} is not a planned run of cell {cell}')
                 continue
-            if state[item['order']] != 'lost':
+            if known.state[item['order']] != 'lost':
                 problems.append(f'{uid}: replaces {ref}, whose item (order {item["order"]}) is not waiting for a '
                                 'replacement')
                 continue
+            last = known.lost_uid[item['order']]
+            if ref != last:             # KS3-3
+                problems.append(f'{uid}: replaces_run_uid {ref} is not the last lost run of its item (order '
+                                f'{item["order"]}): that is {last}')
         else:
-            item = next((p for p in items if state[p['order']] == 'never'), None)
+            item = next((p for p in items if fin.state[p['order']] == 'never'), None)
             if item is None:
-                pending = next((p for p in items if state[p['order']] == 'lost'), None)
+                pending = next((p for p in items if known.state[p['order']] == 'lost'), None)
                 if pending is None:
                     problems.append(f'{uid}: cell {cell} has every planned run done already')
                     continue
-                problems.append(f'{uid}: replacement of {lost_uid[pending["order"]]} without replaces_run_uid')
+                problems.append(f'{uid}: replacement of {known.lost_uid[pending["order"]]} without replaces_run_uid')
                 item = pending
         item_of[uid] = item['order']
-        session = r.get('session_id', '')
-        if last_session is not None and session != last_session:
-            must_first = {p['order'] for p in plan if state[p['order']] == 'lost' and p['cell'] not in stopped}
-        if must_first and item['order'] not in must_first:
-            names = ', '.join(p['cell'] for p in plan if p['order'] in must_first)
-            problems.append(f'{uid}: session {session} runs {cell} while replacements left by the last session '
-                            f'are pending ({names}); they run first (S05 4.6, KS-2)')
-            must_first = set()          # reported once
-        if state[item['order']] == 'never':
-            first = next((p for p in plan if state[p['order']] == 'never' and p['cell'] not in stopped), None)
+        pend = known.pending(plan)
+        if pend and item['order'] not in {p['order'] for p in pend}:
+            key = frozenset(p['order'] for p in pend)
+            if key != reported:         # once per set of pending replacements
+                names = ', '.join(f"{p['cell']} rep {p['rep']} ({known.lost_uid[p['order']]})" for p in pend)
+                problems.append(f'{uid}: session {session} runs {cell} while replacements are pending ({names}); a '
+                                'run lost at once is replaced right after it, a loss seen only at the clip H '
+                                'comparison first in the next session (S05 4.6, KS-2, KS3-1)')
+                reported = key
+        if fin.state[item['order']] == 'never':
+            first = next((p for p in plan if fin.state[p['order']] == 'never' and p['cell'] not in known.stopped),
+                         None)
             if first is not None and first['order'] != item['order']:
                 problems.append(f'{uid}: {cell} rep {item["rep"]} (order {item["order"]}) run before order '
                                 f'{first["order"]} ({first["cell"]} rep {first["rep"]}); plan order broken')
         outcome = r.get('run_outcome')
-        if outcome in VALID:
-            state[item['order']] = 'done'
-            must_first.discard(item['order'])
-            streak[cell] = 0
-        elif outcome == LOST:
-            state[item['order']] = 'lost'
-            lost_uid[item['order']] = uid
-            streak[cell] = streak.get(cell, 0) + 1
-            if streak[cell] >= R.FINAL_LOST_N:
-                stopped.add(cell)
-                must_first -= {p['order'] for p in items}
-        else:
+        if outcome not in VALID and outcome != LOST:
             problems.append(f'{uid}: run_outcome {outcome!r} is not a judged final run')
-        last_session = session
-    return state, problems, lost_uid, stopped
+            continue
+        was = logged.get(uid, outcome)
+        fin.apply(item, uid, outcome)
+        known.apply(item, uid, was if (was in VALID or was == LOST) else outcome)
+    return fin.state, problems, fin.lost_uid, fin.stopped, item_of
 
 
-def replay_checked(plan, rows, tun, info):
+def replay_checked(plan, rows, tun, info, logged=None):
     """replay, and the stopped cells it found compared with rq3_log._final_stops (both must give the same set)."""
-    state, problems, lost_uid, stopped = replay(plan, rows)
+    state, problems, lost_uid, stopped, item_of = replay(plan, rows, logged)
     try:
         rq3 = stopped_cells(tun, info)
     except R.LogError as exc:            # a run after a stopped cell: replay reports it too
@@ -364,7 +436,36 @@ def replay_checked(plan, rows, tun, info):
         problems.append(f'rq3_log: {exc}')
     if rq3 != stopped:
         problems.append(f'stopped cells differ: replay {sorted(stopped)}, rq3_log {sorted(rq3)}')
-    return state, problems, lost_uid, stopped
+    return state, problems, lost_uid, stopped, item_of
+
+
+def seed_problems(plan, rows, item_of, ds):
+    """KS3-6: the noise seed of every HIL run read from its score file (imu_noise.seed) against its plan item."""
+    by_order = {p['order']: p for p in plan}
+    out = []
+    for r in rows:
+        uid = r.get('run_uid', '?')
+        p = by_order.get(item_of.get(uid))
+        if p is None or p.get('noise_seed', '') == '':
+            continue
+        want = int(p['noise_seed'])
+        if not r.get('gate_json_sha256'):
+            if r.get('run_outcome') in VALID:
+                out.append(f'{uid}: judged HIL run without a score file (gate_json_sha256): its noise seed (planned '
+                           f'{want}) cannot be checked (KS3-6)')
+            continue
+        try:
+            score, _ = R.read_json_sha(R.h0_file(r, ds), f'run {uid} score')
+        except R.LogError as exc:
+            out.append(f'{uid}: noise seed not checked: {exc} (KS3-6)')
+            continue
+        noise = score.get('imu_noise') if isinstance(score, dict) else None
+        if not isinstance(noise, dict):
+            out.append(f'{uid}: the score file has no imu_noise: the noise model was off (S05 4.6 v3.5: on)')
+        elif noise.get('seed') != want:
+            out.append(f"{uid}: noise seed {noise.get('seed')!r}, planned {want} for order {p['order']} "
+                       f"({p['cell']} rep {p['rep']}; a replacement keeps the seed of its item, KS3-6)")
+    return out
 
 
 def next_item(plan, state, stopped):
@@ -387,8 +488,8 @@ def cmd_next(run_dir, ds):
     if R._load_open(ds) is not None:
         print('a run is open (rq3_open_run.json): end it with rq3_log.py end first')
         return 1
-    tun, rows = final_rows(ds, info)
-    state, problems, lost_uid, stopped = replay_checked(plan, rows, tun, info)
+    tun, rows, logged = final_rows(ds, info)
+    state, problems, lost_uid, stopped, _ = replay_checked(plan, rows, tun, info, logged)
     for p in problems:
         print('PROBLEM', p)
     item, repl = next_item(plan, state, stopped)
@@ -403,19 +504,23 @@ def cmd_next(run_dir, ds):
         if was and was != item['controller']:
             print(f"doi binary ESP32: {was} -> {item['controller']} (env {item['env']})")
     print(describe(item, repl) + (f", replaces_run_uid {lost_uid[item['order']]}" if repl else ''))
+    if item.get('noise_seed', '') != '':                   # KS3-6
+        print(f"run_hil.py --seed {item['noise_seed']}   (IMU noise seed of order {item['order']}, rep {item['rep']}; "
+              'S05 6.3' + (', the seed of the run it replaces)' if repl else ')'))
     return 1 if problems else 0
 
 
 def cmd_check(run_dir, ds):
     info, plan = load_plan(run_dir)
-    tun, rows = final_rows(ds, info)
+    tun, rows, logged = final_rows(ds, info)
     problems = []
     try:
         R.check_finals(tun)
     except R.LogError as exc:
         problems.append(f'rq3_log: {exc}')
-    state, more, _, stopped = replay_checked(plan, rows, tun, info)
+    state, more, _, stopped, item_of = replay_checked(plan, rows, tun, info, logged)
     problems += more
+    problems += seed_problems(plan, rows, item_of, ds)
     done = sum(1 for v in state.values() if v == 'done')
     skipped = [p for p in plan if state[p['order']] != 'done' and p['cell'] in stopped]
     left = [p for p in plan if state[p['order']] != 'done' and p['cell'] not in stopped]

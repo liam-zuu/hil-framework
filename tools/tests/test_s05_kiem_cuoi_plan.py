@@ -17,6 +17,14 @@ import s05_fake_runs as fr  # noqa: E402
 import s05_kiem_cuoi_plan as kc  # noqa: E402
 
 N_CELLS = len(kc.OWNERS) * len(kc.CONDITIONS)
+LATE = set()        # run_uids logged judged that turn hong_he_do at the clip H comparison (fake apply_after)
+
+
+def fake_apply_after(tun, ds_):
+    """The clip H comparison as apply_so_h leaves a run lost there (fail cause so_clip_h, SO_H_LOST), no files."""
+    out = [dict(r, run_outcome='hong_he_do', fail_cause=rl.FAIL_SO_H, **{rl.SO_H_LOST: '1'})
+           if r.get('run_uid') in LATE else r for r in tun]
+    return rl.mark_retro_stops(out)
 
 
 @pytest.fixture
@@ -33,7 +41,8 @@ def ds(tmp_path, monkeypatch):
         clock[0] += dt.timedelta(seconds=1)
     fr.write_gain_file(str(d / 'gain_init_PID.json'), fr.sample_gain('PID'))
     fr.write_gain_file(str(d / 'gain_init_LADRC.json'), fr.sample_gain('LADRC'))
-    monkeypatch.setattr(rl, 'apply_after', lambda tun, ds_: tun)    # no clip H / premise files in these tests
+    LATE.clear()
+    monkeypatch.setattr(rl, 'apply_after', fake_apply_after)    # no clip H / premise files in these tests
     return str(d)
 
 
@@ -220,7 +229,7 @@ def test_next_follows_plan_and_replacement_right_after(tmp_path, ds, capsys):
 def test_loss_seen_at_clip_H_runs_first_next_session(tmp_path, ds, capsys):
     run = make_plan(tmp_path, ds)
     plan = plan_csv(run)
-    log_row(ds, plan[0], 'hong_he_do', session='B1')     # became hong_he_do at the end-of-session clip H comparison
+    LATE.add(log_row(ds, plan[0], 'dat', session='B1'))   # became hong_he_do at the end-of-session clip H comparison
     log_row(ds, plan[1], 'dat', session='B1')
     code, out = run_next(run, ds, capsys)
     assert 'LUOT THAY: order 1,' in out
@@ -228,13 +237,14 @@ def test_loss_seen_at_clip_H_runs_first_next_session(tmp_path, ds, capsys):
     capsys.readouterr()
     log_row(ds, plan[2], 'dat', session='B2')            # wrong: the replacement opens session B2
     assert kc.main(['check', run, '--dataset', ds]) == 1
-    assert 'replacements left by the last session are pending' in capsys.readouterr().out
+    assert 'session B2 runs' in (out := capsys.readouterr().out) and 'replacements are pending' in out
 
 
 def test_replacement_first_in_next_session_passes_check(tmp_path, ds, capsys):
     run = make_plan(tmp_path, ds)
     plan = plan_csv(run)
-    u = log_row(ds, plan[0], 'hong_he_do', session='B1')
+    u = log_row(ds, plan[0], 'dat', session='B1')
+    LATE.add(u)
     log_row(ds, plan[1], 'dat', session='B1')
     log_row(ds, plan[0], 'dat', session='B2', replaces=u)
     log_row(ds, plan[2], 'dat', session='B2')
@@ -360,7 +370,8 @@ def test_ks2_2_late_loss_keeps_its_item_and_rep2_keeps_its_own(tmp_path, ds, cap
     plan = plan_csv(run)
     cell = plan[0]['cell']
     rep2 = next(p for p in plan[1:] if p['cell'] == cell)
-    uids = [log_row(ds, p, 'hong_he_do' if p is plan[0] else 'dat') for p in plan[:int(rep2['order'])]]
+    uids = [log_row(ds, p, 'dat') for p in plan[:int(rep2['order'])]]
+    LATE.add(uids[0])                                     # lost only at the clip H comparison
     code, out = run_next(run, ds, capsys)
     assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {uids[0]}' in out
     log_row(ds, plan[0], 'dat', session='B2', replaces=uids[0])
@@ -398,3 +409,152 @@ def test_ks2_7_tron_only_in_trial_and_seed_key_of_platform(tmp_path, ds, capsys)
     assert kc.main(base + ['--platform', 'hil', '--out', str(tmp_path / 'c')]) == 0       # key from the platform
     info = json.load(open(tmp_path / 'c' / kc.PLAN_JSON, encoding='utf-8'))
     assert info['seed'] == 6 and info['seed_source']['key'] == 'seed_thu_tu_hil'
+
+
+
+# ── Sol lock round 3 (KS3-1, KS3-3, KS3-6; Liam 01/12 ~19:3x at CODE "Dong y") ─────────────────────────────────────
+def test_ks3_1_replacement_opening_a_session_lost_at_its_own_clip_H(tmp_path, ds, capsys):
+    """KS3-1 (Sol): session B2 opens with the replacement of a run lost at the clip H comparison of B1; it is logged
+    dat, so B2 goes on with new items; at the comparison closing B2 the replacement turns lost too. The runs after it
+    in B2 are in order (chosen on what was known); its own replacement opens B3."""
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    u1 = log_row(ds, plan[0], 'dat', session='B1')
+    log_row(ds, plan[1], 'dat', session='B1')
+    LATE.add(u1)                                          # comparison closing B1
+    u2 = log_row(ds, plan[0], 'dat', session='B2', replaces=u1)
+    log_row(ds, plan[2], 'dat', session='B2')
+    log_row(ds, plan[3], 'dat', session='B2')
+    LATE.add(u2)                                          # comparison closing B2
+    assert kc.main(['check', run, '--dataset', ds]) == 0
+    assert 'PROBLEM' not in capsys.readouterr().out
+    code, out = run_next(run, ds, capsys)
+    assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {u2}' in out
+    log_row(ds, plan[4], 'dat', session='B3')             # wrong: the replacement of u2 opens B3
+    assert kc.main(['check', run, '--dataset', ds]) == 1
+    out = capsys.readouterr().out
+    assert 'session B3 runs' in out and 'replacements are pending' in out and f'({u2})' in out
+
+
+def test_ks3_1_replacement_opening_b3_passes(tmp_path, ds, capsys):
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    u1 = log_row(ds, plan[0], 'dat', session='B1')
+    LATE.add(u1)
+    u2 = log_row(ds, plan[0], 'dat', session='B2', replaces=u1)
+    log_row(ds, plan[1], 'dat', session='B2')
+    LATE.add(u2)
+    log_row(ds, plan[0], 'dat', session='B3', replaces=u2)
+    log_row(ds, plan[2], 'dat', session='B3')
+    assert kc.main(['check', run, '--dataset', ds]) == 0
+    assert '3/150 planned runs done' in capsys.readouterr().out
+
+
+def test_ks3_1_loss_known_at_once_is_replaced_right_after(tmp_path, ds, capsys):
+    """S05 4.6: a run lost at once (logged hong_he_do) is replaced by the very next run of the session."""
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    log_row(ds, plan[0], 'hong_he_do')
+    log_row(ds, plan[1], 'dat')                           # wrong: the replacement of order 1 comes first
+    assert kc.main(['check', run, '--dataset', ds]) == 1
+    assert 'replacements are pending' in capsys.readouterr().out
+
+
+def test_ks3_3_replaces_run_uid_must_be_the_last_lost_run(tmp_path, ds, capsys):
+    """KS3-3 (Sol): A lost, B replaces A and is lost, C names A again instead of B."""
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    a = log_row(ds, plan[0], 'hong_he_do')
+    b = log_row(ds, plan[0], 'hong_he_do', replaces=a)
+    code, out = run_next(run, ds, capsys)
+    assert f'replaces_run_uid {b}' in out
+    log_row(ds, plan[0], 'dat', replaces=a)
+    assert kc.main(['check', run, '--dataset', ds]) == 1
+    assert f'replaces_run_uid {a} is not the last lost run of its item (order 1): that is {b}' in \
+        capsys.readouterr().out
+
+
+def test_ks3_3_late_loss_pointer_is_the_late_run(tmp_path, ds, capsys):
+    """KS3-3 with KS3-1: the last lost run of the item is the replacement that turned lost at the clip H comparison."""
+    run = make_plan(tmp_path, ds)
+    plan = plan_csv(run)
+    u1 = log_row(ds, plan[0], 'dat', session='B1')
+    LATE.add(u1)
+    u2 = log_row(ds, plan[0], 'dat', session='B2', replaces=u1)
+    LATE.add(u2)
+    log_row(ds, plan[0], 'dat', session='B3', replaces=u1)    # wrong pointer
+    assert kc.main(['check', run, '--dataset', ds]) == 1
+    assert f'that is {u2}' in capsys.readouterr().out
+
+
+def test_ks3_6_plan_noise_seed_is_the_repetition_on_hil_only(tmp_path, ds):
+    hil = plan_csv(make_plan(tmp_path, ds, platform='hil', out='h'))
+    real = plan_csv(make_plan(tmp_path, ds, platform='real', out='r'))
+    assert all(p['noise_seed'] == p['rep'] for p in hil)
+    assert {p['noise_seed'] for p in hil} == {'1', '2', '3', '4', '5'}
+    assert all(p['noise_seed'] == '' for p in real)
+    info = json.load(open(tmp_path / 'h' / kc.PLAN_JSON, encoding='utf-8'))
+    assert 'noise_seed = rep' in info['noise_seed_rule']
+    for cond in kc.CONDITIONS:                            # every gain set shares the seed of (condition, repetition)
+        for rep in '12345':
+            assert len({p['noise_seed'] for p in hil if p['trajectory'] == cond and p['rep'] == rep}) == 1
+
+
+def test_ks3_6_next_prints_the_seed_and_a_replacement_keeps_it(tmp_path, ds, capsys):
+    run = make_plan(tmp_path, ds, platform='hil')
+    plan = plan_csv(run)
+    code, out = run_next(run, ds, capsys)
+    assert f"run_hil.py --seed {plan[0]['rep']} " in out
+    rep2 = next(p for p in plan if p['rep'] == '2')
+    uids = [log_row(ds, p, 'dat') for p in plan[:int(rep2['order']) - 1]]
+    u = log_row(ds, rep2, 'hong_he_do')
+    code, out = run_next(run, ds, capsys)
+    assert f"LUOT THAY: order {rep2['order']}," in out and f'replaces_run_uid {u}' in out
+    assert 'run_hil.py --seed 2 ' in out and 'the seed of the run it replaces' in out
+    assert uids
+    code, out = run_next(make_plan(tmp_path, ds, platform='real', out='r'), ds, capsys)
+    assert 'run_hil.py' not in out
+
+
+def _score_dir(ds, uid, seed):
+    """A HIL score file as hil_o1_score writes imu_noise (ImuNoise.describe), under the run folder."""
+    d = os.path.join(ds, 'runs', uid)
+    os.makedirs(d)
+    noise = None if seed is None else dict(model='replay', rate_hz=20.0, seed=seed, start_row=0)
+    p = os.path.join(d, 'hil_score.json')
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump({'imu_noise': noise}, f)
+    return os.path.join('runs', uid), rl.sha256_file(p)
+
+
+@pytest.mark.parametrize('seed, want', [(1, None), (3, 'noise seed 3, planned 1'),
+                                        (None, 'no imu_noise: the noise model was off')])
+def test_ks3_6_seed_of_the_score_file_checked(tmp_path, ds, seed, want):
+    run = make_plan(tmp_path, ds, platform='hil')
+    _, plan = kc.load_plan(run)
+    rd, sha = _score_dir(ds, 'X1', seed)
+    rows = [dict(run_uid='X1', run_outcome='dat', results_dir=rd, gate_json_sha256=sha)]
+    got = kc.seed_problems(plan, rows, {'X1': plan[0]['order']}, ds)
+    assert (got == []) if want is None else (len(got) == 1 and want in got[0])
+
+
+def test_ks3_6_judged_hil_run_without_score_file_reported(tmp_path, ds):
+    run = make_plan(tmp_path, ds, platform='hil')
+    _, plan = kc.load_plan(run)
+    rows = [dict(run_uid='X1', run_outcome='dat'), dict(run_uid='X2', run_outcome='hong_he_do')]
+    got = kc.seed_problems(plan, rows, {'X1': plan[0]['order'], 'X2': plan[1]['order']}, ds)
+    assert len(got) == 1 and got[0].startswith('X1: judged HIL run without a score file')
+
+
+def test_ks3_6_check_reads_the_seed_of_a_lost_hil_run(tmp_path, ds, capsys):
+    """Through check: a HIL run lost to the tool keeps its score file (gate_json_sha256 only); its seed is checked."""
+    run = make_plan(tmp_path, ds, platform='hil')
+    plan = plan_csv(run)
+    rd, sha = _score_dir(ds, 'H1', 4)
+    r = {k: '' for k in rl.TUNING_COLS}
+    r.update(run_uid='H1', session_id='B1', platform='HIL', stage='final_hil', campaign='RQ2',
+             gain_set_id=plan[0]['gain_set_id'], trajectory=plan[0]['trajectory'], speed_mps=plan[0]['speed_mps'],
+             run_outcome='hong_he_do', controller=plan[0]['controller'], results_dir=rd, gate_json_sha256=sha)
+    rl.append_row(os.path.join(ds, rl.TUNING), rl.TUNING_COLS, r)
+    kc.main(['check', run, '--dataset', ds])
+    assert 'H1: noise seed 4, planned 1' in capsys.readouterr().out
