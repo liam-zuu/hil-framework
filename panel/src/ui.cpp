@@ -567,17 +567,42 @@ void result_plot(const pp_client_t *c, uint16_t run, int x, int y, int w, int h)
     const float sy = ymax > ymin ? (float)(bottom - top) / (ymax - ymin) : FLT_MAX;
     const float scale = std::min(sx, sy);
     const float mid_x = (xmin + xmax) * 0.5f, mid_y = (ymin + ymax) * 0.5f;
+    /* Start and end marks (Liam 01/12 at CODE_PANEL: "Tôi đồng ý đầu chung + cuối mỗi đường"):
+     * one white ring at the start of the ref (else the plant), the series share it; a filled dot
+     * in the series colour where each complete series ends (the O1 figure 8 ends on its start,
+     * the gap between the plant and ref end dots is e_end). A partial or cut series has no end. */
+    int start_x = 0, start_y = 0, start_k = -1;
+    int end_x[PP_TRACK_SERIES], end_y[PP_TRACK_SERIES];
+    bool has_end[PP_TRACK_SERIES] = {};
     for (int k = 0; k < PP_TRACK_SERIES; k++) {
-        int last_x = 0, last_y = 0;
-        visit_track(c->tracks[k], [&](const pp_point_t &p, bool first) {
+        const pp_track_series_t &s = c->tracks[k];
+        int last_x = 0, last_y = 0, n = 0;
+        visit_track(s, [&](const pp_point_t &p, bool first) {
             int px = (int)(cx + (rx(p) - mid_x) * scale + 0.5f);
             int py = (int)(cy - (ry(p) - mid_y) * scale + 0.5f);
             if (first) g->drawPixel(px, py, colors[k]);
             else g->drawLine(last_x, last_y, px, py, colors[k]);
+            if (n++ == 0 && (start_k < 0 || (k == PP_TR_REF && start_k != PP_TR_REF)) &&
+                (k == PP_TR_REF || k == PP_TR_PLANT)) {
+                start_x = px;
+                start_y = py;
+                start_k = k;
+            }
             last_x = px;
             last_y = py;
         });
+        if (n && pp_track_complete(&s) && s.point_count <= PLOT_POINTS) {
+            has_end[k] = true;
+            end_x[k] = last_x;
+            end_y[k] = last_y;
+        }
     }
+    if (start_k >= 0) {                       /* ring first: an end on the start shows inside it */
+        g->fillSmoothCircle(start_x, start_y, 5, WHITE, CARD);
+        g->fillSmoothCircle(start_x, start_y, 3, CARD, WHITE);
+    }
+    for (int k = 0; k < PP_TRACK_SERIES; k++)
+        if (has_end[k]) g->fillSmoothCircle(end_x[k], end_y[k], 2, colors[k], CARD);
     int bar = scale < FLT_MAX ? (int)(500 * scale + 0.5f) : 0;     /* 0.5 m scale bar */
     if (bar >= 12 && bar <= w / 3) {
         int by = y + h - 10;
