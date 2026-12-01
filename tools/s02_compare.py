@@ -27,6 +27,10 @@ each (test, controller, metric) present on both sides.
   label below_encoder_resolution: an encoder metric (e_vx, e_vy, rms_w_err; e_wz when every run of both sides used
   the encoder source, wz_src_enc_frac = 1) whose whole CI lies within +-qrms (P2-6, descriptive only).
 No conclusion is written: the sign of delta is read only where the CI excludes 0 (P2-6), by the analysis.
+Spec S02 v1.21 P2-3 line 170: family R computed with the a of an F7 that is not khoa (r_nhan chan_doan) is
+diagnostic only, for the appendix, with no direction of delta. For the metrics of s02_metrics.R_THEO_A those rows
+are therefore taken out of the main line and summarised on a separate chan_doan line; e_psi and e_est_psi do not
+depend on a and stay in the main line.
 """
 import argparse
 import csv
@@ -162,10 +166,18 @@ def compare(rows, info):
             if not ra or not rb:
                 continue
             for k in metrics:
-                va = [_num(r.get(k)) for r in ra]
-                vb = [_num(r.get(k)) for r in rb]
                 if all(r.get(k, '') == '' for r in ra + rb):
                     continue                                   # metric not of this test (e.g. family R on A-K)
+                out_a, out_b = [], []
+                ra_main, rb_main = ra, rb
+                if k in s02_metrics.R_THEO_A:
+                    out_a = [r for r in ra if r.get('r_nhan') == 'chan_doan']
+                    out_b = [r for r in rb if r.get('r_nhan') == 'chan_doan']
+                    if out_a or out_b:
+                        ra_main = [r for r in ra if r.get('r_nhan') != 'chan_doan']
+                        rb_main = [r for r in rb if r.get('r_nhan') != 'chan_doan']
+                va = [_num(r.get(k)) for r in ra_main]
+                vb = [_num(r.get(k)) for r in rb_main]
                 fa, fb = [x for x in va if math.isfinite(x)], [x for x in vb if math.isfinite(x)]
                 i = info.get(k) or s02_metrics.column_info(k)
                 line = dict(test_id=tid, controller=ctrl, metric=k, family=i.get('family', ''), unit=i.get('unit', ''),
@@ -176,16 +188,26 @@ def compare(rows, info):
                 if len(fa) < MIN_N or len(fb) < MIN_N:
                     line.update(label='insufficient')
                     out.append(line)
-                    continue
-                method, df, d, lo, hi = interval(fa, fb, pa == 'sim')
-                line.update(method=method, df=df, delta=d, ci_low=lo, ci_high=hi, ci_width=hi - lo, label='')
-                q = _qrms(k, ra, rb)
-                ma = line['mean_a']
-                if i.get('nonneg') and ma != 0 and not (q is not None and ma < 2 * q):
-                    line['delta_pct'] = d / ma * 100.0
-                if q is not None and -q <= lo and hi <= q:
-                    line['label'] = 'below_encoder_resolution'
-                out.append(line)
+                else:
+                    method, df, d, lo, hi = interval(fa, fb, pa == 'sim')
+                    line.update(method=method, df=df, delta=d, ci_low=lo, ci_high=hi, ci_width=hi - lo, label='')
+                    q = _qrms(k, ra, rb)
+                    ma = line['mean_a']
+                    if i.get('nonneg') and ma != 0 and not (q is not None and ma < 2 * q):
+                        line['delta_pct'] = d / ma * 100.0
+                    if q is not None and -q <= lo and hi <= q:
+                        line['label'] = 'below_encoder_resolution'
+                    out.append(line)
+                if out_a or out_b:
+                    xa = [_num(r.get(k)) for r in out_a]
+                    xb = [_num(r.get(k)) for r in out_b]
+                    ca, cb = [x for x in xa if math.isfinite(x)], [x for x in xb if math.isfinite(x)]
+                    out.append(dict(test_id=tid, controller=ctrl, metric=k, family=i.get('family', ''),
+                                    unit=i.get('unit', ''), platform_a=pa, platform_b=pb,
+                                    n_a=len(ca), n_b=len(cb), n_undef_a=len(xa) - len(ca),
+                                    n_undef_b=len(xb) - len(cb),
+                                    mean_a=float(np.mean(ca)) if ca else math.nan,
+                                    mean_b=float(np.mean(cb)) if cb else math.nan, label='chan_doan'))
     return out
 
 
