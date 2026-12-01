@@ -379,6 +379,7 @@ def track(a):
 
 CONFIG_FILES = ('esp32', 'sender', 'clip', 'session', 'hang_so', 'a6', 'xoay', 'truc_xe', 'khoa_gop')
 GATES = ('g1', 'g2', 'g3', 'g4', 'g5')
+SO_DO_OK = ('g2', 'g3', 'g5')      # = c7_score.SO_DO_OK (O1 3.9 rule 2b; tested)
 
 
 def load_config(path):
@@ -414,6 +415,21 @@ def load_config(path):
     if not file.is_file():
         raise ValueError(f'f8.mau_clip: no input file {file}')
     f8['mau_clip'] = str(file)
+    # so_do (01/12, campaign A run-through of CODE_NHACTAM): a campaign run on the floor is scored with the so_do
+    # conditions of its level from the locked C8 gate file and that file's SHA-256 (S05 6.3 "Bản ghi mỗi lượt mang mức
+    # và SHA-256 của file cổng"; O1 v11.33 OG2-7; rq3_log.gate_file_problem refuses a node without them). Optional:
+    # the C8 runs of the validation (K2-K4) were scored without a gate file. Written by s05_cau_hinh_nhanh.py.
+    if 'so_do' in cfg:
+        sd = cfg['so_do']
+        if not isinstance(sd, dict) or set(sd) != {'dieu', 'sha256'}:
+            raise ValueError('cau_hinh.so_do: expected {"dieu": [...], "sha256": "<C8 gate file sha256>"}')
+        dieu = sd['dieu']
+        if (not isinstance(dieu, list) or len(set(dieu)) != len(dieu)
+                or any(c not in SO_DO_OK for c in dieu)):
+            raise ValueError(f'cau_hinh.so_do.dieu: a list of distinct conditions among {sorted(SO_DO_OK)}')
+        sha = sd['sha256']
+        if not isinstance(sha, str) or len(sha) != 64 or any(ch not in '0123456789abcdef' for ch in sha):
+            raise ValueError('cau_hinh.so_do.sha256: the SHA-256 of the C8 gate file, 64 lowercase hex digits')
     return cfg
 
 
@@ -440,6 +456,9 @@ def node_verdict(node):
 
 def cham(a):
     cfg = load_config(a.cau_hinh)
+    if a.luoi and cfg.get('so_do'):
+        # c8b_luoi takes the so_do of a level from its own --gate-file (so_do_of), not from scorer arguments
+        raise ValueError('--luoi with cau_hinh.so_do: score the grid with c8b_luoi --gate-file (full chain)')
     out = new_dir(a.out)
     frames = Path(a.frames).resolve()
     # --dets: only hashed by c7_score cua-so; given when scoring frames of the full chain (K3a, design 4.2)
@@ -482,6 +501,8 @@ def cham(a):
     f8 = cfg['f8']
     sc = ['--tuong-doi', '--c8b-khoa', cfg['khoa_gop'], '--cua-so', cua, '--tham-chieu', ref,
           '--lan-lap', ll, *a6, *xoay, *tx, *run_id]
+    sd = cfg.get('so_do')
+    so_do = ['--so-do', ','.join(sd['dieu']), '--so-do-sha', sd['sha256']] if sd else []
 
     clock_commands = {}
 
@@ -527,7 +548,7 @@ def cham(a):
         if not 0 <= k < len(nodes):
             raise ValueError(f'--nut {k}: the preliminary time file has {len(nodes)} nodes')
         result['nut'] = k
-        step('6_mot_nut', 'c7_score', '--frames', frames, *task, *log, '--sender', cfg['sender'], *hs, *sc,
+        step('6_mot_nut', 'c7_score', '--frames', frames, *task, *log, '--sender', cfg['sender'], *hs, *sc, *so_do,
              '--gio-c8b', gio, '--nut', k, '--out', node, '--rows', node.with_name('rows.csv'))
         result.update(node_verdict(read_json(node)))
         if a.luoi:

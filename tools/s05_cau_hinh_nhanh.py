@@ -15,6 +15,9 @@ cham_lai_52b0ea5) with the per-session parts of a campaign session:
     chua_ket_luan ['thieu_neo'] without reading the video, which c7_nhanh cham lets through; tam_id of the C8 plate;
     template = frame 500 of the opening clip H of the camera segment (design 2.2 v1.2: the run clip was refused).
   - the run: <id>.csv, <id>_sender.txt (and <id>.csv.events.txt) under its results_dir as luot.sh a_chep copies them.
+  - so_do (01/12): the conditions of the level decided by q on the floor (gate_c8 run_so_do 'HW') and the gate SHA-256,
+    passed by c7_nhanh to the scored node (--so-do, --so-do-sha): the node record then carries the level and the gate
+    file SHA that rq3_log end checks (S05 6.3, O1 v11.33 OG2-7). Without it end refused the node (run06 trial, 01/12).
 Checks against using a wrong file (L183): run id of a campaign with the task in it, task a gate level, session made
 from the template clip (session.video_sha256), run clip not the template clip, every file present; the written
 config is read back by c7_nhanh.load_config. Exit 0 written, 2 refused (nothing written).
@@ -129,10 +132,14 @@ def build(a) -> dict:
         raise Refused('--session is not the calibration of --mau-clip (kind c7_session, video_sha256 of the clip H)')
     if sha_clip == sha_mau:
         raise Refused('--clip is the clip H of the template, not the run clip')
+    gf = gate_c8.read_gate_c8(str(a.gate_file))
+    if gf.sha256 != gate_sha:
+        raise Refused('--gate-file changed while the config was built')
+    so_do = dict(dieu=list(gf.run_so_do(a.task, 'HW', 'screen', m['cd'])), sha256=gate_sha)   # floor: stage moot
     cfg = dict(task=a.task, luot_id=rid, esp32=esp32, sender=sender, clip=clip, session=session,
                f8=dict(neo=NEO_RONG, mau_n=MAU_N, tam_id=TAM_ID, mau_clip=mau),
                hang_so=hang_so, a6=locked['a6'], xoay=locked['xoay'], truc_xe=locked['truc_xe'],
-               khoa_gop=locked['khoa_gop'],
+               khoa_gop=locked['khoa_gop'], so_do=so_do,
                nguon=dict(cong=dict(duong_dan=str(Path(a.gate_file).resolve()), sha256=gate_sha),
                           sha256={k: sha256(cfg_path) for k, cfg_path in
                                   dict(clip=clip, mau_clip=mau, session=session, hang_so=hang_so, esp32=esp32,

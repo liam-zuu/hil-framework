@@ -80,6 +80,11 @@ def test_builds_config_on_real_run(tmp_path):
         assert sha(cfg[key]).startswith(prefix), key
     assert cfg['f8'] == dict(neo=t1.NEO_RONG, mau_n=500, tam_id='tam_c8_1', mau_clip=str(H_A.resolve()))
     assert cfg['nguon']['cong']['sha256'] == sha(GATE)
+    # 01/12: the so_do of the level from the gate (floor: g2, g3, g5 at every level of 21f05e2) and the gate SHA, so
+    # the scored node carries them (rq3_log end, gate_file_problem)
+    g = gate_c8.read_gate_c8(str(GATE))
+    assert cfg['so_do'] == dict(dieu=list(g.run_so_do('O1-F02', 'HW', 'screen', 'A-LADRC')), sha256=sha(GATE))
+    assert cfg['so_do']['dieu'] == ['g2', 'g3', 'g5']
     import c7_nhanh
     c7_nhanh.load_config(str(d / 'cau_hinh.json'))
     assert not list(d.glob('*.tmp'))

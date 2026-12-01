@@ -89,8 +89,8 @@ def world(tmp_path, monkeypatch):
     tr = run / 'cam' / 'track.json'
     tr.write_text('{"ok": 1}', encoding='utf-8')
     rows = run / 'rows.csv'
-    wcsv(rows, ['t', 'e_perp', 'e_theta_lane', 'e_theta_cmd'], [{'t': 0, 'e_perp': 0, 'e_theta_lane': 0,
-                                                                 'e_theta_cmd': 0}])
+    wcsv(rows, ['t', 'e_perp', 'e_theta_lane_deg', 'e_theta_cmd_deg'],      # c7_score_v2 names (01/12)
+         [{'t': 0, 'e_perp': 0, 'e_theta_lane_deg': 0, 'e_theta_cmd_deg': 0}])
     sc = run / 'score.json'
     sc.write_text(json.dumps({'esp32_sha256': sha(esp), 'frames_sha256': sha(fr), 'outcome': 'dat',
                               'version': 'c7_v1'}), encoding='utf-8')
@@ -997,3 +997,43 @@ def test_rx5_19_mien_check_reports_an_empty_gain_cell(tmp_path):
     wcsv(tmp_path / 'mien_A.csv', C.MIEN_COLS, [dict(controller_s03='PID', controller='PID', gain=gain, lo=lo, hi=hi)])
     out, error = C.mien_check(dict(campaign='A-PID', **{col: ''}), tmp_path)
     assert error is None and out == [dict(gain=gain, value=None, lo=float(lo), hi=float(hi), thieu=True)]
+
+
+# ── 01/12 run-through of campaign A (CODE_NHACTAM): Google Drive's second name, real rows columns ──────────────────
+@pytest.mark.skipif(os.name != 'nt', reason='FindFirstFileNameW: Windows only')
+def test_hard_link_only_the_drive_name_is_allowed(tmp_path, monkeypatch):
+    """Every file of 05_DATA has a second name in 05_DATA/.tmp.driveupload (Google Drive): allowed. A second name
+    anywhere else, or two extra names, is refused as before (SA-9)."""
+    drive = tmp_path / 'drive_tmp'
+    drive.mkdir()
+    monkeypatch.setattr(C, 'DRIVE_TMP', str(drive))
+    f = tmp_path / 'run.csv'
+    f.write_text('a\n1\n')
+    assert C.hard_link_problem(str(f), os.stat(f)) is None
+    os.link(f, drive / '159679')
+    assert sorted(os.path.normcase(x) for x in C._other_names(str(f))) == [os.path.normcase(str(drive / '159679'))]
+    assert C.hard_link_problem(str(f), os.stat(f)) is None
+    os.link(f, tmp_path / 'other.csv')
+    assert 'hard link refused' in C.hard_link_problem(str(f), os.stat(f))
+    os.remove(drive / '159679')
+    assert 'hard link refused' in C.hard_link_problem(str(f), os.stat(f))
+    g = tmp_path / 'g.csv'
+    g.write_text('x')
+    os.link(g, tmp_path / 'g_bis.csv')
+    assert 'hard link refused' in C.hard_link_problem(str(g), os.stat(g))
+
+
+def test_drive_tmp_is_in_05_data():
+    assert os.path.normcase(C.DRIVE_TMP).endswith(os.path.normcase(os.path.join('05_DATA', '.tmp.driveupload')))
+
+
+REAL_ROWS = os.path.join(C.THESIS, '05_DATA', 'results', 'C7_VIDEO', '2026-11-26_kiem_dinh_cham_nhanh',
+                         '2026-11-24_run06', 'C8-L-F02-2_lai1', 'cham_nhanh', 'mot_nut', 'rows.csv')
+
+
+@pytest.mark.skipif(not os.path.isfile(REAL_ROWS), reason='real C8 rows.csv not on this machine')
+def test_rows_need_are_columns_of_a_real_rows_file():
+    """The error-series columns locked at C8 are those c7_score --rows writes (c7_score_v2, fast path node)."""
+    with open(REAL_ROWS, encoding='utf-8') as f:
+        cols = next(csv.reader(f))
+    assert all(c in cols for c in C.ROWS_NEED)
