@@ -11,7 +11,7 @@ scenario comes from FAKE_RUN_HIL; STOP is the line 'STOP' on stdin (test stop_fn
   orphan     PREPARE, then exits 0 at once; a child holds stdout FAKE_ORPHAN_S s (default 3)
 FAKE_HOLD_FILE: wait until that file exists before the first line (a STOP before any #phase).
 Probe calls (--fixed-omega in argv): '#miso' line only, crc_bad from FAKE_PROBE (ok / bad / none;
-hang = sleeps 60 s).
+hang = sleeps 60 s); FAKE_PROBE_S: a probe first lasts that long (RESET DUT tests, default 0).
 """
 import json
 import os
@@ -44,6 +44,7 @@ def main():
         if probe == 'hang':                     # a probe that never ends by itself
             time.sleep(60)
             return 9
+        time.sleep(float(os.environ.get('FAKE_PROBE_S', '0')))
         if probe != 'none':
             say('#miso,checked=1490,crc_bad=%d,empty=0,first_crc_bad=None,first_empty=None'
                 % (0 if probe == 'ok' else 3))

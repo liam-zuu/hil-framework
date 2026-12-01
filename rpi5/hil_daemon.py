@@ -86,6 +86,14 @@ FAULT_NAMES = {'enc_loss': 'ENC LOSS', 'imu_loss': 'IMU LOSS', 'imu_delay': 'IMU
 _WHEEL_TARGET = ('enc_loss', 'wheel_jam')   # the wheel is named; imu / gz targets are implied by the name
 RESET_DUT = 'RESET DUT'
 DUT_RESET_GPIO = 27
+# RESET DUT with the IMU on (CODE_BAN 01/12, bench: a DUT that boots while the Pi sends no frames gets
+# no BNO085 answer from the H7 and ends with imu_init=3; Liam at CODE_BAN: "báo nó đi, cho nó làm"):
+# the reset runs inside a probe-like run_hil.py (wheels 0, IMU static and level, SWA off, motors off),
+# EN is pulled RESET_PULL_AT_S after that process starts, the run lasts RESET_IMU_STEPS ms so the DUT
+# finds the IMU within its 4 s init window (ESP-IMU-INIT-TIMEOUT). The daemon never resets the DUT
+# at start-up (only the panel, --panel-reset-gpio).
+RESET_IMU_STEPS = 10000   # [ĐỀ XUẤT] 10 s of frames
+RESET_PULL_AT_S = 2.0     # [ĐỀ XUẤT] after the process start: run_hil.py is up and sending frames
 
 # Idle H7 re-check (CODE_PANEL 14/11, Liam Q3 "tự chạy": the daemon starts with the Pi, the H7
 # may still be off or booting): while idle and the H7 light is off, probe again this often.
@@ -404,6 +412,11 @@ class HilDaemon:
         self._shutdown = threading.Event()
         self._querying = False              # idle worker has reserved the DUT for a gain_get
         self._t_dut_query: Optional[float] = None
+        # ESP32 light (CODE_BAN 01/12, Liam: "muốn panel hiện DUT đã link"): with --dut-ip, True when
+        # the last gain_get was answered or the DUT sent a #fw line, False when it was not answered;
+        # None (unknown) before the first query and without --dut-ip
+        self._dut_ok: Optional[bool] = None
+        self._resetting = False             # RESET DUT with the IMU on is running (dut-reset thread)
         self._wedged = False                # a run's / probe's process survived SIGKILL: START, probe refused
         self._closing = False               # shutdown started: no new START, no new probe
         self._probe_proc = None
@@ -468,7 +481,7 @@ class HilDaemon:
         self.tracks, self.check_code, self.check_text = {}, pp.CHK_NONE, ''
         self._logger_thread = None
         self._run_done.clear()
-        self.quality = pp.Q_DUT_UNCONF              # DUT READY is never checked in a panel run
+        self.quality = pp.Q_DUT_UNCONF              # cleared after the run if the DUT log reaches its end
         self.loop_us = self.overruns = None
         self._t_stop, self._stop_pending, self._seen_phase = None, False, False
         self._fw_error = self.note = ''
@@ -685,7 +698,8 @@ class HilDaemon:
             return RunSnapshot(
                 run_state=self.state, phase_s=self.clock() - self.t_phase, profile=self.profile,
                 outcome=self.outcome, quality=self.quality, lost=0, data_age_ms=None,
-                h7_ok=self.h7_ok, esp32_ok=None, error_code=self.error_code, error_text=self.error_text,
+                h7_ok=self.h7_ok, esp32_ok=self._dut_ok if self.dut_ip else None,
+                error_code=self.error_code, error_text=self.error_text,
                 ctrl=self.dut_env or self.ctrl, ctrl_src=(pp.CTRL_SRC_FW if self.dut_env else
                                                           pp.CTRL_SRC_PROFILE if self.ctrl else pp.CTRL_SRC_NONE),
                 loop_us=self.loop_us, overruns=self.overruns, result=self.result,
@@ -709,6 +723,8 @@ class HilDaemon:
         """Lock held. The reason also fits the three characters left in a reset refusal."""
         if self.state in pp.ST_ACTIVE:
             return 'run'
+        if self._resetting:
+            return 'rst'
         if self._probing:
             return 'H7'
         if self._checking:
@@ -722,21 +738,52 @@ class HilDaemon:
         return 'PC' if self.busy_check(None) else ''
 
     def _reset_dut(self) -> int:
+        """Lock held. RES_OK = the reset run is accepted; its outcome comes in the note later
+        ('DUT reset done', '... skipped: ...', '... failed: ...')."""
         if self.dut_reset_gpio < 0:
             self.note = 'DUT reset: no wire'
             return pp.RES_FAILED
-        result = reset_panel(self.dut_reset_gpio)
+        self._resetting = True
+        self.note, self._note_at = 'DUT reset: IMU on', None    # shown until the reset ends
+        threading.Thread(target=self._reset_with_imu, name='dut-reset', daemon=True).start()
+        return pp.RES_OK
+
+    def _reset_with_imu(self) -> None:
+        """dut-reset thread: the probe run with the static IMU, EN pulled inside it."""
+        pulled = threading.Event()
+
+        def pull(p):
+            if p.poll() is not None:
+                return                              # the frames already stopped: no reset without IMU
+            result = reset_panel(self.dut_reset_gpio)
+            pulled.set()
+            with self._lock:
+                self._reset_result(result)
+
+        try:
+            self.probe_h7(steps=RESET_IMU_STEPS, timeout_s=RESET_IMU_STEPS / 1000 + 30,
+                          during=(RESET_PULL_AT_S, pull), reserved=True)
+        finally:
+            with self._lock:
+                self._resetting = False
+                if not pulled.is_set():
+                    self.note = 'DUT reset skipped: H7'
+                self._note_at = self.clock()
+                self._t_dut_query = None            # ask the DUT again soon (ESP32 light, firmware)
+
+    def _reset_result(self, result: str) -> None:
+        """Lock held: the note and identity after the EN pulse."""
         if result == 'done':
             self.note = 'DUT reset done'
             self.dut_sha = self.dut_env = ''
             self.sha_state = pp.SHA_UNKNOWN
-            return pp.RES_OK
+            self._dut_ok = None if self.dut_ip else self._dut_ok
+            return
         print('DUT reset ' + result, flush=True)
         if result.startswith('skipped'):
             self.note = 'DUT reset skipped: ' + ('lib' if 'lgpio' in result else 'I/O')
         else:
             self.note = 'DUT reset failed: GPIO'
-        return pp.RES_FAILED
 
     def _set_identity(self, sha: str, env: str, dirty: bool) -> None:
         # gain_get has no dirty bit. Only a successful RESET DUT clears an observed dirty build.
@@ -755,6 +802,7 @@ class HilDaemon:
 
     def _apply_ack(self, ack: dict) -> None:
         self._t_dut_query = self.clock()
+        self._dut_ok = bool(ack)
         self._set_identity(ack.get('sha', ''), ack.get('env', ''), dirty=False)
 
     def maybe_query_dut(self) -> None:
@@ -776,6 +824,7 @@ class HilDaemon:
     def on_fw_line(self, sha: str, dirty: bool | str, env: str) -> None:
         """Firmware identity from a DUT #fw line at motor-on."""
         with self._lock:
+            self._dut_ok = True                     # the DUT is talking
             self._set_identity(sha, env, dirty in (True, '1'))
             if self.state == pp.ST_RUN:
                 self._check_run_fw()
@@ -787,18 +836,21 @@ class HilDaemon:
             self._stop_run()
 
     # ── H7 check while idle ───────────────────────────────────────────────
-    def probe_h7(self, steps: int = 1500, timeout_s: float = 30.0) -> bool:
+    def probe_h7(self, steps: int = 1500, timeout_s: float = 30.0, during=None, reserved: bool = False) -> bool:
         """Short run with no trajectory and no plant dynamics (wheel speeds 0, IMU static and
         level, SWA off: the DUT motors stay off) just to see the H7 answer; h7_ok = MISO
         frames were checked and none had a bad CRC or was empty (hil_node '#miso' line).
-        Refused (False, h7_ok unchanged) while a run is active or another run_hil.py runs."""
+        Refused (False, h7_ok unchanged) while a run is active or another run_hil.py runs.
+        during = (seconds, fn): fn(process) is called that long after the process starts, while
+        it runs (RESET DUT); reserved: called by the RESET DUT thread, which holds 'rst'."""
         with self._lock:
-            if self._busy_reason():
+            reason = self._busy_reason()
+            if reason and not (reserved and reason == 'rst'):
                 return False
             self._probing, self._t_probe = True, self.clock()
         argv = self.child_cmd(['--fixed-omega', '0,0,0,0', '--imu-static', '0,0,0,9.81,0',
                                '--steps', str(steps), '--no-traj', '--swa', 'off', *self.extra_args])
-        p, gone = None, False                       # PPI-R2-2: 'gone' only from a real reap
+        p, gone, timer = None, False, None          # PPI-R2-2: 'gone' only from a real reap
         try:
             try:
                 p = subprocess.Popen(argv, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -811,6 +863,10 @@ class HilDaemon:
                 closing = self._closing             # PPI-R3-1: shutdown began before p was published
             if closing:
                 self._kill_probe(p)
+            elif during is not None:
+                timer = threading.Timer(during[0], during[1], args=(p,))
+                timer.daemon = True
+                timer.start()
             try:
                 text, _ = p.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -819,6 +875,9 @@ class HilDaemon:
             gone = _reap_group(p.pid if _spawn_kw() else None)
             return self._probe_result(text)
         finally:
+            if timer is not None:
+                timer.cancel()                      # not fired yet: no pull after the frames stop
+                timer.join(10)                      # fired: let the pull and its note finish
             if p is not None and not gone:          # exception, Ctrl+C, shutdown: still reap it
                 self._kill_probe(p)
                 try:
@@ -1161,6 +1220,8 @@ class HilDaemon:
             check = panel_result.inconclusive(f'{type(exc).__name__}: {exc}')
         with self._lock:
             self.check_code, self.check_text = check['code'], check['text']
+            if check.get('dut_log_complete') is True:   # CODE_BAN 01/12: the DUT log vouches for the run
+                self.quality &= ~pp.Q_DUT_UNCONF
             self._meta.update(check=check, check_other=other, result=list(self.result))
             if errors:
                 self._meta['result_errors'] = errors

@@ -174,12 +174,27 @@ def test_busy_blocks_reset_and_queries_without_touching_last_run(tmp_path, monke
     assert last_run(d) == before
 
 
-@pytest.mark.parametrize('failure,code,note', [
-    (None, pp.RES_OK, 'DUT reset done'), ('no wire', pp.RES_FAILED, 'DUT reset: no wire'),
-    ('open', pp.RES_FAILED, 'DUT reset skipped: I/O'), ('out', pp.RES_FAILED, 'DUT reset failed: GPIO'),
-    ('free', pp.RES_FAILED, 'DUT reset failed: GPIO'), ('close', pp.RES_FAILED, 'DUT reset failed: GPIO'),
+def wait_reset(d, timeout=10.0):
+    t_end = time.monotonic() + timeout
+    while d._resetting and time.monotonic() < t_end:
+        time.sleep(0.02)
+    assert not d._resetting
+
+
+@pytest.fixture
+def quick_reset(monkeypatch):
+    """RESET DUT runs a probe with the static IMU and pulls EN inside it (CODE_BAN 01/12): here
+    the pull comes 0.05 s after the probe starts and the fake probe lasts 0.6 s."""
+    monkeypatch.setattr(hd, 'RESET_PULL_AT_S', 0.05)
+    monkeypatch.setenv('FAKE_PROBE_S', '0.6')
+
+
+@pytest.mark.parametrize('failure,note', [
+    (None, 'DUT reset done'), ('no wire', 'DUT reset: no wire'),
+    ('open', 'DUT reset skipped: I/O'), ('out', 'DUT reset failed: GPIO'),
+    ('free', 'DUT reset failed: GPIO'), ('close', 'DUT reset failed: GPIO'),
 ])
-def test_reset_gpio_and_note_preserve_completed_run(tmp_path, monkeypatch, failure, code, note):
+def test_reset_gpio_and_note_preserve_completed_run(tmp_path, monkeypatch, quick_reset, failure, note):
     gpio = -1 if failure == 'no wire' else 27
     d = daemon(tmp_path, dut_reset_gpio=gpio, expect_dut=SHA)
     assert d.start(0) == pp.RES_OK
@@ -189,10 +204,22 @@ def test_reset_gpio_and_note_preserve_completed_run(tmp_path, monkeypatch, failu
     d.on_fw_line(OTHER, 0, 'ladrc')
     lg = FakeLgpio(failure)
     monkeypatch.setitem(sys.modules, 'lgpio', lg)
-    d.child_cmd = lambda _: pytest.fail('reset started a process')
+    started = []
+    child = d.child_cmd
+    d.child_cmd = lambda args: started.append(args) or child(args)
     index = d.profiles().index('RESET DUT')
     assert index == d.snapshot().reset_index == len(d.profiles()) - 1
-    assert d.start(index) == code and d.note == note
+    if failure == 'no wire':
+        assert d.start(index) == pp.RES_FAILED and d.note == note and not started
+    else:
+        assert d.start(index) == pp.RES_OK
+        assert d.snapshot().note == 'DUT reset: IMU on'
+        assert d.start(0) == pp.RES_BUSY                       # nothing else while the DUT boots
+        wait_reset(d)
+        assert d.note == note
+        args, = started                                         # one probe-like run: static IMU, SWA off
+        assert '--imu-static' in args and args[args.index('--swa') + 1] == 'off'
+        assert args[args.index('--steps') + 1] == str(hd.RESET_IMU_STEPS)
     assert last_run(d) == before and run_meta(d) == meta
     x = extra_of(d.snapshot(), 7)
     assert x.check_text == note and not x.flags & pp.X_CHECK_VALID
@@ -203,6 +230,34 @@ def test_reset_gpio_and_note_preserve_completed_run(tmp_path, monkeypatch, failu
         assert not lg.calls
     if failure == 'free':
         assert ('in', 27) in lg.calls and not lg.en_held_low()
+
+
+def test_reset_never_pulls_en_once_the_frames_stopped(tmp_path, monkeypatch):
+    # the probe ends (no frames, no IMU) before the pull time: no reset, a note says why
+    monkeypatch.setattr(hd, 'RESET_PULL_AT_S', 0.5)
+    monkeypatch.setenv('FAKE_PROBE_S', '0')
+    d = daemon(tmp_path, dut_reset_gpio=27)
+    lg = FakeLgpio(None)
+    monkeypatch.setitem(sys.modules, 'lgpio', lg)
+    assert d.start(d.reset_index) == pp.RES_OK
+    wait_reset(d)
+    assert not lg.calls and d.note == 'DUT reset skipped: H7'
+
+
+def test_esp32_light_follows_the_dut_answers(tmp_path, monkeypatch):
+    # CODE_BAN 01/12, Liam: "muốn panel hiện DUT đã link"
+    assert daemon(tmp_path).snapshot().esp32_ok is None                 # no --dut-ip: unknown
+    d = daemon(tmp_path, dut_ip=IP)
+    assert d.snapshot().esp32_ok is None                                # not asked yet
+    monkeypatch.setattr(hd, '_query_dut', lambda ip: {'ok': '1', 'sha': SHA, 'env': 'ladrc'})
+    d.maybe_query_dut()
+    assert d.snapshot().esp32_ok is True
+    d._t_dut_query = None
+    monkeypatch.setattr(hd, '_query_dut', lambda ip: {})
+    d.maybe_query_dut()
+    assert d.snapshot().esp32_ok is False
+    d.on_fw_line(SHA, '0', 'ladrc')                                     # the DUT spoke in a run
+    assert d.snapshot().esp32_ok is True
 
 
 @pytest.fixture
@@ -243,7 +298,7 @@ def udp(monkeypatch):
 
 @pytest.mark.parametrize('expected,answer,state', [(SHA.upper(), SHA, pp.SHA_OK), (SHA, OTHER, pp.SHA_MISMATCH),
                                                   (SHA, None, pp.SHA_UNKNOWN), (None, SHA, pp.SHA_NONE)])
-def test_idle_identity_and_fresh_start_gate(tmp_path, monkeypatch, udp, expected, answer, state):
+def test_idle_identity_and_fresh_start_gate(tmp_path, monkeypatch, udp, quick_reset, expected, answer, state):
     t = [1.0]
     d = daemon(tmp_path, clock=lambda: t[0], dut_ip=IP, expect_dut=expected, ctrl='declared')
     d.maybe_query_dut()
@@ -262,8 +317,9 @@ def test_idle_identity_and_fresh_start_gate(tmp_path, monkeypatch, udp, expected
     if state == pp.SHA_MISMATCH:
         assert code == pp.RES_BAD_PROFILE and snap.run_no == 0 and d.proc is None
         monkeypatch.setitem(sys.modules, 'lgpio', FakeLgpio())
-        assert d.start(d.reset_index) == pp.RES_OK and len(udp.packets) == 3
-        assert d.snapshot().sha_state == pp.SHA_UNKNOWN
+        assert d.start(d.reset_index) == pp.RES_OK
+        wait_reset(d)
+        assert len(udp.packets) == 3 and d.snapshot().sha_state == pp.SHA_UNKNOWN
     else:
         assert code == pp.RES_OK
         wait_for(d, (pp.ST_END,))
@@ -325,7 +381,8 @@ def test_motor_on_report_arriving_before_phase_stdout_stops_at_run(tmp_path, mon
 
 @pytest.mark.parametrize('sha,dirty,state,reason', [(SHA, '1', pp.SHA_DIRTY, 'DUT FW dirty'),
                                                     (OTHER, '0', pp.SHA_MISMATCH, 'DUT FW wrong')])
-def test_motor_on_firmware_fault_stops_run_and_records_error(tmp_path, monkeypatch, udp, sha, dirty, state, reason):
+def test_motor_on_firmware_fault_stops_run_and_records_error(tmp_path, monkeypatch, udp, quick_reset, sha, dirty, state,
+                                                             reason):
     d = daemon(tmp_path, dut_ip=IP, expect_dut=SHA)
     monkeypatch.setenv('FAKE_RUN_S', '30')
     assert d.start(0) == pp.RES_OK
@@ -343,7 +400,9 @@ def test_motor_on_firmware_fault_stops_run_and_records_error(tmp_path, monkeypat
             assert d.stop() == pp.RES_OK  # acknowledges the FAULT
             assert d.start(0) == pp.RES_BAD_PROFILE and d.snapshot().sha_state == pp.SHA_DIRTY
             monkeypatch.setitem(sys.modules, 'lgpio', FakeLgpio())
-            assert d.start(d.reset_index) == pp.RES_OK and d.snapshot().sha_state == pp.SHA_UNKNOWN
+            assert d.start(d.reset_index) == pp.RES_OK
+            wait_reset(d)
+            assert d.snapshot().sha_state == pp.SHA_UNKNOWN
             assert d.start(0) == pp.RES_OK and d.snapshot().sha_state == pp.SHA_OK
     finally:
         assert d.shutdown()
@@ -577,3 +636,17 @@ def test_ibus_demo_listed_only_with_the_h7_part(monkeypatch):
     duration, _ = o1_tasks.task('O1-F05')
     row, = fault_schedule.load(args[args.index('--faults') + 1], round(duration * 1000), 'plant', 'traction').rows
     assert (row.fault, row.target, row.start_ms, row.end_ms) == ('ibus_loss', 'ibus', 4000, 5000)
+
+
+@pytest.mark.parametrize('complete', [True, False, None])
+def test_dut_unconf_cleared_only_when_the_dut_log_reaches_the_end(tmp_path, monkeypatch, complete):
+    # CODE_BAN 01/12: quality stayed DUT_UNCONF even with a full DUT log
+    check = dict(code=pp.CHK_CLEAN, text='clean', reason='clean')
+    if complete is not None:
+        check['dut_log_complete'] = complete
+    monkeypatch.setattr(hd.panel_result, 'run_check', lambda *a, **kw: (dict(check), []))
+    d = daemon(tmp_path)
+    assert d.start(0) == pp.RES_OK
+    assert d.snapshot().quality & pp.Q_DUT_UNCONF                   # not confirmed while it runs
+    snap = wait_for(d, (pp.ST_END,))
+    assert bool(snap.quality & pp.Q_DUT_UNCONF) == (complete is not True)
