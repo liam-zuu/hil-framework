@@ -155,13 +155,26 @@ struct Ctrl {
     uint16_t    state_col;
 };
 
+/* controller and env names in capitals on the glass whatever the RPi5 sends (Liam 01/12 at
+ * CODE_BAN: "chỗ LADRC và PID viết in hoa full hết lên chứ"; older daemons sent "ladrc") */
+const char *upper(const char *s, char *buf, size_t n)
+{
+    size_t i = 0;
+    for (; s[i] && i + 1 < n; i++)
+        buf[i] = (s[i] >= 'a' && s[i] <= 'z') ? (char)(s[i] - 'a' + 'A') : s[i];
+    buf[i] = 0;
+    return buf;
+}
+
 Ctrl ctrl_of(const pp_client_t *c)
 {
+    static char name[PP_CTRL_LEN + 1];
     if (!c->has_info || c->info.ctrl_src == PP_CTRL_SRC_NONE || !c->info.ctrl[0])
         return {"-", "Unknown", MUTED};
+    upper(c->info.ctrl, name, sizeof name);
     if (c->info.ctrl_src == PP_CTRL_SRC_FW)
-        return {c->info.ctrl, "From #FW", GREEN_T};
-    return {c->info.ctrl, "Not verified", AMBER};    /* from the load profile */
+        return {name, "From #FW", GREEN_T};
+    return {name, "Not verified", AMBER};    /* from the load profile */
 }
 
 /* "name · ctrl · state" on one line, small font */
@@ -271,8 +284,10 @@ void firmware_line(const pp_client_t *c)
             x = text(x + 4, 111, state, ui_font_small, col, BG);
     }
     int h7_x = 468 - width_of("H7 -", ui_font_small);
-    if (c->has_extra && e.dut_env[0] && x + 12 + width_of(e.dut_env, ui_font_small) + 12 <= h7_x)
-        text(x + 12, 111, e.dut_env, ui_font_small, MUTED, BG);
+    char env[sizeof e.dut_env];
+    upper(e.dut_env, env, sizeof env);
+    if (c->has_extra && env[0] && x + 12 + width_of(env, ui_font_small) + 12 <= h7_x)
+        text(x + 12, 111, env, ui_font_small, MUTED, BG);
     text(h7_x, 111, "H7 -", ui_font_small, MUTED, BG);
 }
 
