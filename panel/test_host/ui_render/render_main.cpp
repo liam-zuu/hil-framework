@@ -92,11 +92,14 @@ static void figure_eight(uint16_t run, bool partial)
             int n = 0;
             for (int i = chunk * PP_TRACK_POINTS_MAX; i < samples && n < PP_TRACK_POINTS_MAX; i++) {
                 double t = i / 20.0, a = 2 * pi * t / 8;
-                double x = (k == PP_TR_DUT ? 790 : 850) * sin(a);
-                double y = (k == PP_TR_DUT ? 220 : 260) * sin(2 * a);
+                /* O1 figure 8 (x = A sin a, y = A/2 sin 2a, A = 1 m) as it lies in the world
+                 * frame: the vehicle starts with heading 0 on the 45 deg tangent (-45 deg) */
+                double x = (k == PP_TR_DUT ? 960 : k == PP_TR_PLANT ? 1030 : 1000) * sin(a);
+                double y = (k == PP_TR_DUT ? 470 : 500) * sin(2 * a);
                 if (k == PP_TR_PLANT && t >= 4 && t <= 6)
-                    y += 220 * sin(pi * (t - 4) / 2);
-                points[n++] = {(int32_t)lround(x), (int32_t)lround(y)};
+                    y += 120 * sin(pi * (t - 4) / 2);
+                double wx = (x + y) / sqrt(2.0), wy = (y - x) / sqrt(2.0);
+                points[n++] = {(int32_t)lround(wx), (int32_t)lround(wy)};
             }
             uint8_t frame[PP_LEN_TRACK];
             size_t len = pp_encode_track(frame, C.sid, run, k, chunk, chunks, n, points);

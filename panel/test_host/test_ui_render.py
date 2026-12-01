@@ -1,5 +1,6 @@
 """Exercise the firmware drawing code on the host RGB565 display. Needs gcc/g++ on PATH."""
 from collections import Counter
+import math
 from dataclasses import replace
 import pathlib
 import subprocess
@@ -56,17 +57,21 @@ def probe(rendered, tmp_path):
     return draw
 
 
+# Layout 1 (Liam 01/12): verdict on the first line, reason on the second; a panel run that passed
+# every rule it can check is CLEAN (green) with "SPIfix n/a" in small grey, not a yellow label.
 @pytest.mark.parametrize(('code', 'label'), [
-    (pp.CHK_CLEAN_NO_SPIFIX, 'CLEAN (SPIfix not checked)'), (pp.CHK_CLEAN, 'CLEAN'),
-    (pp.CHK_BAD, 'BAD: pos_reset +1'), (pp.CHK_INCONCLUSIVE, 'INCONCLUSIVE: pos_reset +1'),
-    (pp.CHK_RUNNING, 'checking...'), (pp.CHK_NONE, None), (255, None),
+    (pp.CHK_CLEAN_NO_SPIFIX, ('CLEAN', 'SPIfix n/a')), (pp.CHK_CLEAN, ('CLEAN',)),
+    (pp.CHK_BAD, ('BAD', 'pos_reset +1')), (pp.CHK_INCONCLUSIVE, ('INCONCLUSIVE', 'pos_reset +1')),
+    (pp.CHK_RUNNING, ('checking...',)), (pp.CHK_NONE, None), (255, None),
 ])
 def test_result_check_text_requires_valid_extra_for_displayed_run(probe, code, label):
     check = pp.Extra(sid=SID, flags=pp.X_CHECK_VALID, check_run=RUN, check_code=code,
                      check_text='pos_reset +1')
     blank, _, _ = probe()
-    assert not any(s.startswith(('CLEAN', 'BAD:', 'INCONCLUSIVE:', 'checking...')) for s in blank)
-    assert probe(pp.encode_extra(check))[0] == blank + Counter([label] if label else [])
+    assert blank['no check'] == 1
+    assert not any(s.startswith(('CLEAN', 'BAD', 'INCONCLUSIVE', 'checking...', 'SPIfix')) for s in blank)
+    want = blank - Counter(['no check']) + Counter(label) if label else blank
+    assert probe(pp.encode_extra(check))[0] == want
     assert probe(pp.encode_extra(replace(check, check_run=RUN - 1)))[0] == blank
     assert probe(pp.encode_extra(replace(check, flags=0)))[0] == blank
 
@@ -81,29 +86,30 @@ def test_plot_uses_one_scale_and_lifts_pen_at_missing_chunk(probe):
     assert all(words[s] == 1 for s in ('ref', 'plant', 'DUT', 'partial', 'Waiting for result...'))
 
     def ref_pixels(img):
-        ref = img.getpixel((22, 126))  # legend swatch
-        return {(x, y) for x in range(12, 256) for y in range(151, 230) if img.getpixel((x, y)) == ref}
+        ref = img.getpixel((22, 98))  # legend swatch
+        return {(x, y) for x in range(12, 292) for y in range(112, 270) if img.getpixel((x, y)) == ref}
 
     pixels = ref_pixels(img)
     xs, ys = {x for x, y in pixels}, {y for x, y in pixels}
     assert len(xs) == 2 and len(pixels) == 2 * len(ys)  # no bridge
     assert max(xs) - min(xs) == max(ys) - min(ys) > 50
-    assert 12 < min(xs) < max(xs) < 255 and 151 < min(ys) < max(ys) < 229
+    assert 12 < min(xs) < max(xs) < 291 and 116 <= min(ys) < max(ys) <= 262
 
     # Adjacent received chunks join. The third point now runs across the top.
     middle = replace(left, chunk=1, points=((32050, -32400),))
     words, img, _ = probe(*frames, pp.encode_track(middle))
     assert not words['partial']
-    ref = img.getpixel((22, 126))
-    top_row = next(y for y in range(138, 229) if any(img.getpixel((x, y)) == ref for x in range(12, 256)))
-    assert sum(img.getpixel((x, top_row)) == ref for x in range(12, 256)) > 50
+    ref = img.getpixel((22, 98))
+    top_row = next(y for y in range(112, 270) if any(img.getpixel((x, y)) == ref for x in range(12, 292)))
+    assert sum(img.getpixel((x, top_row)) == ref for x in range(12, 292)) > 50
 
     # Stale INFO matches the stale TRACK, but neither belongs to the displayed run.
     info = pp.Info(sid=SID, flags=pp.I_RESULT_VALID, result_run=RUN - 1, result=('old', '', ''))
     stale_info = pp.encode_info(info)
     no_track = probe(stale_info)
     stale = probe(stale_info, pp.encode_track(replace(left, run_no=RUN - 1)))
-    assert stale[0]['no trajectory'] and stale[0]['Result of another run (see PC)']
+    # the narrow column of layout 1 breaks the message at a space
+    assert stale[0]['no trajectory'] and stale[0]['Result of another run'] and stale[0]['(see PC)']
     assert not stale[0]['old'] and not stale[0]['ref']
     assert stale[1].tobytes() == no_track[1].tobytes()
 
@@ -117,3 +123,34 @@ def test_result_signature_tracks_chunk_replacements_and_check_updates(probe):
     checks = [e, replace(e, flags=0), replace(e, check_run=RUN - 1),
               replace(e, check_code=pp.CHK_RUNNING), replace(e, check_text='CRC')]
     assert len({probe(pp.encode_extra(v))[2] for v in checks}) == len(checks)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_plot_turns_the_long_axis_level(probe, reverse):
+    # Liam 01/12: the figure 8 lies on the 45 deg diagonal in the world frame; the panel draws the
+    # long axis of the reference level. A straight diagonal ref must come out as one level row.
+    pts = tuple((i * 100, i * 100) for i in range(11))
+    ref = pp.Track(SID, RUN, pp.TR_REF, 0, 1, pts[::-1] if reverse else pts)
+    empty = [pp.encode_track(pp.Track(SID, RUN, k, 0, 1)) for k in (pp.TR_PLANT, pp.TR_DUT)]
+    _, img, _ = probe(pp.encode_track(ref), *empty)
+    colour = img.getpixel((22, 98))  # legend swatch
+    pixels = {(x, y) for x in range(12, 292) for y in range(112, 270) if img.getpixel((x, y)) == colour}
+    xs, ys = {x for x, _ in pixels}, {y for _, y in pixels}
+    assert max(xs) - min(xs) > 200 and max(ys) - min(ys) <= 1
+
+
+def test_plot_keeps_a_round_path_unturned(probe):
+    # A 600 x 400 mm rectangle ring sampled every 100 mm, turned 30 deg: its long axis is at 30 deg
+    # but the axis ratio (variance ratio 1.84) is below 1.5^2, so it is drawn as sent and no side
+    # comes out level (without the guard the long sides would be level rows).
+    c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+    side = ([(x, 0) for x in range(0, 600, 100)] + [(600, y) for y in range(0, 400, 100)]
+            + [(x, 400) for x in range(600, 0, -100)] + [(0, y) for y in range(400, 0, -100)])
+    ring = tuple((round(x * c - y * s), round(x * s + y * c)) for x, y in side)
+    ref = pp.Track(SID, RUN, pp.TR_REF, 0, 1, ring)
+    empty = [pp.encode_track(pp.Track(SID, RUN, k, 0, 1)) for k in (pp.TR_PLANT, pp.TR_DUT)]
+    _, img, _ = probe(pp.encode_track(ref), *empty)
+    colour = img.getpixel((22, 98))
+    pixels = {(x, y) for x in range(12, 292) for y in range(112, 270) if img.getpixel((x, y)) == colour}
+    rows = Counter(y for _, y in pixels)
+    assert len(pixels) > 200 and max(rows.values()) < 20

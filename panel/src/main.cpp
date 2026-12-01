@@ -105,12 +105,12 @@ static void frame_cb(void *ctx, const uint8_t *frame, size_t len)
 }
 
 /* LINK LED dimmed by PWM (Liam 29/11 at CODE_PANEL: "độ sáng giảm còn 60% hiện tại đi", then
- * "cho đèn link tối miếng nữa đi, bằng 50% hiện tại xem sao"): duty 30 % of the full-on level it
- * had (digitalWrite HIGH). LEDC channel 0 = timer 0; the buzzer
+ * "cho đèn link tối miếng nữa đi, bằng 50% hiện tại xem sao"; 01/12: "đèn vẫn Link vẫn hơi sáng
+ * một chút, chắc là giảm một nữa xem sao"): duty 15 % of the full-on level it had (digitalWrite HIGH). LEDC channel 0 = timer 0; the buzzer
  * has channel 6 (timer 3). 5 kHz: no visible flicker. */
 #define LINK_CH      0
 #define LINK_BITS    8
-#define LINK_DUTY  ((30u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 77 of 255 */
+#define LINK_DUTY  ((15u * ((1u << LINK_BITS) - 1u) + 50u) / 100u)   /* 38 of 255 */
 
 /* START (green) and STOP (red) LEDs dimmed by PWM (Liam 29/11 at CODE_PANEL: "đèn xanh và đỏ,
  * giảm độ sáng còn 80% hiện tại"): duty 80 % of the full-on level they had (digitalWrite HIGH).

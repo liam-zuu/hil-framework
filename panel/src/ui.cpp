@@ -17,6 +17,7 @@
 #include <esp_heap_caps.h>
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 
 #include "fonts/ui_font_big.h"
 #include "fonts/ui_font_body.h"
@@ -441,9 +442,76 @@ void visit_track(const pp_track_series_t &s, Visit visit)
     }
 }
 
-void result_plot(const pp_client_t *c, uint16_t run, int w)
+/* RESULT screen, layout 1 (Liam 01/12 at CODE_PANEL, from the PC render
+ * 03_CODE/docs/panel/2026-12-01_Render_RESULT_hai_bo_cuc_v1.png: "Bố cục 1 (Recommended)"; asked
+ * for: "số 8 bị lệch 45 độ, tôi muốn nó xoay ngang, X hướng sang phải, Y hướng lên trên", a larger
+ * plot, and no yellow "CLEAN (SPIfix not checked)"): compact outcome card, large plot on the
+ * left, narrow column on the right with the result lines and the run check. */
+
+/* Plot rotation: the long axis of the reference path is drawn horizontal and the path starts
+ * towards the right. The O1 figure 8 is x = A sin t, y = A/2 sin 2t in its own frame, but the
+ * vehicle starts with heading 0 on its 45 deg tangent, so in the world frame it lies on the
+ * diagonal; the rotation brings it back to the O1 frame (x right, y up). Paths whose axis ratio
+ * is below 1.5 (circle) and paths already within 3 deg of level are not rotated. The reference
+ * decides; without a complete reference the plant does. */
+constexpr double PLOT_PI = 3.14159265358979323846;
+
+struct PlotRot {
+    float c = 1.f, s = 0.f;
+};
+
+PlotRot plot_rotation(const pp_client_t *c)
 {
-    const int x = 12, y = 114, h = 116, pad = 10;
+    PlotRot r;
+    const pp_track_series_t &t = c->tracks[pp_track_complete(&c->tracks[PP_TR_REF]) ? PP_TR_REF : PP_TR_PLANT];
+    double n = 0, mx = 0, my = 0;
+    visit_track(t, [&](const pp_point_t &p, bool) { n++; mx += p.x_mm; my += p.y_mm; });
+    if (n < 3) return r;
+    mx /= n;
+    my /= n;
+    double sxx = 0, syy = 0, sxy = 0, x0 = 0, y0 = 0, dx = 0, dy = 0;
+    bool have0 = false;
+    visit_track(t, [&](const pp_point_t &p, bool) {
+        double ax = p.x_mm - mx, ay = p.y_mm - my;
+        sxx += ax * ax;
+        syy += ay * ay;
+        sxy += ax * ay;
+        if (!have0) {
+            have0 = true;
+            x0 = p.x_mm;
+            y0 = p.y_mm;
+        } else if (dx == 0 && dy == 0 && std::hypot(p.x_mm - x0, p.y_mm - y0) > 50) {
+            dx = p.x_mm - x0;     /* first move of more than 50 mm: the start direction */
+            dy = p.y_mm - y0;
+        }
+    });
+    double tr = sxx + syy, det = sxx * syy - sxy * sxy;
+    double disc = std::sqrt(std::max(0.0, tr * tr / 4 - det));
+    double l1 = tr / 2 + disc, l2 = tr / 2 - disc;
+    if (l1 <= 0 || l1 < 2.25 * std::max(l2, 0.0)) return r;          /* axis ratio < 1.5 */
+    double th = 0.5 * std::atan2(2 * sxy, sxx - syy);
+    if (dx * std::cos(th) + dy * std::sin(th) < 0) th += PLOT_PI;     /* start towards the right */
+    if (std::fabs(std::remainder(th, 2 * PLOT_PI)) < 3 * PLOT_PI / 180) return r;
+    r.c = (float)std::cos(th);
+    r.s = (float)std::sin(th);
+    return r;
+}
+
+void axis_glyph(int x, int y)   /* x to the right, y up; (x, y) is the corner */
+{
+    g->drawFastHLine(x, y, 16, MUTED);
+    g->drawLine(x + 16, y, x + 12, y - 3, MUTED);
+    g->drawLine(x + 16, y, x + 12, y + 3, MUTED);
+    g->drawLine(x, y - 16, x, y, MUTED);
+    g->drawLine(x, y - 16, x - 3, y - 12, MUTED);
+    g->drawLine(x, y - 16, x + 3, y - 12, MUTED);
+    text(x + 19, y + 4, "x", ui_font_small, MUTED, CARD);
+    text(x - 3, y - 20, "y", ui_font_small, MUTED, CARD);
+}
+
+void result_plot(const pp_client_t *c, uint16_t run, int x, int y, int w, int h)
+{
+    const int pad = 10;
     const int cx = x + w / 2;
     card(x, y, w, h, 10, CARD, BG);
     if (!run || c->track_run_no != run) {
@@ -453,25 +521,27 @@ void result_plot(const pp_client_t *c, uint16_t run, int w)
 
     const char *const labels[] = {"ref", "plant", "DUT"};
     const uint16_t colors[] = {BLUE_T, AMBER, GREEN_H};
-    int xmin = INT16_MAX, xmax = INT16_MIN, ymin = INT16_MAX, ymax = INT16_MIN;
-    int top = y + 28;
+    const PlotRot rot = plot_rotation(c);
+    auto rx = [&](const pp_point_t &p) { return p.x_mm * rot.c + p.y_mm * rot.s; };
+    auto ry = [&](const pp_point_t &p) { return -p.x_mm * rot.s + p.y_mm * rot.c; };
+    float xmin = FLT_MAX, xmax = -FLT_MAX, ymin = FLT_MAX, ymax = -FLT_MAX;
+    const int top = y + 30, bottom = y + h - 22;     /* legend above, scale bar below */
+    int lx = x + pad;
     for (int k = 0; k < PP_TRACK_SERIES; k++) {
         const pp_track_series_t &s = c->tracks[k];
-        int lx = x + pad + k * (w - 2 * pad) / PP_TRACK_SERIES;
         g->fillRect(lx, y + 12, 9, 2, colors[k]);
-        text(lx + 13, y + 18, labels[k], ui_font_small, TXT, CARD);
-        if (!pp_track_complete(&s) || s.point_count > PLOT_POINTS) {
-            text(lx, y + 33, "partial", ui_font_small, MUTED, CARD);
-            top = y + 42;
-        }
+        lx = text(lx + 13, y + 18, labels[k], ui_font_small, TXT, CARD);
+        if (!pp_track_complete(&s) || s.point_count > PLOT_POINTS)
+            lx = text(lx + 5, y + 18, "partial", ui_font_small, MUTED, CARD);
+        lx += 14;
         visit_track(s, [&](const pp_point_t &p, bool) {
-            xmin = std::min<int>(xmin, p.x_mm);
-            xmax = std::max<int>(xmax, p.x_mm);
-            ymin = std::min<int>(ymin, p.y_mm);
-            ymax = std::max<int>(ymax, p.y_mm);
+            xmin = std::min(xmin, rx(p));
+            xmax = std::max(xmax, rx(p));
+            ymin = std::min(ymin, ry(p));
+            ymax = std::max(ymax, ry(p));
         });
     }
-    const int bottom = y + h - pad;
+    axis_glyph(x + w - 34, y + 26);
     const float cy = (top + bottom) * 0.5f;
     if (xmin > xmax) {
         text_c(cx, (int)cy + 5, "no trajectory", ui_font_small, MUTED, CARD);
@@ -484,43 +554,106 @@ void result_plot(const pp_client_t *c, uint16_t run, int w)
     for (int k = 0; k < PP_TRACK_SERIES; k++) {
         int last_x = 0, last_y = 0;
         visit_track(c->tracks[k], [&](const pp_point_t &p, bool first) {
-            int px = (int)(cx + (p.x_mm - mid_x) * scale + 0.5f);
-            int py = (int)(cy - (p.y_mm - mid_y) * scale + 0.5f);
+            int px = (int)(cx + (rx(p) - mid_x) * scale + 0.5f);
+            int py = (int)(cy - (ry(p) - mid_y) * scale + 0.5f);
             if (first) g->drawPixel(px, py, colors[k]);
             else g->drawLine(last_x, last_y, px, py, colors[k]);
             last_x = px;
             last_y = py;
         });
     }
+    int bar = scale < FLT_MAX ? (int)(500 * scale + 0.5f) : 0;     /* 0.5 m scale bar */
+    if (bar >= 12 && bar <= w / 3) {
+        int by = y + h - 10;
+        g->drawFastHLine(x + pad, by, bar, MUTED);
+        g->drawLine(x + pad, by - 3, x + pad, by + 1, MUTED);
+        g->drawLine(x + pad + bar, by - 3, x + pad + bar, by + 1, MUTED);
+        text(x + pad + bar + 5, by + 4, "0.5 m", ui_font_small, MUTED, CARD);
+    }
 }
 
-void result_check(const pp_client_t *c, uint16_t run)
+/* s cut to max_w pixels in font f, ".." marks a cut */
+const char *fit(const char *s, const uint8_t *f, int max_w, char *buf, size_t n)
+{
+    if (width_of(s, f) <= max_w) return s;
+    size_t k = std::min(strlen(s), n - 3);
+    for (; k > 0; k--) {
+        memcpy(buf, s, k);
+        memcpy(buf + k, "..", 3);
+        if (width_of(buf, f) <= max_w) return buf;
+    }
+    return "..";
+}
+
+/* s in font f, broken at spaces into lines of max_w pixels, step px apart; the last of max_lines
+ * lines is cut by fit(). Returns the number of lines drawn. */
+int wrap(int x, int y, const char *s, const uint8_t *f, int max_w, int step, int max_lines, uint16_t fg,
+         uint16_t bg)
+{
+    char line[64], cut[64];
+    int n = 0;
+    while (*s && n < max_lines) {
+        size_t len = strlen(s), take = len;
+        if (len >= sizeof line || width_of(s, f) > max_w) {
+            take = 0;                                   /* longest prefix ending before a space */
+            for (size_t k = 1; k < len && k < sizeof line; k++) {
+                if (s[k] != ' ') continue;
+                memcpy(line, s, k);
+                line[k] = 0;
+                if (width_of(line, f) > max_w) break;
+                take = k;
+            }
+            if (!take || n + 1 == max_lines) take = std::min(len, sizeof line - 1);
+        }
+        memcpy(line, s, take);
+        line[take] = 0;
+        text(x, y + n * step, fit(line, f, max_w, cut, sizeof cut), f, fg, bg);
+        n++;
+        s += take;
+        while (*s == ' ') s++;
+    }
+    return n;
+}
+
+/* Run check of the daemon (EXTRA), first line the verdict, second line the reason.
+ * CLEAN_NO_SPIFIX passed every rule a panel run can check (the SPIfix counter of the H7 is read
+ * only on PC runs): green like CLEAN, the note in small grey. */
+void result_check(const pp_client_t *c, uint16_t run, int x, int y, int w, int h)
 {
     const pp_extra_t &e = c->extra;
-    if (!run || !c->has_extra || !(e.flags & PP_X_CHECK_VALID) || e.check_run != run)
-        return;
-    char reason[48];
-    const char *label;
-    uint16_t color;
-    switch (e.check_code) {
-    case PP_CHK_CLEAN_NO_SPIFIX: label = "CLEAN (SPIfix not checked)"; color = AMBER_T; break;
-    case PP_CHK_CLEAN:           label = "CLEAN"; color = GREEN_T; break;
-    case PP_CHK_RUNNING:         label = "checking..."; color = MUTED; break;
-    case PP_CHK_BAD:
-        snprintf(reason, sizeof reason, "BAD: %s", e.check_text);
-        label = reason; color = RED_T; break;
-    case PP_CHK_INCONCLUSIVE:
-        snprintf(reason, sizeof reason, "INCONCLUSIVE: %s", e.check_text);
-        label = reason; color = AMBER_T; break;
-    default: return;
+    const char *label = nullptr, *note = nullptr;
+    uint16_t col = MUTED, fill = CARD;
+    if (run && c->has_extra && (e.flags & PP_X_CHECK_VALID) && e.check_run == run) {
+        switch (e.check_code) {
+        case PP_CHK_CLEAN_NO_SPIFIX: label = "CLEAN"; col = GREEN_H; fill = GREEN_BG; note = "SPIfix n/a"; break;
+        case PP_CHK_CLEAN:           label = "CLEAN"; col = GREEN_H; fill = GREEN_BG; break;
+        case PP_CHK_RUNNING:         label = "checking..."; break;
+        case PP_CHK_BAD:             label = "BAD"; col = RED_T; fill = RED_BG; note = e.check_text; break;
+        case PP_CHK_INCONCLUSIVE:    label = "INCONCLUSIVE"; col = AMBER_T; fill = AMBER_BG; note = e.check_text; break;
+        default: break;
+        }
     }
-    text(12, 250, label, ui_font_small, color, BG);
+    card(x, y, w, h, 10, fill, BG);
+    char buf[sizeof e.check_text + 3];
+    if (label) {
+        const uint8_t *f = width_of(label, ui_font_bold) <= w - 16 ? ui_font_bold : ui_font_small;
+        text(x + 8, y + 22, label, f, col, fill);
+        if (note && note[0])
+            text(x + 8, y + 40, fit(note, ui_font_small, w - 16, buf, sizeof buf), ui_font_small,
+                 fill == GREEN_BG ? DIM : col, fill);
+    } else {
+        text(x + 8, y + 22, "no check", ui_font_small, DIM, fill);
+    }
+    char s[64], q[48];
+    quality_text(c->st.quality, q, sizeof q);
+    snprintf(s, sizeof s, "Lost %u " DOT " Quality %s", c->st.lost, q);
+    wrap(x + 8, y + 60, s, ui_font_small, w - 16, 16, 2, c->st.quality || c->st.lost ? AMBER_T : ROWTXT, fill);
 }
 
 void scr_result(const PanelView &v)
 {
     const pp_client_t *c = v.a->c;
-    char s[96], q[48];
+    char s[24];
     const char *out = c->st.outcome == PP_OUT_COMPLETED ? "COMPLETED" :
                       c->st.outcome == PP_OUT_USER_STOP ? "USER STOP" :
                       c->st.outcome == PP_OUT_ERROR ? "ERROR" : "END";
@@ -532,51 +665,52 @@ void scr_result(const PanelView &v)
     } else {
         fill = RED_DEEP; line = RED; word = RED_T; soft = RED_T; chipf = RED_CHIP; chipt = RED_PALE;
     }
-    card_line(12, 44, 456, 62, 10, fill, line, BG);
-    run_line(28, 72, c, true, soft, soft, fill);
-    text(28, 98, out, ui_font_head, word, fill);
+    /* compact outcome card */
+    card_line(12, 42, 456, 38, 10, fill, line, BG);
+    int x = text(24, 68, out, ui_font_bold, word, fill);
+    run_line(x + 12, 67, c, true, soft, soft, fill);
     uint16_t run = app_view(v.a, v.now).result_run;
     if (run)
         snprintf(s, sizeof s, "Run #%u", run);
     else
         snprintf(s, sizeof s, "Run #?");
-    int cw = width_of(s, ui_font_body) + 28;
-    card(456 - cw, 60, cw, 28, 14, chipf, fill);
-    text(456 - cw + 14, 80, s, ui_font_body, chipt, chipf);
+    int cw = width_of(s, ui_font_small) + 20;
+    card(460 - cw, 49, cw, 24, 12, chipf, fill);
+    text(460 - cw + 10, 66, s, ui_font_small, chipt, chipf);
+
+    /* the column fits the longest result line (20 characters, about 152 px in ui_font_small) */
+    const int py = 86, ph = 198, iw = 168, pw = 468 - 12 - 8 - iw;   /* the footer line is at FOOT = 290 */
+    result_plot(c, run, 12, py, pw, ph);
+    const int ix = 12 + pw + 8;
 
     app_result_t r = app_result(v.a);
     const char *message = c->st.outcome != PP_OUT_COMPLETED ? "No result lines" :
                           r == APP_RES_WAITING ? "Waiting for result..." : "Result of another run (see PC)";
-    const int lines = r == APP_RES_FRESH ? PP_RESULT_LINES : 1;
-    const char *rows[PP_RESULT_LINES] = {message};
-    int inner = 184;
-    for (int k = 0; k < lines; k++) {
-        if (r == APP_RES_FRESH) rows[k] = c->info.result[k];
-        inner = std::max(inner, width_of(rows[k], ui_font_small));
+    card(ix, py, iw, 110, 10, CARD, BG);
+    if (r != APP_RES_FRESH) {
+        wrap(ix + 8, py + 30, message, ui_font_small, iw - 16, 18, 3, MUTED, CARD);
+    } else {
+        char buf[sizeof c->info.result[0] + 3];
+        const uint8_t *f = ui_font_body;           /* one size for the three lines */
+        for (int k = 0; k < PP_RESULT_LINES; k++)
+            if (width_of(c->info.result[k], ui_font_body) > iw - 16) f = ui_font_small;
+        for (int k = 0; k < PP_RESULT_LINES; k++) {
+            const char *row = c->info.result[k];
+            int yy = py + 26 + 34 * k;
+            text(ix + 8, yy, fit(row, f, iw - 16, buf, sizeof buf), f, TXT, CARD);
+            if (k + 1 < PP_RESULT_LINES) g->drawFastHLine(ix + 8, yy + 11, iw - 16, DIV);
+        }
     }
-    int info_x = 468 - inner - 20;
-    result_plot(c, run, info_x - 8 - 12);
-    card(info_x, 114, inner + 20, 116, 10, CARD, BG);
-    for (int k = 0; k < lines; k++) {
-        const uint8_t *font = width_of(rows[k], ui_font_body) <= inner ? ui_font_body : ui_font_small;
-        text(info_x + 10, lines == 1 ? 178 : 140 + 37 * k, rows[k], font,
-             r == APP_RES_FRESH ? TXT : MUTED, CARD);
-        if (k + 1 < lines) g->drawFastHLine(info_x + 10, 151 + 37 * k, inner, DIV);
-    }
-    result_check(c, run);
+    result_check(c, run, ix, py + 116, iw, ph - 116);
 
-    quality_text(c->st.quality, q, sizeof q);
-    snprintf(s, sizeof s, "Lost %u " DOT " Quality %s", c->st.lost, q);
-    int w1 = width_of("START  Run again", ui_font_small) + 24;
-    int w2 = width_of("STOP  Back", ui_font_small) + 24;
-    int chips_x = 468 - w1 - 8 - w2;
-    text(12, 272, s, ui_font_small, c->st.quality ? AMBER_T : MUTED, BG);
-    if (12 + width_of(s, ui_font_small) + 12 <= chips_x) {      /* the hints only if they fit */
-        card(chips_x, 256, w2, 24, 12, CHIP, BG);
-        text(chips_x + 12, 273, "STOP  Back", ui_font_small, ROWTXT, CHIP);
-        card(468 - w1, 256, w1, 24, 12, CHIP, BG);
-        text(468 - w1 + 12, 273, "START  Run again", ui_font_small, ROWTXT, CHIP);
-    }
+    /* button hints on the right of the footer line (footer() writes the message on the left) */
+    int w1 = width_of("START Again", ui_font_small) + 20;
+    int w2 = width_of("STOP Back", ui_font_small) + 20;
+    int x2 = 468 - w1 - 6 - w2;
+    card(x2, FOOT + 6, w2, 22, 11, CHIP, BG);
+    text(x2 + 10, FOOT + 22, "STOP Back", ui_font_small, ROWTXT, CHIP);
+    card(468 - w1, FOOT + 6, w1, 22, 11, CHIP, BG);
+    text(468 - w1 + 10, FOOT + 22, "START Again", ui_font_small, ROWTXT, CHIP);
 }
 
 void scr_fault(const PanelView &v)
