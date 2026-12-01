@@ -91,7 +91,9 @@ def test_plot_uses_one_scale_and_lifts_pen_at_missing_chunk(probe):
 
     pixels = ref_pixels(img)
     xs, ys = {x for x, y in pixels}, {y for x, y in pixels}
-    assert len(xs) == 2 and len(pixels) == 2 * len(ys)  # no bridge
+    # no bridge: two columns, never more than one pixel of each in a row (the start ring covers
+    # the bottom of the left column)
+    assert len(xs) == 2 and max(Counter(y for _, y in pixels).values()) <= 2
     assert max(xs) - min(xs) == max(ys) - min(ys) > 50
     assert 12 < min(xs) < max(xs) < 291 and 116 <= min(ys) < max(ys) <= 262
 
@@ -135,8 +137,10 @@ def test_plot_turns_the_long_axis_level(probe, reverse):
     _, img, _ = probe(pp.encode_track(ref), *empty)
     colour = img.getpixel((22, 98))  # legend swatch
     pixels = {(x, y) for x in range(12, 292) for y in range(112, 270) if img.getpixel((x, y)) == colour}
-    xs, ys = {x for x, _ in pixels}, {y for _, y in pixels}
-    assert max(xs) - min(xs) > 200 and max(ys) - min(ys) <= 1
+    rows = Counter(y for _, y in pixels)
+    line = max(rows, key=rows.get)
+    # one level row; the end dot (radius 2) adds a few pixels within 3 rows of it
+    assert rows[line] > 200 and all(abs(y - line) <= 3 for y in rows)
 
 
 def test_plot_keeps_a_round_path_unturned(probe):
@@ -163,3 +167,30 @@ def test_web_chip_only_for_a_web_run(probe):
     web_words, _, web_sig = probe(pp.encode_extra(replace(base, flags=base.flags | pp.X_WEB_RUN)))
     assert not words['WEB'] and web_words['WEB'] == 1 and web_sig != sig
     assert web_words - Counter(['WEB']) == words
+
+
+def test_plot_marks_the_start_and_the_end_of_each_complete_series(probe):
+    # Liam 01/12: "đầu chung + cuối mỗi đường": a white ring where the ref starts, a dot in the
+    # series colour where a complete series ends; a partial series gets no end dot.
+    ref = pp.Track(SID, RUN, pp.TR_REF, 0, 1, tuple((i * 100, 0) for i in range(11)))
+    plant0 = pp.Track(SID, RUN, pp.TR_PLANT, 0, 2, tuple((i * 100, 300) for i in range(11)))
+    plant1 = replace(plant0, chunk=1, points=())
+    dut = pp.encode_track(pp.Track(SID, RUN, pp.TR_DUT, 0, 1))
+    _, partial, _ = probe(pp.encode_track(ref), pp.encode_track(plant0), dut)
+    _, done, _ = probe(pp.encode_track(ref), pp.encode_track(plant0), pp.encode_track(plant1), dut)
+    region = [(x, y) for x in range(12, 292) for y in range(112, 270)]
+    white = [p for p in region if done.getpixel(p) == (255, 255, 255)]
+    assert white and max(x for x, _ in white) < 60          # ring at the left end, where the ref starts
+    card = done.getpixel((15, 140))
+    swatches = []                                            # legend swatches: ref, plant, DUT
+    for x in range(14, 290):
+        c = done.getpixel((x, 98))
+        if c != card and c != done.getpixel((x - 1, 98)) and c == done.getpixel((x + 8, 98)):
+            swatches.append(c)
+    plant = swatches[1]
+    def ends(img, colour):                                   # coloured pixels off the line row, right end
+        rows = Counter(y for x, y in region if img.getpixel((x, y)) == colour)
+        line = max(rows, key=rows.get)
+        return sum(n for y, n in rows.items() if y != line)
+    assert ends(partial, plant) == 0 and ends(done, plant) > 0
+    assert ends(done, swatches[0]) > 0                        # the ref ends too

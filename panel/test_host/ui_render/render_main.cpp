@@ -98,6 +98,10 @@ static void figure_eight(uint16_t run, bool partial)
                 double y = (k == PP_TR_DUT ? 470 : 500) * sin(2 * a);
                 if (k == PP_TR_PLANT && t >= 4 && t <= 6)
                     y += 120 * sin(pi * (t - 4) / 2);
+                if (k == PP_TR_PLANT) {          /* slip drift: the plant ends off the start */
+                    x += 90 * t / 8;
+                    y -= 60 * t / 8;
+                }
                 double wx = (x + y) / sqrt(2.0), wy = (y - x) / sqrt(2.0);
                 points[n++] = {(int32_t)lround(wx), (int32_t)lround(wy)};
             }
