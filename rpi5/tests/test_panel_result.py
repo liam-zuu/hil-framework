@@ -75,14 +75,18 @@ def test_error_uses_nearest_relative_time_before_decimation(tmp_path):
     assert pr.timing_line(1999, 139398) == 'p99 1999 max 1e5us'
 
 
-def decoder_double(monkeypatch, folder, rc, empty=0, crc=0):
+GAP = ('luồng log hở 595 bản ghi trước TICK đầu dựng trong log (H7 bỏ 595 lúc không có link, ring đầy): '
+       'nếu có bản ghi mất ngay sau lúc link lên thì không tách được')   # run 20261201_170557_A-C2_2eff
+
+
+def decoder_double(monkeypatch, folder, rc, empty=0, crc=0, gap=False, other=True):
     # Use the real subprocess boundary, output directory and last-line contract.
     (folder / 'frames.npz').touch()
     problems = (['empty frames'] if empty else []) + (['bad CRC'] if crc else [])
     problems += ['lỗi IMU trong report, thêm chi tiết'] if rc == 1 else []
-    conditions = ['missing TICK'] if rc in (1, 3) else []
+    conditions = (['missing TICK'] if rc in (1, 3) and other else []) + ([GAP] if gap else [])
     summary = dict(frames=dict(empty=2 + empty, empty_in_run=empty, miso_crc_bad=crc),
-                   problems=problems, conditions=conditions)
+                   problems=problems, conditions=conditions, log=dict(gaps_before_first_log_tick=595 if gap else 0))
     script = ("import json,sys,pathlib\n"
               "assert sys.argv[4:] == []\n"  # Sol PDS-2: never the agv_logger events file
               "d=pathlib.Path(sys.argv[3]); d.mkdir()\n"
@@ -121,6 +125,22 @@ def test_verdict(tmp_path, monkeypatch, fault, rc, empty, crc, counts, code, tex
     if fault and rc in (1, 3):
         expected.append('missing TICK')
     assert other == expected
+
+
+@pytest.mark.parametrize('other,code,text', [
+    (False, pp.CHK_CLEAN_NO_SPIFIX, 'SPIfix not checked'),       # only the H7 log gap: clean
+    (True, pp.CHK_INCONCLUSIVE, 'decoder conditions 1'),        # another condition still counts
+])
+def test_panel_run_ignores_the_h7_log_gap_before_the_first_tick(tmp_path, monkeypatch, other, code, text):
+    # Liam 01/12 at CODE_PANEL: "Bỏ qua, hiện CLEAN (Recommended)"
+    decoder_double(monkeypatch, tmp_path, 3, gap=True, other=other)
+    dut = dict(timestamp_us=[0, 10, 20], run_active=[0, 1, 0], segment=[0]*3, segment_status=['ok']*3,
+               motor_on=[0, 1, 1], pos_reset_n=[4, 4, 4])
+    check, _ = pr.run_check(tmp_path, False, True, dut, threading.Event())
+    assert check['code'] == code and check['text'] == text
+    assert check['ignored_conditions'] == [GAP] and GAP in check['conditions']
+    if other:
+        assert check['reason'] == 'missing TICK'
 
 
 @pytest.mark.parametrize('script,timeout,reason', [

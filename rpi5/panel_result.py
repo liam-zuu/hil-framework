@@ -282,6 +282,16 @@ def run_check(folder, fault, logger_ok, dut, cancel, timeout=120):
             raise ValueError('invalid decoder summary')
         details.update(decoder_exit=rc, empty_in_run=empty, miso_crc_bad=crc,
                        problems=problems, conditions=conditions)
+        # A panel run ignores the gap in the H7 log before its first TICK: the H7 drops log records
+        # while no SPI link runs (between runs, ring full), so nearly every panel run has it, and
+        # the rules of a bad run (CRC, empty frames, SPIfix, pos_reset) do not use it (Liam 01/12 at
+        # CODE_PANEL: "Bỏ qua, hiện CLEAN (Recommended)", after run 20261201_170557_A-C2_2eff).
+        # Matched by the decoder's own count, kept in meta.json as ignored_conditions.
+        gap = (summary.get('log') or {}).get('gaps_before_first_log_tick')
+        ignored = [c for c in conditions if type(gap) is int and gap > 0 and c.startswith(f'luồng log hở {gap} ')]
+        kept = [c for c in conditions if c not in ignored]
+        if ignored:
+            details['ignored_conditions'] = ignored
         # English words for the panel; the decoder's own (Vietnamese) lines stay in meta.json
         bad, bad_text = '', ''
         if empty:
@@ -303,8 +313,8 @@ def run_check(folder, fault, logger_ok, dut, cancel, timeout=120):
             verdict = inconclusive('no pos_reset')
         elif not complete:
             verdict = inconclusive('DUT log incomplete: logger stopped early, failed, or no row after the run')
-        elif not fault and rc == 3:
-            verdict = inconclusive(conditions[0], f'decoder conditions {len(conditions)}')
+        elif not fault and kept:
+            verdict = inconclusive(kept[0], f'decoder conditions {len(kept)}')
         else:
             verdict = dict(code=pp.CHK_CLEAN_NO_SPIFIX, text='SPIfix not checked')
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
