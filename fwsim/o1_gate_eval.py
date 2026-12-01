@@ -19,8 +19,11 @@ module only reads their rows and adds:
         K1, K2 (straight sides): solved exactly, side by side: on each side, the point of its part inside the
           window nearest to the centre (interior foot, a corner, or a window end); ties within TIE_NUM.
           A point AT a corner takes the OUTGOING side (O1 3.4 'tại đỉnh và lúc đứng ở góc dùng đoạn ra');
-          the closing corner of K2 (end = start) takes the first side as outgoing (G32-8); the open end of K1
-          keeps its side.
+          the closing corner of K2 (end = start, s = S of the closed lane) takes the INCOMING side, the last side
+          (KS2-3, O1 v11.41 3.7 line 434, J 0 (f); evaluate_k below, as tools/c7_score.KTask(end_incoming=True);
+          before 141ed84 it took the first side as outgoing, G32-8; KS3-12: this line brought in line with the
+          code; Polyline.head_at alone still gives side 0 there, for the absolute camera mode); the open end of
+          K1 keeps its side.
         figure 8 (smooth, no corner): the local minima of the distance on the 15 um grid of Path8, ties within
           TIE_GRID (the grid's rounding of a true double minimum is below 1e-9 m).
       Nominal body pose: figure 8 psi_0 = 0, a_l = 0.17, b_l = 0.145 (heading on the tangent); K1, K2: the
