@@ -97,6 +97,39 @@ def test_perfect_tracking_scores_zero_and_window_is_1s_to_T():
     assert m['pwm_tv'] == pytest.approx(10 / 1000 / 0.01)
 
 
+@pytest.mark.parametrize('platform', ['hil', 'sim'])
+def test_family_r_of_a_l_stops_at_t_cat_and_family_e_does_not(platform):
+    """Spec S02 v1.23 P2-3: the family R of A-L1, A-L2 is taken on [1 s, t_cat] (SIM and HIL alike, so they compare);
+    a plant pose error only after t_cat leaves it 0, an error just before t_cat counts; family E keeps [1 s, T_cmd];
+    r_t_cat_s and r_doan_m are written for A-L only."""
+    t_cat = M.R_T_CAT_S['A-L2']
+    log = mk()
+    t = (log['timestamp_us'] - T0) * 1e-6
+    score = ((lambda lg, pl: hil(lg, plant=pl)) if platform == 'hil'
+             else (lambda lg, pl: M.score_run(lg, 'A-L2', 'sim', prep_s=3.0, plant=pl)))
+    if platform == 'sim':                                        # fwsim: t = 0 is the end of the preparation
+        log['timestamp_us'] = log['timestamp_us'] - T0 + 3.0e6
+        t = (log['timestamp_us'] - 3.0e6) * 1e-6
+    pl = plant_of(mk())
+    pl['timestamp_us'] = log['timestamp_us']
+    pl['_row'] = {int(x): i for i, x in enumerate(log['timestamp_us'])}
+    after = t > t_cat + 0.05
+    pl['y'] = np.where(after, pl['y'] + 0.2, pl['y'])            # 20 cm off only after the cut
+    m = score(log, pl)
+    assert m['r_reason'] == '' and m['r_t_cat_s'] == t_cat and m['r_doan_m'] == pytest.approx(2.4575, abs=1e-4)
+    assert m['e_p_max'] == pytest.approx(0.0, abs=1e-9) and m['e_vx_true'] == pytest.approx(0.0, abs=1e-9)
+    assert m['window_s'] == pytest.approx(5.0)                   # family E still [1, 6] s
+    before = (t > t_cat - 0.3) & (t <= t_cat)
+    pl2 = dict(pl)
+    pl2['y'] = np.where(before, pl['y'] + 0.2, pl['y'])
+    pl2['y'] = np.where(after, pl['y'] - 0.2, pl2['y'])
+    assert score(log, pl2)['e_p_max'] == pytest.approx(0.2, abs=1e-6)
+    log_c = mk('A-C2')
+    m_c = hil(log_c, 'A-C2', plant=plant_of(log_c, 'A-C2'))
+    assert 'r_t_cat_s' not in m_c and 'r_doan_m' not in m_c and m_c['r_reason'] == ''
+    assert M.r_t_end('A-C2') == R.t_cmd('A-C2') and M.r_t_end('A-L1') == 12.280
+
+
 @pytest.mark.parametrize('shift_us', [-30_000.0, 30_000.0])
 def test_moving_t0_moves_the_window_by_whole_lines(shift_us):
     log = mk()
@@ -324,7 +357,8 @@ def test_loss_just_over_one_percent_and_repeated_ticks():
 @pytest.mark.parametrize('who', ['plant', 'firmware'])
 def test_heading_errors_are_wrapped(who):
     """A heading that turns 0.8 rad/s more than the command (plant), or than the plant (firmware pose): the error
-    passes pi inside the window (A-L2: 4.8 rad at 6 s); e_psi, e_est_psi are |wrap(.)| <= pi."""
+    passes pi inside the family R window (A-L2, cut at t_cat 4.915 s, S02 v1.23: 3.9 rad there); e_psi, e_est_psi
+    are |wrap(.)| <= pi."""
     extra = lambda x: 0.8 * np.clip(x, 0, None)                      # noqa: E731
     if who == 'firmware':
         log = mk(pose=lambda x: tuple(R.pose_ref('A-L2', [x])[0][:2]) + (float(extra(x)),))
@@ -335,7 +369,7 @@ def test_heading_errors_are_wrapped(who):
         pl['theta'] = R.wrap(pl['theta'] + extra((log['timestamp_us'] - T0) * 1e-6))
     m = hil(log, plant=pl)
     t = (log['timestamp_us'] - T0) * 1e-6
-    e = np.abs(R.wrap(extra(t[(t >= 1) & (t <= 6)])))
+    e = np.abs(R.wrap(extra(t[(t >= 1) & (t <= M.R_T_CAT_S['A-L2'] + M.WINDOW_EPS_S)])))
     k = 'e_psi' if who == 'plant' else 'e_est_psi'
     assert m[f'{k}_max'] <= math.pi + 1e-9 and m[f'{k}_max'] == pytest.approx(e.max(), abs=1e-9)
     assert m[f'{k}_rms'] == pytest.approx(math.sqrt(np.mean(e ** 2)), abs=1e-9)

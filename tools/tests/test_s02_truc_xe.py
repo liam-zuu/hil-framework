@@ -185,7 +185,7 @@ def vehicle_cli_files(d, a_deg, rho_max=10.0, f7_over=None):
 def window_truth_distance(test, log, tr, t0_us):
     """Largest true distance from the start over the metric window lines, in the test frame."""
     tm = (log['timestamp_us'] - t0_us) * 1e-6
-    win = (tm >= M.WINDOW_SKIP_S - M.WINDOW_EPS_S) & (tm <= R.t_cmd(test) + M.WINDOW_EPS_S)
+    win = (tm >= M.WINDOW_SKIP_S - M.WINDOW_EPS_S) & (tm <= M.r_t_end(test) + M.WINDOW_EPS_S)  # family R window
     tt = (log['timestamp_us'][win] - T0) * 1e-6
     x, y = (np.interp(tt, tr['t'], tr[k]) for k in ('xt', 'yt'))
     return float(np.max(np.hypot(x, y)))
@@ -231,7 +231,7 @@ def test_without_the_correction_e_p_is_off_by_a_times_the_distance_and_e_psi_is_
     _, _, ma, _ = score_mode('ma', test, a_deg, a6, xoay, f7, tmp_path)
     want = 2 * math.sin(math.radians(a_deg) / 2) * d_max
     assert ma['e_est_p_max'] == pytest.approx(want, abs=0.003)
-    assert ma['e_est_p_max'] > 0.045
+    assert ma['e_est_p_max'] > 0.040   # 2 sin(0.5 deg) x 2.46 m (family R window cut at t_cat, S02 v1.23) = 0.043
     for k in ('e_psi_rms', 'e_psi_max', 'e_est_psi_max'):
         assert ma[k] == pytest.approx(base[k], abs=1e-6)
     _, _, xe, _ = score_mode('xe', test, a_deg, a6, xoay, f7, tmp_path)
@@ -398,8 +398,10 @@ def test_a6_enters_e_psi(tmp_path):
 
 def test_frames_outside_the_a6_domain_have_no_vehicle_pose(tmp_path):
     """A-L2 from the spec P2-1 start pose with the session-2 A6 radius: frames whose tag corners may leave the A6
-    domain have no vehicle pose; plant rows there are a6_lost 1 while cam_lost stays 0, and the run is refused as
-    a6_ngoai_mien (family E remains)."""
+    domain have no vehicle pose; plant rows there are a6_lost 1 while cam_lost stays 0. Spec S02 v1.23 P2-3: the
+    family R of A-L is taken only up to t_cat (path 5 cm inside A6), so the run scores on that window (before the
+    cut, merge feat/s02-chuoi-gop: refused as a6_ngoai_mien); a smaller A6 disc that the path leaves before t_cat
+    still refuses it as a6_ngoai_mien (family E remains)."""
     off = (-1.5, 0.25, 0.0)
     test, a_deg = 'A-L2', 0.3
     a6 = a6_file(tmp_path, rho_max=1.6151795602565655)
@@ -416,8 +418,21 @@ def test_frames_outside_the_a6_domain_have_no_vehicle_pose(tmp_path):
     assert np.any(far) and np.all(pl['a6_lost'][far] == 1) and np.all(pl['cam_lost'][far] == 0)
     assert np.all(np.isnan(pl['x'][far]))
     assert np.any(near) and np.all(pl['a6_lost'][near] == 0) and np.all(np.isfinite(pl['x'][near]))
-    assert m['r_reason'] == 'a6_ngoai_mien' == m['e_est_reason']
-    assert math.isnan(m['e_p_rms']) and math.isfinite(m['e_vx'])
+    t_cat = M.R_T_CAT_S[test]
+    tm = (pl['timestamp_us'] - m['t0_metric_us']) * 1e-6
+    assert np.any(far & (tm > t_cat))                               # leaves A6 only after the cut
+    assert m['r_t_cat_s'] == t_cat and m['r_doan_m'] == pytest.approx(2.456, abs=0.002)
+    assert m['r_reason'] == '' == m['e_est_reason']
+    assert math.isfinite(m['e_p_rms']) and math.isfinite(m['e_psi_max']) and math.isfinite(m['e_vx'])
+    d2 = tmp_path / 'nho'
+    d2.mkdir()
+    a6n = a6_file(d2, rho_max=1.40)
+    xn, fn = xoay_file(d2, a6n), f7_file(d2, a_deg, a6n)
+    _, pln, mn, _ = score_mode('xe', test, a_deg, a6n, xn, fn, d2, off=off)
+    tmn = (pln['timestamp_us'] - mn['t0_metric_us']) * 1e-6
+    assert np.any((pln['a6_lost'] == 1) & (tmn >= 1.0) & (tmn <= t_cat))   # leaves A6 inside the family R window
+    assert mn['r_reason'] == 'a6_ngoai_mien' == mn['e_est_reason']
+    assert math.isnan(mn['e_p_rms']) and math.isfinite(mn['e_vx'])
 
 
 def test_a_short_stretch_without_vehicle_pose_is_interpolated_a_long_one_is_a6_lost(tmp_path):

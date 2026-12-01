@@ -476,6 +476,16 @@ R_FLOOR = ('e_vx_true', 'e_vy_true', 'e_wz_true', 'e_p_rms', 'e_p_max', 'e_psi_r
            'e_est_p_rms', 'e_est_p_max', 'e_est_psi_rms', 'e_est_psi_max')
 R_THEO_A = ('e_p_rms', 'e_p_max', 'e_est_p_rms', 'e_est_p_max')   # family R numbers that depend on a
 R_LIFTED = ('rms_w_err_true',)
+# spec S02 v1.23 P2-3 (Liam 29/11 at CODE, "Cat 2,45 m di"): the family R of A-L1, A-L2 is taken on the fixed window
+# t in [WINDOW_SKIP_S, t_cat], t_cat = when the nominal path is 5 cm inside the A6 disc (x ~ 0.956 m); SIM, HIL and the
+# car alike; after t_cat only family E. Numbers: CODE_HIEUCHUAN ee43d31ed, 03_CODE/docs/2026-11-30_S02_P2_REAL_lenh/
+# tu_the_v123_ket_qua.txt (repo luan van).
+R_T_CAT_S = {'A-L1': 12.280, 'A-L2': 4.915}
+
+
+def r_t_end(test_id):
+    """End of the family R window [s from t = 0]: t_cat of A-L1, A-L2 (R_T_CAT_S), else T_cmd."""
+    return R_T_CAT_S.get(test_id, s02_ref.t_cmd(test_id))
 
 
 def tick_loss(log):
@@ -815,10 +825,19 @@ def score_run(log, test_id, platform='', prep_s=None, us_cut=None, plant=None, p
         seg = (t >= -WINDOW_EPS_S) & (t < T - WINDOW_EPS_S)
         m.update(s02_ref.step_quantities(t[seg], log['vx'][seg], test_id))
     if r_family:
+        win_r = win
+        if test_id in R_T_CAT_S:                       # S02 v1.23 P2-3: family R window cut at t_cat (A-L)
+            t_cat = R_T_CAT_S[test_id]
+            win_r = win & (t <= t_cat + WINDOW_EPS_S)
+            ends = s02_ref.pose_ref(test_id, [0.0, t_cat])  # spec: path length from t = 0 to t_cat
+            m['r_t_cat_s'] = t_cat
+            m['r_doan_m'] = float(np.hypot(*(ends[1, :2] - ends[0, :2])))
         if plant is None:
             m['r_reason'] = plant_reason or 'no_plant_file'
+        elif np.count_nonzero(win_r) < 2:
+            m['r_reason'] = 'no_window_rows'
         else:
-            m.update(_family_r(log, test_id, t, win, plant, cmd['prep_flags'], platform, t0))
+            m.update(_family_r(log, test_id, t, win_r, plant, cmd['prep_flags'], platform, t0))
     return m
 
 
@@ -862,6 +881,9 @@ COLUMN_INFO = {
     'a_k_deg': ('info', 'deg', 'tag-to-body angle a of the F7 truc_xe_v1 used for the vehicle pose'),
     'truc_xe_trang_thai': ('info', '', 'trang_thai of the F7 truc_xe_v1'),
     'truc_xe_sha256': ('info', '', 'SHA-256 of the F7 truc_xe_v1 file'),
+    'r_t_cat_s': ('info', 's', 'end of the family R window of A-L1, A-L2 (spec S02 v1.23 P2-3: path 5 cm inside A6)'),
+    'r_doan_m': ('info', 'm', 'nominal path length of A-L from t = 0 to t_cat (spec S02 v1.23 P2-3: 2.456 m); '
+                               'the metric window itself starts at WINDOW_SKIP_S'),
     'cmd_age_max_ms': ('cmd', 'ms', 'largest traj_age_ms in the schedule window: LOWER BOUND, not the absolute delay, '
                                     'loss, duplicates or reordering of packets (P2-2b)'),
     'cmd_gap_n': ('cmd', 'count', 'runs of lines with traj_age_ms > 200 ms: LOWER BOUND (P2-2b)'),
