@@ -235,6 +235,7 @@ I_RESULT_VALID = 1 << 1     # result lines belong to the last finished run
 
 X_FAULT_ACTIVE = 1 << 0
 X_CHECK_VALID = 1 << 1
+X_WEB_RUN = 1 << 2          # run started from the web (Liam 01/12): "WEB" chip on RUN, RESULT
 SHA_NONE, SHA_UNKNOWN, SHA_OK, SHA_MISMATCH, SHA_DIRTY = range(5)
 CHK_NONE, CHK_CLEAN, CHK_CLEAN_NO_SPIFIX, CHK_BAD, CHK_INCONCLUSIVE, CHK_RUNNING = range(6)
 TR_REF, TR_PLANT, TR_DUT = range(3)

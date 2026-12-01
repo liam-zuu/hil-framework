@@ -108,6 +108,7 @@ enum { PP_CTRL_SRC_NONE, PP_CTRL_SRC_PROFILE, PP_CTRL_SRC_FW };
 
 #define PP_X_FAULT_ACTIVE (1u << 0)
 #define PP_X_CHECK_VALID  (1u << 1)
+#define PP_X_WEB_RUN      (1u << 2)   /* run started from the web (Liam 01/12); older panels ignore it */
 enum { PP_SHA_NONE, PP_SHA_UNKNOWN, PP_SHA_OK, PP_SHA_MISMATCH, PP_SHA_DIRTY };
 enum { PP_CHK_NONE, PP_CHK_CLEAN, PP_CHK_CLEAN_NO_SPIFIX, PP_CHK_BAD, PP_CHK_INCONCLUSIVE,
        PP_CHK_RUNNING };

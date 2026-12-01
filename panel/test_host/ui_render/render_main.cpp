@@ -218,6 +218,9 @@ int main(int argc, char **argv)
     C.extra.flags = PP_X_FAULT_ACTIVE;
     strcpy(C.extra.fault_text, "ENC LOSS FL 2.1s left");
     shot(dir, "15_run_fault_banner");
+    C.extra.flags |= PP_X_WEB_RUN;                      /* run started from the web (Liam 01/12) */
+    shot(dir, "15w_run_web");
+    C.extra.flags &= ~PP_X_WEB_RUN;
     uint32_t fault_sig = ui_signature(v);
     C.extra.flags = 0;
     assert(ui_signature(v) != fault_sig);
@@ -239,6 +242,9 @@ int main(int argc, char **argv)
     C.extra.check_run = C.st.run_no; C.extra.check_code = PP_CHK_CLEAN_NO_SPIFIX;
     figure_eight(C.st.run_no, false);
     shot(dir, "17_result_track_clean");
+    C.extra.flags |= PP_X_WEB_RUN;
+    shot(dir, "17w_result_web");
+    C.extra.flags &= ~PP_X_WEB_RUN;
 
     C.extra.check_code = PP_CHK_BAD;
     strcpy(C.extra.check_text, "pos_reset +1");

@@ -342,12 +342,28 @@ void scr_home(const PanelView &v)
     }
 }
 
+/* run started from the web (EXTRA bit, Liam 01/12 at CODE_PANEL: "Thêm dấu WEB (Recommended)",
+ * render 03_CODE/docs/panel/2026-12-01_Render_dau_luot_web_v1.png in the thesis repo) */
+bool web_run(const pp_client_t *c)
+{
+    return c->has_extra && (c->extra.flags & PP_X_WEB_RUN);
+}
+
+int web_chip(int rx, int y, uint16_t bg)   /* "WEB" chip ending at rx; returns its left x */
+{
+    int w = width_of("WEB", ui_font_small) + 20;
+    card(rx - w, y, w, 24, 12, BLUE_CHIP, bg);
+    text(rx - w + 10, y + 17, "WEB", ui_font_small, BLUE_PALE, BLUE_CHIP);
+    return rx - w;
+}
+
 void title_line(const PanelView &v)
 {
     const pp_client_t *c = v.a->c;
     const char *p = c->st.profile == PP_PROFILE_NONE ? "-" : ui_profile_name(c, c->st.profile);
     int x = text(12, 64, p, ui_font_bold, TXT, BG);
     run_line(x + 12, 64, c, false, TXT, MUTED, BG);
+    if (web_run(c)) web_chip(468, 46, BG);
 }
 
 void stepper(uint8_t st)
@@ -677,6 +693,7 @@ void scr_result(const PanelView &v)
     int cw = width_of(s, ui_font_small) + 20;
     card(460 - cw, 49, cw, 24, 12, chipf, fill);
     text(460 - cw + 10, 66, s, ui_font_small, chipt, chipf);
+    if (web_run(c)) web_chip(460 - cw - 6, 49, fill);
 
     /* the column fits the longest result line (20 characters, about 152 px in ui_font_small) */
     const int py = 86, ph = 198, iw = 168, pw = 468 - 12 - 8 - iw;   /* the footer line is at FOOT = 290 */
@@ -973,6 +990,8 @@ uint32_t ui_signature(const PanelView &v)
     fnv(&c->profiles_have, sizeof c->profiles_have);
     bool link = c->sid && pp_client_link(c, v.now);
     fnv(&link, sizeof link);
+    bool web = web_run(c);
+    fnv(&web, sizeof web);
     if (s == APP_SCR_HOME) {
         bool ready = app_start_allowed(v.a, v.a->cursor, v.now);
         fnv(&ready, sizeof ready);
