@@ -31,10 +31,10 @@ def test_all_screens_render_without_missing_glyphs(rendered):
     # bench 05/11: fillScreen on the sprite cleared only x < 320, old pixels stayed on the right
     assert 'stale_pixels 0' in log
     pngs = sorted(p.name for p in out.glob('*.png') if p.name != 'sheet.png')
-    assert len(pngs) == 28 and (out / 'sheet.png').exists()
+    assert len(pngs) == 30 and (out / 'sheet.png').exists()
     assert pngs[12:] == ['13_home_sha_ok.png', '14_home_sha_wrong_cursor_reset.png',
-                         '15_run_fault_banner.png', '16_nolink_proto_mismatch.png',
-                         '17_result_track_clean.png', '18_result_track_bad.png',
+                         '15_run_fault_banner.png', '15w_run_web.png', '16_nolink_proto_mismatch.png',
+                         '17_result_track_clean.png', '17w_result_web.png', '18_result_track_bad.png',
                          '19_result_track_partial.png', '20_result_other_run_track.png',
                          '21_home_update_panel.png', '22_ota_waiting.png', '23_ota_receiving.png',
                          '24_home_pin_map.png', '25_pinmap_overview.png', '26_pinmap_pair1.png',
@@ -154,3 +154,12 @@ def test_plot_keeps_a_round_path_unturned(probe):
     pixels = {(x, y) for x in range(12, 292) for y in range(112, 270) if img.getpixel((x, y)) == colour}
     rows = Counter(y for _, y in pixels)
     assert len(pixels) > 200 and max(rows.values()) < 20
+
+
+def test_web_chip_only_for_a_web_run(probe):
+    # Liam 01/12: a run started from the web shows a "WEB" chip (EXTRA bit 2); other bits keep it off
+    base = pp.Extra(sid=SID, flags=pp.X_CHECK_VALID, check_run=RUN, check_code=pp.CHK_CLEAN)
+    words, _, sig = probe(pp.encode_extra(base))
+    web_words, _, web_sig = probe(pp.encode_extra(replace(base, flags=base.flags | pp.X_WEB_RUN)))
+    assert not words['WEB'] and web_words['WEB'] == 1 and web_sig != sig
+    assert web_words - Counter(['WEB']) == words
