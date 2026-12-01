@@ -237,7 +237,7 @@ def td(campaign, h0):
     return premise(campaign, 'tien_de.json', h0[1])
 
 
-def ledger_result(ds, luoi, u_files, final, so, td):
+def ledger_result(ds, luoi, u_files, final, so, td, stage='screen'):
     d = ds.parent
     ds.mkdir()
 
@@ -245,7 +245,7 @@ def ledger_result(ds, luoi, u_files, final, so, td):
         assert cli(log, '--dataset', ds, *argv) == 0
 
     ledger('begin', '--session', 'S1', '--campaign', 'A-PID', '--controller', 'PID', '--platform', 'HW',
-           '--task', TASK, '--speed', '0.5', '--stage', 'screen', '--gain-set', 'A-PID/G01')
+           '--task', TASK, '--speed', '0.5', '--stage', stage, '--gain-set', 'A-PID/G01')
     qb, qa = fake.write_queries(str(d))
     outcome = read(luoi)['outcome']
     assert outcome in ('dat', 'khong_dat')
@@ -308,7 +308,10 @@ def test_x3v2_1_cli_h0_h1_dat(campaign, h0, h1, td):
     for score in (grid0, grid1):
         assert read(score)['khung_tuong_doi_v1']['luot']['doan_buoi'] == segment
     assert not read(td)['h1_ho_tro']
-    row = ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td)
+    # Liam 01/12 (rq3_log._moc_mien): a tune run needs no premise covering H1; a run under the rule (explore) does
+    row = ledger_result(d / 'ledger_h1_tune', grid0, {'H0': u0, 'H1': u}, final, so, td)
+    assert (row['run_outcome'], row['moc_flags']) == ('dat', '')
+    row = ledger_result(d / 'ledger_h1', grid0, {'H0': u0, 'H1': u}, final, so, td, stage='explore')
     assert (row['run_outcome'], row['moc_flags']) == ('chua_ket_luan', 'tien_de_khong_phu_h1')
     both = premise(d, 'tien_de_h1.json', man, h0[1])
     data = read(both)
@@ -316,7 +319,7 @@ def test_x3v2_1_cli_h0_h1_dat(campaign, h0, h1, td):
     assert data['sha256']['luot']['R1@H1'] == dict(lan_cham='H1', lan_cham_id=read(man)['lan_cham_id'],
             track=sha(d / 'H1/track.json'), frames=sha(d / 'H1/frames.csv'), kiem_cheo_khung=sha(d / 'H1/kiem_cheo_khung.csv'))
     assert data['sha256']['luot']['R1@H1']['frames'] != data['sha256']['luot']['R1']['frames']
-    row = ledger_result(d / 'ledger_both', grid0, {'H0': u0, 'H1': u}, final, so, both)
+    row = ledger_result(d / 'ledger_both', grid0, {'H0': u0, 'H1': u}, final, so, both, stage='explore')
     assert (row['run_outcome'], row['moc_flags']) == ('dat', '')
 
 
