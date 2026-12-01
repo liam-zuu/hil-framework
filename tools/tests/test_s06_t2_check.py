@@ -14,13 +14,12 @@ N_OK = 620_000            # 620 s: 10 s discarded + 610 s scored
 
 
 def write(tmp_path, n=N_OK, late=(), end_late=(), skip=(), overflow=0, lost=0, name='steps.csv', meta=True,
-          argv=None, near=(), cut_last=0, res_s=1e-9):
+          argv=None, near=(), cut_last=0, res_s=1e-9, t_base=5_000_000_000):
     """CSV + .json as run_hil --step-log writes them (counters of the whole drained ring); cut_last drops
     that many rows from the CSV only (as a truncated copy)."""
     p = tmp_path / name
     with open(p, 'w', newline='\n') as f:
         f.write(CSV_HEADER + '\n')
-        t_base = 5_000_000_000
         for k in range(n - cut_last):
             if k in skip:
                 continue
@@ -177,3 +176,74 @@ def test_s13_last_step_and_resolution(tmp_path):
     r = t2.check_run(write(tmp_path, near={300_000}, res_s=1e-6, name='n.csv'))
     assert r['status'] == 'inconclusive' and r['misses'] == 0 and r['near_deadline'] == 2   # done + end
     assert t2.main([write(tmp_path, near={300_000}, res_s=1e-6, name='n2.csv')]) == 3
+
+
+def s02_argv(i, extra=()):
+    """argv of one S02 P2-HIL block-1 run as hil_bench_session runs it (s02_plan.command, HIL_ARGS, seed 1)."""
+    return ['run_hil.py', '--test', 'A-C1', '--s02-prep', '3', '--ground', 'traction', '--mu', '0.436',
+            '--imu-noise', '20', '--seed', '1', '--step-log', f'/home/pi/s02/r{i}_steps.csv', '--finite-run', *extra]
+
+
+def chain(tmp_path, sizes, **kw):
+    return [write(tmp_path, n=n, name=f'r{i}.csv', argv=s02_argv(i), t_base=5_000_000_000 + i * 10**12, **kw)
+            for i, n in enumerate(sizes)]
+
+
+def test_s02_chain_min_total(tmp_path, capsys):
+    # Z9 lượt cấu hình S02 (THESIS 3899e4853): three block-1 runs of 210 s, 10 s dropped in each -> 600 s scored in
+    # total with --min-scored-s 0; --min-total-s 600 passes, 601 is too short (mã 3). Claude CODE_S06 29/11.
+    runs = chain(tmp_path, [210_000] * 3)
+    out = tmp_path / 't2.json'
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '600', '--out', str(out)]) == 0
+    tot = json.load(open(out, encoding='utf-8'))['total']
+    assert tot['steps_scored'] == 3 * 200_000 and tot['scored_s'] == pytest.approx(600.0, abs=0.01)
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '601']) == 3
+    assert 'ly_do=khong_du_dieu_kien' in capsys.readouterr().out
+    # a miss in one run still fails the chain
+    bad = write(tmp_path, n=210_000, late={150_000}, name='bad.csv', argv=s02_argv(9))
+    assert t2.main([runs[0], runs[1], bad, '--min-scored-s', '0', '--min-total-s', '600']) == 1
+
+
+def test_s02_chain_whole_steps(tmp_path):
+    # S6G-15 (Codex): 61 982 + 530 940 + 7 078 = 600 000 scored steps is 600 s exactly; a float sum of seconds gives
+    # 599.9999999999999 and refused it
+    runs = chain(tmp_path, [71_982, 540_940, 17_078])
+    out = tmp_path / 't2.json'
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '600', '--out', str(out)]) == 0
+    tot = json.load(open(out, encoding='utf-8'))['total']
+    assert tot['total_steps_scored'] == 600_000 == tot['min_total_steps']
+
+
+def test_s02_chain_same_run_twice(tmp_path):
+    # S6G-15 (Codex): one 210 s run given three times must not reach 600 s: the same path, a copy (same SHA-256) or
+    # another file of the same --step-log is a command error (mã 2, CB1)
+    a = chain(tmp_path, [210_000] * 3)
+    assert t2.main([a[0], a[0], a[0], '--min-scored-s', '0', '--min-total-s', '600']) == 2
+    cp = tmp_path / 'copy.csv'
+    cp.write_bytes(open(a[0], 'rb').read())
+    (tmp_path / 'copy.csv.json').write_bytes(open(a[0] + '.json', 'rb').read())
+    assert t2.main([a[0], str(cp), a[1], '--min-scored-s', '0', '--min-total-s', '600']) == 2
+    other = write(tmp_path, n=210_000, name='o.csv', argv=s02_argv(0), t_base=7 * 10**12)
+    assert t2.main([a[0], other, a[1], '--min-scored-s', '0', '--min-total-s', '600']) == 2
+    assert t2.main([a[0], a[0], '--min-scored-s', '0']) == 0          # without --min-total-s: as before
+
+
+@pytest.mark.parametrize('argv', [None, s02_argv(2, ('--mock',)), s02_argv(2, ('--fixed-omega', '1,1,1,1')),
+                                  [x if x != '0.436' else '0.5' for x in s02_argv(2)],
+                                  [x if x != 'A-C1' else 'T5' for x in s02_argv(2)],
+                                  [x for x in s02_argv(2) if x not in ('--s02-prep', '3')],
+                                  s02_argv(2, ('--imu-static', '0,0,0,9.81,0'))])
+def test_s02_chain_identity(tmp_path, capsys, argv):
+    # S6G-15 (Codex): a run that is not an S02 P2-HIL block-1 run (no argv, mock plant, wrong mu, not a group A
+    # test, no --s02-prep) is not counted, and the chain is mã 3 khong_du_dieu_kien
+    runs = chain(tmp_path, [210_000] * 2) + [write(tmp_path, n=210_000, name='x.csv', argv=argv,
+                                                  t_base=9 * 10**12)]
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '400']) == 3
+    assert 'ly_do=khong_du_dieu_kien' in capsys.readouterr().out
+
+
+def test_s02_chain_identity_by_value(tmp_path):
+    # S6G-15 (round 3, Codex): --mu 0.4360 is the same configuration as 0.436 (values, not spelling)
+    runs = chain(tmp_path, [210_000] * 2) + [write(tmp_path, n=210_000, name='x.csv', t_base=9 * 10**12,
+                                                  argv=[x if x != '0.436' else '0.4360' for x in s02_argv(2)])]
+    assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '600']) == 0

@@ -191,7 +191,7 @@ def test_clean_run_passes(tmp_path):
                                 for w in range(4)) * 200
     assert any(',PE5,' in r for r in rows) and any(',PA0,' in r for r in rows)
     f = [x for x in s['follow'] if x['duty_from'] == 0.0 and x['duty_to'] == -0.03]
-    # true follow (marker-pin clock): 2 ms hold + IIR into ±0.006 (0.75^n * 0.03 <= 0.006 -> n = 6)
+    # true follow (marker-pin clock): 2 ms hold + IIR into ±0.0055 (0.75^n * 0.03 <= 0.0055 -> n = 6)
     # + answer 2 frames
     assert f and 6.0 <= f[0]['follow_ms_max'] <= 12.0, f
 
@@ -377,6 +377,16 @@ def test_offset_at_one_level_fails(tmp_path):
     # FR reads -0.33 twice: speed +330 (ESP32 drives LPWM) and the W15 level
     code, s, _, _ = run(tmp_path, offset=(('level', 1), 0.007, -0.33))
     assert code == 1 and s['levels']['fail'] == 2
+
+
+def test_limit_is_0_0055(tmp_path):
+    # spec S06 v3.5 câu 6 (Liam 22/11 "Duyệt, áp ngay"): max|d| <= 0.0055, was 0.006 (Claude, CODE_S06 29/11)
+    code, s, _, _ = run(tmp_path, offset=(('level', 1), 0.0058, -0.33))
+    assert code == 1 and s['levels']['fail'] == 2 and s['limit'] == 0.0055
+    (tmp_path / 'b').mkdir()
+    code, s, _, _ = run(tmp_path / 'b', offset=(('level', 1), 0.0052, -0.33))
+    assert code == 0 and s['levels']['fail'] == 0
+    assert t6.LIMIT == 0.0055
 
 
 def test_inconclusive_with_reference_uncertainty(tmp_path):

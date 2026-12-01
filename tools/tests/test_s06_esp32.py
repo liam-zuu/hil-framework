@@ -144,12 +144,17 @@ def test_overwrite_counted_as_dut_not_hil_fail(tmp_path):
 
 
 def test_missing_gyro_reports_fail_gap(tmp_path):
-    res, _, _ = chk.check_run(make_run(tmp_path, drop_gyro=(100, 101)))
+    # T4 (2) v3.5: [f - 1; f + 1] per window (CODE_S06 29/11). The two lost reports straddle a window edge, so each
+    # window keeps 99 reports (in [99; 101]) and only the 30 ms gyro gap fails
+    res, _, _ = chk.check_run(make_run(tmp_path, drop_gyro=(99, 100)))
     it = items(res)
     assert it["imu_gyro_gap_max_us"]["value"] == 30_000
     assert not it["imu_gyro_gap_max_us"]["ok"]
-    assert it["imu_gyro_windows"]["ok"]              # 98 report trong cửa sổ vẫn ∈ [95; 105]
+    assert it["imu_gyro_windows"]["ok"], kind(res, "gyro")
     assert res["status"] == "fail"
+    # two lost in one window: 98 reports, outside [99; 101] under v3.5 (inside the old 5 % band)
+    res, _, _ = chk.check_run(make_run(tmp_path, name="w98", drop_gyro=(100, 101)))
+    assert not items(res)["imu_gyro_windows"]["ok"] and kind(res, "gyro")["min_win"] == 98
 
 
 def test_window_count_fail(tmp_path):
@@ -520,10 +525,10 @@ def test_s7_reset_near_run_start_not_valid(tmp_path):
 
 def test_s27_gyro_gap_across_run_start(tmp_path):
     # the last gyro before START at T0 - 500, the first four of the run lost: 45.5 ms without gyro;
-    # every 1 s window still has 96 reports (in [95; 105])
+    # the first 1 s window has 96 reports (outside [99; 101] since v3.5, CODE_S06 29/11), the others 100
     res, _, _ = chk.check_run(make_run(tmp_path, pre_start_report=True, drop_gyro=(0, 1, 2, 3)))
     g = kind(res, "gyro")
-    assert g["windows_bad"] == 0 and g["gap_max_us"] == 45_500
+    assert g["windows_bad"] == 1 and g["gap_max_us"] == 45_500
     assert not items(res)["imu_gyro_gap_max_us"]["ok"] and res["status"] == "fail"
 
 
