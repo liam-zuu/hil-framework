@@ -375,6 +375,7 @@ class HilDaemon:
         self.expect_dut = _expected_sha(expect_dut) if expect_dut is not None else None
         self.sha_state = pp.SHA_UNKNOWN if self.expect_dut or self.dut_ip else pp.SHA_NONE
         self.dut_sha = self.dut_env = self.note = ''
+        self.run_source = ''                         # 'panel' / 'web' of the current or last run
         self._fw_error = ''
         self._fault_rows: Sequence[fault_schedule.Row] = ()
         self._run_ns: Optional[int] = None
@@ -491,6 +492,7 @@ class HilDaemon:
         try:
             self._open_run_dir(name)
             self._meta['source'] = source
+            self.run_source = source
             args = [*args, '--finite-run', *self.extra_args]
             args.extend(['--pose-log', os.path.join(self.run_dir, 'pose.csv'),
                          '--frame-log', os.path.join(self.run_dir, 'frames.npz')])
@@ -706,7 +708,8 @@ class HilDaemon:
                 loop_us=self.loop_us, overruns=self.overruns, result=self.result,
                 run_no=self.run_no, result_run=self.result_run, reset_index=self.reset_index, note=note,
                 check_run=self.result_run, check_code=self.check_code, check_text=self.check_text, tracks=self.tracks,
-                sha_state=self.sha_state, dut_sha=self.dut_sha, dut_env=ctrl_display(self.dut_env), fault_text=self._fault_text())
+                sha_state=self.sha_state, dut_sha=self.dut_sha, dut_env=ctrl_display(self.dut_env), fault_text=self._fault_text(),
+                web_run=self.run_source == 'web')
 
     def _fault_text(self) -> str:
         # The flag follows the RUN schedule clock, independently of the frames exchanged with the H7.

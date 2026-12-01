@@ -83,6 +83,7 @@ class RunSnapshot:
     note: str = ''                       # RESET DUT feedback, independent of the run result
     check_code: int = pp.CHK_NONE
     check_run: int = 0
+    web_run: bool = False                # current / last run started from the web (Liam 01/12: WEB chip)
     check_text: str = ''
     tracks: dict = field(default_factory=dict)  # series -> immutable chunks of (x_mm, y_mm)
 
@@ -119,7 +120,7 @@ def info_of(snap: RunSnapshot, sid: int) -> pp.Info:
 
 
 def extra_of(snap: RunSnapshot, sid: int) -> pp.Extra:
-    flags = pp.X_FAULT_ACTIVE if snap.fault_text else 0
+    flags = (pp.X_FAULT_ACTIVE if snap.fault_text else 0) | (pp.X_WEB_RUN if snap.web_run else 0)
     show_check = snap.check_run and (not snap.note or snap.check_code == pp.CHK_RUNNING)
     return pp.Extra(sid=sid, flags=flags | (pp.X_CHECK_VALID if show_check else 0), fault_text=snap.fault_text,
                     sha_state=snap.sha_state, dut_sha=snap.dut_sha, dut_env=snap.dut_env,

@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+import panel_link
 import panel_proto as pp
 from panel_link import RunSnapshot
 from test_hil_daemon import make, run_meta, wait_for
@@ -302,9 +303,11 @@ def test_web_start_runs_with_source_web_and_panel_start_gets_busy(serve, tmp_pat
     wait_for(d, (pp.ST_RUN,))
     assert run_meta(d)['source'] == 'web' and run_meta(d)['mode'] == 'panel'
     assert run_meta(d)['data_valid'] is False
+    # Liam 01/12: the panel shows a WEB chip for this run (EXTRA bit 2), on RUN and after it
+    assert d.snapshot().web_run and panel_link.extra_of(d.snapshot(), 1).flags & pp.X_WEB_RUN
     assert call(w, 'POST', '/api/hil/stop', {}) == (200, {'res': 'OK'})
     s = wait_for(d, (pp.ST_END,))
-    assert s.outcome == pp.OUT_USER_STOP
+    assert s.outcome == pp.OUT_USER_STOP and s.web_run
 
 
 def test_panel_start_has_source_panel_and_web_start_gets_busy(serve, tmp_path, monkeypatch):
@@ -317,6 +320,7 @@ def test_panel_start_has_source_panel_and_web_start_gets_busy(serve, tmp_path, m
     assert call(w, 'POST', '/api/hil/start', {'index': 1}) == (200, {'res': 'BUSY', 'run_no': 1})
     assert run_meta(d)['source'] == 'panel'
     wait_for(d, (pp.ST_RUN,))
+    assert not d.snapshot().web_run and not panel_link.extra_of(d.snapshot(), 1).flags & pp.X_WEB_RUN
     _, st = call(w, 'GET', '/api/hil/status')
     assert st['run_state'] == 'RUN' and st['active'] and st['profile'] == 0 and st['result'] == []
     # STOP from the web while the panel's run is running: same effect as the panel's STOP
