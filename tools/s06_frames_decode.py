@@ -139,6 +139,26 @@ def unwrap(vals, bits):
     return out
 
 
+def unwrap_forward(vals, bits):
+    """Unwrap a counter that never goes back (every step forward by 0 .. 2**bits - 1).
+
+    01/12 (Liam "Giao CODE_S06"; Pi `hil_panel_runs/20261201_191916_O1-F05_54b5`): the H7 log index
+    (`s06_log.c` 25-58 at f5b67e4) takes one value per push, kept or dropped, and records leave the ring in
+    push order (`S06Log_Pop`), a record going out at most twice in a row with the same index
+    (`spi1_handler.c` 303-307). So the carried index never goes back; with the link down the ring fills
+    and every further push is dropped, and more than 32 768 drops (36 736 in that run) made `unwrap`
+    read the jump as a step back (index from -18 223, 26 123 false gaps). A jump of 65 536 or more
+    drops between two carried records cannot be told from the 16-bit index (nor from the 16-bit drop
+    counter of TICK)."""
+    m = 1 << bits
+    out, base, prev = [], 0, None
+    for v in vals:
+        base = v if prev is None else base + (v - prev) % m
+        out.append(base)
+        prev = v
+    return out
+
+
 def unwrap_timed(vals, t_us, f_hz=F_PRED_HZ, bits=32):
     """Unwrap a cycle counter sampled in time order, each step predicted from the Pi time elapsed
     (S11: a link gap longer than half the 32-bit range, ~4.4 s at 483 MHz, is no longer read as a
@@ -269,7 +289,7 @@ def cyc_to_pi(segs, cyc):
 def log_records(rows):
     recs, seen = [], set()
     carried = [r for r in rows if not r['empty'] and r['crc_ok'] and r['log_type'] != 0]
-    full = unwrap([r['log_idx16'] for r in carried], 16)
+    full = unwrap_forward([r['log_idx16'] for r in carried], 16)      # 01/12: the index never goes back
     dups = 0
     for r, idx in zip(carried, full):
         if idx in seen:

@@ -435,8 +435,32 @@ def test_calibrated_clock_adds_d1w(clean):
     assert dec.decode(t, mosi, miso, cal=dict(t_pulse0_ns=p0, t_pulse1_ns=p1))['clock']['calibrated'] is False
 
 
+def test_drops_over_half_the_index_range_before_the_log():
+    """01/12 (Pi hil_panel_runs/20261201_191916_O1-F05_54b5): 36 736 records dropped while the link was down,
+    more than half the 16-bit index range; the half-range unwrap read the jump as a step back (index from
+    -18 223, 26 123 false gaps, mã 3). The index never goes back (H7 s06_log.c, spi1_handler.c): same result
+    as the 13 118 case, here also across the 65 535 -> 0 wrap of the index."""
+    t, mosi, miso, _ = build(n=5000, cyc0=20_000_000_000, pre_ticks=40, idx0=60_000, idx_jump=36_736,
+                             faults={('tick_drop', 36_736, 0, 0)})
+    res = dec.decode(t, mosi, miso)
+    lg = res['log']
+    assert lg['ticks_before_log'] == 40 and lg['gaps_file'] == 36_736
+    assert lg['gaps'] == 0 and lg['h7_dropped'] == 0 and lg['log_idx_from'] >= 60_000
+    assert lg['gaps_before_first_log_tick'] == 36_736 and lg['h7_dropped_before_log'] == 36_736
+    assert dec.problems(res) == []
+    # drops inside the log after the same pause are still reported
+    t, mosi, miso, _ = build(n=5000, cyc0=20_000_000_000, pre_ticks=40, idx0=60_000, idx_jump=36_736,
+                             faults={('tick_drop', 36_736, 3000, 5), ('drop_log', 40 + 1000)})
+    res = dec.decode(t, mosi, miso)
+    assert res['log']['h7_dropped'] == 5 and res['log']['gaps'] == 1
+
+
 def test_unwrap_and_near():
     assert dec.unwrap([65530, 65535, 3, 10], 16) == [65530, 65535, 65539, 65546]
+    # 01/12: the log index only goes forward (a record twice in a row keeps its index)
+    assert dec.unwrap_forward([8277, 8277, 8278, 45015, 45016], 16) == [8277, 8277, 8278, 45015, 45016]
+    assert dec.unwrap_forward([45015, 8277, 8278], 16) == [45015, 73813, 73814]       # 28 798 forward
+    assert dec.unwrap_forward([65530, 65535, 3, 10], 16) == [65530, 65535, 65539, 65546]
     assert dec.near(5, (1 << 32) - 10) == (1 << 32) + 5
     assert dec.near((1 << 32) - 3, (1 << 32) + 2) == (1 << 32) - 3
 
