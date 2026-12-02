@@ -174,15 +174,15 @@ def sample_period(t, rate_hz=None):
             raise ValueError(f'mốc thời gian không nằm trên lưới {rate_hz:g} S/s (lệch {r * 1e9:.2f} ns): kiểm '
                              '--sample-rate-hz')
         # S6K-16 (Liam 02/12 ở CODE "Duyệt, sửa"): every stamp of a 12 MS/s capture also sits on the 24 MS/s grid,
-        # so a rate typed too high passed and halved the 2*t_s/T term; refuse when a lower standard rate fits too
-        for rr in sorted(RATES_HZ):
-            if rr < rate_hz and grid_residual(t, 1.0 / rr) <= GRID_TOL_S:
-                raise ValueError(f'mọi mốc cũng nằm trên lưới {rr:g} S/s, thấp hơn --sample-rate-hz {rate_hz:g}: '
-                                 'kiểm tốc độ lấy mẫu thật của bản ghi')
-        return ts, 'sample_rate_hz'
+        # so a rate typed too high would halve the 2*t_s/T term. S6K5-06 (Sol vòng 5, v3.7 K10): a real 24 MS/s
+        # capture of a 20 kHz PWM (1 200 samples a period) can have every edge on an even sample, i.e. also on the
+        # 12 MS/s grid, so refusing would drop a good capture. The rate written down at capture time (Logic 2,
+        # meta.yaml) is used; a lower standard rate that fits too is only reported (summary t_s_grid_ambiguous)
+        amb = [rr for rr in sorted(RATES_HZ) if rr < rate_hz and grid_residual(t, 1.0 / rr) <= GRID_TOL_S]
+        return ts, 'sample_rate_hz', amb
     for rr in sorted(RATES_HZ):
         if grid_residual(t, 1.0 / rr) <= GRID_TOL_S:
-            return 1.0 / rr, 'suy_tu_du_lieu'
+            return 1.0 / rr, 'suy_tu_du_lieu', []
     raise ValueError('không suy được tốc độ lấy mẫu từ dữ liệu: cho --sample-rate-hz')
 
 
@@ -344,7 +344,7 @@ def check_axis(fit, res_ms, tpairs, time_tol_ms, step, reasons):
 def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_ms=1.0, match_tol=0.01,
             time_tol_ms=TIME_TOL_MS, probe_at='h7', wiring=t6.WIRING, run_marks=None):
     """run_marks: {'run_start': µs, 'run_end': µs} (ESP32 clock) of the selected run; missing -> mã 3, no u_duty."""
-    t_s, ts_src = sample_period(t, rate_hz)
+    t_s, ts_src, ts_amb = sample_period(t, rate_hz)
     T, n_iv, g_T, per = pwm_period(t, ch, pwm_hz)
     need = sorted({g for w in wiring for g, _ in wiring[w]})
     absent = [g for g in need if g not in ch]
@@ -505,7 +505,7 @@ def analyse(t, ch, P, *, rate_hz=None, pwm_hz=20000.0, min_plateau_s=0.1, trim_m
         missing.append('không có #run_end: không dựng được khoảng giữ mức cuối')
     code = 1 if reasons else (3 if (cond or missing) else 0)
     quant = 2.0 * t_s / T
-    summ = dict(t_s=t_s, t_s_source=ts_src, sample_rate_hz=1.0 / t_s, pwm_period_s=T, pwm_period_intervals=n_iv,
+    summ = dict(t_s=t_s, t_s_source=ts_src, t_s_grid_ambiguous=ts_amb, sample_rate_hz=1.0 / t_s, pwm_period_s=T, pwm_period_intervals=n_iv,
                 pwm_period_gpio=g_T, pwm_period_by_gpio={int(g): p for g, (p, n) in per.items()},
                 quant_term=quant, dev_window_max=dev_win, dev_mean_max=dev_mean, dev_pin_max=dev_pin,
                 u_duty=quant + dev_win if code == 0 else None, u_duty_mean=quant + dev_mean,
@@ -556,6 +556,9 @@ def main(argv=None):
     for r in summ['cond'] + summ['reasons'] + summ['missing']:
         print('  ' + r)
     print(f't_s = {summ["t_s"] * 1e9:.3f} ns ({summ["t_s_source"]}), T_PWM = {summ["pwm_period_s"] * 1e6:.4f} µs')
+    if summ['t_s_grid_ambiguous']:
+        print(f'! mọi mốc cũng nằm trên lưới {", ".join(f"{r:g}" for r in summ["t_s_grid_ambiguous"])} S/s: dùng '
+              f'--sample-rate-hz đã ghi lúc thu; đối chiếu với tốc độ Logic 2 trong meta.yaml (S6K5-06)')
     if summ['u_duty'] is not None:
         print(f'u_duty = {summ["u_duty"]:.6f}  (s06_t6_check.py --u-duty {summ["u_duty"]:.6f})')
     return stm.report_result(summ['exit_code'], [summ['why']])
