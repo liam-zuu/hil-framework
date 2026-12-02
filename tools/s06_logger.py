@@ -23,7 +23,9 @@ Nhiệt độ CPU RPi5 (T5, Liam 30/10): mỗi 1 s đọc `--temp-path` (mặc �
 kiện, thay UDP 5007) hay `@D,` (DATA, thay UDP 5005); bộ nhận bỏ tiền tố, ghi đúng hai file như đường UDP (công cụ
 chấm không đổi); t_rx_us = giờ đọc được dòng trên cổng. Dòng không có tiền tố (printf còn sót, rác lúc khởi động)
 ghi riêng `esp32_serial_other.txt`, không vào hai file kia. Lệnh START/STOP vẫn UDP 5011. Mở cổng với DTR, RTS tắt
-(không reset ESP32, như nap_qua_pi_tren_pi.open_port).
+(không reset ESP32, như nap_qua_pi_tren_pi.open_port). Từ 03/12 (lượt T2c, T5a, T5b mất byte, overrun ttyACM0 tăng):
+một luồng riêng chỉ đọc cổng vào hàng đợi (`start_reader`), luồng chính tách dòng và ghi; capture.yaml ghi
+`serial_reader` và `serial_icount` (bộ đếm frame/overrun của cổng đầu và cuối lượt, `overrun_run` > 0 = có byte mất).
 
 Usage:
     python tools/s06_logger.py --esp32 192.168.1.50 --profile heavy --duration 60 --out <thư mục lượt>
@@ -34,11 +36,13 @@ Usage:
 import argparse
 import datetime
 import os
+import queue
 import secrets
 import selectors
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 DATA_PORT = 5005          # logger.c LOGGER_UDP_PORT
@@ -90,6 +94,18 @@ def clear_dtr_rts_together(fd):
     import struct
     import termios
     fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
+
+
+def read_icount(fd):
+    """Bộ đếm lỗi cổng (Linux TIOCGICOUNT: frame, overrun do chip USB-UART báo, buf_overrun do tty), hay None.
+    Lượt 03/12 T2c, T5a, T5b: mất byte trên đường UART, bộ đếm overrun của ttyACM0 tăng (3 → 67 → 113)."""
+    try:
+        import fcntl
+        import struct
+        v = struct.unpack("20i", fcntl.ioctl(fd, 0x545D, bytes(80)))
+        return {"frame": v[6], "overrun": v[7], "buf_overrun": v[10]}
+    except (ImportError, OSError, ValueError):
+        return None
 
 
 def now_us():
@@ -152,6 +168,13 @@ class Capture:
             self.sel.register(self.ser.fileno(), selectors.EVENT_READ, "serial")
             self.other = open(os.path.join(out_dir, "esp32_serial_other.txt"), "w", encoding="utf-8", newline="\n")
         self.serial_port = serial_port
+        # Luồng đọc riêng (start_reader): chỉ rút byte khỏi cổng vào hàng đợi, luồng chính tách dòng, ghi file
+        self.reader = None
+        self.reader_stop = threading.Event()
+        self.reader_q = queue.SimpleQueue()
+        self.reader_sched = ""
+        self.icount_start = None
+        self.icount_end = None
         self.peer = None
         self.acks = []            # (t_rx_us, dòng)
         self.run_start = None     # (t_rx_us, dòng) bản đầu tiên
@@ -173,8 +196,54 @@ class Capture:
         self.temp_file.write(f"{t}\t{mc}\n")
         self.temp_n += 1
 
+    def start_reader(self):
+        """Đọc cổng serial bằng một luồng riêng. Lượt 03/12 (T2c, T5a, T5b): đọc cổng chung vòng với tách dòng và ghi
+        file thì lúc ghi khựng vài chục ms bộ đệm tty (~4 KB, ~29 ms ở ~140 kB/s) đầy, tty ngừng nhận, chip CH343 tràn,
+        mất byte (overrun ttyACM0 tăng). Luồng này chỉ gọi read() rồi đưa (giờ, khối) vào hàng đợi."""
+        if self.ser is None or self.reader is not None:
+            return
+        self.icount_start = read_icount(self.ser.fileno())
+        try:
+            self.sel.unregister(self.ser.fileno())
+        except (KeyError, ValueError):
+            pass
+        if hasattr(self.ser, "timeout"):
+            self.ser.timeout = 0.02   # read(1) chờ tối đa 20 ms khi cổng rỗng, không quay vòng bận
+        sys.setswitchinterval(0.001)  # luồng đọc lấy lại GIL nhanh khi luồng chính đang tách dòng
+        self.reader = threading.Thread(target=self._reader_loop, name="s06_serial_reader", daemon=True)
+        self.reader.start()
+
+    def _reader_loop(self):
+        try:   # ưu tiên thời gian thực cho riêng luồng này nếu được phép (không được thì giữ mặc định)
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(20))
+            self.reader_sched = "SCHED_FIFO 20"
+        except (AttributeError, OSError) as exc:
+            self.reader_sched = f"mac_dinh ({type(exc).__name__})"
+        while not self.reader_stop.is_set():
+            chunk = self.ser.read(max(1, self.ser.in_waiting))
+            if chunk:
+                self.reader_q.put((now_us(), chunk))
+            elif not hasattr(self.ser, "timeout"):
+                time.sleep(0.001)
+
+    def _drain_reader(self, timeout_s):
+        """Lấy các khối luồng đọc đã đưa vào, chờ tối đa timeout_s cho khối đầu."""
+        try:
+            item = self.reader_q.get(timeout=timeout_s) if timeout_s > 0 else self.reader_q.get_nowait()
+        except queue.Empty:
+            return
+        while True:
+            self._feed_serial(*item)
+            try:
+                item = self.reader_q.get_nowait()
+            except queue.Empty:
+                return
+
     def poll(self, timeout_s):
         self.sample_temp()
+        if self.reader is not None:
+            self._drain_reader(timeout_s)
+            return
         for key, _ in self.sel.select(timeout_s):
             name = key.data
             if name == "serial":
@@ -203,13 +272,16 @@ class Capture:
             chunk = self.ser.read(max(1, self.ser.in_waiting))
             if not chunk:
                 break
-            t = now_us()
-            if self.peer is None:
-                self.peer = self.serial_port or "serial"
-            self.ser_buf += chunk
-            *done, self.ser_buf = self.ser_buf.split(b"\n")
-            for raw in done:
-                self._on_serial_line(t, raw.decode("utf-8", errors="replace").rstrip("\r"))
+            self._feed_serial(now_us(), chunk)
+
+    def _feed_serial(self, t, chunk):
+        """Một khối byte đọc lúc t: nối vào phần dở, tách dòng đủ, ghi."""
+        if self.peer is None:
+            self.peer = self.serial_port or "serial"
+        self.ser_buf += chunk
+        *done, self.ser_buf = self.ser_buf.split(b"\n")
+        for raw in done:
+            self._on_serial_line(t, raw.decode("utf-8", errors="replace").rstrip("\r"))
 
     def _on_serial_line(self, t, line):
         if not line:
@@ -241,6 +313,11 @@ class Capture:
             print(f"[ESP32] {line}")
 
     def close(self):
+        if self.reader is not None:
+            self.reader_stop.set()
+            self.reader.join(timeout=1.0)
+            self._drain_reader(0)
+            self.icount_end = read_icount(self.ser.fileno())
         self.temp_file.close()
         for f in self.files.values():
             f.close()
@@ -264,6 +341,7 @@ def send_cmd(sock, addr, text):
 def run(args):
     cap = Capture(args.out, args.data_port, args.evt_port, args.bind, args.temp_path,
                   serial_port=getattr(args, "serial", None), baud=getattr(args, "baud", SERIAL_BAUD))
+    cap.start_reader()   # chế độ --serial: luồng đọc riêng (không có cổng serial thì không làm gì)
     cmd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dest = (args.esp32, args.cmd_port)
     auto_end = 0 if args.no_auto_end else 1
@@ -342,6 +420,13 @@ def run(args):
     return 0 if result == "ok" else 1
 
 
+def icount_delta(a, b, key):
+    """Số lỗi cổng tăng trong lượt (null khi không đọc được bộ đếm)."""
+    if not a or not b:
+        return "null"
+    return b[key] - a[key]
+
+
 def yq(v):
     """Chuỗi YAML trong nháy kép."""
     return '"' + str(v).replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -366,6 +451,10 @@ def write_capture_yaml(args, cap, sent, t0_wall, t0, result, stop_reason, nonce=
         f"ports: {{data: {args.data_port}, events: {args.evt_port}, cmd: {args.cmd_port}}}",
         f"log_path: {yq(('uart ' + str(args.serial) + ' ' + str(getattr(args, 'baud', SERIAL_BAUD))) if getattr(args, 'serial', None) else 'udp')}",
         f"serial_other_lines: {cap.other_n}",
+        f"serial_reader: {yq(('thread ' + cap.reader_sched) if cap.reader is not None else '')}",
+        f"serial_icount: {{start: {yq(cap.icount_start or '')}, end: {yq(cap.icount_end or '')}, "
+        f"overrun_run: {icount_delta(cap.icount_start, cap.icount_end, 'overrun')}, "
+        f"frame_run: {icount_delta(cap.icount_start, cap.icount_end, 'frame')}}}",
         f"profile: {args.profile}",
         f"duration_s: {args.duration}",
         f"auto_end: {0 if args.no_auto_end else 1}",

@@ -143,6 +143,9 @@ def test_run_waits_for_run_start_past_the_plant_delay(monkeypatch, tmp_path):
             self.acks, self.run_start, self.run_end = [], None, None
             self.lines = {"data": 0, "events": 0}
 
+        def start_reader(self):   # run() gọi từ 03/12 (luồng đọc serial riêng); bản giả không có cổng
+            pass
+
         def poll(self, timeout_s):
             clk["t"] += timeout_s
             if clk.get("started") and not self.acks:
