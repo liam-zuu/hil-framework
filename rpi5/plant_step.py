@@ -125,10 +125,36 @@ def plant_step(
 OMEGA_EPS = 1e-3   # [rad/s] below this a wheel counts as standing still
 
 
+def effective_duty(u, params):
+    """Effective duty of the 'dc' model per wheel, u after motor_polarity (since 03/12).
+
+    a = |u|: a >= motor_knee_u gives a - u0 (the model before 03/12: tau and gain unchanged);
+    below it a straight knee line from (u_z, 0) to (motor_knee_u, motor_knee_u - u0), 0 at or
+    below u_z. u_z is motor_uz_pos when the command before polarity is > 0 (S01 'pos'), else
+    motor_uz_neg. Same arithmetic as _ueff_scalar (the inner loop of 'traction')."""
+    a = np.abs(u)
+    u0, ak = params.motor_u0, params.motor_knee_u
+    uz = np.where(u * params.motor_polarity > 0, params.motor_uz_pos, params.motor_uz_neg)
+    knee = np.maximum((ak - u0) * (a - uz) / (ak - uz), 0.0)
+    return np.sign(u) * np.where(a >= ak, np.maximum(a - u0, 0.0), knee)
+
+
+def _ueff_scalar(ui, pol, u0, ak, uz_pos, uz_neg):
+    """effective_duty for one wheel with plain floats (ui after polarity)."""
+    a = abs(ui)
+    if a >= ak:
+        e = a - u0 if a > u0 else 0.0
+    else:
+        uz = uz_pos if ui * pol > 0.0 else uz_neg
+        e = (ak - u0) * (a - uz) / (ak - uz)
+        e = e if e > 0.0 else 0.0
+    return e if ui > 0.0 else -e if ui < 0.0 else 0.0
+
+
 def motor_torque(u, omega, params):
     """DC motor torque at the wheel shaft for duty u (already polarity-corrected)."""
     u = np.clip(u, -1.0, 1.0)
-    u_eff = np.sign(u) * np.maximum(np.abs(u) - params.motor_u0, 0.0)
+    u_eff = effective_duty(u, params)
     tau = params.motor_K / params.motor_R * (params.V_batt * u_eff - params.motor_K * omega)
     return tau * params.motor_enable      # EN = 0: open circuit, no torque, no braking
 
@@ -210,7 +236,9 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
     inv_ws = 1.0 / p.slip_omega_s
     rows = p.H_inv_rows
     kr = (p.motor_K / p.motor_R).tolist()
-    kk, u0 = p.motor_K.tolist(), p.motor_u0.tolist()
+    kk = p.motor_K.tolist()
+    u0, ak, uzp, uzn = p.motor_u0.tolist(), p.motor_knee_u.tolist(), p.motor_uz_pos.tolist(), p.motor_uz_neg.tolist()
+    ue_l = [_ueff_scalar(u[i], pol[i], u0[i], ak[i], uzp[i], uzn[i]) for i in range(4)]   # u is fixed over dt
     tc_f, ts, bv, jw = p.motor_Tc.tolist(), p.motor_Ts.tolist(), p.motor_b.tolist(), p.J_wheels.tolist()
     vb, en = p.V_batt, p.motor_enable
     m, iz = p.M, p.Iz
@@ -229,10 +257,7 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
             hx, hy, hz = rows[i]
             z = (wi - (hx * vbx + hy * vby + hz * wz)) * inv_ws
             tc = cap[i] * (1.0 if z > 1.0 else -1.0 if z < -1.0 else z)
-            ui = u[i]
-            a = abs(ui) - u0[i]
-            ue = (a if ui > 0.0 else -a) if a > 0.0 else 0.0
-            drive = kr[i] * (vb * ue - kk[i] * wi) * en - tc
+            drive = kr[i] * (vb * ue_l[i] - kk[i] * wi) * en - tc
             if abs(wi) > OMEGA_EPS:
                 wn = wi + h * (drive - bv[i] * wi - (tc_f[i] if wi > 0.0 else -tc_f[i])) / jw[i]
                 if (wn > 0.0) != (wi > 0.0) and abs(drive) <= ts[i]:

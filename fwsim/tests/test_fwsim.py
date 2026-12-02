@@ -92,15 +92,24 @@ def _step_tau(params, v_cmd, axis, T=2.0):
     return (np.argmax(ys >= 0.632 * ys[-200:].mean()) + 1) * 0.001
 
 
-def test_adrc_b0_is_one_over_step_tau_of_the_plant(fw):
-    """adrc.c b0 = 1/tau of the open-loop step of the default plant (S01 motor, weighed M, measured
-    mu): if params.py changes and b0 is not recomputed, this fails (within 2 %; Liam 09/11)."""
+def test_adrc_b0_is_one_over_step_tau_of_the_plant(fw, capsys):
+    """The DLL holds the firmware b0 of adrc.c (5.85 vx/vy, 10.3 wz); the gap between b0 and 1/tau of
+    the open-loop step of the default plant is printed, not asserted.
+    Liam 03/12 at CODE local_e0f35cf9 (box choice, verbatim): "Giữ b0 cũ (Recommended)". Reason: S02 on
+    the car ran with this b0, the same firmware as the simulation; the S04 sensitivity covers b0 +-30 %.
+    Before 03/12 this test asserted b0 = 1/tau within 2 % (Liam 09/11); the plant refit of 03/12 (J by
+    wheel, knee, u0 by direction) changes tau. Commands stay above the low-duty knee (vx 0.5 / 0.7,
+    wz 2.0 / 3.0; Liam 03/12 "Cho sửa (Recommended)"): below it the step measures the dead zone."""
     p = fwsim.MecanumParams()
     fw.reset()
-    for axis, adrc_axis, cmds in ((0, 0, ([0.3, 0, 0], [0.5, 0, 0])), (2, 2, ([0, 0, 1.0], [0, 0, 2.0]))):
-        b0 = fw.get_adrc(adrc_axis)['b0']
-        for v in cmds:
-            assert 1.0 / _step_tau(p, v, axis) == pytest.approx(b0, rel=0.02)
+    assert fw.get_adrc(0)['b0'] == pytest.approx(5.85) and fw.get_adrc(2)['b0'] == pytest.approx(10.3)
+    with capsys.disabled():
+        for axis, adrc_axis, cmds in ((0, 0, ([0.5, 0, 0], [0.7, 0, 0])), (2, 2, ([0, 0, 2.0], [0, 0, 3.0]))):
+            b0 = fw.get_adrc(adrc_axis)['b0']
+            for v in cmds:
+                inv_tau = 1.0 / _step_tau(p, v, axis)
+                print(f'\n[b0] axis {axis} cmd {v}: 1/tau {inv_tau:.3f} 1/s, b0 {b0}, '
+                      f'b0 vs 1/tau {100 * (b0 - inv_tau) / inv_tau:+.1f} %')
 
 
 def test_adrc_no_steady_error(fw):
