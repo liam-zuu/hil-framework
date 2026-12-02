@@ -62,6 +62,62 @@ def test_capture_serial_writes_the_two_udp_files(tmp_path):
     assert len(cap.acks) == 1 and fake.closed
 
 
+def test_open_serial_never_drops_dtr_before_rts(monkeypatch):
+    """Lượt thử 02/12 run00_thu6: pyserial hạ DTR rồi RTS → (DTR 0, RTS 1) = EN thấp, ESP32 khởi động lại mỗi lần
+    mở cổng. open_serial phải để pyserial giữ cả hai bật rồi hạ cùng lúc bằng một ioctl."""
+    import types
+    log = []
+
+    class FakePort:
+        def __init__(self):
+            self._dtr = self._rts = None
+            self.is_open = False
+
+        @property
+        def dtr(self):
+            return self._dtr
+
+        @dtr.setter
+        def dtr(self, v):
+            log.append(("dtr", v, self.is_open))
+            self._dtr = v
+
+        @property
+        def rts(self):
+            return self._rts
+
+        @rts.setter
+        def rts(self, v):
+            log.append(("rts", v, self.is_open))
+            self._rts = v
+
+        def open(self):
+            self.is_open = True
+            log.append(("open",))
+
+        def fileno(self):
+            return 7
+
+        def reset_input_buffer(self):
+            log.append(("flush",))
+
+    fake_serial = types.SimpleNamespace(Serial=FakePort)
+    fake_termios = types.SimpleNamespace(TIOCMBIC=0x5417, TIOCM_DTR=0x002, TIOCM_RTS=0x004)
+    fake_fcntl = types.SimpleNamespace(ioctl=lambda fd, req, arg: log.append(("ioctl", fd, req, arg)))
+    monkeypatch.setitem(sys.modules, "serial", fake_serial)
+    monkeypatch.setitem(sys.modules, "termios", fake_termios)
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    L.open_serial("/dev/x", 2_000_000)
+    # không lần nào hạ DTR hay RTS riêng lẻ
+    assert ("dtr", False, True) not in log and ("rts", False, True) not in log
+    assert ("dtr", False, False) not in log and ("rts", False, False) not in log
+    io = [e for e in log if e[0] == "ioctl"]
+    assert len(io) == 1 and io[0][2] == 0x5417
+    import struct
+    assert struct.unpack("I", io[0][3])[0] == 0x006
+    assert log.index(("open",)) < log.index(io[0])
+
+
 def test_s06_run_cmd_passes_serial_to_logger():
     s06 = dict(profile="heavy", duration=212, logger_first=True)
     cmd = H.s06_run_cmd("~/d", "T3b", "--steps 222000", s06, "192.168.1.181", "/dev/serial/by-id/usb-1a86_X")

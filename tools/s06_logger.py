@@ -68,15 +68,27 @@ def split_serial_line(line):
 
 
 def open_serial(port, baud):
-    """Cổng CH343 của ESP32: DTR, RTS tắt trước khi mở (không reset, IO0 cao), không chặn."""
+    """Cổng CH343 của ESP32, không chặn, KHÔNG reset ESP32. Linux bật DTR, RTS lúc mở; pyserial hạ DTR rồi mới hạ RTS,
+    nên có lúc DTR=0, RTS=1 = EN thấp (mạch auto-reset của board): lượt thử 02/12 run00_thu6 ESP32 khởi động lại mỗi
+    lần mở cổng (rst:0x1). Ở đây để pyserial giữ cả hai bật (không đổi gì), rồi hạ CÙNG LÚC bằng một ioctl TIOCMBIC:
+    (1,1) → (0,0) không đi qua (0,1)."""
     import serial  # pyserial: chỉ cần ở chế độ --serial
     s = serial.Serial()
     s.port, s.baudrate, s.timeout = port, baud, 0
-    s.dtr = False
-    s.rts = False
+    s.dtr = True
+    s.rts = True
     s.open()
+    clear_dtr_rts_together(s.fileno())
     s.reset_input_buffer()
     return s
+
+
+def clear_dtr_rts_together(fd):
+    """Hạ DTR và RTS trong một lệnh ioctl (Linux)."""
+    import fcntl
+    import struct
+    import termios
+    fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
 
 
 def now_us():
