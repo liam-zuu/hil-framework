@@ -488,9 +488,10 @@ def _parse_args() -> argparse.Namespace:
                    help='replay of the measured BNO085 noise on the plant IMU values (imu_model.ImuNoise, '
                         'L72): report rate of the DUT firmware (IMU_REPORT_PERIOD_US) or off; '
                         'seed = --seed (start row of the replay); not applied to --imu-static / --imu-profile')
-    p.add_argument('--enc-ripple',    default='off', choices=['off', 'replay'],
+    p.add_argument('--enc-ripple',    default='replay', choices=['off', 'replay'],
                    help='travel-indexed replay of the measured encoder ripple (enc_ripple.EncoderRipple) '
-                        'on the wheel speeds sent to the H7; seed = --seed (start rows); off = as before')
+                        'on the wheel speeds sent to the H7 (default, part of the plant from 03/12, L186); '
+                        'seed = --seed (start rows); off = only to re-run runs made before it')
     p.add_argument('--imu-profile',   default=None, choices=['t4'],
                    help='S06 T4 (4): send the locked IMU sequence of t4_imu_profile.py '
                         '(static levels then a 5 s ramp, 27 s cycle) instead of the plant values')

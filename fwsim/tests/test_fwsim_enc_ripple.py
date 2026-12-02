@@ -125,10 +125,40 @@ def test_plant_params_and_plant_meta():
     p_inst = fwsim.MecanumParams()
     p_inst.enc_ripple = EncoderRipple(7)
     assert json.loads(fwsim.plant_meta(p_inst))['enc_ripple'] == m2['enc_ripple']
-    # off (and a Namespace without the attributes, like o1_feas_search.py's): no change
+    # off: plant_meta as before (bare MecanumParams, no attribute)
     base = fwsim.plant_meta(fwsim.MecanumParams())
-    a_off = ap.parse_args([])
-    assert fwsim.plant_meta(fwsim.plant_params(a_off)) == base
     assert 'enc_ripple' not in json.loads(base)
-    p_ns = fwsim.plant_params(argparse.Namespace(ground='traction', mu=0.5))
-    assert 'enc_ripple' not in json.loads(fwsim.plant_meta(p_ns))
+    assert fwsim.plant_meta(fwsim.plant_params(ap.parse_args(['--enc-ripple', 'off']))) == base
+
+
+def test_default_on_seed_rule():
+    """Liam 03/12 (L186, via CODE): the ripple is part of the plant, ON by default, also on the
+    Namespace(ground=, mu=) path of s03_doe.py / s04_ga.py / o1_feas_search.py; seed None = the
+    run seed of simulate(). --enc-ripple-seed only forces another one."""
+    ap = argparse.ArgumentParser()
+    fwsim.add_plant_imu_args(ap)
+    for p in (fwsim.plant_params(ap.parse_args([])),
+              fwsim.plant_params(argparse.Namespace(ground='traction', mu=0.5)),
+              fwsim.plant_params(argparse.Namespace(ground=None, mu=None))):
+        assert p.enc_ripple == {'seed': None}
+        m = json.loads(fwsim.plant_meta(p))['enc_ripple']
+        assert m['file_sha256'] == _sha() and m['seed'] == 'run seed (simulate seed=)'
+    with pytest.raises(ValueError):
+        fwsim.plant_params(argparse.Namespace(ground=None, mu=None, enc_ripple='on'))
+
+
+def test_default_seed_is_run_seed(fw):
+    for s in (1, 3):
+        p = fwsim.plant_params(argparse.Namespace(ground='traction', mu=0.5))
+        a = fwsim.simulate(fw, const(vx=0.3), 1.0, params=p, seed=s, mode='PID')
+        assert a['enc_ripple']['seed'] == s
+        assert a['enc_ripple']['start_rows'] == EncoderRipple(s).describe()['start_rows']
+        b = fwsim.simulate(fw, const(vx=0.3), 1.0, params=fwsim.plant_params(
+            argparse.Namespace(ground='traction', mu=0.5)), seed=s, mode='PID', enc_ripple={'seed': s})
+        _same_arrays(a, b)
+    # forced seed overrides the run seed
+    ap = argparse.ArgumentParser()
+    fwsim.add_plant_imu_args(ap)
+    pf = fwsim.plant_params(ap.parse_args(['--enc-ripple-seed', '11']))
+    c = fwsim.simulate(fw, const(vx=0.3), 1.0, params=pf, seed=3, mode='PID')
+    assert c['enc_ripple']['seed'] == 11

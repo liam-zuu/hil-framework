@@ -131,8 +131,14 @@ class EncoderRipple:
         return om + (off - prev) * 2 * np.pi / COUNTS_PER_REV / dt
 
     def describe(self) -> dict:
-        h = self.replay.header
-        return dict(model='enc_ripple_replay', seed=self.seed, start_rows=[int(v) for v in self.start],
-                    n_rows=self._n, grid_counts=self.replay.grid_counts,
-                    file=os.path.basename(self.replay.path), file_sha256=self.replay.sha256,
-                    source=h.get('source'), source_sha256=h.get('source_sha256'), fc_hz=h.get('fc_hz'))
+        return dict(describe_replay(self.replay), seed=self.seed, start_rows=[int(v) for v in self.start])
+
+
+def describe_replay(replay: Optional[RippleReplay] = None) -> dict:
+    """The replay file part of EncoderRipple.describe() (no seed): for a meta that holds the
+    seed rule instead of one seed (fwsim.plant_meta: seed = the run seed of simulate())."""
+    r = replay or load_ripple_replay()
+    h = r.header
+    return dict(model='enc_ripple_replay', n_rows=len(r.e), grid_counts=r.grid_counts,
+                file=os.path.basename(r.path), file_sha256=r.sha256,
+                source=h.get('source'), source_sha256=h.get('source_sha256'), fc_hz=h.get('fc_hz'))
