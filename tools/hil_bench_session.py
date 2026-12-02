@@ -73,7 +73,19 @@ riêng (Recommended)"): lượt hồ sơ `t3` cần `--omega-schedule` (lịch `
 t3`; lượt khác `--marker 10hz` (chân đánh dấu cho đồng hồ ESP32 ↔ Pi); thiếu `--marker` thì công cụ tự thêm, khác thì
 từ chối.
 
+Không cổng ESP32 (Liam 02/12 ở CODE local_77ce588f: "Duyệt", rồi "làm luôn, vậy cũng tốt"; CODE_S06): mọi lượt HIL
+ESP32 DUT lấy nguồn 5V vỏ, không cắm USB (DUT nguồn USB laptop: 1,0–2,7 % dòng IMU trượt bit SPI4, nguồn vỏ 0 / 15 873;
+05_DATA/results/H7_IMU_RESET/2026-12-02_run04_chi_so, run05_cap_nap). `--esp-port none`: không mở cổng ESP32; `--boot`
+reset DUT bằng Pi GPIO27 (W32, `hil_daemon.reset_panel`, cực máng hở, 0,2 s) trong lúc Pi phát IMU tĩnh, đạt khi Pi in
+`gpio27_reset done` và mã 0 (không đọc dòng khởi động, không kiểm motor lúc boot); mỗi lượt chấm ESP32 từ log WiFi
+(`wifi_esp_window`: `motor_on` lên/xuống thay dòng Motor enabled/disabled, `imu_init` khác 0, hai boot id trong một lượt);
+cần `--esp32-ip`, `--expect-esp32`, không `--no-logger`. Mọi lượt có log WiFi (cả khi có cổng): dòng IMU không thể
+(|az| > 15 m/s², |gz| > 6 rad/s) làm lượt không sạch (run05 c9c: 147 dòng mà trước đây vẫn báo SẠCH; 64 phiên
+CLOSED_LOOP sạch tới 01/12: |gz| lớn nhất 2,8 rad/s, |az| 9,81).
+
 Usage:
+  python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --esp-port none --boot \
+      --esp32-ip 192.168.1.181 --expect-esp32 58b08be --run k1='--test A-K1'
   python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --boot \
       --run b2_AL1='--test A-L1' --run b3_AC1='--test A-C1' \
       --run b4_PCNT='--traj circle --speed 0.3 --radius 0.5 --duration 60'
@@ -109,6 +121,18 @@ from protocol import decode_state, decode_torques, decode_traj_ref  # noqa: E402
 BAD_ARG = re.compile(r'[;&|$`<>\\\n]')
 BOOT_NEED = ('BNO085 init OK', 'Controller:', 'Boot done')
 ESP_BAD = ('POWERON', 'IMU_INIT_FAIL', 'IMU FAIL STATE')
+# No ESP32 port (Liam 02/12 at CODE local_77ce588f: "Duyệt", then "làm luôn, vậy cũng tốt"): every HIL run has the
+# DUT on the box 5 V, no USB (H7_IMU_RESET/2026-12-02_run04_chi_so, run05_cap_nap: DUT on laptop USB 1,0-2,7 % IMU rows
+# hit by an SPI4 1-bit slip, on the box 5 V 0 / 15 873). --esp-port none: no COM port, the DUT is reset by the Pi
+# GPIO27 wire (W32, open drain, hil_daemon.reset_panel), its id and state come from the WiFi log of each run
+NO_PORT = 'none'
+DUT_RESET_GPIO = 27                  # W32: Pi GPIO27 -> DUT EN (CODE_S06 run04 c2b, c2c, c8: 10/10 resets)
+DUT_RESET_LOW_S = 0.2                # as run04 c2b, c2c, c8
+DUT_RESET_OK = 'gpio27_reset done'
+# An impossible IMU value in the WiFi log (CODE 02/12 indicator of the SPI4 1-bit slip): |az| > 15 m/s^2 or
+# |gz| > 6 rad/s; clean HIL runs 0 (CLOSED_LOOP/2026-12-01_run01, run02: 0 / 6201), slip runs 1-3 % of the rows
+IMU_AZ_MAX = 15.0
+IMU_GZ_MAX = 6.0
 
 
 # ── serial capture ──
@@ -535,6 +559,47 @@ def logger_info(summary):
                 seq_holes=sum(s.get('seq_holes', 0) for s in seg))
 
 
+class NoSerial:
+    """--esp-port none: no ESP32 port is opened; no lines."""
+    port = None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def since(self, t0, t1=None):
+        return []
+
+
+def wifi_esp_window(rows, event_lines):
+    """--esp-port none: esp_window() from the WiFi log of the run instead of the serial lines. motor_on rises and
+    falls of the CSV stand for `Motor enabled` / `Motor disabled` (as esp_window: every fall but the last is
+    inside the run); POWERON = more than one ESP32 boot id (`boot=` of the #us / #gain lines); IMU_INIT_FAIL = rows
+    with imu_init not 0. Checked on CODE_S06 run05 c9c: same counts as the serial lines (1 on, off after it)."""
+    m = [int(float(r['motor_on'])) for r in rows if r.get('motor_on') not in (None, '')]
+    rises = [i for i in range(1, len(m)) if m[i - 1] == 0 and m[i] == 1]
+    falls = [i for i in range(1, len(m)) if m[i - 1] == 1 and m[i] == 0]
+    boots = {x[5:] for s in event_lines for x in s.replace(' ', ',').split(',') if x.startswith('boot=')}
+    init_bad = sum(1 for r in rows if r.get('imu_init') not in ('0', None, ''))
+    return dict(motor_disabled_inside=max(len(falls) - 1, 0), motor_enabled=len(rises),
+                off_after_on=bool(rises and falls and falls[-1] > rises[-1]),
+                bad={'POWERON': max(len(boots) - 1, 0), 'IMU_INIT_FAIL': init_bad, 'IMU FAIL STATE': 0},
+                source='wifi_log')
+
+
+def imu_bad_rows(rows):
+    """Rows of the WiFi log with an impossible IMU value (IMU_AZ_MAX, IMU_GZ_MAX)."""
+    n = 0
+    for r in rows:
+        try:
+            n += abs(float(r['az'])) > IMU_AZ_MAX or abs(float(r['gz'])) > IMU_GZ_MAX
+        except (KeyError, TypeError, ValueError):
+            continue
+    return n
+
+
 def boot_motor_on(lines):
     """I8-10: `Motor enabled` lines of the ESP32 in the --boot step (texts)."""
     return sum(1 for s in lines if 'Motor enabled' in s)
@@ -607,9 +672,11 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     return (not why), why
 
 
-def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check'):
+def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check', wifi_esp=False):
     """s06: an S06 run (--s06): the decoder also matches the H7 reports with the ESP32 events of
-    pi/<name>_esp (match_esp32), and tools/s06_esp32_check.py judges that log; any code but 0 = not clean."""
+    pi/<name>_esp (match_esp32), and tools/s06_esp32_check.py judges that log; any code but 0 = not clean.
+    wifi_esp (--esp-port none): the ESP32 checks come from the WiFi log of the run (wifi_esp_window).
+    Every run with a WiFi CSV: a row with an impossible IMU value makes it not clean (imu_bad_rows)."""
     z = np.load(os.path.join(out, 'frames', f'{name}_frames.npz'))
     ev = os.path.join(out, 'pi', f'{name}_esp', 'esp32_events.txt')
     pre = []
@@ -628,16 +695,29 @@ def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='
             probs.append(f's06_esp32_check mã {c} ({check_sub}/{name}/)')
     trk = tracking(z['t_send_ns'], z['mosi'], z['miso'])
     p = os.path.join(out, 'pi', f'{name}.csv')
-    rpm = rpm_spikes(list(csv.DictReader(open(p, encoding='utf-8')))) if os.path.exists(p) else None
+    rows = list(csv.DictReader(open(p, encoding='utf-8'))) if os.path.exists(p) else None
+    rpm = rpm_spikes(rows) if rows is not None else None
     h7 = h7_window(h7_lines) if h7_lines is not None else None
     esp = esp_window(esp_lines) if esp_lines is not None else None
+    if wifi_esp and not s06:
+        evp = p + '.events.txt'
+        evl = open(evp, encoding='utf-8', errors='replace').read().splitlines() if os.path.exists(evp) else []
+        if rows:
+            esp = wifi_esp_window(rows, evl)
+        else:
+            probs.append(f'--esp-port none: không có log WiFi pi/{name}.csv để kiểm ESP32')
     man = json.loads(str(z['manifest'])) if 'manifest' in z.files else {}
     ok, why = judge(probs, h7, esp, res.get('swa'), i8='swa_mode' in man, man=man)
+    nbad = imu_bad_rows(rows) if rows else None
+    if nbad:
+        ok = False
+        why.append(f'{nbad} dòng IMU không thể (|az| > {IMU_AZ_MAX:g} hay |gz| > {IMU_GZ_MAX:g}) trong log WiFi: '
+                   'nghi trượt bit SPI4 (DUT phải lấy nguồn 5V vỏ, không USB)')
     f = res['frames']
     return dict(name=name, clean=ok, why=why,
                 frames=dict(n=f['frames'], miso_crc_bad=f['miso_crc_bad'], empty_in_run=f['empty_in_run'],
                             unanswered=f['unanswered'], start_leftover=f.get('start_leftover')),
-                tracking=trk, rpm=rpm, h7=h7, esp32=esp, swa=res.get('swa'))
+                tracking=trk, rpm=rpm, h7=h7, esp32=esp, swa=res.get('swa'), imu_bad_rows=nbad)
 
 
 def summary_line(r):
@@ -1003,10 +1083,16 @@ def bench(a):
     except ValueError as ex:
         print(ex)
         return 2, []
+    no_port = str(a.esp_port).lower() == NO_PORT
+    if no_port and not (a.esp32_ip and a.expect_esp32 and not a.no_logger):
+        # without the port the ESP32 is seen only through its WiFi log: the logger source, the firmware id and
+        # the state checks (imu_init, motor_on) all need it
+        print('DỪNG: --esp-port none cần --esp32-ip, --expect-esp32 và log WiFi (không --no-logger)')
+        return 2, []
     os.makedirs(os.path.join(a.out, 'pi'), exist_ok=True)
     os.makedirs(os.path.join(a.out, 'frames'), exist_ok=True)
     sess = dict(started=datetime.datetime.now().isoformat(timespec='seconds'), host=a.host, pi_dir=a.pi_dir,
-                runs=[], argv=sys.argv)
+                runs=[], argv=sys.argv, esp_port=None if no_port else a.esp_port)
     rc, txt = ssh(a.host, 'cd ~/hil-framework && git status -sb | head -1 && git log -1 --format=%H', 30)
     if rc != 0:
         print(f'SSH tới Pi lỗi: {txt.strip()}')
@@ -1018,7 +1104,7 @@ def bench(a):
         return 2, []
     try:
         h7 = SerialLog(a.h7_port, os.path.join(a.out, f'h7_{a.h7_port}.txt'))
-        esp = SerialLog(a.esp_port, os.path.join(a.out, f'esp32_{a.esp_port}.txt'))
+        esp = NoSerial() if no_port else SerialLog(a.esp_port, os.path.join(a.out, f'esp32_{a.esp_port}.txt'))
     except Exception as ex:                          # serial.SerialException, OSError
         print(f'không mở được cổng serial: {ex}')
         return 2, []
@@ -1026,7 +1112,28 @@ def bench(a):
     esp.start()
     results, code = [], 0
     try:
-        if a.boot:
+        if a.boot and no_port:
+            # the Pi streams a static IMU and, 4 s in, pulls GPIO27 (W32) to reset the DUT; no boot lines are read:
+            # #fw, imu_init and motor_on are judged from the WiFi log of every run (wifi_esp_window)
+            boot_cmd = (f'mkdir -p {a.pi_dir} && cd ~/hil-framework/rpi5 && {{ python3 run_hil.py --fixed-omega 0,0,0,0 '
+                        f'--imu-static 0,0,0,9.81,0 --steps 20000 --no-traj & P=$!; sleep 4; python3 -c '
+                        f'\'import hil_daemon as d; print("gpio27_reset", d.reset_panel(gpio={DUT_RESET_GPIO}, '
+                        f'low_s={DUT_RESET_LOW_S}))\'; wait $P; }}')
+            w0 = os.path.join(a.out, 'pi', 'w0_imustatic_pi.txt')
+            t_pi = time.time()
+            p = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', a.host, boot_cmd], stdout=open(w0, 'xb'),
+                                 stderr=subprocess.STDOUT)
+            boot_rc = p.wait(timeout=120)
+            txt = open(w0, encoding='utf-8', errors='replace').read() if os.path.exists(w0) else ''
+            reset = next((s.strip() for s in txt.splitlines() if s.startswith('gpio27_reset')), None)
+            sess['boot'] = dict(mode='gpio27', t_pi=t_pi, pi_exit=boot_rc, reset=reset,
+                                note='không cổng ESP32: dòng khởi động không đọc; #fw, imu_init, motor_on kiểm ở '
+                                     'log WiFi từng lượt')
+            print(f'khởi động ESP32 (GPIO{DUT_RESET_GPIO}, không cổng): {reset or "không có dòng reset"}, '
+                  f'Pi mã {boot_rc}')
+            if reset != DUT_RESET_OK or boot_rc != 0:
+                return 2, []
+        elif a.boot:
             boot_cmd = (f'mkdir -p {a.pi_dir} && cd ~/hil-framework/rpi5 && python3 run_hil.py --fixed-omega 0,0,0,0 '
                         f'--imu-static 0,0,0,9.81,0 --steps 20000 --no-traj')
             t_pi = time.time()           # I8-10 (Codex round 2): motor check from here, not from the reset
@@ -1194,7 +1301,8 @@ def bench(a):
                 if code == 2:
                     break
                 continue
-            r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), esp.since(t0, t1 + 1.0), s06=name in s06)
+            r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), None if no_port else esp.since(t0, t1 + 1.0),
+                            s06=name in s06, wifi_esp=no_port)
             r['ssh_exit'] = rc
             r['esp32_fw'] = run_fw
             r['h7_fw'] = fw_lines([s for _, s in h7.since(t0, t1 + 1.0)])
@@ -1280,8 +1388,9 @@ def analyze_only(a):
     for n in names:
         # no PC time windows: serial logs not judged per run; an --s06 run: events matched again, s06_esp32_check
         # into chk_sub (the session's check/ kept), and the s06_logger exit code read again (T3T-7)
+        wifi = sess is not None and 'esp_port' in sess and sess['esp_port'] is None      # --esp-port none session
         r = analyze_run(a.out, n, s06=True, check_sub=chk_sub) if 's06' in runs.get(n, {}) \
-            else analyze_run(a.out, n)
+            else analyze_run(a.out, n, **({'wifi_esp': True} if wifi else {}))
         if 'boot' in runs.get(n, {}):                # R134C-10: a session made with --gain-query, checked again
             qb, qa = queries_of_run(a.out, n)        # from the saved answers (older sessions: no such record)
             r['boot'] = runs[n]['boot']
@@ -1328,7 +1437,9 @@ def main(argv=None):
     ap.add_argument('--host', default='liam-zuu@192.168.1.76')
     ap.add_argument('--pi-dir', default='~/bench', help="thư mục trên Pi (để trong nháy đơn: '~/run14')")
     ap.add_argument('--h7-port', default='COM3')
-    ap.add_argument('--esp-port', default='COM5')
+    ap.add_argument('--esp-port', default='COM5',
+                    help=f'cổng ESP32 DUT; "{NO_PORT}": không mở cổng (DUT nguồn 5V vỏ, không USB; reset bằng Pi '
+                         f'GPIO{DUT_RESET_GPIO}, kiểm #fw/imu_init/motor_on qua log WiFi), cần --esp32-ip, --expect-esp32')
     ap.add_argument('--boot', action='store_true', help='--imu-static + reset ESP32 bằng RTS trước các lượt')
     ap.add_argument('--run', action='append', default=[], metavar='TÊN=ĐỐI_SỐ', help='đối số run_hil.py của một lượt')
     ap.add_argument('--no-logger', action='store_true', help='không chạy agv_logger trên Pi')
