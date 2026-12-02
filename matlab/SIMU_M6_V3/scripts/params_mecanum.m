@@ -47,6 +47,11 @@ function params = params_mecanum()
     params.J_wheels     = [0.00209; 0.00236; 0.00204; 0.00249];   % [kg.m^2] [measured]
     params.V_batt       = 12.4;    % [V] S01 run01 mean 12.435 V [measured]
     params.motor_enable = 1;       % 1 = driver enabled, 0 = EN low (free coast)
+    % Static brake (duty 0, EN 1): tau = -brake_B*omega/(1 + brake_c*|omega|) in place of -K^2/R*omega.
+    % [measured: S01 run01 step runs + 2000 ms brake tail, drive values above held fixed;
+    % 05_DATA/results/PLANT_REFIT/2026-12-03_run01/fit_ham_params.csv, scripts/fit_ham.py]
+    params.motor.brake_B = [0.043527; 0.047457; 0.038246; 0.029456];   % [N.m.s/rad] [measured]
+    params.motor.brake_c = [0.031023; 0.030161; 0.022767; 0.011389];   % [s/rad] [measured]
     params.wheels_lifted = false;  % true = wheels off the ground (S01 bench)
     params.pwm_res   = 1024;  % PWM resolution (10-bit)
     params.deadband  = 0.02;  % PWM deadband fraction [ASSUMPTION]

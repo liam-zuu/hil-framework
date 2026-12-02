@@ -103,6 +103,14 @@ class MecanumParams:
         self.J_wheels     = np.array([0.00209, 0.00236, 0.00204, 0.00249])   # wheel+gear+rotor [kg.m^2]
         self.V_batt       = 12.4      # [V] (S01 run01 mean 12.435 V)
         self.motor_enable = 1.0       # 1 = driver enabled; 0 = EN low, motor open (free coast)
+        # Static brake (duty 0, EN 1, both half-bridges high; plant_step.brake_torque):
+        # tau = -motor_brake_B * omega / (1 + motor_brake_c * |omega|) in place of -K^2/R * omega.
+        # [measured: S01 run01 step runs with their 2000 ms brake tail, levels >= 200, both directions;
+        # only motor_brake_B, motor_brake_c fitted, all drive-mode values above held fixed;
+        # 05_DATA/results/PLANT_REFIT/2026-12-03_run01/fit_ham_params.csv (Bb_Nms, cb_s_rad),
+        # script scripts/fit_ham.py; brake scenario runs (S02 P1 H1) not in the fit]
+        self.motor_brake_B = np.array([0.043527, 0.047457, 0.038246, 0.029456])   # [N.m.s/rad]
+        self.motor_brake_c = np.array([0.031023, 0.030161, 0.022767, 0.011389])   # [s/rad]
         self.wheels_lifted = False    # True: wheels off the ground, no body coupling (S01 bench)
         self.g         = 9.81     # gravity [m/s²]
 

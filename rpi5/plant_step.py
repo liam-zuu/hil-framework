@@ -133,6 +133,17 @@ def motor_torque(u, omega, params):
     return tau * params.motor_enable      # EN = 0: open circuit, no torque, no braking
 
 
+def brake_torque(omega, params):
+    """Motor torque at duty 0 with the driver enabled (static brake: firmware motor.c holds both
+    half-bridges high). The brake damping has its own curve, -Bb omega / (1 + cb |omega|),
+    params.motor_brake_B, motor_brake_c (S01 run01, PLANT_REFIT 2026-12-03_run01); without them
+    it is the drive-mode electrical damping -K^2/R omega (the plant before 03/12)."""
+    bb = getattr(params, 'motor_brake_B', None)
+    if bb is None:
+        return -params.motor_K ** 2 / params.motor_R * omega * params.motor_enable
+    return -bb * omega / (1.0 + params.motor_brake_c * np.abs(omega)) * params.motor_enable
+
+
 def rotating_frame_torque(omega, params):
     """Generalized wheel torque of the body's rotating-frame term, ground_model 'rigid'.
 
@@ -150,6 +161,7 @@ def _dc_wheel_step(omega, u_cmd, params, rng, dt):
     """One step of the 'dc' wheel model: DC motor, viscous + Coulomb + static friction."""
     u = np.clip(u_cmd, -1.0, 1.0) * getattr(params, 'motor_polarity', 1.0)
     tau_m = motor_torque(u, omega, params)
+    tau_m = np.where(u == 0.0, brake_torque(omega, params), tau_m)   # duty 0, EN 1: static brake
     if not getattr(params, 'wheels_lifted', False):
         if params.slip.enabled:
             tau_m = _apply_slip(tau_m, omega, params, rng)
@@ -214,6 +226,9 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
     tc_f, ts, bv, jw = p.motor_Tc.tolist(), p.motor_Ts.tolist(), p.motor_b.tolist(), p.J_wheels.tolist()
     vb, en = p.V_batt, p.motor_enable
     m, iz = p.M, p.Iz
+    bb = getattr(p, 'motor_brake_B', None)          # static brake at duty 0 (brake_torque)
+    bb = (p.motor_K ** 2 / p.motor_R).tolist() if bb is None else np.broadcast_to(bb, (4,)).tolist()
+    cb = np.broadcast_to(getattr(p, 'motor_brake_c', 0.0), (4,)).tolist()
 
     xw, yw, th, vxw, vyw, wz = (float(v) for v in x[0:6])
     w = [float(v) for v in x[6:10]]
@@ -233,6 +248,8 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
             a = abs(ui) - u0[i]
             ue = (a if ui > 0.0 else -a) if a > 0.0 else 0.0
             drive = kr[i] * (vb * ue - kk[i] * wi) * en - tc
+            if ui == 0.0:                  # duty 0, EN 1: static brake
+                drive = -bb[i] * wi / (1.0 + cb[i] * abs(wi)) * en - tc
             if abs(wi) > OMEGA_EPS:
                 wn = wi + h * (drive - bv[i] * wi - (tc_f[i] if wi > 0.0 else -tc_f[i])) / jw[i]
                 if (wn > 0.0) != (wi > 0.0) and abs(drive) <= ts[i]:
