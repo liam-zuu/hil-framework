@@ -1134,3 +1134,33 @@ def test_trial_call_on_its_own_pin_is_not_a_tune_call(world, monkeypatch):
     assert not any('not on' in x for x in C.declaration_problems(kk, str(sa)))
     (sa / 'CODEX' / 'hoi_20261116_1.md').write_text(hc.build_question('đổi kp_xy?', [], []), encoding='utf-8')
     assert any('not on' in x for x in C.declaration_problems(kk, str(sa)))
+
+def test_kiem_c13_item5_spec_copy_with_crlf_is_the_commit(w0, capsys, monkeypatch):
+    """them copies the checked-out spec (core.autocrlf=true: CRLF; the real O1 file even has mixed line ends), git
+    stores LF: item 5 compares as git compares a checkout (CRLF -> LF), a changed word still fails (02/12: the real
+    mailbox S05 v3.57 and O1 v11.46 were CHUA on bc34361 only because of line ends)."""
+    repo = w0['tmp']
+    _git(repo, 'init', '-q')
+    _git(repo, 'config', 'user.email', 't@t')
+    _git(repo, 'config', 'user.name', 't')
+    _git(repo, 'config', 'core.autocrlf', 'false')
+    for rel in C.SPECS:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_bytes(b'# spec\nmot\nhai\n')
+    _git(repo, 'add', *C.SPECS)
+    _git(repo, 'commit', '-q', '-m', 'spec')
+    head = _git(repo, 'rev-parse', 'HEAD')
+    hop = w0['sa'] / 'HOP_THU'
+    (hop / os.path.basename(C.SPECS[0])).write_bytes(b'# spec\r\nmot\r\nhai\r\n')        # checkout CRLF
+    (hop / os.path.basename(C.SPECS[1])).write_bytes(b'# spec\r\nmot\nhai\r\n')          # mixed, as the real O1
+    monkeypatch.setattr(C, '_tool_version', lambda cmd: '')
+
+    def line5():
+        capsys.readouterr()
+        C.main(['--stra-a', str(w0['sa']), 'kiem-c13', '--spec-commit', head, '--khoa-commit', head,
+                '--ke-khai', str(w0['tmp'] / 'kk.yaml'), '--mien-a', str(w0['tmp'] / 'A' / 'mien_A.csv')])
+        return next(x for x in capsys.readouterr().out.splitlines() if ' 5 ' in x)
+
+    assert line5().startswith('ĐẠT ')
+    (hop / os.path.basename(C.SPECS[1])).write_bytes(b'# spec\r\nmot\nba\r\n')
+    assert line5().startswith('CHƯA')

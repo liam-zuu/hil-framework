@@ -1316,13 +1316,20 @@ def kiem_c13(a):
     for rel in SPECS:
         n = os.path.basename(rel)
         p = os.path.join(hop, n)
+        # 02/12: them copies the checked-out file (core.autocrlf=true: CRLF, the O1 file even mixed) and git stores
+        # LF, so the copy is compared with the commit as git compares a checkout: line ends CRLF -> LF on both sides.
         try:
             want = sha256_bytes(subprocess.run(['git', '-C', THESIS, 'show', f'{a.spec_commit}:{rel}'],
-                                               capture_output=True, check=True, timeout=30).stdout)
+                                               capture_output=True, check=True, timeout=30).stdout
+                                .replace(b'\r\n', b'\n'))
         except (subprocess.SubprocessError, OSError):
             want = None
-        if not os.path.isfile(p) or want is None or sha256(p) != want:
+        if not os.path.isfile(p) or want is None:
             sp.append(n)
+            continue
+        with open(p, 'rb') as f:
+            if sha256_bytes(f.read().replace(b'\r\n', b'\n')) != want:
+                sp.append(n)
     # 02/12: two commits, never one for both. --spec-commit = the spec in force (item 5); --khoa-commit = the commit
     # that locked S05 (C11; item 8). The lock must be an ancestor of the spec in force (later edits follow the lock).
     try:
