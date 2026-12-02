@@ -1,8 +1,9 @@
 """Plant part 4 (Liam 03/12 at THESIS "kêu nó làm đi"): gyro z noise with the motors turning on the
 A-K tests (rpi5/imu_model_motor.py, fwsim/s02_groupA_sim.py --imu-motor-noise).
 
-Checks: (1) the locked sources of fwsim/s04_ga.py (S03 <-> S04 fingerprint), the s03_* files,
-plant_step.py and params.py are byte for byte the blobs of 72b19fe (the base of feat/plant-imu-motor);
+Checks: (1) the part-4 commits (300a118, bb00699) touch none of the locked sources of fwsim/s04_ga.py
+(S03 <-> S04 fingerprint), the s03_* files, fwsim.py, imu_model.py, plant_step.py, params.py,
+imu_noise_replay_*.csv (their own diffs, so the check still holds on the merge with the new plant);
 (2) MotorImuNoise is ImuNoise outside the motors-turning stretches and changes only gz inside;
 (3) motor_intervals follows |setpoint| > 0 on the 50 Hz grid plus the tail; (4) the replay file
 holds only the CAR_LIFTED sources of 10, 14, 23/11 (no K session, no derived cut); (5) with the DLL,
@@ -25,7 +26,9 @@ import s02_groupA_sim as s02  # noqa: E402
 from imu_model import ImuNoise  # noqa: E402
 from imu_model_motor import MotorImuNoise, load_motor_replay, motor_intervals  # noqa: E402
 
-BASE = '72b19fe'
+PART4_COMMITS = ('300a118', 'bb00699')        # feat/plant-imu-motor, from int/h7v6-rs4 72b19fe
+PART4_FILES = {'tools/imu_noise_motor.py', 'rpi5/data/imu_noise_motor_replay_20hz.csv', 'rpi5/imu_model_motor.py',
+               'fwsim/s02_groupA_sim.py', 'fwsim/tests/test_imu_motor_noise.py'}
 HAVE_DLL = os.path.isfile(os.path.join(fwsim.HERE, 'build', 'fwsim.dll'))
 
 
@@ -43,19 +46,21 @@ def _locked_files():
     return sorted(names)
 
 
-@pytest.mark.skipif(_git('cat-file', '-e', BASE + '^{commit}').returncode != 0, reason=f'{BASE} not in this clone')
-def test_locked_sources_are_the_blobs_of_the_base():
-    files = _locked_files()
-    assert 'rpi5/imu_model.py' in files and 'fwsim/fwsim.py' in files and len(files) > 20
-    changed = []
-    for rel in files:
-        base = _git('rev-parse', f'{BASE}:{rel}')
-        assert base.returncode == 0, f'{rel} not in {BASE}'
-        work = _git('hash-object', '--', rel)          # clean filter: same normalisation as git add
-        assert work.returncode == 0, rel
-        if base.stdout.strip() != work.stdout.strip():
-            changed.append(rel)
-    assert changed == []
+@pytest.mark.parametrize('commit', PART4_COMMITS)
+def test_part4_commits_touch_no_locked_file(commit):
+    """The part-4 commits change only their own files, none of the locked ones. Checked on the commits'
+    own diffs (commit^..commit), not against fixed blobs: the plant batch merged with part 4 (GON, CHIEU,
+    HAM) changes fwsim.py, plant_step.py, params.py on purpose (CODE 03/12). Evidence of the first form
+    (every locked blob equal to 72b19fe on bb00699, pytest exit 0): commit message of this test's change."""
+    if _git('cat-file', '-e', commit + '^{commit}').returncode != 0:
+        pytest.skip(f'{commit} not in this clone')
+    r = _git('diff', '--name-only', f'{commit}^', commit)
+    assert r.returncode == 0, r.stderr
+    touched = set(r.stdout.split())
+    assert touched and touched <= PART4_FILES, sorted(touched - PART4_FILES)
+    locked = set(_locked_files())
+    assert 'rpi5/imu_model.py' in locked and 'fwsim/fwsim.py' in locked and len(locked) > 20
+    assert touched.isdisjoint(locked)
 
 
 def _intervals_ok(iv):
