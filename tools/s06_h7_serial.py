@@ -730,7 +730,8 @@ def main(argv=None) -> int:
     ap.add_argument('log')
     ap.add_argument('--out', required=True)
     ap.add_argument('--f-real-mhz', type=float, default=None,
-                    help='tần số H7 đo được của chính lượt; bỏ trống = dải X22 [478; 486] MHz')
+                    help='tần số H7 của chính lượt (đoạn khớp dài nhất, frames_summary.json của s06_frames_decode); '
+                         'phải trong dải K12 480 MHz ± 100 ppm; bỏ trống = tính trên cả dải K12')
     ap.add_argument('--all-blocks', action='store_true', help='lấy mọi khối T10, không cắt theo link up/lost')
     ap.add_argument('--load-schedule', default=None,
                     help='file lịch của lượt (s06_load_schedule.py): báo riêng khối tải nặng và nhóm A (spec 2.2)')
