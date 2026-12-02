@@ -298,3 +298,32 @@ def test_s6k5_16_counter_that_is_not_a_count_is_data_loss(tmp_path, key, val):
     r = t2.check_run(p)
     assert r['status'] == 'fail_data_loss' and any(x.startswith(f'.json {key} = ') for x in r['meta_mismatch'])
     assert t2.main([p]) == 1
+
+
+def _esp_run(tmp_path, t0_us, t1_us, off=-2e6, rate=1.00002):
+    """esp32_events.txt with #run_start/#run_end at Pi times t0_us, t1_us (ESP32 clock = (t_pi - off) / rate) and
+    the clock.json of s06_clock_sync for it."""
+    to_esp = lambda t: (t - off) / rate                                             # noqa: E731
+    ev = tmp_path / 'esp32_events.txt'
+    ev.write_text(f'{int(t0_us)}\t#run_start,run=1,timestamp_us={int(to_esp(t0_us))},qseq=0\n'
+                  f'{int(t1_us)}\t#run_end,run=1,timestamp_us={int(to_esp(t1_us))},qseq=1\n')
+    cj = tmp_path / 'clock.json'
+    cj.write_text(json.dumps(dict(offset_us=off, rate=rate, ma=0, esp32_events_abs=os.path.abspath(ev),
+                                  frames_abs='x')))
+    return str(ev), str(cj)
+
+
+def test_s6k5_11_scored_steps_inside_the_esp32_run(tmp_path):
+    # S6K5-11 (Sol round 5): the scored steps of a s06_load run lie inside #run_start..#run_end of the ESP32 log
+    p = write(tmp_path, n=40_000)
+    r = t2.check_run(p, min_scored_s=0)
+    s0, s1 = r['scored_span_us']
+    assert s0 == pytest.approx(5_000_000 + 10_000_000.0) and s1 == pytest.approx(5_000_000 + 40_000_000.0)
+    ev, cj = _esp_run(tmp_path, 5_000_000 + 2e6, s1 + 5e6)
+    assert t2.main([p, '--min-scored-s', '0', '--esp32-events', ev, '--clock-json', cj]) == 0
+    ev, cj = _esp_run(tmp_path, 5_000_000 + 2e6, s1 - 5e6)                           # ESP32 run ends before
+    out = str(tmp_path / 'o.json')
+    assert t2.main([p, '--min-scored-s', '0', '--esp32-events', ev, '--clock-json', cj, '--out', out]) == 3
+    assert json.load(open(out, encoding='utf-8'))['total']['esp32_cover']['ok'] is False
+    assert t2.main([p, '--min-scored-s', '0', '--esp32-events', ev]) == 2                # both or none
+    assert t2.main([p, p, '--min-scored-s', '0', '--esp32-events', ev, '--clock-json', cj]) == 2

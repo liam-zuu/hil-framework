@@ -83,6 +83,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import s02_plan  # noqa: E402
+import s06_stream as stm  # noqa: E402
 
 PERIOD_US = 1000.0
 DISCARD_S = 10.0
@@ -245,6 +246,7 @@ def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, pe
     n = len(sc)
     res['steps_scored'] = n
     res['scored_s'] = float((ts[sc[-1]] - ts[sc[0]]) / 1e6 + period_us / 1e6) if n else 0.0
+    res['scored_span_us'] = [float(ts[sc[0]]), float(ts[sc[-1]] + period_us)] if n else None   # S6K5-11, Pi clock
     lat = td[sc] - ts[sc]
     st = t0[sc] - ts[sc]
     # S13: clock resolution of the timestamps (the .json) as the measurement uncertainty: definitely late
@@ -300,8 +302,26 @@ def main(argv=None) -> int:
     ap.add_argument('--score-s', type=float, default=None)
     ap.add_argument('--cluster-gap-steps', type=int, default=CLUSTER_GAP_STEPS)
     ap.add_argument('--out', default=None)
+    # S6K5-11 (Sol vòng 5 S06): the scored steps of a s06_load run must lie inside the ESP32 run (#run_start ..
+    # #run_end of s06_logger, put on the Pi clock by the marker clock of the same run); one steps.csv only
+    ap.add_argument('--esp32-events', default=None, help='esp32_events.txt của chính lượt (S6K5-11)')
+    ap.add_argument('--clock-json', default=None, help='clock.json của s06_clock_sync.py cho chính lượt (S6K5-11)')
     a = ap.parse_args(argv)
     try:
+        esp_win = None
+        if (a.esp32_events is None) != (a.clock_json is None):
+            raise ValueError('--esp32-events và --clock-json đi cùng nhau')
+        if a.clock_json:
+            if len(a.csv) != 1:
+                raise ValueError('--clock-json chỉ cho một steps.csv (một lượt s06_load)')
+            a.clock_affine = None
+            err = stm.apply_clock_json(a, None, a.esp32_events)
+            if err:
+                raise ValueError(err)
+            mk = stm.run_marks(a.esp32_events)
+            stm.require_run(mk)
+            off, rate = a.clock_affine
+            esp_win = [off + rate * float(mk[k]['kv']['timestamp_us']) for k in ('run_start', 'run_end')]
         if a.min_total_s is not None:
             # [S6G-15] one file per run: the same file twice is a command error (CB1)
             seen = {}
@@ -321,9 +341,19 @@ def main(argv=None) -> int:
                     if v in logs:
                         raise ValueError(f"{r['file']}: --step-log {v} giống {logs[v]} (một bài tính hai lần)")
                     logs[v] = r['file']
+    except stm.RunProblem as ex:
+        return stm.report_run_problem(ex)
     except (OSError, ValueError, KeyError) as ex:
         print(f'lỗi đầu vào: {ex}', file=sys.stderr)
         return 2
+    esp_cover = None
+    if esp_win is not None:
+        sp = runs[0].get('scored_span_us')
+        esp_cover = dict(esp32_run_pi_us=esp_win, scored_span_us=sp,
+                         ok=bool(sp and esp_win[0] <= sp[0] and sp[1] <= esp_win[1]))
+        if not esp_cover['ok']:
+            runs[0]['notes'].append('đoạn chấm không nằm trọn trong lượt ESP32 (#run_start..#run_end đã căn theo '
+                                    'chân đánh dấu): không đủ điều kiện (S6K5-11)')
     counted = [r for r in runs if r['status'] in ('pass', 'fail', 'inconclusive')
                and (a.min_total_s is None or not r['s02_identity'])]
     n_sc = sum(r['steps_scored'] for r in counted)
@@ -340,7 +370,8 @@ def main(argv=None) -> int:
                          for s in ('pass', 'fail', 'fail_data_loss', 'too_short', 'inconclusive')},
                  scored_s=s_sc, min_total_s=a.min_total_s, total_steps_scored=n_sc, min_total_steps=need_steps,
                  not_s02_runs=not_s02,
-                 total_too_short=a.min_total_s is not None and n_sc < need_steps)
+                 total_too_short=a.min_total_s is not None and n_sc < need_steps,
+                 esp32_cover=esp_cover)
     if total['total_too_short']:
         print(f"Tổng chấm {n_sc} bước < {need_steps} bước (--min-total-s {a.min_total_s:g} s)")
     for r in runs:
@@ -365,9 +396,10 @@ def main(argv=None) -> int:
     if st['fail'] or st['fail_data_loss']:
         print('#ket_qua,ma=1')
         return 1
-    if st['too_short'] or st['inconclusive'] or total['total_too_short'] or not_s02:
+    cover_bad = esp_cover is not None and not esp_cover['ok']
+    if st['too_short'] or st['inconclusive'] or total['total_too_short'] or not_s02 or cover_bad:
         print('#ket_qua,ma=3,ly_do=' + ('khong_du_dieu_kien' if (st['too_short'] or total['total_too_short']
-                                                                 or not_s02) else 'chua_ket_luan'))
+                                                                 or not_s02 or cover_bad) else 'chua_ket_luan'))
         return 3
     print('#ket_qua,ma=0')
     return 0
