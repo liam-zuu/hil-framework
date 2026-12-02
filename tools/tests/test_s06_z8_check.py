@@ -493,3 +493,19 @@ def test_s6k02_t3_has_no_pwm_task():
     # S6K-02 (K22, Liam 02/12 at THESIS: "Sửa bảng về PWM 0 (Recommended)"): the s06_load profile t3 does not chop PWM
     # (AGV b172222 src/s06/s06_load.c 735-746), so T3 has no PWM interval to score (it was a sure code 3)
     assert z8.TASKS['T3'] == ('relay', 'imu')
+
+
+def test_s6k5_10_pwm_time_scored_is_reported():
+    # S6K5-10 (Sol round 5, indicator only): the part of the heavy span with a scored PWM print interval
+    rows = [dict(wheel=z8.WHEELS[0], t_env_start_us=0, t_env_end_us=600, verdict='pass'),
+            dict(wheel=z8.WHEELS[0], t_env_start_us=500, t_env_end_us=800, verdict='fail'),
+            dict(wheel=z8.WHEELS[0], t_env_start_us=800, t_env_end_us=1000, verdict='excluded_change'),
+            dict(wheel=z8.WHEELS[1], t_env_start_us=-100, t_env_end_us=300, verdict='pass')]
+    f = z8.pwm_time_scored(rows, 0.0, 1000.0)
+    assert f[z8.WHEELS[0]] == 0.8 and f[z8.WHEELS[1]] == 0.3 and f[z8.WHEELS[2]] == 0.0
+
+
+def test_s6k5_10_clean_run_reports_the_fraction(clean):
+    code, s = clean
+    assert code == 0 and set(s['pwm_time_scored_frac']) == set(z8.WHEELS)
+    assert all(0.5 < v <= 1.0 for v in s['pwm_time_scored_frac'].values()), s['pwm_time_scored_frac']
