@@ -125,14 +125,17 @@ def test_status_unclosed_run(f, tmp_path, capsys):
 
 def test_required_tools_are_the_spec_table():
     # spec 3.1 CB3 (Liam 30/10 "Ghi vào spec"); T1, T10 share the T2 run
+    # v3.7 K11 (S6K-01): Z8 on every run with a heavy block (T2 shared with T1, T10; T3, T3b, T4, T5, T6),
+    # la_duty on T6 (u_duty only from a la_duty code-0 run)
+    z8 = 's06_z8_check.py'
     t2 = ['s06_t2_check.py', 's06_t1_check.py', 's06_h7_serial.py', 's06_load_activity.py', 's06_esp32_check.py',
-          's06_relay_check.py']
+          's06_relay_check.py', z8]
     assert sr.required_tools() == {
-        'T1': t2, 'T2': t2, 'T10': t2, 'T3b': ['t3b_score.py', 's06_esp32_check.py'],
-        'T4': ['s06_t4_values.py', 's06_esp32_check.py'], 'T5': ['s06_t5_score.py', 's06_esp32_check.py'],
-        'T6': ['s06_t6_check.py', 's06_esp32_check.py'],
+        'T1': t2, 'T2': t2, 'T10': t2, 'T3b': ['t3b_score.py', 's06_esp32_check.py', z8],
+        'T4': ['s06_t4_values.py', 's06_esp32_check.py', z8], 'T5': ['s06_t5_score.py', 's06_esp32_check.py', z8],
+        'T6': ['s06_t6_check.py', 's06_la_duty.py', 's06_esp32_check.py', z8],
         'CB5': ['s06_t2_check.py', 's06_esp32_check.py', 's06_frames_decode.py', 's06_enc_alive.py'],
-        'T3': ['s06_t3_score.py', 's06_esp32_check.py']}                # CB3 17/11 (THESIS 6102a2b6)
+        'T3': ['s06_t3_score.py', 's06_esp32_check.py', z8]}            # CB3 17/11 (THESIS 6102a2b6)
 
 
 def test_every_required_tool_closes_the_run(f, tmp_path, capsys):
@@ -143,6 +146,9 @@ def test_every_required_tool_closes_the_run(f, tmp_path, capsys):
     code, out = status(f, capsys)
     assert code == 1 and 'thiếu kết quả s06_esp32_check' in out and 'thiếu kết quả t3b' not in out
     assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_esp32_check.py') == 0  # with or without .py
+    code, out = status(f, capsys)
+    assert code == 1 and 'thiếu kết quả s06_z8_check' in out                    # v3.7 K11: Z8 too
+    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_z8_check') == 0
     assert status(f, capsys)[0] == 0
 
 
@@ -161,7 +167,7 @@ def test_test_without_a_list_stays_open(f, tmp_path, capsys, test):
 def test_close_rule_by_code(f, tmp_path, capsys, line, closed):
     # CB3 (6): mã 0, 1 and 3 (a) close; 3 (b), (c) only with the cause and evidence typed by the person
     opened(f, test='T6')
-    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_esp32_check') == 0
+    all_tools(f, tmp_path, 'T6', skip=('s06_t6_check.py',))
     assert result(f, tmp_path, line, tool='s06_t6_check') == 0
     code, out = status(f, capsys)
     assert (code == 0) == closed
@@ -202,8 +208,10 @@ def test_better_result_does_not_replace_a_bad_one_without_a_reason(f, tmp_path, 
     assert status(f, capsys)[0] == 1
     assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_t6_check.py') == 0
     assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_esp32_check') == 0
+    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_la_duty') == 0
+    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_z8_check') == 0
     code, out = status(f, capsys)
-    assert code == 1 and 'chưa ghi nhóm nguyên nhân' in out and len(rows(f)) == 5
+    assert code == 1 and 'chưa ghi nhóm nguyên nhân' in out and len(rows(f)) == 9
     assert out.count('s06_t6_check') >= 2                                        # status prints every row
 
 
@@ -212,6 +220,8 @@ def test_rescore_with_reason_and_change_replaces(f, tmp_path, capsys):
     all_tools(f, tmp_path, 'T6', text='#ket_qua,ma=3,ly_do=thieu_bang_chung\n')
     assert rescore(f, tmp_path, '#ket_qua,ma=0\n') == 0
     assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_esp32_check') == 0
+    assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_la_duty') == 0
+    assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_z8_check') == 0
     code, out = status(f, capsys)
     assert code == 0 and '[chấm lại: sửa bộ đọc; đã đổi: abc123, lệnh mới]' in out
 
