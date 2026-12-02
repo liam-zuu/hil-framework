@@ -936,7 +936,9 @@ def test_trace_simulate_runs(variants):
     assert np.any(d == 1) and np.any(d == -1) and np.count_nonzero(still == 1) > 1   # entry, exit, hold
     sim.vet.clear()
     d0 = s03_defaults(sim)
-    log, ilim, res = s03_run(sim, 0.8, (d0[0], 1500.0) + d0[2:])
+    # Level 1.0 since 03/12: with the low-duty knee of the plant the 0.8 run no longer reaches the
+    # clamp (probe 03/12: 0.8 -> 0 kep ticks, 1.0 -> 155); the test needs a run that flags.
+    log, ilim, res = s03_run(sim, 1.0, (d0[0], 1500.0) + d0[2:])
     assert len(sim.vet) == len(log['t'])
     for k in range(len(log['t'])):
         assert list(log['kep'][k]) == kep_theo_vet(sim.vet[k])
