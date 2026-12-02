@@ -98,15 +98,22 @@ class MecanumParams:
         # 2026-12-03_run02_RR_sau_boi_tron, fit PLANT_CHIEU/2026-12-03_run02_RR,
         # matlab/identification/s01_refit_rr.py]; K, R, J of RR still S01 run01.
         # RR before: u0 0.05413, Tc 0.02433, b 0.00175, Ts 0.06083, knee 0.21, u_z 0.0170 / 0.1680.
+        # J, b, Tc of all four wheels since 03/12 (set A+J, CODE 03/12 after L187): J from the t63 of the
+        # steps at levels >= 400 (FL FR RL S01 run01, RR run02), b = (b/J) J, Tc = (Tc/J) J with b/J, Tc/J
+        # from the coast runs; Ts = Ts/Tc of the knee fit (2.5; RR 2.75) x Tc [measured: fit
+        # 05_DATA/results/PLANT_CHIEU/2026-12-03_run03_C/u0_xint (variant CJ), matlab/identification/
+        # s01_fit_dir.py; chosen out of sample, eval_ngoai_mau_out.txt]. K, R, u0, knee, u_z unchanged.
+        # Before (A, c918a2c): J 0.00209 0.00236 0.00204 0.00249, b 0.00062 0.00081 0.00074 0.00180,
+        # Tc 0.02394 0.02738 0.02347 0.02595, Ts 0.05985 0.06845 0.05868 0.07135.
         self.motor_model  = 'dc'
         self.motor_K      = np.array([0.30394, 0.32210, 0.30917, 0.28811])   # [V.s/rad] = [N.m/A]
         self.motor_R      = np.array([3.31, 3.38, 3.73, 3.95])               # [ohm]
         self.motor_u0     = np.array([0.05223, 0.03170, 0.03574, 0.06842])   # duty offset (brush drop etc.)
-        self.motor_Tc     = np.array([0.02394, 0.02738, 0.02347, 0.02595])   # Coulomb friction [N.m]
+        self.motor_Tc     = np.array([0.02298, 0.02579, 0.02141, 0.02045])   # Coulomb friction [N.m]
         # Static breakaway torque [N.m] = 2.5 x motor_Tc since 03/12 (low-duty knee below); RR 2.75 x Tc (run02 fit).
         # [measured: S01 run01 steps PWM 50-200, fit 05_DATA/results/PLANT_CHIEU/2026-12-03_run01,
         # matlab/identification/s01_fit_knee.py]; was 0.11878 0.14760 0.10489 0.08129 (u_start rule)
-        self.motor_Ts     = np.array([0.05985, 0.06845, 0.05868, 0.07135])
+        self.motor_Ts     = np.array([0.05745, 0.06447, 0.05351, 0.05625])
         # Low-duty knee and dead zone by direction (Liam 03/12 at THESIS: plant change before the
         # main numbers, part 2). a = |duty|: a >= motor_knee_u -> a - u0 as before (tau, gain
         # unchanged); below, a straight line from (u_z, 0) to (motor_knee_u, motor_knee_u - u0);
@@ -115,8 +122,8 @@ class MecanumParams:
         self.motor_knee_u = np.array([0.21, 0.21, 0.21, 0.30])   # RR 0.30 (run02 fit, grid edge 0.19-0.30)
         self.motor_uz_pos = np.array([0.1510, 0.1405, 0.1155, 0.0080])
         self.motor_uz_neg = np.array([0.1135, 0.1210, 0.1205, 0.1075])
-        self.motor_b      = np.array([0.00062, 0.00081, 0.00074, 0.00180])   # viscous [N.m.s/rad]
-        self.J_wheels     = np.array([0.00209, 0.00236, 0.00204, 0.00249])   # wheel+gear+rotor [kg.m^2]
+        self.motor_b      = np.array([0.0005861, 0.0007324, 0.000644, 0.001416])   # viscous [N.m.s/rad]
+        self.J_wheels     = np.array([0.002009, 0.002216, 0.001853, 0.001963])   # wheel+gear+rotor [kg.m^2]
         self.V_batt       = 12.4      # [V] (S01 run01 mean 12.435 V)
         self.motor_enable = 1.0       # 1 = driver enabled; 0 = EN low, motor open (free coast)
         self.wheels_lifted = False    # True: wheels off the ground, no body coupling (S01 bench)
