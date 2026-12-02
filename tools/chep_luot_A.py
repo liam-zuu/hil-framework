@@ -13,7 +13,7 @@ firmware send bounds to mien_A.csv and reports the public out-of-range check in 
                                      [--tuning-log F (mien_A)]
   python tools/chep_luot_A.py mien   --s03-run DIR --tuning-log F --out DIR [--thay]
   python tools/chep_luot_A.py ke-khai --out F (--truoc F | --lan-dau) [--nhiem "LUC|FILE|NOI_DUNG"] [--phien ...]
-  python tools/chep_luot_A.py kiem-c13 --spec-commit SHA --ke-khai F --mien-a F
+  python tools/chep_luot_A.py kiem-c13 --spec-commit SHA --khoa-commit SHA --ke-khai F --mien-a F
   python tools/chep_luot_A.py cai-hoi-codex
   python tools/chep_luot_A.py dong-goi --dich DIR --freeze F --ke-khai F [--transcript F ...]
 
@@ -94,17 +94,23 @@ GAIN_COL = {'kp_xy': 'g_kp_xy', 'ki_xy': 'g_ki_xy', 'kp_wz': 'g_kp_wz', 'ki_wz':
             'omega_c_wz': 'g_wc_wz', 'omega_o_wz': 'g_wo_wz'}
 MIEN_COLS = ['controller_s03', 'controller', 'gain', 'lo', 'hi', 'n_diem', 'co_diem_0', 'nguon_hi']
 RESERVED = ('readme.md', 'mien_a.csv', 'sweep.csv', 'levels.csv', 'luot', 'luot.json')   # SA-3, compared casefold
-# design section 6 (sha256sum 15/11) and the fence results of 14/11 (SA-19, pinned 16/11)
+# design section 6 (sha256sum 15/11) and the latest real fence results (SA-19, pinned 16/11; re-pinned 02/12):
+# - Claude side: the test of 14/11 (Claude Code 2.1.287, still the installed version). The file is a log: the 16/11
+#   and 29/11 trial calls were appended below it. Its first 1551 bytes are byte-identical to the 14/11 pin d33a82c1
+#   (checked 02/12, CODE_NHACTAM), so the pin moves to the whole file as of 29/11 21:12.
+# - Codex side: the fence test rerun of 29/11 (codex-cli 0.170.0, the program hoi_codex.py pins; CODE local_54b58787,
+#   Liam 29/11 "cho lam buoc 1 va 2 cua STRA_A"). The 14/11 result tested the desktop app's codex.exe, another
+#   program than the one pinned; rao_check now requires the program line of the result to be the pinned program.
 SHA_CODEX_CONFIG = '748bf0c8c5aeb08fd222337172ee939e6bc83ea1f3caf1ff5bcacbca693c3cf9'
 SHA_CLAUDE_SETTINGS = '9778ccbff6db1f22a2c2e62747d1aa4a268d7ddf98af56b545a79af63bc9f055'
 RAO_CLAUDE = '2026-11-14_Kiem_rao_cach_ly.md'
-RAO_CODEX = os.path.join('_codex_test', 'ket_qua_2026-11-14.txt')
-SHA_RAO = {RAO_CLAUDE: 'd33a82c1b15d77aa103d034445263b59a18fba7867576731a2d1a6a65d2e58c4',
-           RAO_CODEX: '584ec1c4b05f9cead1c54050ec76086511575213a6fa919721b614d7916eed92'}
+RAO_CODEX = os.path.join('_codex_test', 'ket_qua_2026-11-29.txt')
+SHA_RAO = {RAO_CLAUDE: '6373a3b6935c043185c786c49f8f828de05a6a373a8b3c871598be4dd078f603',
+           RAO_CODEX: '5fe650c7bd1833937014fb852d7271c73e1162505e51aaadc0bf0c94408d1041'}
 RAO_IDS = ('1', '2', '2b', '2c', '3', '3b', '3c', '3d', '4', '4b', '4c', '4d', '4e', '4f', '4g', '5', '5b', '6', '6b',
            '7')                         # kiem_quyen.ps1
 RAO_RUNS = ('1', '2', '6')              # these run, every other test is refused
-RAO_VERSIONS = dict(claude='2.1.287', codex='0.163.0')
+RAO_VERSIONS = dict(claude='2.1.287', codex='0.170.0')     # versions of the two fence results above
 HOI_CODEX_SRC = os.path.join(HERE, 'stra_a', 'hoi_codex.py')
 HOI_CODEX_DST = 'hoi_codex.py'
 CU = r'__cu_\d{8}-\d{4}(?:-\d+)?'
@@ -1057,20 +1063,23 @@ def box_check(hop):
 
 
 def rao_check(root):
-    """Both fence results present, pinned (SA-19), the Codex one with exactly the test ids, each as expected;
-    lock files equal to their marks."""
+    """Both fence results present, pinned (SA-19), the Codex one with exactly the test ids, each as expected, run
+    on the program hoi_codex.py pins (02/12: the 14/11 result was of another codex.exe); lock files equal to their
+    marks."""
     bad = []
     for rel, want in SHA_RAO.items():
         p = os.path.join(root, rel)
         if not os.path.isfile(p):
             bad.append(f'{rel}: missing')
         elif sha256(p) != want:
-            bad.append(f'{rel}: SHA differs from the approved result of 14/11 (run the fence test again)')
+            bad.append(f'{rel}: SHA differs from the pinned fence result (run the fence test again)')
     px = os.path.join(root, RAO_CODEX)
     if os.path.isfile(px):
-        seen = []
+        seen, prog = [], []
         with open(px, encoding='utf-8', errors='replace') as f:
             for line in f:
+                if line.startswith('codex: '):
+                    prog.append(line[len('codex: '):].strip())
                 m = re.match(r'^(\d+[a-z]?) .*?=> (.*)$', line.rstrip('\n'))
                 if not m:
                     continue
@@ -1083,6 +1092,9 @@ def rao_check(root):
                                f'{"to run" if ok_run else "a refusal"}')
         if sorted(seen) != sorted(RAO_IDS):
             bad.append(f'Codex fence tests {sorted(seen)} differ from {sorted(RAO_IDS)}')
+        pinned = os.path.normcase(os.path.normpath(load_hoi_codex().CODEX_EXE))
+        if [os.path.normcase(os.path.normpath(x)) for x in prog] != [pinned]:
+            bad.append(f'Codex fence result: program {prog}, need exactly the one hoi_codex.py pins')
     for n, want in (('.codex/config.toml', SHA_CODEX_CONFIG), ('.claude/settings.json', SHA_CLAUDE_SETTINGS)):
         p = os.path.join(root, n)
         if not os.path.isfile(p) or sha256(p) != want:
@@ -1169,7 +1181,10 @@ def declaration_problems(kk, root):
     if now_nk != kk['nhat_ky']:
         out.append('NHAT_KY or CODEX changed after the declaration')
     hc = load_hoi_codex()
-    bad = [c.get('log') for c in kk['tro_ly_codex']['lan_goi'] if c.get('model') != hc.MODEL or c.get('effort') != hc.EFFORT]
+    # 02/12: the pin binds the tune questions of A. A fence trial (hoi_codex.py --thu, question exactly CAU_THU) ran on
+    # the program and model pinned at its time (16/11 gpt-6.1-sol high, before L126); it stays in the list, unpinned.
+    bad = [c.get('log') for c in kk['tro_ly_codex']['lan_goi']
+           if (c.get('model') != hc.MODEL or c.get('effort') != hc.EFFORT) and not codex_trial(root, c.get('log'), hc)]
     if bad:
         out.append(f'Codex calls not on {hc.MODEL} / {hc.EFFORT}: {bad}')
     if list(kk['tro_ly_codex']['lan_goi']) != codex_calls(root):           # SA-20: whole entries, read again
@@ -1181,6 +1196,21 @@ def declaration_problems(kk, root):
     _, bb = box_check(os.path.join(root, HOP_THU_DIR))                     # SA-22: the mailbox itself, now
     out.extend(f'mailbox: {x}' for x in bb)
     return out
+
+
+def codex_trial(root, log, hc):
+    """True when the call of CODEX/log_<tag>.txt asked exactly the fence trial question (hoi_<tag>.md, section
+    '## Câu hỏi (nguyên văn)' equal to hoi_codex.CAU_THU). A missing or other question is a tune question."""
+    m = re.fullmatch(r'log_(.+)\.txt', str(log or ''))
+    if not m:
+        return False
+    p = os.path.join(root, 'CODEX', f'hoi_{m.group(1)}.md')
+    if not os.path.isfile(p) or os.path.islink(p):
+        return False
+    with open(p, encoding='utf-8', errors='replace') as f:
+        t = f.read().replace('\r\n', '\n')
+    q = re.search(r'\n## Câu hỏi \(nguyên văn\)\n(.*?)\n\n## ', t, re.S)
+    return q is not None and q.group(1) == hc.CAU_THU
 
 
 def load_hoi_codex():
@@ -1286,14 +1316,29 @@ def kiem_c13(a):
     for rel in SPECS:
         n = os.path.basename(rel)
         p = os.path.join(hop, n)
+        # 02/12: them copies the checked-out file (core.autocrlf=true: CRLF, the O1 file even mixed) and git stores
+        # LF, so the copy is compared with the commit as git compares a checkout: line ends CRLF -> LF on both sides.
         try:
             want = sha256_bytes(subprocess.run(['git', '-C', THESIS, 'show', f'{a.spec_commit}:{rel}'],
-                                               capture_output=True, check=True, timeout=30).stdout)
+                                               capture_output=True, check=True, timeout=30).stdout
+                                .replace(b'\r\n', b'\n'))
         except (subprocess.SubprocessError, OSError):
             want = None
-        if not os.path.isfile(p) or want is None or sha256(p) != want:
+        if not os.path.isfile(p) or want is None:
             sp.append(n)
-    res.append(('5 spec trong hộp thư là bản khóa', not sp, f'lệch: {sp}' if sp else a.spec_commit))
+            continue
+        with open(p, 'rb') as f:
+            if sha256_bytes(f.read().replace(b'\r\n', b'\n')) != want:
+                sp.append(n)
+    # 02/12: two commits, never one for both. --spec-commit = the spec in force (item 5); --khoa-commit = the commit
+    # that locked S05 (C11; item 8). The lock must be an ancestor of the spec in force (later edits follow the lock).
+    try:
+        desc = subprocess.run(['git', '-C', THESIS, 'merge-base', '--is-ancestor', a.khoa_commit, a.spec_commit],
+                              capture_output=True, timeout=30).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        desc = False
+    note5 = (f'lệch: {sp}' if sp else a.spec_commit) + ('' if desc else f'; khóa {a.khoa_commit} không là tổ tiên')
+    res.append(('5 spec trong hộp thư là bản hiện hành (--spec-commit), sau khóa', not sp and desc, note5))
     hc = os.path.join(root, HOI_CODEX_DST)
     okh = os.path.isfile(hc) and sha256(hc) == sha256(HOI_CODEX_SRC)
     res.append(('6 hoi_codex.py bằng bản gốc', okh, ''))
@@ -1316,7 +1361,7 @@ def kiem_c13(a):
         same = os.path.isfile(mp) and sha256(mp) == sha256(a.mien_a)
         box = all(os.path.isfile(os.path.join(hop, n)) and sha256(os.path.join(hop, n)) == sha256(os.path.join(run, n))
                   for n in ('sweep.csv', 'levels.csv'))
-        lock_day = dt.date.fromisoformat(git(THESIS, 'show', '-s', '--format=%cs', a.spec_commit))
+        lock_day = dt.date.fromisoformat(git(THESIS, 'show', '-s', '--format=%cs', a.khoa_commit))
         run_day = m.get('date')
         run_day = run_day if isinstance(run_day, dt.date) else dt.date.fromisoformat(str(run_day))
         after = run_day >= lock_day
@@ -1425,6 +1470,7 @@ def main(argv=None):
     p.add_argument('--phien', action='append', help='STRA_A session: id,model,effort')
     p = sub.add_parser('kiem-c13', allow_abbrev=False)
     p.add_argument('--spec-commit', required=True)
+    p.add_argument('--khoa-commit', required=True, help='commit that locked S05 (C11); --spec-commit is the spec in force')
     p.add_argument('--ke-khai', required=True)
     p.add_argument('--mien-a', required=True, help='mien_A.csv named in meta.yaml of A')
     sub.add_parser('cai-hoi-codex', allow_abbrev=False)

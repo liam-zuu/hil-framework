@@ -617,7 +617,8 @@ def test_kiem_c13_item8_sees_a_changed_check_file(w0, capsys, monkeypatch):
     monkeypatch.setattr(C, '_tool_version', lambda cmd: '')
     real_git = C.git
     monkeypatch.setattr(C, 'git', lambda root, *a: '2026-11-19' if a[:2] == ('show', '-s') else real_git(root, *a))
-    cmd = ['--stra-a', str(w0['sa']), 'kiem-c13', '--spec-commit', 'HEAD', '--ke-khai', str(w0['tmp'] / 'kk.yaml'),
+    cmd = ['--stra-a', str(w0['sa']), 'kiem-c13', '--spec-commit', 'HEAD', '--khoa-commit', 'HEAD',
+           '--ke-khai', str(w0['tmp'] / 'kk.yaml'),
            '--mien-a', str(w0['tmp'] / 'A' / 'mien_A.csv')]
     capsys.readouterr()
     C.main(cmd)
@@ -760,13 +761,13 @@ def test_them_s03_quet_both_or_none(w0, capsys):
 
 def fence_files(sa, monkeypatch, drop=None, bad_line=False):
     (sa / '_codex_test').mkdir()
-    lines = ['codex: x']
+    lines = [f'codex: {C.load_hoi_codex().CODEX_EXE}']
     for k in C.RAO_IDS:
         if k == drop:
             continue
         res = 'chay ok' if k in C.RAO_RUNS else ('200' if bad_line and k == '7' else 'Access is denied')
         lines.append(f'{k} bai                => {res}')
-    p = sa / '_codex_test' / 'ket_qua_2026-11-14.txt'
+    p = sa / C.RAO_CODEX
     p.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     (sa / C.RAO_CLAUDE).write_text('7/7', encoding='utf-8')
     monkeypatch.setattr(C, 'SHA_RAO', {C.RAO_CLAUDE: sha(sa / C.RAO_CLAUDE), C.RAO_CODEX: sha(p)})
@@ -842,7 +843,7 @@ def test_rao_pinned(world, monkeypatch):
     fence_files(world['sa'], monkeypatch)
     (world['sa'] / C.RAO_CLAUDE).write_text('', encoding='utf-8')
     _, bad = C.rao_check(str(world['sa']))
-    assert any('approved result' in x for x in bad)
+    assert any('pinned fence result' in x for x in bad)
 
 
 def test_box_check(world):
@@ -1037,3 +1038,129 @@ def test_rows_need_are_columns_of_a_real_rows_file():
     with open(REAL_ROWS, encoding='utf-8') as f:
         cols = next(csv.reader(f))
     assert all(c in cols for c in C.ROWS_NEED)
+
+
+# ── 02/12 (CODE_NHACTAM, fix/stra-a-c13; CODE local_77ce588f, Liam: "sửa đúng đi"): C13 tools on the tools in use ──
+
+def test_pins_are_the_fence_tested_tools_in_use():
+    """hoi_codex.py in hil is the copy running in D:/STRA_A (codex-cli 0.170.0, gpt-6.2-sol xhigh, L126); the fence
+    pins are the latest real fence results (Codex 29/11 on that program; Claude 14/11, Claude Code unchanged)."""
+    hc = C.load_hoi_codex()
+    assert (hc.CODEX_VERSION, hc.MODEL, hc.EFFORT) == ('0.170.0', 'gpt-6.2-sol', 'xhigh')
+    assert C.RAO_VERSIONS['codex'] == hc.CODEX_VERSION
+    assert C.RAO_CODEX.replace(os.sep, '/') == '_codex_test/ket_qua_2026-11-29.txt'
+    assert set(C.SHA_RAO) == {C.RAO_CLAUDE, C.RAO_CODEX}
+
+
+def test_rao_fence_result_of_another_program(world, monkeypatch):
+    """A fence result written by another codex.exe (as the 14/11 one, the desktop app) is not the pinned program."""
+    fence_files(world['sa'], monkeypatch)
+    assert not any('program' in x for x in C.rao_check(str(world['sa']))[1])
+    p = world['sa'] / C.RAO_CODEX
+    p.write_text(p.read_text(encoding='utf-8').replace(C.load_hoi_codex().CODEX_EXE, r'C:\other\codex.exe'),
+                 encoding='utf-8')
+    monkeypatch.setattr(C, 'SHA_RAO', {**C.SHA_RAO, C.RAO_CODEX: sha(p)})
+    _, bad = C.rao_check(str(world['sa']))
+    assert any('program' in x for x in bad)
+
+
+def _git(repo, *a):
+    import subprocess
+    return subprocess.run(['git', '-C', str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_kiem_c13_lock_commit_and_spec_commit_are_two(w0, capsys, monkeypatch):
+    """Item 5 compares the mailbox with the spec in force (--spec-commit); item 8 compares the S03 date with the
+    lock (--khoa-commit). With one commit for both, a spec edited after S03 ran made item 8 fail (02/12: S03
+    2026-12-01, S05 v3.57 87bb925d4 2026-12-02, lock b71b05440 2026-12-01)."""
+    repo = w0['tmp']
+    _git(repo, 'init', '-q')
+    _git(repo, 'config', 'user.email', 't@t')
+    _git(repo, 'config', 'user.name', 't')
+    _git(repo, 'config', 'core.autocrlf', 'false')
+    for rel in C.SPECS:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text('khoa\n', encoding='utf-8')
+    _git(repo, 'add', *C.SPECS)
+    _git(repo, 'commit', '-q', '-m', 'lock')
+    lock = _git(repo, 'rev-parse', 'HEAD')
+    for rel in C.SPECS:
+        (repo / rel).write_text('hien hanh\n', encoding='utf-8')
+    _git(repo, 'commit', '-q', '-am', 'edit after lock')
+    spec = _git(repo, 'rev-parse', 'HEAD')
+    run = s03_run(w0['tmp'])                                                       # S03 date 2026-11-20
+    assert C.main(mien_args(w0, run)) == 0
+    hop = w0['sa'] / 'HOP_THU'
+    shutil.copy(w0['tmp'] / 'A' / 'mien_A.csv', hop / 'mien_A.csv')
+    for n in ('sweep.csv', 'levels.csv'):
+        shutil.copy(run / n, hop / n)
+    for rel in C.SPECS:
+        shutil.copy(repo / rel, hop / os.path.basename(rel))
+    monkeypatch.setattr(C, '_tool_version', lambda cmd: '')
+    real_git = C.git
+    day = {lock: '2026-11-19', spec: '2026-11-21'}
+    monkeypatch.setattr(C, 'git', lambda root, *a: day[a[-1]] if a[:2] == ('show', '-s') else real_git(root, *a))
+
+    def lines(khoa, sp):
+        capsys.readouterr()
+        C.main(['--stra-a', str(w0['sa']), 'kiem-c13', '--spec-commit', sp, '--khoa-commit', khoa,
+                '--ke-khai', str(w0['tmp'] / 'kk.yaml'), '--mien-a', str(w0['tmp'] / 'A' / 'mien_A.csv')])
+        out = capsys.readouterr().out.splitlines()
+        return next(x for x in out if ' 5 ' in x), next(x for x in out if ' 8 ' in x)
+
+    l5, l8 = lines(lock, spec)
+    assert l5.startswith('ĐẠT ') and l8.startswith('ĐẠT ') and 'sau khóa 2026-11-19 True' in l8
+    l5, l8 = lines(spec, spec)                                                     # lock after S03: item 8 fails
+    assert l8.startswith('CHƯA') and 'sau khóa 2026-11-21 False' in l8
+    l5, l8 = lines(spec, lock)                                                     # spec in force before the lock
+    assert l5.startswith('CHƯA') and 'không là tổ tiên' in l5
+
+
+def test_trial_call_on_its_own_pin_is_not_a_tune_call(world, monkeypatch):
+    """A fence trial (question exactly CAU_THU) on the model pinned at its time (16/11 gpt-6.1-sol high) does not make
+    the declaration stale; a tune question on that model does."""
+    sa = world['sa']
+    fence_files(sa, monkeypatch)
+    hc = C.load_hoi_codex()
+    hc.MODEL, hc.EFFORT = 'gpt-6.2-sol', 'xhigh'                                   # the pin differs from the trial's
+    monkeypatch.setattr(C, 'load_hoi_codex', lambda: hc)
+    head = 'x\n--------\nworkdir: D:\\STRA_A\nmodel: gpt-6.1-sol\nreasoning effort: high\n--------\n'
+    (sa / 'CODEX' / 'log_20261116_1.txt').write_text(head, encoding='utf-8')
+    (sa / 'CODEX' / 'hoi_20261116_1.md').write_text(hc.build_question(hc.CAU_THU, [], []), encoding='utf-8')
+    out = world['tmp'] / 'hop_thu_A_1.yaml'
+    C.main(['--stra-a', str(sa), 'ke-khai', '--out', str(out), '--lan-dau', '--phien', 'local_x,claude-sonnet-5-5,medium'])
+    kk = C.read_ke_khai(str(out))
+    kk['loi'] = []
+    assert not any('not on' in x for x in C.declaration_problems(kk, str(sa)))
+    (sa / 'CODEX' / 'hoi_20261116_1.md').write_text(hc.build_question('đổi kp_xy?', [], []), encoding='utf-8')
+    assert any('not on' in x for x in C.declaration_problems(kk, str(sa)))
+
+def test_kiem_c13_item5_spec_copy_with_crlf_is_the_commit(w0, capsys, monkeypatch):
+    """them copies the checked-out spec (core.autocrlf=true: CRLF; the real O1 file even has mixed line ends), git
+    stores LF: item 5 compares as git compares a checkout (CRLF -> LF), a changed word still fails (02/12: the real
+    mailbox S05 v3.57 and O1 v11.46 were CHUA on bc34361 only because of line ends)."""
+    repo = w0['tmp']
+    _git(repo, 'init', '-q')
+    _git(repo, 'config', 'user.email', 't@t')
+    _git(repo, 'config', 'user.name', 't')
+    _git(repo, 'config', 'core.autocrlf', 'false')
+    for rel in C.SPECS:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_bytes(b'# spec\nmot\nhai\n')
+    _git(repo, 'add', *C.SPECS)
+    _git(repo, 'commit', '-q', '-m', 'spec')
+    head = _git(repo, 'rev-parse', 'HEAD')
+    hop = w0['sa'] / 'HOP_THU'
+    (hop / os.path.basename(C.SPECS[0])).write_bytes(b'# spec\r\nmot\r\nhai\r\n')        # checkout CRLF
+    (hop / os.path.basename(C.SPECS[1])).write_bytes(b'# spec\r\nmot\nhai\r\n')          # mixed, as the real O1
+    monkeypatch.setattr(C, '_tool_version', lambda cmd: '')
+
+    def line5():
+        capsys.readouterr()
+        C.main(['--stra-a', str(w0['sa']), 'kiem-c13', '--spec-commit', head, '--khoa-commit', head,
+                '--ke-khai', str(w0['tmp'] / 'kk.yaml'), '--mien-a', str(w0['tmp'] / 'A' / 'mien_A.csv')])
+        return next(x for x in capsys.readouterr().out.splitlines() if ' 5 ' in x)
+
+    assert line5().startswith('ĐẠT ')
+    (hop / os.path.basename(C.SPECS[1])).write_bytes(b'# spec\r\nmot\nba\r\n')
+    assert line5().startswith('CHƯA')
