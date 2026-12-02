@@ -72,6 +72,9 @@ import s06_esp32_check as chk   # noqa: E402
 import s06_stream as stm        # noqa: E402
 
 MIN_PAIRS = 3                 # ít nhất 3 cặp mới khớp affine có phần dư
+# Spec S06 TS-1 (sau khóa, 03/12; Liam ở THESIS "Duyệt, áp", gốc 90bd5a08f, §4.1 dòng δ_sync): delta_sync_isr_us ≤ 250 µs
+# (luật ¼ áp cho biên APPLY_MAX_US = 1 ms của s06_z8_check); vượt thì mã 3 (a) chua_ket_luan
+DELTA_SYNC_ISR_MAX_US = 250.0
 MATCH_TOL_US = 3000.0         # cửa sổ ghép quanh giờ dự đoán (≪ 50 ms, khoảng cách nhỏ nhất của cạnh)
 REFIT_EVERY = 20
 ANCHOR_MAX_US = 40_000.0      # độ rộng khoảng kẹp tối đa: + 2·MATCH_TOL_US vẫn < 50 ms (khoảng cách cạnh nhỏ nhất)
@@ -365,6 +368,8 @@ def verdict(s: dict) -> Tuple[int, str]:
         return 1, ''
     if s['delta_sync_us'] is None:
         return 3, 'thieu_bang_chung'
+    if s['delta_sync_isr_us'] > DELTA_SYNC_ISR_MAX_US:     # spec S06 TS-1 (§4.1 dòng δ_sync)
+        return 3, 'chua_ket_luan'
     return 0, ''
 
 
