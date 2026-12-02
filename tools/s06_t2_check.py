@@ -59,7 +59,8 @@ Sau Sol vòng 4 spec S06 (Liam 02/12 ở CODE: "Duyệt, sửa"; v3.7 K21):
   * S6K-03 `--score-s S`: đoạn chấm là đúng ⌈S / chu kỳ⌉ bước đầu sau 10 s bỏ đi (lượt T2 chính: lịch 625 s,
     `--score-s 600` → bước 10 000…609 999), để log ESP32 (logger dài 615 s, bắt đầu sau Pi ~2 s) bao trọn đoạn chấm.
     Bước sau đoạn chấm không chấm lỡ hạn; kiểm mất dữ liệu vẫn xét cả tệp. Không đủ số bước → `too_short`.
-  * S6K-17: `.json` thiếu khóa `overflow` hay `lost_or_torn` là không kiểm được tràn = mất dữ liệu (như `rows`).
+  * S6K-17: `.json` thiếu khóa `overflow` hay `lost_or_torn` là không kiểm được tràn = mất dữ liệu (như `rows`);
+    S6K5-16: giá trị không phải số nguyên ≥ 0 (vd. null) cũng vậy.
 
 Usage:
   python tools/s06_t2_check.py <steps.csv> [<steps.csv> ...] [--out summary.json]
@@ -214,6 +215,8 @@ def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, pe
         for k in ('overflow', 'lost_or_torn'):              # S6K-17: a missing counter is not a zero counter
             if k not in meta:
                 meta_bad.append(f'.json thiếu {k}')
+            elif not isinstance(meta[k], int) or isinstance(meta[k], bool) or meta[k] < 0:
+                meta_bad.append(f'.json {k} = {meta[k]!r}, không phải bộ đếm')   # S6K5-16: null is missing too
         r_s = meta.get('monotonic_resolution_s') or 0.0
         if not (np.isfinite(r_s) and r_s >= 0):
             meta_bad.append(f'.json monotonic_resolution_s = {r_s}')      # C1-10

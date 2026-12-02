@@ -285,3 +285,16 @@ def test_s6k17_missing_counter_is_data_loss(tmp_path, key):
     r = t2.check_run(p)
     assert r['status'] == 'fail_data_loss' and f'.json thiếu {key}' in r['meta_mismatch']
     assert t2.main([p]) == 1
+
+
+@pytest.mark.parametrize('key', ['overflow', 'lost_or_torn'])
+@pytest.mark.parametrize('val', [None, -1, 1.5, '0'])
+def test_s6k5_16_counter_that_is_not_a_count_is_data_loss(tmp_path, key, val):
+    # S6K5-16 (Sol round 5): "lost_or_torn": null passed as no loss; a counter must be an integer >= 0
+    p = write(tmp_path)
+    m = json.load(open(p + '.json'))
+    m[key] = val
+    json.dump(m, open(p + '.json', 'w'))
+    r = t2.check_run(p)
+    assert r['status'] == 'fail_data_loss' and any(x.startswith(f'.json {key} = ') for x in r['meta_mismatch'])
+    assert t2.main([p]) == 1
