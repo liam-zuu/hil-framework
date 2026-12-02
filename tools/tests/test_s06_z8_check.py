@@ -487,3 +487,9 @@ def test_heavy_needs_heavy_block(tmp_path, capsys):
     code, _ = run(tmp_path, *OK_ARGS, heavy=False)
     assert code == 2                                                   # --test heavy needs heavy_block
     assert '#ket_qua' not in capsys.readouterr().out                   # S6G-13: CB1
+
+
+def test_s6k02_t3_has_no_pwm_task():
+    # S6K-02 (K22, Liam 02/12 at THESIS: "Sửa bảng về PWM 0 (Recommended)"): the s06_load profile t3 does not chop PWM
+    # (AGV b172222 src/s06/s06_load.c 735-746), so T3 has no PWM interval to score (it was a sure code 3)
+    assert z8.TASKS['T3'] == ('relay', 'imu')

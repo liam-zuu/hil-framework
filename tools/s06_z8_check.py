@@ -160,7 +160,7 @@ LINK_PERIOD = re.compile(r'Link period: (\d+) frames, H7 (\d+) ms .*up_ms=(\d+)'
 BOOT = 'H753 HIL boot'
 WALL = re.compile(r'^(\d{2}):(\d{2}):(\d{2})\.(\d{3}) > (.*)$')
 WHEELS = t6.WHEELS
-TASKS = {'heavy': ('encoder', 'pwm', 'relay', 'imu'), 'T3': ('pwm', 'relay', 'imu'), 'T3b': ('pwm', 'relay', 'imu'),
+TASKS = {'heavy': ('encoder', 'pwm', 'relay', 'imu'), 'T3': ('relay', 'imu'), 'T3b': ('pwm', 'relay', 'imu'),
          'T4': ('encoder', 'pwm', 'relay'), 'T5': ('pwm', 'relay', 'imu'), 'T6': ('encoder', 'relay', 'imu')}
 
 
