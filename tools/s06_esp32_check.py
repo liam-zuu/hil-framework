@@ -72,6 +72,7 @@ WIN_TOL = 1                   # T4 (2), spec S06 v3.5 dòng 120: số report m�
 T_AGE_PERIODS = 2.5           # T4: hở gyro ≤ T_age = 2,5 chu kỳ report (imu_fusion.h 030a836)
 ENC_COUNT_TOL = 1             # [ĐỀ XUẤT CODE 29/10] số lần đọc encoder = thời lượng / chu kỳ ± 1
 RESET_NEAR_US = 1_000_000     # V4-1: thông báo reset trong ±1 s quanh #run_start
+LOGGER_FIRST_START_MAX_US = 10_000_000   # S6K-08: như s06_z8_check START_MAX_US (lượt mở logger trước)
 SEQ_MOD = 256                 # số thứ tự report SH-2 8 bit
 T3_SRC = frozenset("MDNOL")   # dòng T3 của s06_load (S06 T3): M đánh dấu Pi, D PF3, N encoder, O/L cặp đo trễ ngắt
 
@@ -248,7 +249,7 @@ def match_reports(J, I):
     return delivered, unmatched, repeat, i_to_j
 
 
-def check_run(run_dir):
+def check_run(run_dir, logger_first=False):
     ev = parse_events(read_raw(os.path.join(run_dir, "esp32_events.txt")))
     data, logger_text, data_bad, header_seen = parse_data(read_raw(os.path.join(run_dir, "esp32_data.txt")))
     res = {"run_dir": run_dir, "items": [], "notes": []}
@@ -376,7 +377,19 @@ def check_run(run_dir):
     item("event_lines_bad", ev["bad"] + data_bad, "0", ev["bad"] + data_bad == 0)
 
     # T4 IMU ở cổng SPI (phần HIL) và tới callback (phần DUT)
-    imu = imu_counts(ev, t0, t1, period_us)
+    # S6K-08 (Sol vòng 4 S06; Liam 02/12 ở CODE theo khuyến nghị): a logger-first run (T3b, T5) has no IMU report
+    # before the plant starts (4 s after the logger); as Z8 the IMU part is scored from the first report at the SPI
+    # port, at most LOGGER_FIRST_START_MAX_US after #run_start; the gap across the start edge is not asked
+    t_imu0 = t0
+    if logger_first:
+        first = min((j["t_us"] for j in ev["J"] if t0 <= j["t_us"] <= t1), default=None)
+        ok = first is not None and first - t0 <= LOGGER_FIRST_START_MAX_US
+        item("logger_first_imu_start_us", None if first is None else first - t0,
+             f"≤ {LOGGER_FIRST_START_MAX_US} sau #run_start (lượt mở logger trước, S6K-08)", ok)
+        if ok:
+            t_imu0 = first
+        res["imu_t0_us"] = t_imu0
+    imu = imu_counts(ev, t_imu0, t1, period_us, start_edge=not logger_first)
     res["imu"] = imu
     for r in imu["kinds"]:
         item(f"imu_{r['report_type']}_windows", f"{r['windows_bad']}/{r['windows']} cửa sổ ngoài khoảng "
@@ -429,7 +442,7 @@ def check_run(run_dir):
     return res, ev, imu
 
 
-def imu_counts(ev, t0, t1, period_us):
+def imu_counts(ev, t0, t1, period_us, start_edge=True):
     # Ghép trên cả luồng (callback đầu lượt có thể là report tới cổng SPI ngay trước #run_start,
     # callback cuối có thể chạy sau #run_end), rồi chỉ đếm report có t_us ở cổng SPI trong lượt.
     J_all, I = ev["J"], ev["I"]
@@ -445,10 +458,10 @@ def imu_counts(ev, t0, t1, period_us):
         # S27: a gap crossing a run boundary counts too: add the report just before #run_start and the one
         # just after #run_end (the logger keeps lines around the run) to the series of gaps
         all_t = sorted(j["t_us"] for j in J_all if j["kind"] == kind)
-        before = [t for t in all_t if t < t0][-1:]
+        before = [t for t in all_t if t < t0][-1:] if start_edge else []      # S6K-08: logger-first, no start edge
         after = [t for t in all_t if t > t1][:1]
         ts_gap = before + ts + after
-        edges_known = bool(before) and bool(after)
+        edges_known = (bool(before) or not start_edge) and bool(after)
         wins = [0] * n_win
         for t in ts:
             w = (t - t0) // WIN_US
@@ -548,12 +561,15 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Kiểm lượt S06 từ log ESP32 s06_load")
     p.add_argument("run_dirs", nargs="+")
     p.add_argument("--out", default=None, help="thư mục kết quả, chỉ khi một lượt (mặc định <run_dir>/check)")
+    p.add_argument("--logger-first", action="store_true",
+                   help="lượt mở logger trước (T3b, T5; session.json s06.logger_first): IMU chấm từ report đầu, "
+                        "tối đa 10 s sau #run_start (S6K-08, như Z8)")
     a = p.parse_args(argv)
     if a.out and len(a.run_dirs) > 1:
         p.error("--out chỉ dùng với một lượt")
     status, reasons = [], []
     for d in a.run_dirs:
-        res, ev, imu = check_run(d)
+        res, ev, imu = check_run(d, a.logger_first)
         write_outputs(a.out or os.path.join(d, "check"), res, ev, imu)
         print_report(res)
         status.append(res["status"])

@@ -24,7 +24,7 @@ FIRST_SEQ = 101
 def make_run(tmp_path, dur_s=3, auto_end=1, drop_gyro=(), overwrite_gyro=(), drop_qseq=(), data_dup=False,
              no_run_end=False, pre_start_report=False, rx_end_delay_us=None, name="run",
              imu_init="imu_init=0,imu_init_ms=412", enc_short=0, s_temp=None, drop_e=(), resets=(),
-             relay_bad_end=0, run_stats=None, enc_reads=True):
+             relay_bad_end=0, run_stats=None, enc_reads=True, imu_from_us=0):
     """Ghi esp32_events.txt, esp32_data.txt cho một lượt; trả thư mục. drop_e: eseq của dòng E mất trên
     đường UDP (ESP32 vẫn đọc); enc_short: ESP32 đọc ít lần hơn (nhịp đọc sai); resets: t_us của dòng R;
     relay_bad_end: relay_bad của dòng S cuối; run_stats: log_send_err_run của dòng #run_stats (None = không
@@ -38,6 +38,8 @@ def make_run(tmp_path, dur_s=3, auto_end=1, drop_gyro=(), overwrite_gyro=(), dro
             if kind == 2 and k in drop_gyro:
                 continue
             t = T0 + off + k * PERIOD
+            if t < T0 + imu_from_us:                  # S6K-08: logger-first run, no IMU before the plant starts
+                continue
             seq = k % 256
             ev.append((t, f"J,{{q}},{t},{kind},1,{seq},1", False))
             if kind == 2 and k in overwrite_gyro:
@@ -546,3 +548,15 @@ def test_s37_send_err_from_run_stats(tmp_path):
     assert it["value"] == 2 and not it["ok"] and "#run_stats" in it["limit"]
     res, _, _ = chk.check_run(make_run(tmp_path, name="old"))   # older firmware: fallback, noted
     assert items(res)["log_send_err_run"]["ok"] and any("firmware cũ" in n for n in res["notes"])
+
+
+def test_s6k08_logger_first_scores_imu_from_the_first_report(tmp_path):
+    # S6K-08: T3b, T5 start the logger 4 s before the plant: no IMU report at the start by design
+    d = make_run(tmp_path, dur_s=4, imu_from_us=1_500_000)
+    res, _, _ = chk.check_run(d)
+    assert res["status"] == "fail" and not items(res)["imu_gyro_windows"]["ok"]      # empty first windows
+    res, _, _ = chk.check_run(d, logger_first=True)
+    assert res["status"] == "pass", [i for i in res["items"] if not i["ok"]]
+    assert items(res)["logger_first_imu_start_us"]["ok"] and res["imu_t0_us"] > T0 + 1_500_000
+    late, _, _ = chk.check_run(make_run(tmp_path, dur_s=12, imu_from_us=11_000_000, name="late"), logger_first=True)
+    assert late["status"] == "fail" and not items(late)["logger_first_imu_start_us"]["ok"]
