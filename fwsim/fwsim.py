@@ -45,6 +45,7 @@ from params import MecanumParams              # noqa: E402
 from plant_step import plant_step, traction_nsub   # noqa: E402
 from trajectory_pub import TrajectorySpec, get_body_velocity   # noqa: E402
 from imu_model import imu_from_plant, firmware_view, ImuNoise          # noqa: E402
+from enc_ripple import EncoderRipple                                   # noqa: E402
 from plant_blob import plant_source           # noqa: E402
 # L34 (Fable F-ND #7): git blobs of the plant_step.py / params.py imported just above, taken
 # now (not from the DLL build); written by plant_meta() into every meta.yaml 'plant'
@@ -298,7 +299,7 @@ def make_setpoint(args):
 
 def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_mode='idf',
              io_delay_ms=0, pid=None, mode=None, adrc=None, imu=None, run_active=True,
-             fw_params=None, motor_on=True):
+             fw_params=None, motor_on=True, enc_ripple=None):
     """Run one closed-loop simulation. Returns a dict of arrays sampled at the
     firmware tick (100 Hz). With a DLL that has it, log['kep'] (KEP_COLS) is the PID integral clamp
     indicator of every tick. mode: 'PID' / 'ADRC' (None = firmware CTRL_MODE).
@@ -324,6 +325,12 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
       hook        f(t, kind, value) -> value or None (drop the report): faults for tests
     run_active: MODE_AUTO with a VALID trajectory (heading loop may run).
     motor_on: False = SWA off for the whole run (driver disabled, controller idle).
+    enc_ripple: None = off (the count quantization as before; the params attribute
+    enc_ripple is used then when set), an enc_ripple.EncoderRipple (used as is), or a
+    dict {'seed': s} (the JSON form: a fresh EncoderRipple is made here on every call,
+    params objects are reused across many runs). Travel-indexed replay of the measured
+    encoder ripple (rpi5/enc_ripple.py), added to the continuous wheel angle before the
+    count quantization.
     fw_params: {name: value} thresholds of imu_fusion / heading (fwsim_set_param)."""
     p = params or MecanumParams()
     rng = np.random.default_rng(seed)
@@ -357,6 +364,11 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
     hook = imu.get('hook') or (lambda t, kind, v: v)
     if use_imu:
         fw.imu_reset(int(round(imu.get('boot_reset', -1.0) * 1e6)))
+    enc = enc_ripple if enc_ripple is not None else getattr(p, 'enc_ripple', None)
+    if isinstance(enc, dict):
+        enc = EncoderRipple(int(enc['seed']))
+    elif enc is not None and not isinstance(enc, EncoderRipple):
+        raise ValueError(f"enc_ripple {enc!r}: a dict with 'seed', an EncoderRipple or None")
     x_prev = None
 
     dt = 0.001
@@ -399,7 +411,11 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
                 if v is not None:
                     fw.imu_report(kind, t_us, v)
         if k > 0 and t_us % FW_DT_US == 0:           # firmware tick
-            counts = np.floor(theta_w * COUNTS_PER_REV / (2 * np.pi))
+            if enc is None:
+                counts = np.floor(theta_w * COUNTS_PER_REV / (2 * np.pi))
+            else:
+                theta_c = theta_w * COUNTS_PER_REV / (2 * np.pi)
+                counts = np.floor(theta_c + enc.offset_counts(theta_c))
             duty, v_fw, pwm, rpm, en = fw.tick(t_us, counts, sp_held)
             p.motor_enable = float(en)
             duty_now = duty
@@ -424,7 +440,10 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         x_prev = x
         x = plant_step(x, duty_q[0], p, dt, rng)
         theta_w += x[6:10] * dt
-    return {k: np.asarray(v, dtype=float) for k, v in log.items()}
+    out = {k: np.asarray(v, dtype=float) for k, v in log.items()}
+    if enc is not None:
+        out['enc_ripple'] = enc.describe()
+    return out
 
 
 def body_velocity(x):
@@ -489,6 +508,10 @@ def plant_meta(params):
     if params.ground_model == 'traction':
         d.update(mu_hd=np.broadcast_to(params.mu_hd, (4,)).tolist(), slip_omega_s=params.slip_omega_s,
                  slip_nsub=traction_nsub(params))
+    if getattr(params, 'enc_ripple', None) is not None:
+        er = params.enc_ripple
+        d['enc_ripple'] = (er.describe() if isinstance(er, EncoderRipple)
+                           else EncoderRipple(int(er['seed'])).describe())
     d['src'] = PLANT_SRC
     return json.dumps(d)
 
@@ -506,6 +529,9 @@ def add_plant_imu_args(ap):
     ap.add_argument('--ground', choices=['rigid', 'traction'], default=None,
                     help='plant ground contact (default: params.py ground_model); traction = slip method A')
     ap.add_argument('--mu', type=float, default=None, help='mu_hd of all four wheels for --ground traction')
+    ap.add_argument('--enc-ripple', choices=['off', 'replay'], default='off',
+                    help='travel-indexed replay of the measured encoder ripple (rpi5/enc_ripple.py); off = as before')
+    ap.add_argument('--enc-ripple-seed', type=int, default=0, help='seed of the encoder ripple replay (start rows)')
 
 
 def plant_params(a, wheels_lifted=False):
@@ -517,6 +543,8 @@ def plant_params(a, wheels_lifted=False):
         params.ground_model = a.ground
     if a.mu is not None:
         params.mu_hd = np.full(4, a.mu)
+    if getattr(a, 'enc_ripple', 'off') == 'replay':
+        params.enc_ripple = {'seed': int(getattr(a, 'enc_ripple_seed', 0))}
     return params
 
 

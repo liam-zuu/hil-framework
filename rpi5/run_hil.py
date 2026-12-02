@@ -488,6 +488,9 @@ def _parse_args() -> argparse.Namespace:
                    help='replay of the measured BNO085 noise on the plant IMU values (imu_model.ImuNoise, '
                         'L72): report rate of the DUT firmware (IMU_REPORT_PERIOD_US) or off; '
                         'seed = --seed (start row of the replay); not applied to --imu-static / --imu-profile')
+    p.add_argument('--enc-ripple',    default='off', choices=['off', 'replay'],
+                   help='travel-indexed replay of the measured encoder ripple (enc_ripple.EncoderRipple) '
+                        'on the wheel speeds sent to the H7; seed = --seed (start rows); off = as before')
     p.add_argument('--imu-profile',   default=None, choices=['t4'],
                    help='S06 T4 (4): send the locked IMU sequence of t4_imu_profile.py '
                         '(static levels then a 5 s ramp, 27 s cycle) instead of the plant values')
@@ -620,6 +623,7 @@ def main() -> int:
     # ── Normal HIL run ───────────────────────────────────────────────────
     from hil_node import HILConfig
     from imu_model import parse_imu_static, ImuNoise
+    from enc_ripple import EncoderRipple
     from trajectory_pub import TrajectorySpec, GROUP_A, LIFTED_TESTS
 
     # S06 (Y3, V7): the omega modes keep the trajectory publisher running
@@ -665,6 +669,8 @@ def main() -> int:
         imu_profile  = args.imu_profile,
         imu_noise    = (None if args.imu_noise == 'off' else
                         ImuNoise(float(args.imu_noise), seed=args.seed)),
+        enc_ripple   = (None if args.enc_ripple == 'off' else
+                        EncoderRipple(seed=args.seed)),
         frame_log    = args.frame_log,
         rt_tune      = not args.no_rt_tune,
         heavy_block  = heavy_block,
@@ -673,6 +679,8 @@ def main() -> int:
     )
     log.info('IMU noise (L72): %s', 'off' if hil_cfg.imu_noise is None else
              hil_cfg.imu_noise.describe())
+    log.info('Encoder ripple: %s', 'off' if hil_cfg.enc_ripple is None else
+             hil_cfg.enc_ripple.describe())
     traj_spec = TrajectorySpec(
         kind     = args.traj,
         v        = args.speed,
