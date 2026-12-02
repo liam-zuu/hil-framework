@@ -26,7 +26,7 @@ class TestReplayFile:
         r = load_ripple_replay()
         d = EncoderRipple(0).describe()
         for k in ('model', 'seed', 'start_rows', 'n_rows', 'grid_counts', 'file',
-                  'file_sha256', 'source', 'source_sha256', 'fc_hz'):
+                  'file_sha256', 'source', 'source_sha256', 'band_hz', 'excluded_runs'):
             assert k in d
         assert d['model'] == 'enc_ripple_replay' and d['seed'] == 0
         assert d['file_sha256'] == r.sha256 and d['file'] == 'enc_ripple_replay.csv'

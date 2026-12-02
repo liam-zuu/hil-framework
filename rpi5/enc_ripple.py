@@ -141,4 +141,5 @@ def describe_replay(replay: Optional[RippleReplay] = None) -> dict:
     h = r.header
     return dict(model='enc_ripple_replay', n_rows=len(r.e), grid_counts=r.grid_counts,
                 file=os.path.basename(r.path), file_sha256=r.sha256,
-                source=h.get('source'), source_sha256=h.get('source_sha256'), fc_hz=h.get('fc_hz'))
+                source=h.get('source'), source_sha256=h.get('source_sha256'), source_rr=h.get('source_rr'),
+                band_hz=h.get('band_hz'), excluded_runs=h.get('excluded_runs'))
