@@ -62,6 +62,11 @@ function x_new = plant_step(x, tau, params, dt, tau_ext)
         u_eff = sign(u) .* knee;
         u_eff(a >= m.knee_u) = sign(u(a >= m.knee_u)) .* lin(a >= m.knee_u);
         tau_m = m.K ./ m.R .* (params.V_batt * u_eff - m.K .* omega) * params.motor_enable;
+        if isfield(m, 'brake_B')     % duty 0, EN 1: static brake (rpi5/plant_step.py brake_torque)
+            brk = (u == 0);
+            tau_b = -m.brake_B .* omega ./ (1 + m.brake_c .* abs(omega)) * params.motor_enable;
+            tau_m(brk) = tau_b(brk);
+        end
         tau_m = tau_m + tau_ext(:);
         if ~lifted
             tau_m = apply_slip(tau_m, params);

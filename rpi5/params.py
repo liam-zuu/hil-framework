@@ -65,7 +65,13 @@ class MecanumParams:
         self.r         = 0.0485    # wheel radius [m] [Liam confirmed 07/11/2026, CODE session]
         self.lx        = 0.12     # longitudinal half-distance [m] [Liam confirmed 07/11/2026, CODE session]
         self.ly        = 0.12     # lateral half-distance [m] [Liam confirmed 07/11/2026, CODE session]
-        self.M         = 4.12     # total mass [kg] [measured: car with battery 4120 g, Liam 09/11/2026, CODE session]
+        # Effective lx + ly of the yaw kinematics (H_inv, H_fwd) of the plant; Iz still from lx, ly and the
+        # firmware keeps 0.24 (AGV kinematics.c). [measured: 0.24 x (1 + mean s_enc), s_enc = encoder vs
+        # camera yaw scale -0.027307 / -0.027525 / -0.026203 / -0.025144, 05_DATA/results/XE_THAT/
+        # 2026-11-21_run01/b2_tong_hop.csv (03_CODE/docs/2026-11-21_Phan_tich_xe_that_yaw_IMU_truot_cheo_v1.md
+        # section 2); Liam 03/12 at THESIS "Gop theo cach CODE (Recommended)"; before 03/12: lx + ly = 0.24]
+        self.lxy_eff   = 0.23363
+        self.M        = 4.12     # total mass [kg] [measured: car with battery 4120 g, Liam 09/11/2026, CODE session]
         # yaw inertia [kg·m²] [calculated: uniform rectangular body 2lx x 2ly, (1/12) M ((2lx)^2 + (2ly)^2)];
         # = 0.039552 at M = 4.12 (0.0384 at the old M = 4.0). Computed from M here at construction only:
         # update_physical(M=...) does not recompute it (no caller changes M, checked 09/11).
@@ -126,6 +132,14 @@ class MecanumParams:
         self.J_wheels     = np.array([0.002009, 0.002216, 0.001853, 0.001963])   # wheel+gear+rotor [kg.m^2]
         self.V_batt       = 12.4      # [V] (S01 run01 mean 12.435 V)
         self.motor_enable = 1.0       # 1 = driver enabled; 0 = EN low, motor open (free coast)
+        # Static brake (duty 0, EN 1, both half-bridges high; plant_step.brake_torque):
+        # tau = -motor_brake_B * omega / (1 + motor_brake_c * |omega|) in place of -K^2/R * omega.
+        # [measured: S01 run01 step runs with their 2000 ms brake tail, levels >= 200, both directions;
+        # only motor_brake_B, motor_brake_c fitted, all drive-mode values above held fixed;
+        # 05_DATA/results/PLANT_REFIT/2026-12-03_run01/fit_ham_params.csv (Bb_Nms, cb_s_rad),
+        # script scripts/fit_ham.py; brake scenario runs (S02 P1 H1) not in the fit]
+        self.motor_brake_B = np.array([0.043527, 0.047457, 0.038246, 0.029456])   # [N.m.s/rad]
+        self.motor_brake_c = np.array([0.031023, 0.030161, 0.022767, 0.011389])   # [s/rad]
         self.wheels_lifted = False    # True: wheels off the ground, no body coupling (S01 bench)
         self.g         = 9.81     # gravity [m/s²]
 
@@ -211,7 +225,7 @@ class MecanumParams:
         Formulation: Taheri 2015 / Muir-Neuman 1987, X-config mecanum.
         """
         r, lx, ly = self.r, self.lx, self.ly
-        L = lx + ly   # 0.24 m
+        L = self.lxy_eff   # effective lx + ly of the real car (0.24 geometric, 0.23363 effective)
 
         # Inverse kinematics: ω = H_inv @ [vx, vy, wz]  — shape (4, 3)
         # Wheel numbering: 1=FL, 2=FR, 3=RL, 4=RR
