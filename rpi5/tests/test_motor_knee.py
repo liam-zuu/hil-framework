@@ -16,7 +16,7 @@ def lifted(pol=None):
 
 def test_above_knee_is_the_old_map():
     p = MecanumParams()
-    for a in (0.21, 0.3, 0.4, 0.6, 1.0):
+    for a in (float(np.max(p.motor_knee_u)), 0.4, 0.6, 1.0):   # at or above every wheel's knee (RR 0.30)
         for s in (1.0, -1.0):
             u = np.full(4, s * a)
             old = np.sign(u) * np.maximum(np.abs(u) - p.motor_u0, 0.0)
