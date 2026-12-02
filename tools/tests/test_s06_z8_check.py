@@ -80,7 +80,8 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
           j_rate=100, logger_first=False, flip_omega_wheel=None, fmt='wall', log_qdrop=0, send_err=0,
           stats_no_end=False, heavy_block=None, long_read=None, cfg=True, imu_period_us=10000, drop_relay_block=None,
           print_drop_at=None, reboot_mid=False, bad_period_n=False, pi_cut_s=0.0, first_frame_late_s=None,
-          h7_shift_us=0.0, no_e=False, end_on_grid=False, pwm_tick_late=False, first_read_us=100.0):
+          h7_shift_us=0.0, no_e=False, end_on_grid=False, pwm_tick_late=False, first_read_us=100.0,
+          j_after_first_frame_us=None):
     t_pi = T0_PI + np.arange(N) * 1000.0
     w = omegas(heavy)
     if flip_omega_wheel is not None:              # that wheel changes omega every frame of the heavy block
@@ -165,6 +166,8 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
         ev.append((t + 1, f'S,{{q}},{int(t)},1,0,0,0,0,0,0,{ok},0,0,0,0,30.0'))
     for kind, ph in ((1, 0.0), (2, 3000.0), (8, 6000.0)):
         for t in np.arange(t_run0 - 2e6 + ph + 500.0, t_run1 + 2e6, 1e6 / j_rate):
+            if j_after_first_frame_us is not None and t < float(esp(t_pi[0])) + j_after_first_frame_us:
+                continue                          # the H7 sends no report before Pi frames come (logger-first)
             ev.append((t, f'J,{{q}},{int(t)},{kind},1,0,0'))
     if run_end and not stats_no_end:
         ev.append((t_run1, f'#run_end,run=1,last_data_seq=9,timestamp_us={int(t_run1)},log_qdrop_run={log_qdrop},'
@@ -443,6 +446,17 @@ def test_logger_first_start_bound(tmp_path):
     (tmp_path / 'b').mkdir()
     code, s = run(tmp_path / 'b', *OK_ARGS, test='T5', heavy=False, logger_first=True, first_frame_late_s=12)
     assert code == 3 and s['why'] == 'khong_du_dieu_kien'
+
+
+def test_logger_first_imu_starts_after_first_frame(tmp_path):
+    # S06 03/12 run07b (T3b, logger-first): no IMU report before the Pi frames come; the first report 5 ms after the
+    # first frame. That gap is scored (≤ T_age), not 'IMU: ... không phủ hai đầu' missing evidence (mã 3)
+    code, s = run(tmp_path, *OK_ARGS, test='T5', heavy=False, logger_first=True, j_after_first_frame_us=5000.0)
+    assert code == 0, s['fails'] + s['missing']
+    # a first report later than T_age after the first frame is a gap failure, not a pass
+    (tmp_path / 'b').mkdir()
+    code, s = run(tmp_path / 'b', *OK_ARGS, test='T5', heavy=False, logger_first=True, j_after_first_frame_us=60000.0)
+    assert code == 1 and any('hở gyro' in f for f in s['fails']), s['fails'] + s['missing']
 
 
 def test_plant_first_run_may_not_start_late(tmp_path):
