@@ -181,6 +181,20 @@ def why_open(rows: List[dict], opened: dict, required: Dict[str, List[str]]) -> 
     return ''
 
 
+def inconclusive_tools(rows: List[dict], opened: dict, required: Dict[str, List[str]]) -> List[str]:
+    """CB3 (6), TS-2: một lượt đã đóng mà công cụ bắt buộc có kết quả hiệu lực mã 3 (a) `chua_ket_luan` và không
+    công cụ bắt buộc nào mã 1 là lượt chưa kết luận; trả tên các công cụ đó (rỗng: không gắn nhãn)."""
+    need = [tool_name(t) for t in required.get(opened['phep_thu']) or []]
+    by_tool: Dict[str, List[dict]] = {}
+    for r in run_rows(rows, opened['lan']):
+        if r['loai_dong'] == 'ket_qua':
+            by_tool.setdefault(tool_name(r['cong_cu']), []).append(r)
+    last = {t: in_force(by_tool[t]) for t in need if t in by_tool}
+    if any(r['ma'] == '1' for r in last.values()):
+        return []
+    return [t for t in need if t in last and last[t]['ma'] == '3' and last[t]['ly_do'] == 'chua_ket_luan']
+
+
 def cmd_open(a, rows) -> int:
     if run_rows(rows, a.run):
         raise Refused(f'lượt {a.run} đã có trong {a.file}: mỗi lượt một mã')
@@ -227,9 +241,12 @@ def cmd_status(a, rows) -> int:
         why = why_open(rows, op, required)
         if why:
             open_runs.append(op['lan'])
+            end = f'; CHƯA ĐÓNG: {why}'
+        else:
+            inc = inconclusive_tools(rows, op, required)
+            end = f"; đã đóng, chưa kết luận ({', '.join(inc)})" if inc else '; đã đóng'
         print(f"{op['lan']} {op['phep_thu']} cap={op['cap']} nguon={op['nguon']}: "
-              f"{marks or 'chưa có kết quả'}" + (f"; nguyên nhân: {ca[-1]['nhom_nguyen_nhan']}" if ca else '') +
-              (f'; CHƯA ĐÓNG: {why}' if why else '; đã đóng'))
+              f"{marks or 'chưa có kết quả'}" + (f"; nguyên nhân: {ca[-1]['nhom_nguyen_nhan']}" if ca else '') + end)
     print(f'{len(runs)} lượt, {len(open_runs)} chưa đóng')
     if open_runs:
         print('chưa lập S06_summary.csv, còn lượt mở: ' + ', '.join(open_runs))
