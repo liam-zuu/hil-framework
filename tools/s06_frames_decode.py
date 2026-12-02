@@ -676,7 +676,7 @@ def seq_shifts(h7, J, off):
     return shifts, info
 
 
-def match_esp32(h7, J, I, window=None, span=None):
+def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
     """Match H7 reports with the ESP32 SPI port (J) and callbacks (I) on (epoch, kind, n + shift), the shift a
     multiple of 256 chosen by time per (epoch, kind) (`seq_shifts`). Only reports
     inside `window` (Pi clock: H7 build time t_pi_us; J receive time t_rx) are scored (S32); the rest
@@ -695,7 +695,7 @@ def match_esp32(h7, J, I, window=None, span=None):
         return window is None or (r.get('t_pi_us') is not None and window[0] <= r['t_pi_us'] <= window[1])
 
     def inside_j(j):
-        return window is None or window[0] <= j['t_rx'] <= window[1]
+        return window is None or window[0] <= j[j_time] <= window[1]
 
     h7k = set()
     for r in h7:
@@ -760,7 +760,12 @@ def clock_reference(t_send_ns, cal):
 
 
 def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optional[dict] = None,
-           logger_first: bool = False) -> dict:
+           logger_first: bool = False, clock_affine=None) -> dict:
+    """clock_affine (OFFSET_US, RATE) of tools/s06_clock_sync.py (t_pi = OFFSET + RATE * t_esp, marker pin):
+    S6K-21 (Sol vòng 4 S06; spec X17 [C2-1]; Liam 02/12 ở CODE theo khuyến nghị): the run window #run_start..#run_end
+    goes onto the Pi clock through the marker edges (the ESP32 timestamp_us of the two marks), and the ESP32 port
+    lines J are placed by their own t_us through the same map; without it the window is the UDP receive time
+    (S55 widening) and T1, T4 are indicators only (X17)."""
     mosi = np.asarray(mosi, dtype=np.uint8)
     miso = np.asarray(miso, dtype=np.uint8)
     rows, st = decode_frames(t_send_ns, mosi, miso)
@@ -870,8 +875,17 @@ def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optio
     if esp32_events:
         J, I, R, text = esp32_lines(esp32_events)
         span = (float(t_send_us[0]), float(t_send_us[-1]))
-        win, udp_note = udp_widen(common_window(t_send_us, text), text, J, I)
-        res['esp32_match'] = match_esp32(reps, J, I, win, span)
+        esp_span = esp_run_span(text)
+        if clock_affine is not None and esp_span is not None:
+            off, rate = float(clock_affine[0]), float(clock_affine[1])
+            for x in list(J) + list(I):
+                x['t_pi_map'] = off + rate * x['t_us']
+            win, udp_note, j_time = (off + rate * esp_span[0], off + rate * esp_span[1]), '', 't_pi_map'
+        else:
+            win, udp_note = udp_widen(common_window(t_send_us, text), text, J, I)
+            j_time = 't_rx'
+        res['esp32_match'] = match_esp32(reps, J, I, win, span, j_time)
+        res['esp32_match']['window_source'] = 'marker' if j_time == 't_pi_map' else 'udp'
         res['esp32_match']['pad_note'] = pad_check(win, t_send_us, J, I, logger_first)
         res['esp32_match']['logger_first'] = bool(logger_first)
         res['esp32_match']['udp_note'] = udp_note

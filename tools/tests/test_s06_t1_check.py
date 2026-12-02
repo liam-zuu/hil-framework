@@ -488,3 +488,23 @@ def test_s6k22_age_lower_bound_uses_window_start():
     assert not any('tuổi trạng thái lớn nhất' in f for f in out['fails'])
     sure = run(build(faults={'v5': True, 'age': {7000: 1010 | (2 << 11)}}))  # window starts after 1 000 µs
     assert sure['state_age']['verdict'] == 'fail'
+
+
+def test_s6k21_run_window_through_the_marker_clock():
+    """S6K-21 (X17 [C2-1]): with --clock-affine the run window is #run_start..#run_end (ESP32 timestamp_us) mapped
+    onto the Pi clock by the marker affine, not the UDP receive time widened by UDP_MAX_US; without it T1 says that
+    its code 0 is an indicator only."""
+    data = build()
+    ev = esp32_events(data)
+    marks = [int(x.split('timestamp_us=')[1].split(',')[0]) for x in open(ev).read().splitlines() if '#run_' in x]
+    t, mosi, miso = data[:3]
+    kw = dict(FAST, serial_events=serial(), esp32_events=ev, manifest=whole(t))
+    udp = t1.check(t, mosi, miso, **kw)
+    assert udp['window_source'] == 'udp' and 'X17' in udp['x17_note']
+    for off in (0.0, 2000.0):
+        mk = t1.check(t, mosi, miso, clock_affine=(off, 1.0), **kw)
+        assert mk['window_source'] == 'marker' and mk['x17_note'] == ''
+        assert mk['verdict'] == udp['verdict']
+    res = t1.dec.decode(t, mosi, miso, ev, clock_affine=(2000.0, 1.0))
+    assert res['esp32_match']['window_pi_us'] == (marks[0] + 2000.0, marks[1] + 2000.0)
+    assert res['esp32_match']['udp_note'] == ''

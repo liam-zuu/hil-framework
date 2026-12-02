@@ -401,3 +401,13 @@ def test_cli_exit_codes(frames, tmp_path):
     assert t4.main([str(tmp_path / 'frames.npz'), ok, '--out', str(tmp_path / 'o1')]) == 3     # no DATA
     bad, data = events(tmp_path, mosi, seqs, ('gyro', 2397, 'sign'), name='bad.txt')
     assert t4.main([str(tmp_path / 'frames.npz'), bad, '--esp32-data', data, '--out', str(tmp_path / 'o2')]) == 1
+
+
+def test_s6k21_t4_window_source(frames, tmp_path):
+    # S6K-21 (X17): T4 passes the marker affine to the decoder; without it the summary says code 0 is an indicator
+    t, mosi, miso, seqs = frames
+    ev, data = events(tmp_path, mosi, seqs)
+    _, s = t4.check(t, mosi, miso, ev, data, manifest=manifest())
+    assert s['window_source'] == 'udp' and 'X17' in s['x17_note']
+    _, s = t4.check(t, mosi, miso, ev, data, manifest=manifest(), clock_affine=(0.0, 1.0))
+    assert s['window_source'] == 'marker' and s['x17_note'] == ''

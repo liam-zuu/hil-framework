@@ -109,12 +109,15 @@ def age_verdict(age_max_us, f_mhz, age_lo_max_us=None):
                 age_true_hi_us=hi, f_mhz=f_mhz, verdict=v)
 
 
+X17 = 'X17 [C2-1]: không có --clock-affine (chân đánh dấu, s06_clock_sync): cửa sổ lượt theo giờ nhận UDP, mã 0 chỉ là chỉ báo, không dùng làm số chính'
+
+
 def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0.0, window_s=10.0,
           min_s=600.0, clock_res_us=0.001, answer_lag=ANSWER_LAG, cal=None, startup_empty=None,
-          manifest=None) -> dict:
+          manifest=None, clock_affine=None) -> dict:
     mosi = np.asarray(mosi, dtype=np.uint8)
     t_us = np.asarray(t_send_ns, dtype=np.float64) / 1000.0
-    res = dec.decode(t_send_ns, mosi, miso, esp32_events, cal)
+    res = dec.decode(t_send_ns, mosi, miso, esp32_events, cal, clock_affine=clock_affine)
     rows = res.pop('_frames_rows')
     # C1-9, X4b, X16: T1 scores the whole run, #run_start..#run_end (Pi clock), not the frames logged around
     # it; without run marks (no events file, marks missing: mã 3 below) the whole log
@@ -343,7 +346,9 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
                coverage_pct=coverage, imu=imu, stream=stream, serial=serial, state_age=age,
                clock=dict(calibrated=res['clock']['calibrated'], f_h7_mhz=f_fit),
                scored_s=scored_s, enough=scored_s >= min_s, fails=fails, incomplete=incomplete,
-               verdict=verdict, reasons=reasons)
+               verdict=verdict, reasons=reasons,
+               window_source=(m or {}).get('window_source'),
+               x17_note=X17 if (m or {}).get('window_source') == 'udp' else '')
     out['_windows'], out['_steps'], out['_reports'] = windows, steps, reps
     return out
 
@@ -378,6 +383,9 @@ def main(argv=None) -> int:
     ap.add_argument('--answer-lag', type=int, default=ANSWER_LAG)
     ap.add_argument('--startup-empty', type=int, default=None,
                     help='số frame đầu log được phép MISO toàn 0 (mặc định = --answer-lag)')
+    ap.add_argument('--clock-affine', nargs=2, type=float, default=None, metavar=('OFFSET_US', 'RATE'),
+                    help='S6K-21 (X17): t_pi = OFFSET + RATE * t_esp của tools/s06_clock_sync.py; đặt cửa sổ '
+                         'lượt lên giờ Pi qua chân đánh dấu; thiếu thì mã 0 chỉ là chỉ báo')
     dec.add_cal_args(ap)
     a = ap.parse_args(argv)
     try:
@@ -385,7 +393,7 @@ def main(argv=None) -> int:
         serial = ser.read_log(a.h7_serial) if a.h7_serial else None
         out = check(z['t_send_ns'], z['mosi'], z['miso'], a.esp32_events, serial, a.skip_s, a.window_s,
                     a.min_s, a.clock_res_us, a.answer_lag, dec.load_cal(z, a), a.startup_empty,
-                    dec.load_manifest(z))
+                    dec.load_manifest(z), a.clock_affine)
     except dec.stm.RunProblem as exc:
         return dec.stm.report_run_problem(exc)
     except (OSError, KeyError, ValueError) as exc:
