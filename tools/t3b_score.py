@@ -71,6 +71,7 @@ import t3b_schedule as ts  # noqa: E402
 
 K = ts.K_COUNT
 EVENT_EXCL_US = 1000.0        # (a): loại khoảng giao [sự kiện; + 1 ms]
+CALL_EDGE_US = 100.0          # S6K5-04 (v3.7 K25): lần gọi H7 cách biên cửa sổ ≤ 0,1 ms báo riêng, chưa kết luận
 LOCKED_SEED = 1               # spec Phần D (đề xuất điền giá trị khóa, Liam "Theo khuyến nghị"): lịch T3b seed 1
 LAG_MATCH_MIN = 0.999         # S16: the frames must follow the schedule at the lag found
 
@@ -78,7 +79,7 @@ COLUMNS = ['idx', 'id', 'wheel', 'transition', 'rep', 'omega_from', 'omega_to',
            't_read_before_us', 't_read_after_us', 't_read_before_end_us', 't_read_after_end_us',
            'window_start_us', 'window_end_us', 'start_cnt', 'count_meas', 'count_cmd', 'err_counts',
            'n_tol', 'uncertainty', 'u_t_limit', 'u_t_ok', 'backward_steps', 'start_phase_counts',
-           'stop_interval_counts', 'stop_meas_counts', 'n_calls_actual', 'n_calls_expected',
+           'stop_interval_counts', 'stop_meas_counts', 'n_calls_actual', 'n_calls_expected', 'calls_near_edge',
            'deadband_counts', 'h5_part', 'low_part', 'delay_part', 'fixed', 'verdict_b', 'verdict']
 TIME_COLUMNS = ('t_read_before_us', 't_read_after_us', 't_read_before_end_us', 't_read_after_end_us',
                 'window_start_us', 'window_end_us')      # C3-14: u_t must be computable again from the CSV
@@ -214,12 +215,21 @@ class Run:
                 back += 1
         # calls (H7 log): expected = scheduled events in [t_a, t_b]; the call lands up to d_max later
         have_calls = self.calls is not None
-        calls = [c for c in (self.calls or {}).get(w, []) if t_a <= c[1] <= t_b + ts.D_MAX_S * 1e6]
+        c_lo, c_hi = t_a, t_b + ts.D_MAX_S * 1e6
+        calls = [c for c in (self.calls or {}).get(w, []) if c_lo <= c[1] <= c_hi]
+        # S6K5-04 (v3.7 K25): a call within CALL_EDGE_US of an edge, put on the other side, changes the count of
+        # this transition (the call times carry the sync-pulse error, about d_1w): the transition is inconclusive
+        near = [c for c in (self.calls or {}).get(w, [])
+                if min(abs(c[1] - c_lo), abs(c[1] - c_hi)) <= CALL_EDGE_US] if have_calls else []
         n_exp = tol['n_start'] + tol['n_stop_events']
         n_act = len(calls) if have_calls else None
         calls_ok = (not have_calls) or (sum(1 for c in calls if c[0] == 'S') == tol['n_start']
                                         and sum(1 for c in calls if c[0] == 'P') == tol['n_stop_events'])
-        if back > 0 or vb == 'fail' or not calls_ok:
+        if back > 0 or vb == 'fail':
+            verdict = 'fail'
+        elif near:
+            verdict = 'inconclusive'
+        elif not calls_ok:
             verdict = 'fail'
         elif vb == 'inconclusive':
             verdict = 'inconclusive'
@@ -234,7 +244,8 @@ class Run:
                     u_t_limit=limit, u_t_ok=u <= limit + 1e-12, backward_steps=back,
                     start_phase_counts=tol['n_start'], stop_interval_counts=2 * tol['n_stop_intervals'],
                     stop_meas_counts=stop_meas, n_calls_actual=n_act if n_act is not None else '',
-                    n_calls_expected=n_exp, deadband_counts=tol['deadband_counts'],
+                    n_calls_expected=n_exp, calls_near_edge=len(near) if have_calls else '',
+                    deadband_counts=tol['deadband_counts'],
                     h5_part=tol['h5_part'], low_part=tol['low_part'], delay_part=tol['delay_part'],
                     fixed=tol['fixed'], verdict_b=vb, verdict=verdict)
 
@@ -361,10 +372,12 @@ def load_esp32_reads(path: str, offset_us: float, rate: float, marks: Optional[d
             np.array(eseq)[order], np.array(tb_esp)[order])
 
 
-def has_evidence(calls, manifest, stream) -> bool:
+def has_evidence(calls, manifest, stream, reference=None) -> bool:
     """Evidence for a code 0/1 (S15, S81): the H7 call log (--h7-calls), the run manifest and a known ESP32 stream.
-    S6K-05: an uncalibrated H7 clock (no d_1w) no longer counts as missing evidence for the T3b base run."""
-    return calls is not None and manifest is not None and bool(stream['known'])
+    S6K-05: an uncalibrated H7 clock (no d_1w) no longer counts as missing evidence for the T3b base run.
+    S6K5-04 (v3.7 K25): the call times must come through the sync pulses of the frame log (reference 'pulse');
+    on the send times alone the run is code 3."""
+    return calls is not None and manifest is not None and bool(stream['known']) and reference == 'pulse'
 
 
 def main(argv=None) -> int:
@@ -404,10 +417,14 @@ def main(argv=None) -> int:
         lag, frac = schedule_lag(w_d, sched)
         if frac < LAG_MATCH_MIN:
             raise ValueError(f'frame MOSI không theo lịch (khớp tốt nhất {frac:.4f} ở trễ {lag} frame)')
-        calls = None
+        calls, ref = None, None
         if a.h7_calls:
             res = fd.decode(z['t_send_ns'], z['mosi'], z['miso'], cal=fd.load_cal(z, a))
             calls = res['_calls']
+            ref = res['clock']['reference']
+            if ref != 'pulse':
+                notes.append('giờ lần gọi H7 không quy theo xung đồng bộ (frames.npz thiếu t_pulse0_ns/t_pulse1_ns): '
+                             'thiếu bằng chứng (S6K5-04, v3.7 K25)')
             if any(t is None for v in calls.values() for _, t, *_ in v):
                 raise ValueError('có lần gọi H7 không quy được ra giờ Pi (thiếu khớp đồng hồ)')
             # S15: the stream of the call records must be whole (Z19), and the H7 times calibrated (S10)
@@ -461,7 +478,7 @@ def main(argv=None) -> int:
     code = exit_code(rows)
     if fails:
         return stm.report_result(1)
-    evidence = has_evidence(calls, manifest, stream)
+    evidence = has_evidence(calls, manifest, stream, ref)
     reasons = code3_reasons(rows, sched_bad, rhythm, evidence)
     return stm.report_result(3 if reasons else code, reasons)
 
