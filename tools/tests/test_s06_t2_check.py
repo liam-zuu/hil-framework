@@ -247,3 +247,41 @@ def test_s02_chain_identity_by_value(tmp_path):
     runs = chain(tmp_path, [210_000] * 2) + [write(tmp_path, n=210_000, name='x.csv', t_base=9 * 10**12,
                                                   argv=[x if x != '0.436' else '0.4360' for x in s02_argv(2)])]
     assert t2.main([*runs, '--min-scored-s', '0', '--min-total-s', '600']) == 0
+
+
+def test_s6k03_fixed_scoring_window(tmp_path, capsys):
+    # S6K-03 (v3.7 K21): schedule 625 s, --score-s 600 scores steps 10 000..609 999 only; a miss after the
+    # window is outside the ESP32 log and is not scored, a miss on the last scored step is
+    after = write(tmp_path, n=625_000, late={615_000}, name='a.csv')
+    assert t2.check_run(after)['status'] == 'fail'                           # no window: the whole tail counts
+    r = t2.check_run(after, score_s=600)
+    assert r['status'] == 'pass' and r['steps_scored'] == 600_000 and r['steps_after_window'] == 15_000
+    assert r['score_steps_wanted'] == 600_000 and r['misses'] == 0
+    assert t2.main([after, '--score-s', '600']) == 0
+    edge = write(tmp_path, n=625_000, late={609_999}, name='e.csv')
+    assert t2.check_run(edge, score_s=600)['misses'] == 1
+    assert t2.main([edge, '--score-s', '600']) == 1
+    capsys.readouterr()
+
+
+def test_s6k03_window_too_short_and_bad_flag(tmp_path, capsys):
+    short = write(tmp_path, n=609_999, name='s.csv')                          # one step short of the window
+    r = t2.check_run(short, score_s=600)
+    assert r['status'] == 'too_short' and any('--score-s' in x for x in r['notes'])
+    assert t2.main([short, '--score-s', '600']) == 3
+    ok = write(tmp_path, n=625_000, name='o.csv')
+    assert t2.check_run(ok, score_s=300)['status'] == 'too_short'           # window below --min-scored-s 600
+    assert t2.main([ok, '--score-s', '0']) == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize('key', ['overflow', 'lost_or_torn'])
+def test_s6k17_missing_counter_is_data_loss(tmp_path, key):
+    # S6K-17: a .json without the ring counters cannot show the ring did not overflow
+    p = write(tmp_path)
+    m = json.load(open(p + '.json'))
+    del m[key]
+    json.dump(m, open(p + '.json', 'w'))
+    r = t2.check_run(p)
+    assert r['status'] == 'fail_data_loss' and f'.json thiếu {key}' in r['meta_mismatch']
+    assert t2.main([p]) == 1

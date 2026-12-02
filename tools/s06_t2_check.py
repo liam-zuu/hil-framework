@@ -55,8 +55,15 @@ vòng 2/2 (S6G-15):
     `.json`: `meta.yaml` ghi (THESIS mục 6), công cụ không kiểm.
   Không có `--min-total-s`: nhánh quyết định mã như cũ.
 
+Sau Sol vòng 4 spec S06 (Liam 02/12 ở CODE: "Duyệt, sửa"; v3.7 K21):
+  * S6K-03 `--score-s S`: đoạn chấm là đúng ⌈S / chu kỳ⌉ bước đầu sau 10 s bỏ đi (lượt T2 chính: lịch 625 s,
+    `--score-s 600` → bước 10 000…609 999), để log ESP32 (logger dài 615 s, bắt đầu sau Pi ~2 s) bao trọn đoạn chấm.
+    Bước sau đoạn chấm không chấm lỡ hạn; kiểm mất dữ liệu vẫn xét cả tệp. Không đủ số bước → `too_short`.
+  * S6K-17: `.json` thiếu khóa `overflow` hay `lost_or_torn` là không kiểm được tràn = mất dữ liệu (như `rows`).
+
 Usage:
   python tools/s06_t2_check.py <steps.csv> [<steps.csv> ...] [--out summary.json]
+  python tools/s06_t2_check.py <T2 chính steps.csv> --score-s 600      (lịch 625 s, S6K-03)
   python tools/s06_t2_check.py <bài 1 steps.csv> … <bài n steps.csv> --min-scored-s 0 --min-total-s 600
 Mã thoát (spec 3.1, bảng mã kết quả): 0 mọi lượt đạt; 1 có lượt không đạt hoặc thất bại; 3 không có lượt không
 đạt nhưng có lượt không đủ thời lượng (`khong_du_dieu_kien`) hoặc chưa kết luận (`chua_ket_luan`), in lý do;
@@ -162,7 +169,7 @@ def clusters(miss_steps, gap):
     return out
 
 
-def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, period_us=PERIOD_US):
+def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, period_us=PERIOD_US, score_s=None):
     a, meta = load(path)
     # C1-10: a row with NaN/Inf is lost data (every comparison with NaN is False, it would pass as "no miss")
     fin = np.all([np.isfinite(v) for v in a.values()], axis=0)
@@ -204,6 +211,9 @@ def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, pe
                 meta_bad.append(f'.json thiếu {k}')
             elif meta[k] != want:
                 meta_bad.append(f'.json {k} = {meta[k]}, CSV cho {want}')
+        for k in ('overflow', 'lost_or_torn'):              # S6K-17: a missing counter is not a zero counter
+            if k not in meta:
+                meta_bad.append(f'.json thiếu {k}')
         r_s = meta.get('monotonic_resolution_s') or 0.0
         if not (np.isfinite(r_s) and r_s >= 0):
             meta_bad.append(f'.json monotonic_resolution_s = {r_s}')      # C1-10
@@ -221,6 +231,14 @@ def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, pe
     keep = ts >= ts[0] + DISCARD_S * 1e6
     res['steps_discarded'] = int(np.sum(~keep))
     sc = np.nonzero(keep)[0]
+    window_short = False
+    if score_s is not None:                                 # S6K-03: the first ceil(S / period) steps after 10 s
+        want = int(math.ceil(round(score_s * 1e6 / period_us, 6)))
+        window_short = len(sc) < want
+        res.update(score_steps_wanted=want, steps_after_window=max(len(sc) - want, 0))
+        if window_short:
+            res['notes'].append(f'chỉ có {len(sc)} bước sau 10 s, ít hơn đoạn chấm {want} bước (--score-s)')
+        sc = sc[:want]
     n = len(sc)
     res['steps_scored'] = n
     res['scored_s'] = float((ts[sc[-1]] - ts[sc[0]]) / 1e6 + period_us / 1e6) if n else 0.0
@@ -253,7 +271,8 @@ def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, pe
         res['status'] = 'fail_data_loss'
     elif res['misses'] or res['t_end_late'] or res['t_sched_step_bad']:
         res['status'] = 'fail'
-    elif res['scored_s'] < min_scored_s:
+    elif window_short or (res['scored_s'] < min_scored_s if score_s is None     # window: compare whole steps
+                          else n < int(math.ceil(round(min_scored_s * 1e6 / period_us, 6)))):
         res['status'] = 'too_short'
     elif res['near_deadline']:
         res['status'] = 'inconclusive'
@@ -274,6 +293,8 @@ def main(argv=None) -> int:
     # một steps.csv (bỏ 10 s đầu từng bài, bộ đếm bước/tràn xét trong từng bài); chấm với --min-scored-s 0 và tổng
     # thời lượng chấm của các bài được chấm ≥ --min-total-s (600). Thiếu → mã 3 khong_du_dieu_kien. Claude CODE_S06.
     ap.add_argument('--min-total-s', type=float, default=None)
+    # S6K-03 (v3.7 K21): fixed scoring window, the first ceil(S / 1 ms) steps after the 10 s discarded
+    ap.add_argument('--score-s', type=float, default=None)
     ap.add_argument('--cluster-gap-steps', type=int, default=CLUSTER_GAP_STEPS)
     ap.add_argument('--out', default=None)
     a = ap.parse_args(argv)
@@ -286,7 +307,9 @@ def main(argv=None) -> int:
                     if key in seen:
                         raise ValueError(f'{p}: cùng {key[0]} với {seen[key]} (một bài tính hai lần)')
                     seen[key] = p
-        runs = [check_run(p, a.min_scored_s, a.cluster_gap_steps) for p in a.csv]
+        if a.score_s is not None and not (math.isfinite(a.score_s) and a.score_s > 0):
+            raise ValueError(f'--score-s {a.score_s} phải là số dương')
+        runs = [check_run(p, a.min_scored_s, a.cluster_gap_steps, score_s=a.score_s) for p in a.csv]
         if a.min_total_s is not None:
             logs = {}
             for r in runs:
