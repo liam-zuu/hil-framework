@@ -188,6 +188,9 @@ def encoder_windows(reads, t_fr, t_chg, raw, grid0, lo, hi, apply_max_us=APPLY_M
     """reads: t5s.Reads (ESP32 µs); t_fr: frame start times on the ESP32 clock (+ delay; len n+1); t_chg: the same
     without the delay (when the frame was sent); raw: int16 ω per frame (n, 4). Rows per (window, wheel)."""
     eff = omega_eff(raw)
+    # S06 03/12 (run05, run05b T6): the first window starts at or after the first read of the run, as the last one
+    # ends at or before the last read (S6G-4); before the first read the firmware has not read the encoder yet
+    lo = max(lo, float(reads.tb[0]))
     k0 = int(np.ceil((lo - grid0) / ENC_WIN_US))
     k1 = int(np.floor((hi - grid0) / ENC_WIN_US))
     ks = np.arange(k0, max(k1, k0))

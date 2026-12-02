@@ -114,10 +114,19 @@ def required_points(kind):
     return {f'{nm}={x:g}' for nm, x in prof.LEVELS if nm in CHANNELS[kind]} | {'ramp'}
 
 
+# S06 03/12 (run13 T4b): logger.c prints its header line once, when the logger task starts after WiFi, before the
+# Pi logger listens, so no S06 run of 02/12 has it (only 2026-11-15_run01_thu). Without a header the columns of
+# logger.c at AGV 16abec0 are used (header string logger.c:145: 86 columns, log_seq 37, rv_n 49, yaw_rad 45; the
+# same as the header of 2026-11-15_run01_thu), only for lines of exactly that many columns; others are bad lines.
+DATA_COLS_NO_HEADER = dict(n=86, log_seq=37, rv_n=49, yaw_rad=45)
+
+
 def data_yaw_rows(path):
-    """DATA lines of esp32_data.txt (logger.c): (log_seq, rv_n, yaw_rad); the header line gives the columns.
-    A line that does not parse is counted (`bad_lines`), not dropped silently (S39)."""
-    out, cols, bad = [], None, 0
+    """DATA lines of esp32_data.txt (logger.c): (log_seq, rv_n, yaw_rad); the header line gives the columns
+    (none: DATA_COLS_NO_HEADER). A line that does not parse is counted (`bad_lines`), not dropped silently (S39).
+    Returns (rows, header, bad): header = 'log' (header line seen), 'mac_dinh' (fixed table) or False (no line)."""
+    out, cols, ncol, bad, header = [], None, None, 0, False
+    d = DATA_COLS_NO_HEADER
     with open(path, encoding='utf-8', errors='replace') as fh:
         for raw in fh:
             _, sep, line = raw.rstrip('\n').partition('\t')
@@ -125,16 +134,20 @@ def data_yaw_rows(path):
                 continue
             if line.startswith('timestamp_us'):
                 names = line.split(',')
-                cols = (names.index('log_seq'), names.index('rv_n'), names.index('yaw_rad'))
+                cols, ncol, header = (names.index('log_seq'), names.index('rv_n'), names.index('yaw_rad')), None, 'log'
                 continue
-            if cols is None or line.startswith('#'):
+            if line.startswith('#'):
                 continue
+            if cols is None:
+                cols, ncol, header = (d['log_seq'], d['rv_n'], d['yaw_rad']), d['n'], 'mac_dinh'
             f = line.split(',')
             try:
+                if ncol is not None and len(f) != ncol:
+                    raise IndexError(len(f))
                 out.append((int(f[cols[0]]), int(f[cols[1]]), float(f[cols[2]])))
             except (ValueError, IndexError):
                 bad += 1
-    return out, cols is not None, bad
+    return out, header, bad
 
 
 def check_data_yaw(data_path, callbacks, seq_span=None):
@@ -292,6 +305,9 @@ def outcome(summary):
         return 1, None
     if not qs['ok'] or qs['malformed']:
         return 1, None
+    # S06 03/12: no DATA line read at all is evidence missing (C2-7), not 'every tick lost' (it gave mã 1 before)
+    if d is not None and not d['ticks'] and not d['bad_lines']:
+        return 3, 'thieu_bang_chung'
     if d and (d['bad_lines'] or d['seq_missing'] or d['seq_dups']):
         return 1, None
     # S64: MOSI off the schedule while the manifest says the Pi ran `--imu-profile t4` is a fault of the HIL

@@ -80,7 +80,7 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
           j_rate=100, logger_first=False, flip_omega_wheel=None, fmt='wall', log_qdrop=0, send_err=0,
           stats_no_end=False, heavy_block=None, long_read=None, cfg=True, imu_period_us=10000, drop_relay_block=None,
           print_drop_at=None, reboot_mid=False, bad_period_n=False, pi_cut_s=0.0, first_frame_late_s=None,
-          h7_shift_us=0.0, no_e=False, end_on_grid=False, pwm_tick_late=False):
+          h7_shift_us=0.0, no_e=False, end_on_grid=False, pwm_tick_late=False, first_read_us=100.0):
     t_pi = T0_PI + np.arange(N) * 1000.0
     w = omegas(heavy)
     if flip_omega_wheel is not None:              # that wheel changes omega every frame of the heavy block
@@ -118,7 +118,7 @@ def build(tmp_path, freeze=None, pwm_low=None, no_new=None, drop_e=(), heavy=Tru
     t_run1 = float(esp(t_pi[-1])) - 5000.0
     if end_on_grid:                               # #run_end 50 µs after a window edge: no read after that edge
         t_run1 = t_run0 + np.floor((t_run1 - t_run0) / 1e4) * 1e4 + 50.0
-    tb = np.arange(t_run0 + 100.0, t_run1, 1000.0)
+    tb = np.arange(t_run0 + first_read_us, t_run1, 1000.0)
     if sparse_e:                                  # E lines only every sparse_e ms in the heavy block (S6G-4)
         hb0, hb1 = float(esp(t_pi[HEAVY[0]])), float(esp(t_pi[HEAVY[1]]))
         keep = ~((tb > hb0) & (tb < hb1)) | (np.round((tb - tb[0]) / 1000.0) % sparse_e == 0)
@@ -461,6 +461,15 @@ def test_no_e_line_is_loss(tmp_path):
     # S6G-2 (round 3, Codex): every E line lost while the producer counted its reads -> lost data, mã 1 (not 2)
     code, s = run(tmp_path, *OK_ARGS, no_e=True)
     assert code == 1, s and s['fails']
+
+
+def test_first_window_starts_at_first_read(tmp_path):
+    # S06 03/12 run05, run05b (T6): the first E read of the run came 2243 µs (2146 µs) after #run_start, past
+    # READ_TOL_US = 2 ms from window 0's edge, so window 0 was 'missing' on all 4 wheels (z8 mã 3) although the E
+    # stream was complete. Before the first read the firmware has not read the encoder: no window to score there
+    # (as the last-window rule, S6G-4). READ_TOL_US itself stays 2 ms (C1-13).
+    code, s = run(tmp_path, *OK_ARGS, test='T6', heavy=False, first_read_us=2243.0)
+    assert code == 0, s['cond'] + s['fails'] + s['missing']
 
 
 def test_last_window_ends_at_run_end(tmp_path):
