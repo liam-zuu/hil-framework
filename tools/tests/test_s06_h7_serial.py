@@ -821,3 +821,29 @@ def test_t3t_3_rearm_not_computable_is_missing():
     st = ser.link_stats(ev, ser.run_span(ev))
     assert st['rearm'] is None and ser.link_fails(st) == []
     assert any('không tính được rearm' in m for m in ser.link_missing(st))
+
+
+def _to_wall(lines, start_s=23 * 3600 + 59 * 60 + 30):
+    """`<t_pc_us>\t<line>` → `HH:MM:SS.mmm > <line>` as hil_bench_session SerialLog writes h7_COM3.txt; the log
+    starts 30 s before midnight so the clock wraps inside the run."""
+    out = []
+    for raw in lines:
+        ts, _, line = raw.partition('\t')
+        t = start_s + (int(ts) - 1e9) / 1e6
+        ms = int(round(t * 1000)) % 86_400_000
+        out.append(f'{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d} > {line}')
+    return out
+
+
+def test_s6k20_bench_log_time_splits_the_heavy_block(tmp_path):
+    # S6K-20: the H7 log of hil_bench_session (HH:MM:SS.mmm > ) gave no PC time, so with --load-schedule the heavy
+    # block / group A columns stayed empty (code 3); now the same split as the h7_serial_capture log
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    ref = t10_with_schedule(tmp_path / 'a')
+    code, s, rows = t10_with_schedule(tmp_path / 'b', edit=_to_wall)
+    assert code == ref[0] == 0
+    assert s['segments']['heavy']['windows'] == 4 and s['segments']['nhom_a']['windows'] == 2
+    ev = ser.parse_lines(_to_wall(make_log()))
+    t = [e['t_pc_us'] for e in ev]
+    assert all(x is not None for x in t) and all(b >= a for a, b in zip(t, t[1:]))      # across midnight

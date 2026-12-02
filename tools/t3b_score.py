@@ -36,8 +36,10 @@ CLI (lượt thật; đồng bộ ESP32 → RPi5 chưa có chân đánh dấu n�
       --esp32-events esp32_events.txt --clock-affine <offset_us> <rate> --delta-sync-us <µs> --out <thư mục>
 Sửa theo Codex Sol vòng 1/2 (Liam duyệt 30/10 "Duyệt, sửa hết"):
   * S4 (Z19): hở `eseq`/tràn ở #run_end trong khoảng chấm → không đạt (tools/s06_stream.py).
-  * S15: `--h7-calls` bắt buộc ở chế độ nghiệm thu; hở số lần gọi hoặc luồng log H7 → không đạt; giờ H7
-    chưa hiệu chuẩn (mốc xung + d_1w) → kết luận tối đa mã 3.
+  * S15: `--h7-calls` bắt buộc ở chế độ nghiệm thu; hở số lần gọi hoặc luồng log H7 → không đạt. Giờ H7 chưa
+    hiệu chuẩn (thiếu d_1w): S6K-05 (Sol vòng 4 S06; Liam 02/12 ở CODE theo khuyến nghị, hướng (b), thay câu "kết
+    luận tối đa mã 3"): T3b nền chấm SỐ lần gọi `_start_wheel`/`_stop` trong cửa sổ, giờ lần gọi quy ra giờ Pi theo
+    xung đồng bộ, không cần d_1w; chỉ ghi giới hạn (sai số cỡ d_1w, µs, so với cửa sổ cỡ ms), không hạ mã.
   * S16: trễ lịch → frame dò từ chính MOSI (run_hil --omega-schedule: 1 frame), cửa sổ neo theo đó.
   * S17: count int32 mở vòng 32 bit.
   * S18: không có cửa sổ nào → mã 3; lịch phải là lịch khóa `make_schedule(--locked-seed)` (seed 1).
@@ -359,6 +361,12 @@ def load_esp32_reads(path: str, offset_us: float, rate: float, marks: Optional[d
             np.array(eseq)[order], np.array(tb_esp)[order])
 
 
+def has_evidence(calls, manifest, stream) -> bool:
+    """Evidence for a code 0/1 (S15, S81): the H7 call log (--h7-calls), the run manifest and a known ESP32 stream.
+    S6K-05: an uncalibrated H7 clock (no d_1w) no longer counts as missing evidence for the T3b base run."""
+    return calls is not None and manifest is not None and bool(stream['known'])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Chấm T3b (spec S06 v3.4)')
     ap.add_argument('--schedule', required=True)
@@ -408,7 +416,8 @@ def main(argv=None) -> int:
             if res['log']['gaps'] or res['log'].get('h7_dropped'):
                 fails.append(f"luồng log H7 hở {res['log']['gaps']}, H7 bỏ {res['log'].get('h7_dropped')} (Z19)")
             if not res['clock']['calibrated']:
-                notes.append('giờ H7 chưa hiệu chuẩn (thiếu mốc xung/d_1w): giờ lần gọi chỉ tương đối')
+                notes.append('giới hạn (S6K-05): giờ H7 chưa hiệu chuẩn d_1w; lần gọi xếp vào cửa sổ theo giờ quy từ '
+                             'xung đồng bộ, sai số cỡ d_1w (µs) so với cửa sổ cỡ ms; không hạ mã')
         else:
             notes.append('không dùng --h7-calls: không so số lần gọi với lịch (S15)')
         run = Run(t_send, w_d, tb, ta, c, calls=calls, count_sign=[int(x) for x in a.count_sign.split(',')],
@@ -452,8 +461,7 @@ def main(argv=None) -> int:
     code = exit_code(rows)
     if fails:
         return stm.report_result(1)
-    evidence = (calls is not None and manifest is not None and stream['known']
-                and not any('chưa hiệu chuẩn' in x for x in notes))
+    evidence = has_evidence(calls, manifest, stream)
     reasons = code3_reasons(rows, sched_bad, rhythm, evidence)
     return stm.report_result(3 if reasons else code, reasons)
 

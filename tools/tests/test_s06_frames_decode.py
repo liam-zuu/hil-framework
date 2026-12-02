@@ -665,3 +665,16 @@ def test_t3t_2_udp_delay_bound():
     assert shifts[(1, 'gyro')] is None and '200 ms' in info['1/gyro']['note'], info
     shifts, info = run(6_000.0)
     assert shifts[(1, 'gyro')] == 0 and info['1/gyro']['dt_abs_median_us'] == 6_000.0
+
+
+def test_s6k08_logger_first_start_pad():
+    # S6K-08: T3b, T5 open the logger 4 s before the plant: no Pi frame, no J/I before #run_start by design
+    win = (10e6, 20e6)
+    t = np.arange(14e6, 21.5e6, 1000.0)
+    J = [dict(t_rx=x) for x in np.arange(14.1e6, 21.2e6, 10000.0)]
+    assert 'không phủ' in dec.pad_check(win, t, J, [])                         # a plant-first run: missing start
+    assert dec.pad_check(win, t, J, [], logger_first=True) == ''
+    late = np.arange(21.5e6, 22e6, 1000.0)                                    # first frame 11.5 s after #run_start
+    assert '> 10 s' in dec.pad_check((10e6, 21e6), late, [dict(t_rx=21.6e6), dict(t_rx=22.1e6)], [], logger_first=True)
+    short = np.arange(14e6, 20.5e6, 1000.0)                                   # the end pad is still asked
+    assert 'frame Pi' in dec.pad_check(win, short, J, [], logger_first=True)

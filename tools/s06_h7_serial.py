@@ -119,15 +119,29 @@ _FIELDS = {
 
 
 _PC_TIME = re.compile(r'^(\d+)\t')
+_WALL_TIME = re.compile(r'^(\d{2}):(\d{2}):(\d{2})\.(\d{3}) > ')    # hil_bench_session SerialLog (S6K-20)
 
 
 def parse_lines(lines) -> List[dict]:
     """Các dòng nhận ra được, theo thứ tự, mỗi dòng một dict có 'kind', 'line' (số dòng, từ 1) và
-    't_pc_us' (giờ PC đầu dòng của tools/h7_serial_capture.py; None nếu log không có, ví dụ PuTTY)."""
+    't_pc_us' (giờ PC đầu dòng của tools/h7_serial_capture.py; None nếu log không có, ví dụ PuTTY).
+    S6K-20 (Sol vòng 4 S06; Liam 02/12 ở CODE theo khuyến nghị): cũng nhận `HH:MM:SS.mmm > ` của
+    `hil_bench_session.py` (`h7_COM3.txt`, giờ tường laptop, 1 ms; qua nửa đêm cộng một ngày khi giờ lùi quá 12 h,
+    như `s06_z8_check.read_h7_lines`); trước đây dạng này cho `t_pc_us` = None nên T10 không tách khối tải nặng và
+    không kiểm mất khối theo giờ PC. Độ phân giải 1 ms nhỏ hơn nhiều `PRINT_DELAY_MAX_MS`, `T10_GAP_TOL_S`."""
     out = []
+    day, last = 0, None
     for no, raw in enumerate(lines, 1):
         mt = _PC_TIME.match(raw)
         t_pc = int(mt.group(1)) if mt else None
+        mw = _WALL_TIME.match(raw) if t_pc is None else None
+        if mw:
+            t_pc = ((int(mw.group(1)) * 60 + int(mw.group(2))) * 60 + int(mw.group(3))) * 1_000_000 \
+                + int(mw.group(4)) * 1000
+            if last is not None and t_pc + day * 86_400_000_000 < last - 43_200_000_000:
+                day += 1
+            t_pc += day * 86_400_000_000
+            last = t_pc
         for kind, rx in _RE.items():
             m = rx.search(raw)
             if not m:

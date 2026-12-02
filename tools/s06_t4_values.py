@@ -205,11 +205,14 @@ def stimulus_check(t_send_us, mosi, window, src_frames, period_us=1000.0):
     return len(ks), bad, first
 
 
-def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest=None):
+X17 = 'X17 [C2-1]: không có --clock-affine (chân đánh dấu, s06_clock_sync): cửa sổ lượt theo giờ nhận UDP, mã 0 chỉ là chỉ báo, không dùng làm số chính'
+
+
+def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest=None, clock_affine=None):
     """Score every callback line I that has a report identity (S33: also applied = 0, whose value was
     read before the mutex), S38: every callback inside #run_start..#run_end on the ESP32 clock (the same
     clock the I lines carry; no edge left out)."""
-    res = dec.decode(t_send_ns, mosi, miso, events_path, cal)
+    res = dec.decode(t_send_ns, mosi, miso, events_path, cal, clock_affine=clock_affine)
     period_us = float(manifest['period_us']) if manifest and manifest.get('period_us') else 1000.0   # S73
     m = res['esp32_match']
     off = m['epoch_offset_esp32_minus_h7']
@@ -260,6 +263,8 @@ def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest
     text = res.get('_esp32_text', {})
     data = check_data_yaw(data_path, res['_esp32_I'], data_seq_span(text)) if data_path else None
     summary = dict(epoch_offset_esp32_minus_h7=off, epoch_note=m['epoch_note'], window_pi_us=win,
+                   window_source=m.get('window_source'),
+                   x17_note=X17 if m.get('window_source') == 'udp' else '',
                    qseq_stream=dec.stm.qseq_stream(events_path),
                    dut=dict(data_yaw_bad=data['bad'], data_no_callback=data['no_callback'],
                             data_no_rv=data['no_rv']) if data else None,
@@ -320,12 +325,15 @@ def main(argv=None) -> int:
     ap.add_argument('esp32_events')
     ap.add_argument('--esp32-data', default=None, help='esp32_data.txt của s06_logger.py (dòng DATA, S28)')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--clock-affine', nargs=2, type=float, default=None, metavar=('OFFSET_US', 'RATE'),
+                    help='S6K-21 (X17): t_pi = OFFSET + RATE * t_esp của tools/s06_clock_sync.py; đặt cửa sổ '
+                         'lượt lên giờ Pi qua chân đánh dấu; thiếu thì mã 0 chỉ là chỉ báo')
     dec.add_cal_args(ap)
     a = ap.parse_args(argv)
     try:
         z = np.load(a.frames)
         rows, summary = check(z['t_send_ns'], z['mosi'], z['miso'], a.esp32_events, a.esp32_data,
-                              dec.load_cal(z, a), dec.load_manifest(z))
+                              dec.load_cal(z, a), dec.load_manifest(z), a.clock_affine)
         for i, r in enumerate(rows):
             r['idx'] = i
         summary['exit_code'], summary['reason'] = outcome(summary)
