@@ -735,7 +735,25 @@ def main(argv=None) -> int:
     ap.add_argument('--all-blocks', action='store_true', help='lấy mọi khối T10, không cắt theo link up/lost')
     ap.add_argument('--load-schedule', default=None,
                     help='file lịch của lượt (s06_load_schedule.py): báo riêng khối tải nặng và nhóm A (spec 2.2)')
+    ap.add_argument('--frames-summary', default=None,
+                    help='frames_summary.json của s06_frames_decode cho chính lượt: --f-real-mhz = tần số của đoạn '
+                         'khớp dài nhất (K12, như s06_t1_check), thay số chép tay')
     a = ap.parse_args(argv)
+    if a.frames_summary:
+        if a.f_real_mhz is not None:
+            print('lỗi đầu vào: --frames-summary và --f-real-mhz: chỉ dùng một', file=sys.stderr)
+            return 2
+        try:
+            with open(a.frames_summary, encoding='utf-8') as f:
+                segs = json.load(f)['clock']['segments']
+            segs = [s for s in segs if s.get('n', 0) >= 2]          # = s06_frames_decode.h7_rate_mhz
+            if not segs:
+                raise ValueError('không có đoạn khớp đồng hồ (n ≥ 2)')
+            a.f_real_mhz = float(max(segs, key=lambda s: s['n'])['f_h7_mhz'])
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(f'lỗi đầu vào: {a.frames_summary}: {exc}', file=sys.stderr)
+            return 2
+        print(f'f_real_mhz = {a.f_real_mhz:.6f} (đoạn khớp dài nhất, {a.frames_summary})')
     if a.f_real_mhz is not None and not (F_BAND_MHZ[0] <= a.f_real_mhz <= F_BAND_MHZ[1]):
         # K12 (S6K-11): the rate (longest matched segment of the trial part) outside 480 MHz ± 100 ppm fails the
         # trial part; T10 is not scored on it

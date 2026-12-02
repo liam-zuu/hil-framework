@@ -855,3 +855,19 @@ def test_s6k11_f_real_outside_k12_band_is_refused(tmp_path):
     log.write_text(chr(10).join(make_log()) + chr(10))
     assert ser.main([str(log), '--out', str(tmp_path / 'a'), '--f-real-mhz', '483.1']) == 2
     assert ser.main([str(log), '--out', str(tmp_path / 'b'), '--f-real-mhz', '480.0007']) == 0
+
+
+def test_f_real_from_the_frames_summary_of_the_run(tmp_path, capsys):
+    # K12: T10 takes the rate of the longest matched segment from the decoder summary of the same run
+    log = tmp_path / 'h7.log'
+    log.write_text(chr(10).join(make_log()) + chr(10))
+    fs = tmp_path / 'frames_summary.json'
+    fs.write_text(json.dumps(dict(clock=dict(segments=[dict(n=50, f_h7_mhz=480.9), dict(n=9000, f_h7_mhz=480.0007),
+                                                       dict(n=1, f_h7_mhz=470.0)]))))
+    assert ser.main([str(log), '--out', str(tmp_path / 'a'), '--frames-summary', str(fs)]) == 0
+    assert 'f_real_mhz = 480.000700' in capsys.readouterr().out
+    fs.write_text(json.dumps(dict(clock=dict(segments=[dict(n=9000, f_h7_mhz=483.1)]))))
+    assert ser.main([str(log), '--out', str(tmp_path / 'b'), '--frames-summary', str(fs)]) == 2      # outside K12
+    fs.write_text(json.dumps(dict(clock=dict(segments=[dict(n=1, f_h7_mhz=480.0)]))))
+    assert ser.main([str(log), '--out', str(tmp_path / 'c'), '--frames-summary', str(fs)]) == 2      # no segment
+    assert ser.main([str(log), '--out', str(tmp_path / 'd'), '--frames-summary', str(fs), '--f-real-mhz', '480']) == 2
