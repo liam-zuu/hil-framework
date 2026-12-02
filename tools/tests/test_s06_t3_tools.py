@@ -832,3 +832,13 @@ def test_frame_log_readers_unchanged_by_marker_array(tmp_path):
         assert _same(a, b), fn
     # (manifest_check itself may flag t_send here: on Windows time.monotonic_ns is coarse, simulated frames share a
     # time; the point is the same outcome with and without the marker array)
+
+
+def test_clock_sync_cli_makes_the_out_folder(tmp_path):
+    # dry run 02/12 (CODE_S06): `--out <run>/cham/clock.json` before cham/ exists crashed (traceback, code 1)
+    d = _make_run(tmp_path)
+    out = d / 'cham' / 'sub' / 'clock.json'
+    code = cs.main(['--frames', str(d / 'frames.npz'), '--esp32-events', str(d / 'esp32_events.txt'),
+                    '--loop-cal', str(d / 'cal' / 'esp32_events.txt'), '--out', str(out)])
+    assert code == 0 and json.load(open(out, encoding='utf-8'))['ma'] == 0
+    assert json.load(open(out, encoding='utf-8'))['frames_abs'] == os.path.abspath(d / 'frames.npz')
