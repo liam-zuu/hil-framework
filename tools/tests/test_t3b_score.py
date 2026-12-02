@@ -323,3 +323,12 @@ def test_truth_labels_from_the_ideal_generator(small):
     assert x['obs_big'] and x['e_truth'] == 500
     assert all(y['obs_big'] is not None for y in rows_h)
     assert not any(y['obs_big'] for y in rows_h if y['wheel'] != r.wheel)
+
+
+def test_s6k05_uncalibrated_h7_clock_is_not_missing_evidence():
+    # S6K-05 (b): the T3b base run counts the H7 calls per window; no d_1w is not missing evidence any more
+    known, unknown = dict(known=True), dict(known=False)
+    assert sc.has_evidence({0: []}, dict(steps=1), known) is True
+    assert sc.has_evidence(None, dict(steps=1), known) is False        # no --h7-calls: still evidence missing
+    assert sc.has_evidence({0: []}, None, known) is False
+    assert sc.has_evidence({0: []}, dict(steps=1), unknown) is False
