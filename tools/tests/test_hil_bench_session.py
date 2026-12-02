@@ -1092,3 +1092,108 @@ def test_h7_window_offon_samples_must_cover_the_window():
     assert hb.h7_window(tail_lost)['offon_rise'] is None
     hole = [x for x in ok if not 3.0 < x[0] < 6.0]
     assert hb.h7_window(hole)['offon_rise'] is None
+
+
+# ── --esp-port none (Liam 02/12 at CODE local_77ce588f: "Duyệt", "làm luôn, vậy cũng tốt") ──
+
+def _wifi_rows(n=50, on=(10, 40), imu_init='0', bad=()):
+    rows = []
+    for k in range(n):
+        rows.append(dict(motor_on=str(int(on[0] <= k < on[1])), imu_init=imu_init,
+                         az='40.0' if k in bad else '9.809', gz='0.0'))
+    return rows
+
+
+def test_wifi_esp_window_counts_like_the_serial_lines():
+    ev = ['2026-12-02T14:43:50 #us,ev=start,boot=eef60a25,on=0', '2026-12-02T14:44:23 #us_end,boot=eef60a25,on=0']
+    w = hb.wifi_esp_window(_wifi_rows(), ev)
+    assert (w['motor_enabled'], w['motor_disabled_inside'], w['off_after_on']) == (1, 0, True)
+    assert w['bad'] == {'POWERON': 0, 'IMU_INIT_FAIL': 0, 'IMU FAIL STATE': 0}
+    w = hb.wifi_esp_window(_wifi_rows(imu_init='2'), ev + ['x #gain,id=0,boot=11111111'])
+    assert w['bad']['IMU_INIT_FAIL'] == 50 and w['bad']['POWERON'] == 1          # a reboot inside the run
+    assert hb.wifi_esp_window(_wifi_rows(on=(10, 50)), ev)['off_after_on'] is False
+    assert hb.imu_bad_rows(_wifi_rows(bad={3, 7})) == 2 and hb.imu_bad_rows(_wifi_rows()) == 0
+
+
+def _analyze_env(tmp_path, monkeypatch, rows, events=''):
+    import csv as _csv
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'pi').mkdir()
+    t, mosi, miso = frames(n=10)
+    np.savez(out / 'frames' / 'k1_frames.npz', t_send_ns=t, mosi=mosi, miso=miso)
+    with open(out / 'pi' / 'k1.csv', 'w', newline='', encoding='utf-8') as f:
+        w = _csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    (out / 'pi' / 'k1.csv.events.txt').write_text(events, encoding='utf-8')
+    monkeypatch.setattr(hb.dec, 'decode', lambda *x, **k: dict(frames=dict(frames=10, miso_crc_bad=0, empty_in_run=0,
+                                                                            unanswered=0)))
+    monkeypatch.setattr(hb.dec, 'problems', lambda res: [])
+    monkeypatch.setattr(hb, 'tracking', lambda *x: {})
+    monkeypatch.setattr(hb, 'rpm_spikes', lambda rows: None)
+    return str(out)
+
+
+def test_imu_bad_rows_make_any_run_not_clean(tmp_path, monkeypatch):
+    # run05_cap_nap c9c: 147 / 6570 rows hit by the SPI4 slip and both runs were reported SẠCH
+    out = _analyze_env(tmp_path, monkeypatch, _wifi_rows(bad={5}))
+    r = hb.analyze_run(out, 'k1')
+    assert not r['clean'] and r['imu_bad_rows'] == 1 and any('IMU không thể' in w for w in r['why'])
+    out2 = _analyze_env(tmp_path / 'b', monkeypatch, _wifi_rows())
+    assert hb.analyze_run(out2, 'k1')['clean']
+
+
+def test_wifi_esp_checks_the_imu_init_of_the_run(tmp_path, monkeypatch):
+    out = _analyze_env(tmp_path, monkeypatch, _wifi_rows(imu_init='3'))
+    assert hb.analyze_run(out, 'k1')['clean']                           # serial mode: no ESP32 lines given
+    r = hb.analyze_run(out, 'k1', wifi_esp=True)
+    assert not r['clean'] and r['esp32']['source'] == 'wifi_log' and any('IMU_INIT_FAIL' in w for w in r['why'])
+
+
+def test_no_port_needs_ip_expect_and_logger(tmp_path, monkeypatch):
+    for i, kw in enumerate((dict(esp32_ip=None, expect_esp32='58b08be', no_logger=False),
+                            dict(esp32_ip='10.0.0.9', expect_esp32=None, no_logger=False),
+                            dict(esp32_ip='10.0.0.9', expect_esp32='58b08be', no_logger=True))):
+        a, calls, _ = _bench_env(monkeypatch, tmp_path, out=f'n{i}',
+                                 esp_port='none', run=['k1=--test A-K1'], **kw)
+        assert hb.bench(a) == (2, []) and calls == []
+
+
+def test_no_port_boot_resets_by_gpio27_and_opens_no_esp32_port(tmp_path, monkeypatch):
+    opened, cmds = [], []
+
+    class Ports(_FakeSerial):
+        def __init__(self, port, path):
+            opened.append(port)
+            super().__init__(port, path)
+    for reply, code in (('gpio27_reset done\n', 0), ('gpio27_reset skipped: lgpio not installed\n', 2)):
+        a, calls, _ = _bench_env(monkeypatch, tmp_path, out=f'g{code}', esp_port='none', boot=True,
+                                 esp32_ip='10.0.0.9', expect_esp32='58b08be', no_logger=False)
+        monkeypatch.setattr(hb, 'SerialLog', Ports)
+
+        def popen(argv, stdout=None, stderr=None, reply=reply):
+            cmds.append(argv[-1])
+            stdout.write(reply.encode())
+            stdout.close()
+            return SimpleNamespace(wait=lambda timeout=None: 0)
+        monkeypatch.setattr(hb.subprocess, 'Popen', popen)
+        assert hb.bench(a)[0] == code
+        import json as _j
+        s = _j.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
+        assert s['esp_port'] is None and s['boot']['mode'] == 'gpio27'
+    assert opened == ['COM3', 'COM3'] and 'reset_panel(gpio=27, low_s=0.2)' in cmds[0] and 'wait $P' in cmds[0]
+
+
+def test_no_port_session_judged_again_from_the_wifi_log(tmp_path, monkeypatch):
+    import json as _j
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'frames' / 'k1_frames.npz').write_bytes(b'')
+    (out / 'session.json').write_text(_j.dumps(dict(esp_port=None, runs=[dict(name='k1')])), encoding='utf-8')
+    seen = {}
+    monkeypatch.setattr(hb, 'analyze_run', lambda o, n, *x, **kw: seen.setdefault(n, kw) and
+                        dict(name=n, clean=True, why=[]) or dict(name=n, clean=True, why=[]))
+    monkeypatch.setattr(hb, 'summary_line', lambda r: r['name'])
+    hb.analyze_only(SimpleNamespace(out=str(out)))
+    assert seen['k1'] == {'wifi_esp': True}
