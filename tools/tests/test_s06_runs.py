@@ -135,7 +135,8 @@ def test_required_tools_are_the_spec_table():
         'T4': ['s06_t4_values.py', 's06_esp32_check.py', z8], 'T5': ['s06_t5_score.py', 's06_esp32_check.py', z8],
         'T6': ['s06_t6_check.py', 's06_la_duty.py', 's06_esp32_check.py', z8],
         'CB5': ['s06_t2_check.py', 's06_esp32_check.py', 's06_frames_decode.py', 's06_enc_alive.py'],
-        'T3': ['s06_t3_score.py', 's06_esp32_check.py', z8]}            # CB3 17/11 (THESIS 6102a2b6)
+        'T3': ['s06_t3_score.py', 's06_esp32_check.py', z8],            # CB3 17/11 (THESIS 6102a2b6)
+        'T2_S02': ['s06_t2_check.py']}                                   # v3.7 K30 (S6K5-03)
 
 
 def test_every_required_tool_closes_the_run(f, tmp_path, capsys):
@@ -326,3 +327,12 @@ def test_tools_end_with_the_line_this_reads(tmp_path):
         with contextlib.redirect_stdout(buf):
             stm.report_result(code, why)
         assert sr.last_result(buf.getvalue())[0] == code
+
+
+def test_s6k5_03_s02_configuration_run_closes_on_t2_check_alone(f, tmp_path, capsys):
+    # v3.7 K30 (S6K5-03): the S02 configuration run of T2 (chain of S02 runs, no heavy block, no load schedule)
+    # has its own key; it closes with s06_t2_check alone, without T1, T10, Z8
+    assert sr.required_tools()['T2_S02'] == ['s06_t2_check.py']
+    assert opened(f, test='T2_S02', nguon='buck') == 0
+    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_t2_check') == 0
+    assert status(f, capsys)[0] == 0
