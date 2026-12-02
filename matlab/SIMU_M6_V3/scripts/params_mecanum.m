@@ -70,10 +70,12 @@ function params = params_mecanum()
     params.V_batt       = 12.4;    % [V] S01 run01 mean 12.435 V [measured]
     params.motor_enable = 1;       % 1 = driver enabled, 0 = EN low (free coast)
     % Static brake (duty 0, EN 1): tau = -brake_B*omega/(1 + brake_c*|omega|) in place of -K^2/R*omega.
-    % [measured: S01 run01 step runs + 2000 ms brake tail, drive values above held fixed;
-    % 05_DATA/results/PLANT_REFIT/2026-12-03_run01/fit_ham_params.csv, scripts/fit_ham.py]
-    params.motor.brake_B = [0.043527; 0.047457; 0.038246; 0.029456];   % [N.m.s/rad] [measured]
-    params.motor.brake_c = [0.031023; 0.030161; 0.022767; 0.011389];   % [s/rad] [measured]
+    % [measured: step runs + 2000 ms brake tail on this plant (J of set A+J), drive values held fixed;
+    % FL FR RL S01 run01, RR S01 2026-12-03_run02 (L188); 05_DATA/results/PLANT_REFIT/2026-12-03_run02/
+    % fit_ham2_rr_run02.csv, scripts/fit_ham2.py. Before (old J): B 0.043527 0.047457 0.038246 0.029456,
+    % c 0.031023 0.030161 0.022767 0.011389]
+    params.motor.brake_B = [0.038845; 0.041574; 0.033550; 0.019861];   % [N.m.s/rad] [measured]
+    params.motor.brake_c = [0.024397; 0.023626; 0.019265; 0.000000];   % [s/rad] [measured]
     params.wheels_lifted = false;  % true = wheels off the ground (S01 bench)
     params.pwm_res   = 1024;  % PWM resolution (10-bit)
     params.deadband  = 0.02;  % PWM deadband fraction [ASSUMPTION]

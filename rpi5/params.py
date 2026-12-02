@@ -134,12 +134,15 @@ class MecanumParams:
         self.motor_enable = 1.0       # 1 = driver enabled; 0 = EN low, motor open (free coast)
         # Static brake (duty 0, EN 1, both half-bridges high; plant_step.brake_torque):
         # tau = -motor_brake_B * omega / (1 + motor_brake_c * |omega|) in place of -K^2/R * omega.
-        # [measured: S01 run01 step runs with their 2000 ms brake tail, levels >= 200, both directions;
-        # only motor_brake_B, motor_brake_c fitted, all drive-mode values above held fixed;
-        # 05_DATA/results/PLANT_REFIT/2026-12-03_run01/fit_ham_params.csv (Bb_Nms, cb_s_rad),
-        # script scripts/fit_ham.py; brake scenario runs (S02 P1 H1) not in the fit]
-        self.motor_brake_B = np.array([0.043527, 0.047457, 0.038246, 0.029456])   # [N.m.s/rad]
-        self.motor_brake_c = np.array([0.031023, 0.030161, 0.022767, 0.011389])   # [s/rad]
+        # [measured: step runs with their 2000 ms brake tail, levels >= 200, both directions, simulated with
+        # this plant (J of set A+J); only motor_brake_B, motor_brake_c fitted, all drive-mode values above held
+        # fixed; FL FR RL: S01 run01 (V 12.435); RR: S01/2026-12-03_run02_RR_sau_boi_tron (V 12.475, firmware
+        # motor_dir -1, L188); 05_DATA/results/PLANT_REFIT/2026-12-03_run02/fit_ham2_rr_run02.csv (Bb, cb),
+        # script scripts/fit_ham2.py; brake scenario runs (S02 P1 H1) not in the fit. RR cb at its bound 0.
+        # Before (fit on the old J, 2026-12-03_run01): B 0.043527 0.047457 0.038246 0.029456,
+        # c 0.031023 0.030161 0.022767 0.011389]
+        self.motor_brake_B = np.array([0.038845, 0.041574, 0.033550, 0.019861])   # [N.m.s/rad]
+        self.motor_brake_c = np.array([0.024397, 0.023626, 0.019265, 0.000000])   # [s/rad]
         self.wheels_lifted = False    # True: wheels off the ground, no body coupling (S01 bench)
         self.g         = 9.81     # gravity [m/s²]
 
