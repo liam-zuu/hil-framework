@@ -98,7 +98,18 @@ class MecanumParams:
         self.motor_R      = np.array([3.31, 3.38, 3.73, 3.95])               # [ohm]
         self.motor_u0     = np.array([0.05223, 0.03170, 0.03574, 0.05413])   # duty offset (brush drop etc.)
         self.motor_Tc     = np.array([0.02394, 0.02738, 0.02347, 0.02433])   # Coulomb friction [N.m]
-        self.motor_Ts     = np.array([0.11878, 0.14760, 0.10489, 0.08129])   # static breakaway torque [N.m]
+        # Static breakaway torque [N.m] = 2.5 x motor_Tc since 03/12 (low-duty knee below).
+        # [measured: S01 run01 steps PWM 50-200, fit 05_DATA/results/PLANT_CHIEU/2026-12-03_run01,
+        # matlab/identification/s01_fit_knee.py]; was 0.11878 0.14760 0.10489 0.08129 (u_start rule)
+        self.motor_Ts     = np.array([0.05985, 0.06845, 0.05868, 0.06083])
+        # Low-duty knee and dead zone by direction (Liam 03/12 at THESIS: plant change before the
+        # main numbers, part 2). a = |duty|: a >= motor_knee_u -> a - u0 as before (tau, gain
+        # unchanged); below, a straight line from (u_z, 0) to (motor_knee_u, motor_knee_u - u0);
+        # 0 at or below u_z. u_z by the sign of the duty command before motor_polarity
+        # (_pos = PWM > 0 = S01 'pos'). [measured: same fit as motor_Ts]
+        self.motor_knee_u = np.full(4, 0.21)
+        self.motor_uz_pos = np.array([0.1510, 0.1405, 0.1155, 0.0170])
+        self.motor_uz_neg = np.array([0.1135, 0.1210, 0.1205, 0.1680])
         self.motor_b      = np.array([0.00062, 0.00081, 0.00074, 0.00175])   # viscous [N.m.s/rad]
         self.J_wheels     = np.array([0.00209, 0.00236, 0.00204, 0.00249])   # wheel+gear+rotor [kg.m^2]
         self.V_batt       = 12.4      # [V] (S01 run01 mean 12.435 V)

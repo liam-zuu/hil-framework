@@ -125,7 +125,9 @@ def test_gentle_drive_does_not_slip():
         x = plant_step(x, u, p, DT, rng)
     slip = x[6:10] - p.H_inv @ body_vel(x)
     assert np.all(np.abs(slip) < p.slip_omega_s)    # inside the band: wheels grip
-    assert body_vel(x)[0] > 0.05
+    # The body moves. 0.05 before 03/12; duty 0.15 is inside the low-duty knee of the plant
+    # (rpi5/plant_step.effective_duty), the body now reaches 0.046 m/s.
+    assert body_vel(x)[0] > 0.03
 
 
 # T-A6: deterministic, and the plant RNG is not touched

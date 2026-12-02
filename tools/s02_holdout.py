@@ -130,12 +130,17 @@ def main():
     ap.add_argument('--no-plots', action='store_true')
     ap.add_argument('--run', type=int, default=1)
     ap.add_argument('--notes', default='', help='why this run exists (written to meta.yaml)')
+    ap.add_argument('--meas', default=MEAS, help='measured S01 run (default S01 run01)')
+    ap.add_argument('--model', default=MODEL, help='plant replay (tools/s01_replay_plant.py output)')
+    ap.add_argument('--h3-plant', action='store_true',
+                    help='H3 from the plant replay (steady speed of the replayed steps) instead of the '
+                         'linear extrapolation from PWM >= 400; same rows, turning rule and k (03/12)')
     a = ap.parse_args()
     if os.path.isdir(a.out) and os.listdir(a.out):
         sys.exit(f'{a.out} already holds data: use a new folder.')
     os.makedirs(a.out, exist_ok=True)
 
-    meas, model = load_runs(MEAS), load_runs(MODEL)
+    meas, model = load_runs(a.meas), load_runs(a.model)
     wheels = ['FL', 'FR', 'RL', 'RR']
     sel = lambda runs, **kw: [r for r in runs if all(r[k] == v for k, v in kw.items())]   # noqa: E731
     rows = []
@@ -168,6 +173,9 @@ def main():
             for lv in H3_LEVELS:
                 mv = [steady_omega(r) for r in sel(meas, wheel=w, scenario='step', direction=d, level=lv)]
                 pred = max(slope * (lv / 1000 - u_dz), 0.0)
+                if a.h3_plant:
+                    pred = float(np.mean([steady_omega(r) for r in
+                                          sel(model, wheel=w, scenario='step', direction=d, level=lv)]))
                 # Same rule for measurement and model (R07, 22/10): turning = |omega| > TURN_THRESH,
                 # the measurement in a majority of reps. Two rows per level: state and speed.
                 turning = [x > TURN_THRESH for x in mv]
@@ -242,15 +250,16 @@ date: {time.strftime('%Y-%m-%d')}
 setup: analysis_holdout          # re-analysis of existing data, no new measurement
 operator: Claude (phiên CODE)
 sources:
-  measured: 05_DATA/results/S01/2026-10-20_run01 (ESP32 firmware 61fce0f, 5 reps)
-  model: 05_DATA/results/S01_PLANT/2026-10-21_run01 (plant rpi5/plant_step.py frozen at hil-framework e18d217)
+  measured: {a.meas.replace(os.sep, '/')} (S01 run01: ESP32 firmware 61fce0f, 5 reps)
+  model: {a.model.replace(os.sep, '/')} (see its meta.yaml; 2026-10-21_run01 = plant frozen at hil-framework e18d217)
 script: {{repo: hil-framework, path: tools/s02_holdout.py, commit: {hf['commit']}, dirty: {str(hf['dirty']).lower()}, modified: {hf['modified']}}}
 acceptance: "err = |model - mean(meas)| <= k * max(sd, q/sqrt(12)), k = {K} (spec S02 P1-3, Liam 21/10)"
 resolution: {{q_time_s: {Q_T}, q_omega_rad_s: {Q_W:.4f}, note: "omega = 10 ms count difference; overshoot q = q_omega / new steady speed"}}
 definitions:
   H1: "tau_brake: time from brake command to |omega| <= 0.368 |omega at command| (mean of last 100 ms before)"
   H2: "per transition: t0 = to omega sign of new steady speed; t63 = to 63 % of change; overshoot = (peak - |w_new|)/|w_new|; w_new = mean of last 300 ms of the 2 s segment"
-  H3: "|omega_ss| (mean last 0.5 s of hold) = s (u - u_dz) fitted on levels >= {H3_FIT_MIN} only; predicted at {list(H3_LEVELS)}; two rows per level: turns (turning = |omega| > {Q_W:.3f} rad/s, same threshold for prediction and measurement, measurement by majority of reps) and omega_ss (k * s). Tests the linear extrapolation, not the whole DC plant"
+  H3: "|omega_ss| (mean last 0.5 s of hold) = s (u - u_dz) fitted on levels >= {H3_FIT_MIN} only; predicted at {list(H3_LEVELS)}; two rows per level: turns (turning = |omega| > {Q_W:.3f} rad/s, same threshold for prediction and measurement, measurement by majority of reps) and omega_ss (k * s). {'With --h3-plant: the prediction is the steady speed of the plant replay (same window), not the line' if a.h3_plant else 'Tests the linear extrapolation, not the whole DC plant'}"
+h3_plant: {str(a.h3_plant).lower()}
 notes: "{a.notes}"
 files:
   - holdout_metrics.csv: "one row per quantity x wheel x level (x transition), columns of spec P1-4 plus err_over_s, note"

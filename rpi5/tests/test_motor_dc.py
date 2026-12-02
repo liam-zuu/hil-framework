@@ -47,7 +47,9 @@ def test_step_time_constant_is_electrical():
 
 def test_below_breakaway_wheel_stays_still():
     p = lifted()
-    u_small = 0.05 + p.motor_u0                    # torque below Ts for every wheel
+    # Below the dead zone of the 'pos' direction (polarity +1 here). Before 03/12 this was
+    # 0.05 + u0; with the low-duty knee RR 'pos' (u_z 0.017) already breaks away there.
+    u_small = 0.9 * p.motor_uz_pos                 # torque below Ts for every wheel
     assert np.all(np.abs(motor_torque(u_small, np.zeros(4), p)) < p.motor_Ts)
     w = run(p, u_small, 2000)[6:10]
     assert np.allclose(w, 0.0)
