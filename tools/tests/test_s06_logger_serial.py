@@ -118,6 +118,51 @@ def test_open_serial_never_drops_dtr_before_rts(monkeypatch):
     assert log.index(("open",)) < log.index(io[0])
 
 
+def test_run_waits_for_run_start_past_the_plant_delay(monkeypatch, tmp_path):
+    """Lượt thử 02/12 run00_thu7: #ack tới ngay, #run_start chỉ tới khi plant chạy (logger-first: sau 4 s); bộ ghi
+    cũ chờ 1 s rồi bỏ cuộc (no_run_start). Đồng hồ giả: #ack ở lần poll đầu sau START, #run_start ở t = 4,5 s."""
+    import types
+    clk = {"t": 0.0}
+    monkeypatch.setattr(L.time, "monotonic", lambda: clk["t"])
+    monkeypatch.setattr(L, "now_us", lambda: int(clk["t"] * 1e6))
+    monkeypatch.setattr(L, "write_capture_yaml", lambda *a, **k: None)
+
+    class FakeSock:
+        def __init__(self, *a):
+            self.sent = []
+
+        def sendto(self, data, addr):
+            self.sent.append(data)
+            clk["started"] = True
+
+        def close(self):
+            pass
+
+    class FakeCap:
+        def __init__(self, *a, **k):
+            self.acks, self.run_start, self.run_end = [], None, None
+            self.lines = {"data": 0, "events": 0}
+
+        def poll(self, timeout_s):
+            clk["t"] += timeout_s
+            if clk.get("started") and not self.acks:
+                self.acks.append((0, "#ack,ok=1"))
+            if self.run_start is None and clk["t"] >= 4.5:
+                self.run_start = (int(clk["t"] * 1e6), "#run_start,run=1")
+            if self.run_start is not None and self.run_end is None and clk["t"] >= 7.0:
+                self.run_end = (int(clk["t"] * 1e6), "#run_end,run=1")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(L, "Capture", FakeCap)
+    monkeypatch.setattr(L.socket, "socket", FakeSock)
+    args = types.SimpleNamespace(out=str(tmp_path), data_port=0, evt_port=0, bind="127.0.0.1", temp_path="x",
+                                 esp32="10.0.0.2", cmd_port=5011, no_auto_end=False, profile="heavy", duration=2,
+                                 listen_before=2.0, linger=0.1)
+    assert L.run(args) == 0
+
+
 def test_s06_run_cmd_passes_serial_to_logger():
     s06 = dict(profile="heavy", duration=212, logger_first=True)
     cmd = H.s06_run_cmd("~/d", "T3b", "--steps 222000", s06, "192.168.1.181", "/dev/serial/by-id/usb-1a86_X")

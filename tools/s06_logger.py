@@ -51,6 +51,7 @@ END_GRACE_S = 5.0         # lượt tự kết thúc: chờ #run_end tới thờ
 TEMP_PATH = "/sys/class/thermal/thermal_zone0/temp"
 TEMP_PERIOD_US = 1_000_000
 SERIAL_BAUD = 2_000_000   # s06_load.c S06_UART_BAUD
+RUN_START_WAIT_S = 10.0   # chờ #run_start sau #ack (logger-first: plant sau 4 s + khởi động run_hil)
 SERIAL_TAGS = (("@V,", "events"), ("@D,", "data"))
 
 
@@ -292,7 +293,10 @@ def run(args):
                 cap.poll(0.05)
             if cap.run_start is not None or len(cap.acks) > n_ack:
                 break
-        t_end = time.monotonic() + 1.0
+        # s06_load bắt đầu lượt ở tick control đầu tiên có motor bật, tức sau khi plant chạy và H7 phát iBUS; lượt
+        # logger-first plant chạy sau logger 4 s (hil_bench_session S06_PLANT_AFTER_S) nên chờ 1 s là thiếu (lượt thử
+        # 02/12 run00_thu7: #ack ok=1, logger bỏ cuộc trước #run_start; thu4 qua được chỉ nhờ may)
+        t_end = time.monotonic() + getattr(args, "run_start_wait", RUN_START_WAIT_S)
         while cap.run_start is None and time.monotonic() < t_end:
             cap.poll(0.05)
         if cap.run_start is None:
@@ -406,6 +410,8 @@ def main(argv=None):
     p.add_argument("--serial", default=None,
                    help="đọc log qua UART (cổng CH343 của ESP32, firmware fix/s06-log-uart) thay UDP 5005/5007")
     p.add_argument("--baud", type=int, default=SERIAL_BAUD, help="tốc độ cổng --serial")
+    p.add_argument("--run-start-wait", type=float, default=RUN_START_WAIT_S,
+                   help="chờ #run_start tối đa [s] sau #ack (lượt bắt đầu khi plant đã chạy, motor bật)")
     args = p.parse_args(argv)
     if args.duration <= 0:
         p.error("--duration phải > 0")
