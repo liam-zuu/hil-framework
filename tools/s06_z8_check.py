@@ -427,6 +427,23 @@ def pwm_intervals(pwm, to_esp_from_log, lo, hi, changes, eps_us):
     return rows
 
 
+def pwm_time_scored(rows, lo, hi):
+    """S6K5-10 (Sol vòng 5 S06, chỉ báo): per wheel, the part of the scored span [lo; hi] (ESP32 clock) covered by
+    the PWM print intervals that were scored (pass or fail); the rest (outside, a duty change inside, no chopping,
+    unknown duty) is not scored. Indicator only, no verdict."""
+    out = {}
+    for w in WHEELS:
+        iv = sorted((max(r['t_env_start_us'], lo), min(r['t_env_end_us'], hi)) for r in rows
+                    if r['wheel'] == w and r['verdict'] in ('pass', 'fail'))
+        cov, end = 0.0, lo
+        for a, b in iv:
+            a = max(a, end)
+            if b > a:
+                cov, end = cov + (b - a), b
+        out[w] = round(cov / (hi - lo), 4) if hi > lo else None
+    return out
+
+
 def counter_chain(points, lo, hi, max_gap_us=None, margin=0.0):
     """[v2, S6G-6] (t, value): growth checked on the pairs of consecutive points with BOTH ends in
     [lo + margin; hi - margin]; the points outside only show that both ends of the scope are covered."""
@@ -648,6 +665,7 @@ def analyse(z, events, h7_log, affine, test='heavy', run=None, delay_us=0.0, app
     if 'pwm' in tasks and h7 is not None:
         P, _, _ = t6.read_events(events, marks={}, run=marks.get('_run'))
         pwm_rows = pwm_intervals(h7['pwm'], log_to_esp, lo, hi, duty_changes(P), h7['eps'])
+        out['pwm_time_scored_frac'] = pwm_time_scored(pwm_rows, lo, hi)      # S6K5-10: indicator only
     if 'relay' in tasks:
         new = (mosi[:, OFS_TRAJ_FLAGS] & TRAJ_NEW) != 0
         tn = t_chg[:-1][new]
@@ -750,7 +768,12 @@ def main(argv=None):
     ap.add_argument('--read-max-us', type=float, default=READ_MAX_US)
     ap.add_argument('--start-max-s', type=float, default=START_MAX_US / 1e6)
     ap.add_argument('--accept-relay-coarse', action='store_true')
+    ap.add_argument('--clock-json', default=None, help=stm.CLOCK_JSON_HELP)
     a = ap.parse_args(argv)
+    err = stm.apply_clock_json(a, a.frames, a.esp32_events)
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     if (a.session is None) != (a.session_run is None):
         print('--session và --session-run đi cùng nhau', file=sys.stderr)
         return 2

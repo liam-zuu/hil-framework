@@ -387,7 +387,8 @@ def main(argv=None) -> int:
     s = sync(p, half, e, anc, cal['max_us'] if cal and cal['ok'] else None)
     ma, ly = verdict(s)
     res = {k: v for k, v in s.items() if not k.startswith('_')}
-    res.update(run=a.run, frames=a.frames, esp32_events=a.esp32_events, loop_cal=cal, ma=ma, ly_do=ly or None)
+    res.update(run=a.run, frames=a.frames, esp32_events=a.esp32_events, loop_cal=cal, ma=ma, ly_do=ly or None,
+               frames_abs=os.path.abspath(a.frames), esp32_events_abs=os.path.abspath(a.esp32_events))   # S6K5-02
     with open(a.out, 'w', encoding='utf-8') as f:
         json.dump(res, f, ensure_ascii=False, indent=1, default=str)
     print(f"cạnh Pi {s['n_pi']}, cạnh ESP32 {s['n_esp']}, cặp {s['n_pairs']}" +

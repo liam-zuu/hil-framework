@@ -387,9 +387,10 @@ def main(argv=None) -> int:
     ap.add_argument('--esp32-events', required=True, help='esp32_events.txt của s06_logger.py (dòng E)')
     ap.add_argument('--run', type=int, default=None,
                     help='số lượt (run= của #run_start) khi file có nhiều lượt; bỏ trống = file một lượt (S58)')
-    ap.add_argument('--clock-affine', nargs=2, type=float, required=True, metavar=('OFFSET_US', 'RATE'),
+    ap.add_argument('--clock-affine', nargs=2, type=float, default=None, metavar=('OFFSET_US', 'RATE'),
                     help='t_pi_us = OFFSET + RATE * t_esp_us (từ chân đánh dấu; chưa có công cụ tự tính)')
-    ap.add_argument('--delta-sync-us', type=float, required=True, help='bất định đồng bộ ESP32 → RPi5, µs')
+    ap.add_argument('--delta-sync-us', type=float, default=None, help='bất định đồng bộ ESP32 → RPi5, µs')
+    ap.add_argument('--clock-json', default=None, help=stm.CLOCK_JSON_HELP + '; cả delta_sync_us')
     ap.add_argument('--count-sign', default='1,1,1,1',
                     help='dấu count ESP32 theo bánh (ENC_PI 2026-10-27_run06: count cùng dấu ω cả 4 bánh)')
     ap.add_argument('--h7-calls', action='store_true',
@@ -401,6 +402,12 @@ def main(argv=None) -> int:
     import s06_frames_decode as fd
     fd.add_cal_args(ap)
     a = ap.parse_args(argv)
+    err = stm.apply_clock_json(a, a.frames, a.esp32_events)
+    if not err and (a.clock_affine is None or a.delta_sync_us is None):
+        err = 'cần --clock-json, hoặc --clock-affine và --delta-sync-us'
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     notes, fails = [], []
     try:
         sched = ts.read_csv(a.schedule)

@@ -307,6 +307,27 @@ def write_csv(path, rows, cols):
         w.writerows(rows)
 
 
+def la_duty_from_json(a):
+    """S6K5-14 (Sol vòng 5, P3): --la-duty fills a.u_duty from la_duty.json of the same run (s06_la_duty.py writes
+    the absolute esp32_events path, and u_duty only with code 0). Returns an input error text or None."""
+    if not a.la_duty:
+        return None
+    if a.u_duty is not None:
+        return '--la-duty và --u-duty: chỉ dùng một'
+    try:
+        with open(a.la_duty, encoding='utf-8') as f:
+            s = json.load(f)
+        same = os.path.samefile(s.get('esp32_events') or '', a.esp32_events)
+    except (OSError, ValueError) as ex:
+        return f'{a.la_duty}: {ex}'
+    if not same:
+        return f'{a.la_duty}: esp32_events = {s.get("esp32_events")}, không phải file của lệnh này (S6K5-14)'
+    if s.get('u_duty') is None:
+        return f'{a.la_duty}: không có u_duty (s06_la_duty mã {s.get("exit_code")}): T6 chưa có bất định duty'
+    a.u_duty = float(s['u_duty'])
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Chấm T6 (spec S06 v3.4)')
     ap.add_argument('frames')
@@ -318,7 +339,15 @@ def main(argv=None) -> int:
                     help='t_pi_us = OFFSET + RATE * t_esp_us (chân đánh dấu); bỏ trống = chặn dưới UDP')
     ap.add_argument('--u-duty', type=float, default=None,
                     help='bất định duty chuẩn (logic analyzer, Z11); bỏ trống = chưa có, kết luận tối đa mã 3')
+    ap.add_argument('--la-duty', default=None,
+                    help='la_duty.json của tools/s06_la_duty.py cho chính lượt T6, thay --u-duty nhập tay (S6K5-14): '
+                         'u_duty lấy từ file, kiểm esp32_events trong file trùng file của lệnh')
+    ap.add_argument('--clock-json', default=None, help=stm.CLOCK_JSON_HELP)
     a = ap.parse_args(argv)
+    err = stm.apply_clock_json(a, a.frames, a.esp32_events) or la_duty_from_json(a)
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     try:
         if a.u_duty is not None and not (np.isfinite(a.u_duty) and a.u_duty >= 0):
             raise ValueError(f'--u-duty phải hữu hạn, ≥ 0: {a.u_duty}')

@@ -392,7 +392,12 @@ def main(argv=None) -> int:
                     help='S6K-21 (X17): t_pi = OFFSET + RATE * t_esp của tools/s06_clock_sync.py; đặt cửa sổ '
                          'lượt lên giờ Pi qua chân đánh dấu; thiếu thì mã 0 chỉ là chỉ báo')
     dec.add_cal_args(ap)
+    ap.add_argument('--clock-json', default=None, help=dec.stm.CLOCK_JSON_HELP)
     a = ap.parse_args(argv)
+    err = dec.stm.apply_clock_json(a, a.frames, a.esp32_events)
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     try:
         z = np.load(a.frames)
         serial = ser.read_log(a.h7_serial) if a.h7_serial else None

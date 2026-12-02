@@ -15,10 +15,53 @@ dùng chung một bản.
 """
 from __future__ import annotations
 
+import json
+import os
 import sys
 from typing import Optional
 
 import numpy as np
+
+
+CLOCK_JSON_HELP = ('clock.json của tools/s06_clock_sync.py cho chính lượt này, thay --clock-affine nhập tay '
+                   '(S6K5-02: kiểm frames, esp32_events trong file trùng file của lệnh; mã 1 của clock_sync bị từ chối)')
+
+
+def apply_clock_json(a, frames: str, events: str) -> Optional[str]:
+    """S6K5-02 (Sol vòng 5 S06, v3.7 K23): --clock-json fills a.clock_affine (and a.delta_sync_us when the tool has
+    it and it was not given) from the clock.json of tools/s06_clock_sync.py, after checking that this file was made
+    from the same frames.npz and esp32_events.txt as the command (anti mix-up, L183). Returns an input error text
+    (the caller exits 2) or None."""
+    path = getattr(a, 'clock_json', None)
+    if not path:
+        return None
+    if getattr(a, 'clock_affine', None) is not None:
+        return '--clock-json và --clock-affine: chỉ dùng một'
+    try:
+        with open(path, encoding='utf-8') as f:
+            c = json.load(f)
+    except (OSError, ValueError) as ex:
+        return f'{path}: {ex}'
+    if c.get('offset_us') is None or c.get('rate') is None:
+        return f'{path}: không có offset_us, rate (s06_clock_sync mã {c.get("ma")})'
+    if c.get('ma') == 1:
+        return f'{path}: s06_clock_sync mã 1 ({c.get("problem")}): không dùng đồng hồ này'
+    for key, mine in (('frames', frames), ('esp32_events', events)):
+        if mine is None:                       # s06_t2_check: no frames file on its command line
+            continue
+        rec = c.get(key + '_abs') or c.get(key)
+        try:
+            same = rec is not None and os.path.samefile(rec, mine)
+        except OSError:
+            same = False
+        if not same:
+            return f'{path}: {key} = {rec}, không phải file của lệnh này ({mine}) (S6K5-02)'
+    a.clock_affine = [float(c['offset_us']), float(c['rate'])]
+    if hasattr(a, 'delta_sync_us') and a.delta_sync_us is None:
+        if c.get('delta_sync_us') is None:
+            return f'{path}: không có delta_sync_us (s06_clock_sync thiếu --loop-cal?)'
+        a.delta_sync_us = float(c['delta_sync_us'])
+    return None
 
 
 def unwrap_i32(counts) -> np.ndarray:

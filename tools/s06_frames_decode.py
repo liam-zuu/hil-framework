@@ -607,14 +607,16 @@ def in_k12(f_mhz) -> bool:
     return f_mhz is not None and F_K12_MHZ[0] <= f_mhz <= F_K12_MHZ[1]
 
 
-def pad_check(window, t_send_us, J, I, logger_first=False):
+def pad_check(window, t_send_us, J, I, logger_first=False, j_time='t_rx'):
     """S38: the matching pools (all H7 reports of the frame log, all J/I of the events file) must cover
     the scored window plus PAD_US on both sides; otherwise a report at an end may lack its counterpart
     only because the recording stopped. Returns a note ('' = covered).
     S6K-08 (Sol vòng 4 S06; Liam 02/12 ở CODE theo khuyến nghị): a logger-first run (T3b, T5: logger, then the
     plant 4 s later) has no Pi frame before #run_start by design; as Z8 its start is the first Pi frame, at most
     LOGGER_FIRST_START_MAX_US after #run_start (later: a note), and no H7 report or J/I exists before it, so the
-    start pad is not asked. The end pad is asked as for every run."""
+    start pad is not asked. The end pad is asked as for every run.
+    S6K5-02 (Sol vòng 5, v3.7 K23): the J/I cover is checked on the clock of the window (j_time: t_pi_map when the
+    window comes from the marker clock, else t_rx)."""
     if window is None:
         return ''
     lo, hi = window
@@ -629,7 +631,7 @@ def pad_check(window, t_send_us, J, I, logger_first=False):
         start_ok = f0 <= lo - PAD_US
     if not start_ok or f1 < hi + PAD_US:
         out.append(f'frame Pi [{t_send_us[0]:.0f}; {t_send_us[-1]:.0f}] µs không phủ lượt ± {PAD_US / 1e6:g} s')
-    t_imu = [x['t_rx'] for x in list(J) + list(I)]
+    t_imu = [x.get(j_time, x['t_rx']) for x in list(J) + list(I)]
     if not t_imu or (not logger_first and min(t_imu) > lo - PAD_US) or max(t_imu) < hi + PAD_US:
         out.append(f'dòng J/I của ESP32 không phủ lượt ± {PAD_US / 1e6:g} s')
     return '; '.join(out)
@@ -698,7 +700,8 @@ def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
     Epochs are anchored on the J received during the Pi frames (`span`, Pi clock)."""
     jk = seq_keys(J)
     map_callbacks(I, J)
-    off, note = epoch_offset(h7, [j for j in J if span is None or span[0] <= j['t_rx'] <= span[1]])
+    # S6K5-02: the epochs are anchored on the J of the frame span on the same clock as the window
+    off, note = epoch_offset(h7, [j for j in J if span is None or span[0] <= j.get(j_time, j['t_rx']) <= span[1]])
     shifts, shift_info = seq_shifts(h7, J, off)
     cb_by_j = defaultdict(list)
     for i in I:
@@ -900,7 +903,7 @@ def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optio
             j_time = 't_rx'
         res['esp32_match'] = match_esp32(reps, J, I, win, span, j_time)
         res['esp32_match']['window_source'] = 'marker' if j_time == 't_pi_map' else 'udp'
-        res['esp32_match']['pad_note'] = pad_check(win, t_send_us, J, I, logger_first)
+        res['esp32_match']['pad_note'] = pad_check(win, t_send_us, J, I, logger_first, j_time)
         res['esp32_match']['logger_first'] = bool(logger_first)
         res['esp32_match']['udp_note'] = udp_note
         res['esp32_run_marks'] = sorted(text)
