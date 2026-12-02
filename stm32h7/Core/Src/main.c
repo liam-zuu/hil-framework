@@ -207,6 +207,7 @@ typedef struct {
     BnoPort_Stats_t    bs;
     uint8_t            ibus_new;
     ibus_gen_window_t  iw;
+    uint32_t           ibus_off, ibus_off_on, off_min, off_max;   /* batch 2 iBUS loss, since boot */
     uint8_t            fw_line;                  /* #fw line in this block (every 10 s) */
     /* main-loop passes since the last block (L39): longest pass, longest
      * pass that did debug work (copy or one line), passes over 500 us and
@@ -320,14 +321,17 @@ static void _dbg_print_next(void)
                (unsigned long)d->lp_n500, (unsigned long)d->lp_n1ms, (unsigned long)d->lp_n);
     } else if (s == DS_FRAME) {
         /* Frames the main loop did not read, and the NEW setpoint path:
-         * seen = taken + replaced + dropped (+1 if one is pending) */
+         * seen = taken + replaced + dropped (+1 if one is pending);
+         * batch 2 (CODE_FAULT2, Codex FH2-3): ibusoff = the IBUS line's offon
+         * (times MOSI bit 4 turned the iBUS port off, since boot), here in
+         * every block (about 0.5 s) as the IBUS line comes once per 10 s */
         printf("Frame: unread=%lu  new seen=%lu taken=%lu repl=%lu drop=%lu"
-               "  applied=%lu skipped=%lu age_max=%luus\r\n",
+               "  applied=%lu skipped=%lu age_max=%luus ibusoff=%lu\r\n",
                (unsigned long)d->ss.unread, (unsigned long)d->ss.new_seen,
                (unsigned long)d->ss.new_taken, (unsigned long)d->ss.new_replaced,
                (unsigned long)d->ss.new_dropped,
                (unsigned long)d->n_applied, (unsigned long)d->n_skipped,
-               (unsigned long)d->age_max_us);
+               (unsigned long)d->age_max_us, (unsigned long)d->ibus_off_on);
     } else if (s == DS_APPLY) {
         /* L100 (rule "H7 code with time limits", Codex RS4-R4-1, R4-2): the
          * window c_pre..c_post around the four EncoderGen_SetOmega calls of a
@@ -395,7 +399,11 @@ static void _dbg_print_next(void)
             const ibus_gen_window_t *iw = &d->iw;
             /* I8: swa = frames started with SWA 2000 / frames, chg = SWA
              * changes between frames, now = SWA of the last frame started */
-            printf("IBUS: win=%lu on=%lu frames=%lu P=%lu.%02lu..%lu.%02lu ms n=%lu late=%lu tgap=%lu us en=%lu total=%lu swa=%lu/%lu chg=%lu now=%lu\r\n",
+            /* batch 2 (CODE_FAULT2): off = applied frames with the iBUS port
+             * off by MOSI bit 4, offon = times that command turned it off,
+             * offcyc = DWT cycles of gate + SetEnabled, shortest..longest,
+             * all since boot */
+            printf("IBUS: win=%lu on=%lu frames=%lu P=%lu.%02lu..%lu.%02lu ms n=%lu late=%lu tgap=%lu us en=%lu total=%lu swa=%lu/%lu chg=%lu now=%lu off=%lu offon=%lu offcyc=%lu..%lu\r\n",
                    (unsigned long)iw->window, (unsigned long)iw->enabled,
                    (unsigned long)iw->frames,
                    (unsigned long)(iw->p_min_us / 1000u), (unsigned long)((iw->p_min_us % 1000u) / 10u),
@@ -404,7 +412,9 @@ static void _dbg_print_next(void)
                    (unsigned long)iw->tick_gap_max_us,
                    (unsigned long)iw->enables, (unsigned long)iw->total_frames,
                    (unsigned long)iw->swa_frames, (unsigned long)iw->frames,
-                   (unsigned long)iw->swa_changes, (unsigned long)iw->swa);
+                   (unsigned long)iw->swa_changes, (unsigned long)iw->swa,
+                   (unsigned long)d->ibus_off, (unsigned long)d->ibus_off_on,
+                   (unsigned long)d->off_min, (unsigned long)d->off_max);
         } else {
             s = DS_END;                          /* no IBUS line: "---" in this pass */
             printf("---\r\n");
@@ -552,6 +562,16 @@ int main(void)
   static uint32_t _ibus_win_last = 0;
   static ibus_swa_filter_t _swa_f;     /* I8-3: SWA only after 3 frames in a row agree */
   ibus_swa_filter_reset(&_swa_f);
+  /* Fault injection batch 2 (CODE_FAULT2): iBUS port off from MOSI byte 20
+   * bit 4, same 3-frame filter and resets as SWA; applied frames with the port
+   * off, times the command turned the port off (gate 1 -> 0), and the DWT
+   * cycles of gate + SetEnabled (shortest / longest since boot) for the IBUS
+   * line (rule "H7 code with time limits") */
+  static ibus_swa_filter_t _off_f;
+  ibus_swa_filter_reset(&_off_f);
+  static uint8_t  _ibus_gate_last = 1u;
+  static uint32_t _n_ibus_off = 0, _n_ibus_gate_chg = 0;
+  static uint32_t _off_min_cyc = 0xFFFFFFFFu, _off_max_cyc = 0u;
   S06Load_CalibrateOverhead();
   uint8_t  _cal_on = 1;
   _dbg_last = HAL_GetTick();
@@ -580,8 +600,11 @@ int main(void)
          * filter again, also when this loop never saw the link as lost (the
          * tick may time out first). Only a real timeout does: a shorter gap
          * keeps the filter, so it cannot make an SWA-off pulse. */
-        if (IbusPort_TakeTimeout())
+        if (IbusPort_TakeTimeout()) {
             ibus_swa_filter_reset(&_swa_f);
+            ibus_swa_filter_reset(&_off_f);  /* batch 2: no old iBUS-off command after a timeout */
+            _ibus_gate_last = 1u;
+        }
         _last_frame_ms = HAL_GetTick();
         if (!_link_up) {
             SPI1_Stats_t s0;
@@ -605,6 +628,17 @@ int main(void)
         /* I8: the RPi5 holds the RC switch SWA; used from the next iBUS frame,
          * after IBUS_SWA_FILTER_N applied frames in a row agree (I8-3) */
         IbusPort_SetSwa(ibus_swa_filter_step(&_swa_f, (g_state.fault_flags & HIL_CMD_SWA_ON) != 0u));
+        /* Fault injection batch 2: iBUS loss; the gate set at link up (1) is
+         * replaced by the filtered bit 4 of this frame (1 = frames may start) */
+        uint32_t c_off = DWT->CYCCNT;
+        int ibus_gate = ibus_off_gate(&_off_f, (g_state.fault_flags & HIL_CMD_IBUS_OFF) != 0u);
+        IbusPort_SetEnabled(ibus_gate);
+        c_off = DWT->CYCCNT - c_off;
+        if (c_off < _off_min_cyc) _off_min_cyc = c_off;
+        if (c_off > _off_max_cyc) _off_max_cyc = c_off;
+        if (!ibus_gate) _n_ibus_off++;
+        if (!ibus_gate && _ibus_gate_last) _n_ibus_gate_chg++;   /* port turned off by the command */
+        _ibus_gate_last = (uint8_t)ibus_gate;
         /* MISO v5 apply window (hil_protocol.h): pre_us rounded down, the end
          * rounded up, so rx + [pre_us, pre_us + 4 dur4] holds [c_pre, c_post];
          * plus the checksum of the raw bytes of this very copy (W3, Y9) */
@@ -667,6 +701,8 @@ int main(void)
         IbusPort_SetEnabled(0);  /* DUT loses RC -> motors off (S06 T12 (d)) */
         IbusPort_SetSwa(0);      /* I8: after reconnect SWA stays off until the RPi5 sets it */
         ibus_swa_filter_reset(&_swa_f);
+        ibus_swa_filter_reset(&_off_f);  /* batch 2: the next link starts with the port allowed */
+        _ibus_gate_last = 1u;            /* the filter's gate after a reset */
         for (int i = 0; i < ENC_NUM_WHEELS; i++)
             EncoderGen_SetOmega(i, 0.0f);
         SPI1_DropNewTraj();      /* no old setpoint relayed after reconnect */
@@ -747,6 +783,8 @@ int main(void)
         BnoPort_GetStats(&d->bs);
         d->ibus_new = (uint8_t)(IbusPort_ReadWindow(&d->iw) && d->iw.window != _ibus_win_last);
         if (d->ibus_new) _ibus_win_last = d->iw.window;
+        d->ibus_off = _n_ibus_off; d->ibus_off_on = _n_ibus_gate_chg;
+        d->off_min = (_off_min_cyc == 0xFFFFFFFFu) ? 0u : _off_min_cyc; d->off_max = _off_max_cyc;
         d->lp_max = _lp_max;   d->lp_prn_max = _lp_prn_max;
         d->lp_n500 = _lp_n500; d->lp_n1ms = _lp_n1ms; d->lp_n = _lp_n;
         _lp_max = _lp_prn_max = _lp_n500 = _lp_n1ms = _lp_n = 0u;

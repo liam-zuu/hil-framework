@@ -340,3 +340,129 @@ def test_swa_filter_two_corrupt_frames_change_nothing(harness):
 def test_swa_filter_reset_restarts_from_off(harness):
     # link lost / gap after the filter was on: output 0 again, 3 new frames needed
     assert _filt(harness, '11111111', 4) == '0011' + '0011'
+
+
+
+# ── Fault injection batch 2: iBUS port off from MOSI byte 20 bit 4 (CODE_FAULT2, design 2026-11-15 sec 5) ──
+
+def _gate(harness, bits, *resets):
+    r = run(harness, 'gate', bits, *[f'r@{k}' for k in resets])
+    return ''.join(str(x) for x in r['gate'])
+
+
+def test_ibus_off_gate_needs_three_frames_both_ways(harness):
+    assert _gate(harness, '0001111000') == '1111100001'
+    assert _gate(harness, '0000') == '1111'                 # no bit: the port stays allowed
+
+
+def test_ibus_off_gate_one_or_two_corrupt_frames_change_nothing(harness):
+    assert _gate(harness, '0001000') == '1111111'
+    assert _gate(harness, '00110000') == '11111111'
+    assert _gate(harness, '11111011111') == '11000000000'   # one 0 inside the off run: stays off
+
+
+def test_ibus_off_gate_reset_allows_the_port_again(harness):
+    # link lost / timeout while off: allowed at once, 3 new frames to turn off again
+    assert _gate(harness, '11111111', 4) == '1100' + '1100'
+
+
+def _h7(*parts):
+    with open(os.path.join(REPO, 'stm32h7', 'Core', *parts), encoding='utf-8') as fh:
+        return fh.read()
+
+
+def test_ibus_off_bit_matches_the_pi_and_no_other_bit():
+    import re
+    h = _h7('Inc', 'hil_protocol.h')
+    bits = {m.group(1): 1 << int(m.group(2))
+            for m in re.finditer(r'#define\s+(HIL_(?:CMD|FAULT)_\w+)\s+\(1u << (\d+)\)', h)}
+    assert bits['HIL_CMD_IBUS_OFF'] == 16
+    assert sum(1 for v in bits.values() if v == 16) == 1
+    with open(os.path.join(REPO, 'rpi5', 'protocol.py'), encoding='utf-8') as fh:
+        m = re.search(r'^CMD_IBUS_OFF\s*=\s*1\s*<<\s*(\d+)', fh.read(), re.M)
+    assert m and 1 << int(m.group(1)) == bits['HIL_CMD_IBUS_OFF']
+
+
+def test_main_loop_wiring_of_the_off_gate():
+    """main.c (not compiled on the PC): the gate comes from bit 4 of every applied frame, after the link-up
+    SetEnabled(1) and before the link-lost branch; the off filter is reset wherever the SWA filter is."""
+    m = _h7('Src', 'main.c')
+    call = 'ibus_off_gate(&_off_f, (g_state.fault_flags & HIL_CMD_IBUS_OFF) != 0u)'
+    assert m.count(call) == 1
+    i_up, i_gate = m.index('IbusPort_SetEnabled(1);'), m.index(call)
+    i_set, i_lost = m.index('IbusPort_SetEnabled(ibus_gate);'), m.index('SPI link lost (no frame')
+    assert i_up < i_gate < i_set < i_lost
+    assert m.index('if (SPI1_IsFrameReady())') < i_up
+    assert m.count('ibus_swa_filter_reset(&_off_f);') == m.count('ibus_swa_filter_reset(&_swa_f);') == 3
+    lost = m[m.index('IbusPort_SetEnabled(0);'):i_lost]
+    assert 'ibus_swa_filter_reset(&_off_f);' in lost
+    take = m[m.index('if (IbusPort_TakeTimeout())'):i_up]
+    assert 'ibus_swa_filter_reset(&_off_f);' in take
+
+
+def _code_lines(seg):
+    """Lines of a C segment without comments or blank lines."""
+    import re
+    seg = re.sub(r'/\*.*?\*/', '', seg, flags=re.S)
+    seg = re.sub(r'//[^\n]*', '', seg)
+    return [ln for ln in seg.split('\n') if ln.strip()]
+
+
+def test_main_loop_gate_code_runs_every_applied_frame():
+    """Codex FH1-7: from the SWA filter call to the gate bookkeeping, the code is one run of statements at the
+    same level as IbusPort_SetSwa (same indent, no brace, no preprocessor line, no if / for / while / else / do
+    whose statement is on the next line), so it cannot sit under a condition such as 'if (0) { ... }'."""
+    import re
+    m = _h7('Src', 'main.c')
+    a = m.index('IbusPort_SetSwa(ibus_swa_filter_step(&_swa_f,')
+    a = m.rindex('\n', 0, a) + 1
+    end = '_ibus_gate_last = (uint8_t)ibus_gate;'
+    b = m.index(end) + len(end)
+    lines = _code_lines(m[a:b])
+    ind = len(lines[0]) - len(lines[0].lstrip())
+    assert any('IbusPort_SetEnabled(ibus_gate);' in ln for ln in lines)
+    for ln in lines:
+        assert len(ln) - len(ln.lstrip()) == ind, ln
+        assert '{' not in ln and '}' not in ln and not ln.lstrip().startswith('#'), ln
+        assert not re.match(r'\s*(if|for|while|else|do|switch)\b', ln) or ln.strip() in COUNTER_IFS, ln
+    body = [ln.strip() for ln in lines]
+    # Codex FH2-2: the gate and the setter are whole statements of their own (no 'if (0) X;' on one line)
+    assert GATE_LINE in body and 'IbusPort_SetEnabled(ibus_gate);' in body
+    whole = _code_lines(m[m.index('if (SPI1_IsFrameReady())'):a])
+    depth = sum(ln.count('{') - ln.count('}') for ln in whole)
+    assert depth == 1                        # straight inside the frame-ready block, not in a nested one
+    # Codex FH2-2: no preprocessor condition around the segment that is not around main() too
+    assert _pp_depth(m, a) == _pp_depth(m, m.index('int main(void)'))
+    assert _pp_depth(m, b) == _pp_depth(m, a)
+
+
+GATE_LINE = 'int ibus_gate = ibus_off_gate(&_off_f, (g_state.fault_flags & HIL_CMD_IBUS_OFF) != 0u);'
+COUNTER_IFS = ('if (c_off < _off_min_cyc) _off_min_cyc = c_off;', 'if (c_off > _off_max_cyc) _off_max_cyc = c_off;',
+               'if (!ibus_gate) _n_ibus_off++;', 'if (!ibus_gate && _ibus_gate_last) _n_ibus_gate_chg++;')
+
+
+def _pp_depth(src, pos):
+    """#if / #ifdef / #ifndef nesting at character pos of a C source (#endif closes one; #else / #elif keep it).
+    Codex FH3-1: as the preprocessor sees it, after line splices are joined and comments become a space, so a
+    '/* ... */ #if 0' line counts too."""
+    import re
+    text = re.sub(r'\\\n', '', src[:pos])
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    text = re.sub(r'//[^\n]*', '', text)
+    d = 0
+    for ln in text.split('\n'):
+        s = ln.strip()
+        if re.match(r'#\s*if(n?def)?\b', s):
+            d += 1
+        elif re.match(r'#\s*endif\b', s):
+            d -= 1
+    return d
+
+
+def test_frame_line_prints_the_off_count():
+    """Codex FH2-3: the Frame: line (every block) carries ibusoff = the IBUS line's offon (d->ibus_off_on)."""
+    m = _h7('Src', 'main.c')
+    i = m.index('printf("Frame: unread=')
+    seg = m[i:m.index(');', i) + 2]
+    assert 'age_max=%luus ibusoff=%lu' in seg and seg.rstrip().endswith('(unsigned long)d->ibus_off_on);')
+    assert m.count('d->ibus_off_on = _n_ibus_gate_chg;') == 1

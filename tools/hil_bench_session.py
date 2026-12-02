@@ -210,18 +210,38 @@ def rpm_spikes(rows, skip_rows=100, win=5):
 
 
 _RE = dict(skipped=re.compile(r'Frame:.* skipped=(\d+)'), stuck=re.compile(r'SPIfix: stuck=(\d+)'),
-           loop=re.compile(r'Loop: max=([\d.]+) us .*over1ms=(\d+)'))
+           loop=re.compile(r'Loop: max=([\d.]+) us .*over1ms=(\d+)'),
+           offon=re.compile(r'Frame: .* ibusoff=(\d+)'))
 
 
 def h7_window(lines):
-    """H7 lines of one run: rise of the cumulative 'skipped' and 'stuck' counters, Loop: max and over1ms."""
+    """H7 lines of one run: rise of the cumulative 'skipped' and 'stuck' counters, Loop: max and over1ms.
+    Fault injection batch 2 (CODE_FAULT2, Codex FH1-5, FH2-3): when a 'Frame:' line has ibusoff (times MOSI bit 4
+    turned the iBUS port off, cumulative since boot; H7 of feat/fault-inj-2-h7, printed in every block, about
+    0.5 s apart), offon_rise = last - first of the run's samples, None with fewer than two (one sample shows no
+    rise; not 0). Only port-off edges between the first and the last sample count: the run's H7 window starts
+    before RUN and ends after it, and the schedule's windows lie inside RUN. Codex FH3-2: the samples must cover
+    the window, on the PC time of each line: offon_rise is None too when two samples in a row are more than
+    OFFON_GAP_S apart, or the first sample comes more than OFFON_GAP_S after the window's first H7 line, or the
+    last one more than OFFON_GAP_S before its last line (lost H7 lines; a log that lost the whole head of the
+    window, every kind of line, is not seen here). Without such a line the key is not there."""
     sk = [int(m[1]) for _, s in lines for m in [_RE['skipped'].search(s)] if m]
     st = [int(m[1]) for _, s in lines for m in [_RE['stuck'].search(s)] if m]
     lp = [(float(m[1]), int(m[2])) for _, s in lines for m in [_RE['loop'].search(s)] if m]
-    return dict(lines=len(sk), skipped_rise=(sk[-1] - sk[0]) if sk else None,
-                stuck_rise=(st[-1] - st[0]) if st else None,
-                loop_max_us=max(x[0] for x in lp) if lp else None,
-                loop_over1ms=sum(x[1] for x in lp) if lp else None)
+    oo = [(t, int(m[1])) for t, s in lines for m in [_RE['offon'].search(s)] if m]
+    out = dict(lines=len(sk), skipped_rise=(sk[-1] - sk[0]) if sk else None,
+               stuck_rise=(st[-1] - st[0]) if st else None,
+               loop_max_us=max(x[0] for x in lp) if lp else None,
+               loop_over1ms=sum(x[1] for x in lp) if lp else None)
+    if oo:
+        ts = [t for t, _ in oo]
+        covered = (len(oo) >= 2 and ts[0] - lines[0][0] <= OFFON_GAP_S and lines[-1][0] - ts[-1] <= OFFON_GAP_S
+                   and all(b - a <= OFFON_GAP_S for a, b in zip(ts, ts[1:])))
+        out['offon_rise'] = (oo[-1][1] - oo[0][1]) if covered else None
+    return out
+
+
+OFFON_GAP_S = 2.0           # FH3-2: largest gap between two Frame: samples (printed about 0.5 s apart)
 
 
 FW_RE = re.compile(r'#fw[ ,]sha=([0-9a-f]+|unknown)[ ,]dirty=([01])[ ,]env=([A-Za-z0-9_\-]+)')
@@ -541,9 +561,25 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     never when it did not. Logs from before I8 keep the older rules.
     I8-R2-3 (Codex round 2): an I8 run in swa_mode 'phase' whose END tail did not finish (manifest
     swa_tail_complete not true, also when the key is missing) is not clean: the off command may not have
-    been followed to the end."""
+    been followed to the end.
+    Fault injection batch 2 (CODE_FAULT2, Codex FH1-3, FH1-5; CODE 17/11): a run whose manifest faults have
+    n ibus_loss rows may hold up to n 'Motor disabled' lines inside the run, and (I8) one more 'Motor enabled'
+    for each; it is clean only if the H7 lines show offon_rise = n (the H7 turned its iBUS port off). A run
+    without such rows whose H7 shows offon_rise > 0 is not clean. Runs without ibus_loss rows and without an
+    offon field keep the rules above unchanged. Limit (Codex FH2-5, deferred): --analyze-only passes no H7 lines,
+    so it marks every ibus_loss run not clean ('H7 offon tăng None'); fault_c7_table reads the session's own
+    bench_summary.json."""
     why = list(dec_problems)
     man = man or {}
+    n_ibus = sum(1 for r in ((man.get('faults') or {}).get('rows') or []) if r.get('fault') == 'ibus_loss')
+    stops = min(esp['motor_disabled_inside'], n_ibus) if esp else 0          # stops the schedule allows
+    if n_ibus:
+        rise = (h7 or {}).get('offon_rise')
+        if rise != n_ibus:
+            why.append(f"H7 offon tăng {rise} (lịch có {n_ibus} dòng mất iBUS; không có log H7 hay H7 chưa có "
+                       f"phần mất iBUS thì là None)")
+    elif h7 and h7.get('offon_rise'):
+        why.append(f"H7 offon tăng {h7['offon_rise']} khi lịch không có mất iBUS")
     if i8 and man.get('swa_mode') == 'phase' and man.get('swa_tail_complete') is not True:
         why.append(f"đuôi END chưa xong (swa_tail_sent {man.get('swa_tail_sent')}, "
                    f"swa_tail_complete {man.get('swa_tail_complete')})")
@@ -552,8 +588,9 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     if h7 and h7.get('skipped_rise'):
         why.append(f"H7 Frame skipped tăng {h7['skipped_rise']}")
     if esp:
-        if esp['motor_disabled_inside']:
-            why.append(f"ESP32 Motor disabled giữa lượt {esp['motor_disabled_inside']} lần")
+        if esp['motor_disabled_inside'] > n_ibus:
+            why.append(f"ESP32 Motor disabled giữa lượt {esp['motor_disabled_inside']} lần"
+                       + (f" (lịch mất iBUS cho tối đa {n_ibus})" if n_ibus else ''))
         why += [f'ESP32 {k} {n} lần' for k, n in esp['bad'].items() if n]
     if i8 and swa:
         if swa.get('held_mismatch'):
@@ -562,7 +599,7 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
         if swa.get('unfollowed'):
             why.append(f"H7 không làm theo bit SWA ({swa['unfollowed']} lần đổi không thấy trong status)")
         if esp:
-            want = 1 if swa.get('cmd_on_frames') else 0
+            want = (1 + stops) if swa.get('cmd_on_frames') else 0           # + one back-on per allowed stop
             if esp['motor_enabled'] != want:
                 why.append(f"ESP32 Motor enabled {esp['motor_enabled']} lần (cần {want})")
             elif want and not esp['off_after_on']:
