@@ -82,6 +82,10 @@ SEQ_CUT_PERIODS = 128         # spec dòng 96: unwrap only below 128 report peri
 # whose median |delay| reaches this bound (or 128 periods, whichever is less) is not matched [ĐỀ XUẤT CODE_S06]
 ESP_UDP_DELAY_MAX_US = 200_000.0
 LOGGER_FIRST_START_MAX_US = 10e6   # S6K-08: as s06_z8_check START_MAX_US (logger-first run, first Pi frame late)
+# K12 (S6K-11; Liam 02/12 ở THESIS local_51d9714c, hộp chọn): tần số H7 480 MHz ± 100 ppm theo đồng hồ Pi, lấy từ
+# đoạn khớp DÀI NHẤT, cùng một quy tắc ở mọi công cụ; ngoài dải thì phần thử không đạt (đo 02/12, CLOSED_LOOP
+# 2026-12-02_run08_nguon_vo, H7 3ee430f: 480,0006–480,0007 MHz, +1,3..+1,5 ppm)
+F_K12_MHZ = (480.0 * (1 - 1e-4), 480.0 * (1 + 1e-4))
 PAD_US = 1_000_000.0          # S38 [ĐỀ XUẤT CODE]: the Pi frames and the ESP32 IMU lines must reach this far
                               # beyond #run_start..#run_end, so every report scored inside the run has its
                               # counterpart in the files; the scored window itself is never shrunk
@@ -591,6 +595,16 @@ def esp_run_span(text):
         return (int(text['run_start']['kv']['timestamp_us']), int(text['run_end']['kv']['timestamp_us']))
     except (KeyError, ValueError):
         return None
+
+
+def h7_rate_mhz(segments):
+    """K12: the H7 rate of the longest matched segment (n frames ≥ 2), None without one."""
+    segs = [s for s in segments if s.get('n', 0) >= 2]
+    return float(max(segs, key=lambda s: s['n'])['f_h7_mhz']) if segs else None
+
+
+def in_k12(f_mhz) -> bool:
+    return f_mhz is not None and F_K12_MHZ[0] <= f_mhz <= F_K12_MHZ[1]
 
 
 def pad_check(window, t_send_us, J, I, logger_first=False):

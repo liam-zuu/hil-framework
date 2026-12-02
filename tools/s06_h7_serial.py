@@ -65,7 +65,7 @@ from typing import Dict, List, Optional
 import s06_stream as stm
 
 F_NOMINAL_MHZ = 480.0             # SystemCoreClock danh định (HSE 8 MHz, PLLN 120, PLLP 2): H7 chia cho số này
-F_BAND_MHZ = (478.0, 486.0)       # X22: dải tần số H7 khi chưa khớp đồng hồ của lượt
+F_BAND_MHZ = (480.0 * (1 - 1e-4), 480.0 * (1 + 1e-4))   # K12 (S6K-11, Liam 02/12 ở THESIS): 480 MHz ± 100 ppm
 WIN_MS_OK = (9_900, 10_100)
 T10_GAP_TOL_S = 0.5               # S24 [ĐỀ XUẤT CODE]: hai header T10 liên tiếp cách 10 s ± 0,5 s theo giờ PC
 # T10U-3 (Codex 15/11, Liam "Sửa cả 8 + vòng 2"): H7 chụp cửa sổ rồi mới in (main.c S06Load_Snapshot →
@@ -735,6 +735,12 @@ def main(argv=None) -> int:
     ap.add_argument('--load-schedule', default=None,
                     help='file lịch của lượt (s06_load_schedule.py): báo riêng khối tải nặng và nhóm A (spec 2.2)')
     a = ap.parse_args(argv)
+    if a.f_real_mhz is not None and not (F_BAND_MHZ[0] <= a.f_real_mhz <= F_BAND_MHZ[1]):
+        # K12 (S6K-11): the rate (longest matched segment of the trial part) outside 480 MHz ± 100 ppm fails the
+        # trial part; T10 is not scored on it
+        print(f'lỗi đầu vào: --f-real-mhz {a.f_real_mhz} ngoài dải K12 [{F_BAND_MHZ[0]:.3f}; {F_BAND_MHZ[1]:.3f}] MHz '
+              '(phần thử không đạt)', file=sys.stderr)
+        return 2
     try:
         ev = read_log(a.log)
         heavy_ms = read_heavy_ms(a.load_schedule) if a.load_schedule else None

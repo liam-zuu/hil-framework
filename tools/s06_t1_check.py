@@ -70,7 +70,7 @@ AGE_MAX_US = 1000
 ANSWER_LAG = dec.ANSWER_LAG
 F_NOMINAL_MHZ = 480.0             # SystemCoreClock the H7 divides by (main.c:271)
 F_FIT_REL = 1e-4                  # [ĐỀ XUẤT CODE] relative bracket kept around the fitted H7 rate
-F_UNKNOWN_MHZ = (478.0, 486.0)    # [ĐỀ XUẤT CODE] H7 rate bracket without a clock fit (measured 483.1, 27/10)
+F_UNKNOWN_MHZ = dec.F_K12_MHZ     # K12 (S6K-11): H7 rate band without a clock fit (480 MHz ± 100 ppm)
 # MOSI fields (rpi5/protocol.py, frame v3): name -> byte offsets
 FIELDS = [(f'w{i + 1}', (2 * i, 2 * i + 1)) for i in range(4)] + [
     ('x', (8, 9)), ('y', (10, 11)), ('theta', (12, 13)), ('vx', (14, 15)), ('vy', (16, 17)), ('wz', (18, 19)),
@@ -241,12 +241,16 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
     if serial_events is not None:
         serial = ser.link_stats(serial_events, ser.run_span(serial_events))
     segs = res['clock']['segments']
-    f_fit = float(np.median([s['f_h7_mhz'] for s in segs if s['n'] >= 2])) if any(s['n'] >= 2 for s in segs) else None
+    f_fit = dec.h7_rate_mhz(segs)          # K12 (S6K-11): longest matched segment, not the median of the segments
     age = age_verdict(tot['age_max_us'], f_fit, tot['age_lo_max_us'])
+    k12_bad = f_fit is not None and not dec.in_k12(f_fit)
     # Codex T1A-R1 note: this verdict is on the known ages only; frames of unknown age fail T1 apart (below)
     age.update(scope='known ages only (MISO v5: saturated apply windows excluded, see n_age_unknown)',
                n_age_unknown=tot['n_age_unknown'])
     fails: List[str] = []
+    if k12_bad:
+        fails.append(f'tần số H7 {f_fit:.4f} MHz (đoạn khớp dài nhất) ngoài dải K12 '
+                     f'[{dec.F_K12_MHZ[0]:.3f}; {dec.F_K12_MHZ[1]:.3f}] MHz: phần thử không đạt')
     incomplete: List[str] = []         # cannot conclude: missing evidence the spec needs (mã 3)
     if not h1['ok']:
         fails.append(f"H1: chu kỳ trung bình {slope} µs (sai số chuẩn {se}) lệch 1 ms hơn {clock_res_us} µs")
@@ -344,7 +348,8 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
               (['thieu_bang_chung'] if len(incomplete) > n_cond + n_open else [])
     out = dict(h1=h1, frames=tot, answer_lag_expected=answer_lag, answer_lag_hist=lag_hist,
                coverage_pct=coverage, imu=imu, stream=stream, serial=serial, state_age=age,
-               clock=dict(calibrated=res['clock']['calibrated'], f_h7_mhz=f_fit),
+               clock=dict(calibrated=res['clock']['calibrated'], f_h7_mhz=f_fit, k12_band_mhz=dec.F_K12_MHZ,
+                          k12_ok=None if f_fit is None else not k12_bad),
                scored_s=scored_s, enough=scored_s >= min_s, fails=fails, incomplete=incomplete,
                verdict=verdict, reasons=reasons,
                window_source=(m or {}).get('window_source'),

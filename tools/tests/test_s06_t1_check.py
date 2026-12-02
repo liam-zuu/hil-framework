@@ -20,7 +20,7 @@ import s06_t1_check as t1  # noqa: E402
 from protocol import encode_state  # noqa: E402
 
 N = 20_000
-F_H7 = 483.1e6
+F_H7 = 480.0007e6                  # K12: H7 rate measured 02/12 (CLOSED_LOOP 2026-12-02_run08, +1.5 ppm)
 FAST = dict(skip_s=1.0, window_s=5.0, min_s=10.0)
 
 
@@ -385,8 +385,10 @@ def test_s12_age_in_true_microseconds():
     v = t1.age_verdict(1004, 483.1)
     assert v['verdict'] == 'pass' and v['age_true_hi_us'] < 1000
     assert t1.age_verdict(1010, 483.1)['verdict'] == 'fail'
-    assert t1.age_verdict(1004, None)['verdict'] == 'inconclusive'      # rate unknown: brackets 1000
-    out = run(build(faults={'age': {7000: 1004}}))
+    # K12 (S6K-11): without a fit the band is 480 MHz ± 100 ppm: 1000 nominal brackets 1000, 1004 is over it
+    assert t1.age_verdict(1000, None)['verdict'] == 'inconclusive'
+    assert t1.age_verdict(1004, None)['verdict'] == 'fail'
+    out = run(build(faults={'age': {7000: 998}}))                       # 998 + 1 nominal µs at 480.0007 MHz < 1000
     assert out['verdict'] == 'pass' and out['state_age']['verdict'] == 'pass', out['fails']
 
 
@@ -508,3 +510,17 @@ def test_s6k21_run_window_through_the_marker_clock():
     res = t1.dec.decode(t, mosi, miso, ev, clock_affine=(2000.0, 1.0))
     assert res['esp32_match']['window_pi_us'] == (marks[0] + 2000.0, marks[1] + 2000.0)
     assert res['esp32_match']['udp_note'] == ''
+
+
+def test_s6k11_k12_band_and_longest_segment():
+    """S6K-11 / K12 (Liam 02/12 at THESIS: 480 MHz ± 100 ppm on the Pi clock, longest matched segment, the trial part
+    fails outside the band): the rate is the longest segment's, not the median of the segments."""
+    segs = [dict(n=4, f_h7_mhz=459.366), dict(n=9000, f_h7_mhz=480.0007), dict(n=3, f_h7_mhz=459.4)]
+    assert t1.dec.h7_rate_mhz(segs) == 480.0007                      # the median of the three would be 459.4
+    assert t1.dec.in_k12(480.0007) and not t1.dec.in_k12(483.1) and not t1.dec.in_k12(None)
+    ok = run(build())
+    assert ok['verdict'] == 'pass' and ok['clock']['k12_ok'] is True
+    t, mosi, miso = build(period_us=1000.0)[:3]
+    fast = t1.check((t.astype(np.float64) * (480.0007 / 483.1)).astype(np.int64), mosi, miso,
+                    **{**FAST, 'serial_events': serial(), 'manifest': whole(t)})
+    assert fast['clock']['k12_ok'] is False and any('K12' in f for f in fast['fails'])

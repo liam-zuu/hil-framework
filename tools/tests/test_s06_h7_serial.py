@@ -77,7 +77,7 @@ def test_t10_blocks_inside_run_drop_first():
     assert w['meas_cost_us'] == pytest.approx(420_000 * 24 / 480.0)
     spi = [r for r in irq if r['irq'] == 'SPI1'][0]
     assert spi['max_us'] == 35.5
-    assert (spi['max_us_real_lo'], spi['max_us_real_hi']) == pytest.approx((35.5 * 480 / 486, 35.5 * 480 / 478))   # X22
+    assert (spi['max_us_real_lo'], spi['max_us_real_hi']) == pytest.approx((35.5 / 1.0001, 35.5 / 0.9999))   # K12 band
     one = [r for r in ser.t10_rows(blocks, 483.1)[1] if r['irq'] == 'SPI1'][0]          # frequency of the run itself
     assert one['max_us_real_lo'] == one['max_us_real_hi'] == pytest.approx(35.5 * 480 / 483.1)
     assert spi['pct'] == pytest.approx(3.0) and spi['gross_us'] == ''
@@ -847,3 +847,11 @@ def test_s6k20_bench_log_time_splits_the_heavy_block(tmp_path):
     ev = ser.parse_lines(_to_wall(make_log()))
     t = [e['t_pc_us'] for e in ev]
     assert all(x is not None for x in t) and all(b >= a for a, b in zip(t, t[1:]))      # across midnight
+
+
+def test_s6k11_f_real_outside_k12_band_is_refused(tmp_path):
+    # S6K-11 / K12: a rate outside 480 MHz ± 100 ppm fails the trial part; T10 is not scored on it
+    log = tmp_path / 'h7.log'
+    log.write_text(chr(10).join(make_log()) + chr(10))
+    assert ser.main([str(log), '--out', str(tmp_path / 'a'), '--f-real-mhz', '483.1']) == 2
+    assert ser.main([str(log), '--out', str(tmp_path / 'b'), '--f-real-mhz', '480.0007']) == 0
