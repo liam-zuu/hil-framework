@@ -94,10 +94,14 @@ def _step_tau(params, v_cmd, axis, T=2.0):
 
 def test_adrc_b0_is_one_over_step_tau_of_the_plant(fw):
     """adrc.c b0 = 1/tau of the open-loop step of the default plant (S01 motor, weighed M, measured
-    mu): if params.py changes and b0 is not recomputed, this fails (within 2 %; Liam 09/11)."""
+    mu): if params.py changes and b0 is not recomputed, this fails (within 2 %; Liam 09/11).
+    Commands above the plant's low-duty knee since 03/12 (Liam 03/12 at CODE local_e0f35cf9: "Cho sửa
+    (Recommended)"): below |duty| 0.21 the plant has a dead zone by direction, so the open-loop step
+    there measures the dead zone, not tau (vx 0.3 -> 196 ms, was 171 ms; wz 1.0 -> the wheels do not
+    turn). Was vx 0.3 / 0.5 and wz 1.0 / 2.0; now vx 0.5 / 0.7 and wz 2.0 / 3.0, b0 and 2 % unchanged."""
     p = fwsim.MecanumParams()
     fw.reset()
-    for axis, adrc_axis, cmds in ((0, 0, ([0.3, 0, 0], [0.5, 0, 0])), (2, 2, ([0, 0, 1.0], [0, 0, 2.0]))):
+    for axis, adrc_axis, cmds in ((0, 0, ([0.5, 0, 0], [0.7, 0, 0])), (2, 2, ([0, 0, 2.0], [0, 0, 3.0]))):
         b0 = fw.get_adrc(adrc_axis)['b0']
         for v in cmds:
             assert 1.0 / _step_tau(p, v, axis) == pytest.approx(b0, rel=0.02)

@@ -56,14 +56,18 @@ def test_no_flag_on_figure8_with_even_grip(fw, ctrl, mu):
     flag never turns on.
     09/11: the bound was |res| <= 4 (pure count quantization, wheel_slip.h) at M 4.0, mu 0.5, b0
     5.9; with the weighed M and b0 5.85 / 10.3, ADRC reaches 5 on 1-2 samples (slight real slip
-    during the figure 8, probe 09/11), PID stays <= 4."""
+    during the figure 8, probe 09/11), PID stays <= 4.
+    03/12 (Liam at CODE local_e0f35cf9: "Cho sửa (Recommended)"): bound 7 for PID and ADRC (was 4 / 5).
+    The plant's dead zone differs per wheel and direction below |duty| 0.21, so the wheels start
+    unevenly; probe 03/12 max |res| PID 4-5, ADRC 5-7, the flag never on. The bound is 1 count under
+    n_min 8."""
     p = plant(mu)
     assert p.M == pytest.approx(4.12)
     sch = o1.Schedule(0.8)
     log = fwsim.simulate(fw, sch.setpoint, sch.Tcmd + 2.0, p, seed=1, mode=ctrl, imu=IMU)
     ev = ws(log, 'ws_eval') == 1
     assert ev.mean() > 0.5
-    assert np.abs(ws(log, 'ws_res')[ev]).max() <= (4 if ctrl == 'PID' else 5)
+    assert np.abs(ws(log, 'ws_res')[ev]).max() <= 7
     assert ws(log, 'ws_on_count')[-1] == 0
 
 
