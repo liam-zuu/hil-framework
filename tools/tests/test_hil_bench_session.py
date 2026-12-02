@@ -1197,3 +1197,29 @@ def test_no_port_session_judged_again_from_the_wifi_log(tmp_path, monkeypatch):
     monkeypatch.setattr(hb, 'summary_line', lambda r: r['name'])
     hb.analyze_only(SimpleNamespace(out=str(out)))
     assert seen['k1'] == {'wifi_esp': True}
+
+
+def test_s6k08_logger_first_reaches_the_decoder_and_esp32_check(tmp_path, monkeypatch):
+    # S6K-08: a --s06 TÊN=…,logger-first run is scored from the first Pi frame by the decoder and s06_esp32_check
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'pi' / 't5_esp').mkdir(parents=True)
+    (out / 'pi' / 't5_esp' / 'esp32_events.txt').write_text('')
+    t, mosi, miso = frames(n=10)
+    np.savez(out / 'frames' / 't5_frames.npz', t_send_ns=t, mosi=mosi, miso=miso)
+    seen = {}
+
+    def fake_decode(ts, mo, mi, ev=None, **kw):
+        seen['dec'] = kw
+        return dict(frames=dict(frames=10, miso_crc_bad=0, empty_in_run=0, unanswered=0))
+    monkeypatch.setattr(hb.dec, 'decode', fake_decode)
+    monkeypatch.setattr(hb.dec, 'problems', lambda res: [])
+    monkeypatch.setattr(hb.dec, 'conditions', lambda res: [])
+    monkeypatch.setattr(hb, 'tracking', lambda *x: {})
+    import s06_esp32_check as sec
+    monkeypatch.setattr(sec, 'main', lambda argv: seen.setdefault('argv', argv) and 0)
+    assert hb.analyze_run(str(out), 't5', s06=True, logger_first=True)['clean']
+    assert seen['dec'] == {'logger_first': True} and seen['argv'][-1] == '--logger-first'
+    seen.clear()
+    hb.analyze_run(str(out), 't5', s06=True, check_sub='check2')
+    assert seen['dec'] == {} and '--logger-first' not in seen['argv']

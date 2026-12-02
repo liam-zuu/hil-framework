@@ -672,16 +672,20 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     return (not why), why
 
 
-def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check', wifi_esp=False):
+def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check', wifi_esp=False,
+                logger_first=False):
     """s06: an S06 run (--s06): the decoder also matches the H7 reports with the ESP32 events of
     pi/<name>_esp (match_esp32), and tools/s06_esp32_check.py judges that log; any code but 0 = not clean.
     wifi_esp (--esp-port none): the ESP32 checks come from the WiFi log of the run (wifi_esp_window).
-    Every run with a WiFi CSV: a row with an impossible IMU value makes it not clean (imu_bad_rows)."""
+    Every run with a WiFi CSV: a row with an impossible IMU value makes it not clean (imu_bad_rows).
+    logger_first (S6K-08): the run opened the logger before the plant (`--s06 TÊN=…,logger-first`): the decoder and
+    s06_esp32_check score it from the first Pi frame / IMU report (≤ 10 s after #run_start), as Z8."""
+    lf = {'logger_first': True} if logger_first else {}
     z = np.load(os.path.join(out, 'frames', f'{name}_frames.npz'))
     ev = os.path.join(out, 'pi', f'{name}_esp', 'esp32_events.txt')
     pre = []
     try:
-        res = dec.decode(z['t_send_ns'], z['mosi'], z['miso'], ev if s06 and os.path.exists(ev) else None)
+        res = dec.decode(z['t_send_ns'], z['mosi'], z['miso'], ev if s06 and os.path.exists(ev) else None, **lf)
     except dec.stm.RunProblem as ex:              # T3T-8: e.g. two #run_start in the events: judged, not raised
         pre = [f'không xác định được một lượt ở log ESP32 ({ex}): không ghép report']
         res = dec.decode(z['t_send_ns'], z['mosi'], z['miso'], None)
@@ -690,7 +694,7 @@ def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='
         probs += dec.conditions(res)              # T3T-6: missing evidence (±1 s pad, TICK) is not clean either
         if not os.path.exists(ev):
             probs.append(f'lượt S06 không có pi/{name}_esp/esp32_events.txt')
-        c = s06_check(out, name, check_sub) if check_sub else 0
+        c = s06_check(out, name, check_sub, **lf) if check_sub else 0
         if c != 0:
             probs.append(f's06_esp32_check mã {c} ({check_sub}/{name}/)')
     trk = tracking(z['t_send_ns'], z['mosi'], z['miso'])
@@ -898,7 +902,7 @@ def s06_cleanup_cmd(pi_dir, name):
             + one.format(f=f'{pi_dir}/{name}_logger.pid', s='s06_logger.py') + 'true')
 
 
-def s06_check(out, name, sub='check'):
+def s06_check(out, name, sub='check', logger_first=False):
     """tools/s06_esp32_check.py on pi/<name>_esp, output in <sub>/<name> (not inside the raw folder, NOTES.md
     mục 5; --analyze-only: check_analyze/, the session's check/ is kept). Returns its exit code (2 when the
     folder is missing)."""
@@ -910,7 +914,7 @@ def s06_check(out, name, sub='check'):
     o = os.path.join(out, sub, name)
     os.makedirs(o, exist_ok=True)
     with open(os.path.join(o, 'stdout.txt'), 'w' if sub != 'check' else 'x', encoding='utf-8') as f, contextlib.redirect_stdout(f):
-        return sec.main([d, '--out', o])
+        return sec.main([d, '--out', o] + (['--logger-first'] if logger_first else []))
 
 
 def run_cmd(pi_dir, name, args, logger, src_ip=None):
@@ -1302,7 +1306,8 @@ def bench(a):
                     break
                 continue
             r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), None if no_port else esp.since(t0, t1 + 1.0),
-                            s06=name in s06, wifi_esp=no_port)
+                            s06=name in s06, wifi_esp=no_port,
+                            **({'logger_first': True} if s06.get(name, {}).get('logger_first') else {}))
             r['ssh_exit'] = rc
             r['esp32_fw'] = run_fw
             r['h7_fw'] = fw_lines([s for _, s in h7.since(t0, t1 + 1.0)])
@@ -1389,7 +1394,8 @@ def analyze_only(a):
         # no PC time windows: serial logs not judged per run; an --s06 run: events matched again, s06_esp32_check
         # into chk_sub (the session's check/ kept), and the s06_logger exit code read again (T3T-7)
         wifi = sess is not None and 'esp_port' in sess and sess['esp_port'] is None      # --esp-port none session
-        r = analyze_run(a.out, n, s06=True, check_sub=chk_sub) if 's06' in runs.get(n, {}) \
+        lf = {'logger_first': True} if (runs.get(n, {}).get('s06') or {}).get('logger_first') else {}
+        r = analyze_run(a.out, n, s06=True, check_sub=chk_sub, **lf) if 's06' in runs.get(n, {}) \
             else analyze_run(a.out, n, **({'wifi_esp': True} if wifi else {}))
         if 'boot' in runs.get(n, {}):                # R134C-10: a session made with --gain-query, checked again
             qb, qa = queries_of_run(a.out, n)        # from the saved answers (older sessions: no such record)
