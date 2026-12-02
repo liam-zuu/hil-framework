@@ -11,7 +11,11 @@ function params = params_mecanum()
     params.r      = 0.0485;   % Wheel radius (m) [Liam confirmed 07/11/2026, CODE session]
     params.lx     = 0.12;     % Longitudinal half-distance: center→wheel along body X (m) [Liam confirmed 07/11/2026, CODE session]
     params.ly     = 0.12;     % Lateral half-distance: center→wheel along body Y (m) [Liam confirmed 07/11/2026, CODE session]
-    params.M      = 4.12;     % Total mass (kg) [measured: car with battery 4120 g, Liam 09/11/2026, CODE session]
+    % Effective lx + ly of the yaw kinematics (H_fwd, H_inv below); Iz still from lx, ly; firmware keeps 0.24.
+    % [measured: 0.24 x (1 + mean s_enc), 05_DATA/results/XE_THAT/2026-11-21_run01/b2_tong_hop.csv; before 03/12: 0.24]
+    % Note: esp32/pose_estimator.m, slip_detector.m read the same H_fwd (MATLAB M6 is reference only).
+    params.lxy_eff = 0.23363;
+    params.M      = 4.12;    % Total mass (kg) [measured: car with battery 4120 g, Liam 09/11/2026, CODE session]
     params.Iz     = (1/12) * params.M * ((2*params.lx)^2 + (2*params.ly)^2);  % Body yaw inertia (kg·m²) = 0.039552 [calculated: rectangular body; 0.0384 at M = 4]
     params.J_w    = 0.00247;  % Wheel inertia (kg·m²) [from spec]
     params.b_w    = 0.002;    % Wheel viscous friction (N·m·s/rad) [ASSUMPTION — not in spec]
@@ -116,7 +120,7 @@ function params = params_mecanum()
 
     %% --- Kinematics matrices ---
     % Forward kinematics: v_body = H_fwd * omega_wheel
-    r_ = params.r; L_ = params.lx + params.ly;
+    r_ = params.r; L_ = params.lxy_eff;   % effective lx + ly (was params.lx + params.ly = 0.24 before 03/12)
     params.H_fwd = (r_/4) * [1  1  1  1;
                               -1  1  1 -1;
                               -1/L_  1/L_  -1/L_  1/L_];  % 3×4
