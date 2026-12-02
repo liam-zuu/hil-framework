@@ -477,3 +477,14 @@ def test_saturated_frame_with_unmatched_seq_still_counted():
     assert out['frames']['n_age_unknown'] == 1
     assert {w['window']: w['n_age_unknown'] for w in out['_windows']} == _per_window(out, data[0], {7000})
     assert out['frames']['age_max_us'] == 300
+
+
+def test_s6k22_age_lower_bound_uses_window_start():
+    """S6K-22 (Sol vòng 4 S06): in MISO v5 the speed took effect inside [pre_us, pre_us + 4 dur4]; the upper end is
+    the bound for 'pass', the LOWER end (pre_us) the bound for 'fail'. pre 990 + 4*8 = 1022: not a sure failure."""
+    out = run(build(faults={'v5': True, 'age': {7000: 990 | (8 << 11)}}))
+    assert out['frames']['age_max_us'] == 1022
+    assert out['state_age']['verdict'] == 'inconclusive' and out['state_age']['age_true_lo_us'] < 1000
+    assert not any('tuổi trạng thái lớn nhất' in f for f in out['fails'])
+    sure = run(build(faults={'v5': True, 'age': {7000: 1010 | (2 << 11)}}))  # window starts after 1 000 µs
+    assert sure['state_age']['verdict'] == 'fail'

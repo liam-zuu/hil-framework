@@ -95,15 +95,18 @@ def change_masks(mosi: np.ndarray) -> np.ndarray:
     return m
 
 
-def age_verdict(age_max_us, f_mhz):
+def age_verdict(age_max_us, f_mhz, age_lo_max_us=None):
     """S12: H7 prints the state age as CYCCNT / (SystemCoreClock / 10⁶) truncated (main.c:313), i.e. in
     nominal µs of 480 MHz. True age ∈ [age, age + 1) × 480 / f_true; f_true from the H7 → RPi5 clock
-    fit, or, if there is none, the bracket F_UNKNOWN_MHZ. Three-state rule against 1 000 µs."""
+    fit, or, if there is none, the bracket F_UNKNOWN_MHZ. Three-state rule against 1 000 µs.
+    S6K-22: MISO v5 only bounds the apply time to [pre_us, pre_us + 4 dur4]; the upper end (age_max_us) bounds
+    'pass', the largest lower end (age_lo_max_us, pre_us) bounds 'fail'. None: the same value (v4 frames)."""
     lo_f, hi_f = (f_mhz * (1 - F_FIT_REL), f_mhz * (1 + F_FIT_REL)) if f_mhz else F_UNKNOWN_MHZ
-    lo = age_max_us * F_NOMINAL_MHZ / hi_f
+    lo = (age_max_us if age_lo_max_us is None else age_lo_max_us) * F_NOMINAL_MHZ / hi_f
     hi = (age_max_us + 1) * F_NOMINAL_MHZ / lo_f
     v = 'pass' if hi <= AGE_MAX_US else ('fail' if lo > AGE_MAX_US else 'inconclusive')
-    return dict(age_max_nominal_us=age_max_us, age_true_lo_us=lo, age_true_hi_us=hi, f_mhz=f_mhz, verdict=v)
+    return dict(age_max_nominal_us=age_max_us, age_lo_max_nominal_us=age_lo_max_us, age_true_lo_us=lo,
+                age_true_hi_us=hi, f_mhz=f_mhz, verdict=v)
 
 
 def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0.0, window_s=10.0,
@@ -151,7 +154,7 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
     wins = {}
     steps_crc_h7 = {}
     tot = dict(frames_rx=0, pi_answered=0, seq_gaps=0, miso_seq_bad=0, mixed=0, miso_crc_bad=0,
-               age_max_us=0, n_age_unknown=0, unanswered=0)
+               age_max_us=0, age_lo_max_us=0, n_age_unknown=0, unanswered=0)
     prev = None
     first_ok = last_ok = None
     for r in good:
@@ -184,6 +187,9 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
         if not sat:
             W['max_state_age_us'] = max(W['max_state_age_us'], r['age_us'])
             tot['age_max_us'] = max(tot['age_max_us'], r['age_us'])
+            # S6K-22: lower end of the apply window (v5: pre_us; v4: the age itself)
+            tot['age_lo_max_us'] = max(tot['age_lo_max_us'],
+                                       r['apply_pre_us'] if r.get('miso_v5') else r['age_us'])
         if not r['mosi_crc_ok']:
             W['mixed_frames'] += 1
             tot['mixed'] += 1
@@ -233,7 +239,7 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
         serial = ser.link_stats(serial_events, ser.run_span(serial_events))
     segs = res['clock']['segments']
     f_fit = float(np.median([s['f_h7_mhz'] for s in segs if s['n'] >= 2])) if any(s['n'] >= 2 for s in segs) else None
-    age = age_verdict(tot['age_max_us'], f_fit)
+    age = age_verdict(tot['age_max_us'], f_fit, tot['age_lo_max_us'])
     # Codex T1A-R1 note: this verdict is on the known ages only; frames of unknown age fail T1 apart (below)
     age.update(scope='known ages only (MISO v5: saturated apply windows excluded, see n_age_unknown)',
                n_age_unknown=tot['n_age_unknown'])
