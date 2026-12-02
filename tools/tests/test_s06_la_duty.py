@@ -179,6 +179,17 @@ def test_rate_inferred_is_not_enough(tmp_path):
                     '--sample-rate-hz', '25e6']) == 2       # times are not on a 40 ns grid
 
 
+def test_s6k16_rate_typed_too_high_is_refused(tmp_path):
+    # S6K-16: a 24 MS/s capture also sits on the 48 MS/s grid; the typed rate was accepted and halved 2*t_s/T
+    code, s = run(tmp_path, args=ARGS_NO_RATE + ['--sample-rate-hz', '48e6'])
+    assert code == 2 and s is None
+    rng = np.random.default_rng(1)
+    t = (np.sort(rng.choice(10**6, 2000, replace=False)) * 2 + 7) / 24e6   # 12 MS/s samples, grid phase 7/24e6
+    with pytest.raises(ValueError, match='1.2e\\+07'):
+        la.sample_period(t, 24e6)
+    assert la.sample_period(t, 12e6)[0] == pytest.approx(1 / 12e6)
+
+
 def test_grid_phase_and_rounding():
     # S6G-9 (Codex): samples 1, 5, 30 at 24 MS/s printed with 9 decimals are 42, 208, 1250 ns
     t = np.array([42e-9, 208e-9, 1250e-9])

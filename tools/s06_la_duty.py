@@ -173,6 +173,12 @@ def sample_period(t, rate_hz=None):
         if r > GRID_TOL_S:
             raise ValueError(f'mốc thời gian không nằm trên lưới {rate_hz:g} S/s (lệch {r * 1e9:.2f} ns): kiểm '
                              '--sample-rate-hz')
+        # S6K-16 (Liam 02/12 ở CODE "Duyệt, sửa"): every stamp of a 12 MS/s capture also sits on the 24 MS/s grid,
+        # so a rate typed too high passed and halved the 2*t_s/T term; refuse when a lower standard rate fits too
+        for rr in sorted(RATES_HZ):
+            if rr < rate_hz and grid_residual(t, 1.0 / rr) <= GRID_TOL_S:
+                raise ValueError(f'mọi mốc cũng nằm trên lưới {rr:g} S/s, thấp hơn --sample-rate-hz {rate_hz:g}: '
+                                 'kiểm tốc độ lấy mẫu thật của bản ghi')
         return ts, 'sample_rate_hz'
     for rr in sorted(RATES_HZ):
         if grid_residual(t, 1.0 / rr) <= GRID_TOL_S:
