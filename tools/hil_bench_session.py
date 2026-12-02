@@ -577,12 +577,14 @@ def wifi_esp_window(rows, event_lines):
     """--esp-port none: esp_window() from the WiFi log of the run instead of the serial lines. motor_on rises and
     falls of the CSV stand for `Motor enabled` / `Motor disabled` (as esp_window: every fall but the last is
     inside the run); POWERON = more than one ESP32 boot id (`boot=` of the #us / #gain lines); IMU_INIT_FAIL = rows
-    with imu_init not 0. Checked on CODE_S06 run05 c9c: same counts as the serial lines (1 on, off after it)."""
+    with imu_init not 0 (empty or missing too, S6K5-07). Checked on CODE_S06 run05 c9c: same counts as the serial lines (1 on, off after it)."""
     m = [int(float(r['motor_on'])) for r in rows if r.get('motor_on') not in (None, '')]
     rises = [i for i in range(1, len(m)) if m[i - 1] == 0 and m[i] == 1]
     falls = [i for i in range(1, len(m)) if m[i - 1] == 1 and m[i] == 0]
     boots = {x[5:] for s in event_lines for x in s.replace(' ', ',').split(',') if x.startswith('boot=')}
-    init_bad = sum(1 for r in rows if r.get('imu_init') not in ('0', None, ''))
+    # S6K5-07 (v3.7 K16 (d)): a positive init record is needed; an empty or missing imu_init is not an OK (the
+    # campaign binary writes imu_init = imu_init_status() in every row, main.c 294), so it counts as a failure too
+    init_bad = sum(1 for r in rows if r.get('imu_init') != '0')
     return dict(motor_disabled_inside=max(len(falls) - 1, 0), motor_enabled=len(rises),
                 off_after_on=bool(rises and falls and falls[-1] > rises[-1]),
                 bad={'POWERON': max(len(boots) - 1, 0), 'IMU_INIT_FAIL': init_bad, 'IMU FAIL STATE': 0},

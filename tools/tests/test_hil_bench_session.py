@@ -1115,6 +1115,16 @@ def test_wifi_esp_window_counts_like_the_serial_lines():
     assert hb.imu_bad_rows(_wifi_rows(bad={3, 7})) == 2 and hb.imu_bad_rows(_wifi_rows()) == 0
 
 
+@pytest.mark.parametrize('val', ['', None])
+def test_s6k5_07_empty_imu_init_is_not_an_ok(val):
+    # S6K5-07 (Sol round 5, v3.7 K16 (d)): only a positive init record (imu_init = 0) passes
+    ev = ['2026-12-02T14:43:50 #us,ev=start,boot=eef60a25,on=0']
+    rows = _wifi_rows(imu_init=val)
+    if val is None:
+        rows = [{k: v for k, v in r.items() if k != 'imu_init'} for r in rows]
+    assert hb.wifi_esp_window(rows, ev)['bad']['IMU_INIT_FAIL'] == 50
+
+
 def _analyze_env(tmp_path, monkeypatch, rows, events=''):
     import csv as _csv
     out = tmp_path / 'o'
