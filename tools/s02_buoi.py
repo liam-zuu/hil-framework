@@ -77,7 +77,7 @@ if HERE not in sys.path:
 FORMAT = 's02_buoi_ke_hoach_v1'
 VAI_H = ('H_a', 'H_b', 'H_m', 'H_z')
 THEM_KEYS = ('f7_goc', 'a6', 'xoay', 'xoay_hc')
-MOC_BAO = (10,)
+MOC_BAO = (3, 11)                    # SC1-16 (Sol 02/12): marks next to the A-C circle of S02 v1.23 (was 10)
 
 
 def _slash(p):
@@ -306,7 +306,47 @@ def _k8(k, run_dir):
         return [f'{path}: missing or unreadable runs.csv']
     if not rows or not all(c in rows[0] for c in ('run_id', 'file', 'platform', 'condition')):
         return [f'{path}: runs.csv lacks columns run_id, file, platform, condition']
-    return ghep_runs(k, rows)[1]
+    pairs, out = ghep_runs(k, rows)
+    return out + _k8_log_khop(run_dir, rows, pairs)
+
+
+CTRL_LOG = {'PID': 'PID', 'ADRC': 'LADRC'}              # '#gain ... ctrl=' of the firmware -> runs.csv controller
+
+
+def _last_kv(path, tag):
+    """key=value dict of the last line of path holding tag (text before the tag dropped), or None."""
+    hit = None
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for ln in f:
+            i = ln.find(tag)
+            if i >= 0 and ln[i:].split(',', 1)[0] == tag:
+                hit = ln[i:].strip()
+    return None if hit is None else dict(x.split('=', 1) for x in hit.split(',')[1:] if '=' in x)
+
+
+def _k8_log_khop(run_dir, rows, pairs):
+    """SC1-5 (Sol 02/12): a log that exists must be the run's own: the controller of its '#gain' line and the test of
+    the sender's '#s02_end' line agree with the runs.csv row (two logs swapped in runs.csv are caught)."""
+    out = []
+    for e, i, kind in pairs:
+        row = rows[i]
+        log = row.get('file') or ''
+        if not _abs(log):
+            log = os.path.join(run_dir, log)
+        ev = log + '.events.txt'
+        if os.path.isfile(ev):
+            g = _last_kv(ev, '#gain')
+            got = CTRL_LOG.get((g or {}).get('ctrl', ''), (g or {}).get('ctrl', ''))
+            if g is not None and got != row.get('controller'):
+                out.append(f"K8: {row.get('run_id')}: log {log} has #gain ctrl={g.get('ctrl')}, runs.csv controller "
+                           f"{row.get('controller')}")
+        snd = os.path.splitext(log)[0] + '_sender.txt'
+        if os.path.isfile(snd):
+            end = _last_kv(snd, '#s02_end')
+            if end is not None and end.get('test') != row.get('test_id'):
+                out.append(f"K8: {row.get('run_id')}: sender {snd} has test={end.get('test')}, runs.csv test_id "
+                           f"{row.get('test_id')}")
+    return out
 
 
 def _k9(k, run_dir):
@@ -563,6 +603,9 @@ def goi_y_luot(o, thao_tac=''):
                     ghi_chu=f'broken ({o.get("status_reason")}) and measuring fault ({rr}): operator decides (P2-5)')
     if broken:
         return dict(result='broken', reason=o.get('status_reason') or '', cause_group='', ghi_chu='')
+    if o.get('metric_reason') == 'log_ngan':          # SC1-2 (Sol 02/12): the log stops before T_cmd
+        return dict(result='', reason='log_ngan', cause_group='',
+                    ghi_chu='log ends before T_cmd: a stopped run (P2-5 aborted), operator decides')
     if fault:
         return dict(result='replaced', reason=rr, cause_group='1',
                     ghi_chu='measuring system fault (P2-5 group 1): needs a later run of the same cell')

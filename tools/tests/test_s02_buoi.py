@@ -217,6 +217,29 @@ def test_k8_runs_csv(tmp_path):
     assert len(out) == 1 and 'exactly one' in out[0]
 
 
+
+def test_k8_log_of_another_controller_or_test(tmp_path):
+    """SC1-5 (Sol 02/12): a log whose '#gain' ctrl or sender '#s02_end' test is not the runs.csv row's (two logs
+    swapped in runs.csv) is a K8 problem; the run's own files pass; no events/sender file: not checked here."""
+    k, p = buoi(tmp_path)
+    rows = list(csv.DictReader(open(p['run_dir'] / 'runs.csv', newline='', encoding='utf-8')))
+    row = next(r for r in rows if r['run_id'] == k['luot'][0]['run_id'])
+    log = p['run_dir'] / row['file']
+    ctrl_fw = {'PID': 'PID', 'LADRC': 'ADRC'}[row['controller']]
+    nl = '\n'
+    (log.parent / (log.name + '.events.txt')).write_text(
+        f'2026-12-02T10:00:00 #gain,id=0,ctrl={ctrl_fw},kp_xy=1{nl}', encoding='utf-8')
+    (log.parent / (log.stem + '_sender.txt')).write_text(
+        f"#s02_end,test={row['test_id']},complete=1{nl}", encoding='utf-8')
+    assert kiem(k, p) == []
+    other = 'ADRC' if ctrl_fw == 'PID' else 'PID'
+    (log.parent / (log.name + '.events.txt')).write_text(f'x #gain,id=0,ctrl={other}{nl}', encoding='utf-8')
+    (log.parent / (log.stem + '_sender.txt')).write_text(f'#s02_end,test=A-K9,complete=1{nl}', encoding='utf-8')
+    out = kiem(k, p)
+    assert len(out) == 2 and all(q.startswith('K8: ') for q in out)
+    assert any('#gain ctrl=' in q for q in out) and any('test=A-K9' in q for q in out)
+
+
 def test_k9_recording_order(tmp_path):
     k, p = buoi(tmp_path)
     rows = list(csv.DictReader(open(p['run_dir'] / 'runs.csv', newline='', encoding='utf-8')))

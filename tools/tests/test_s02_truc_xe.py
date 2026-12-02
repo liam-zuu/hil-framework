@@ -580,7 +580,7 @@ def test_compare_keeps_chan_doan_out_of_the_main_e_p_lines(tmp_path):
         for i, v in enumerate(vals):
             r = dict(run_id=f'{platform}{i}', platform=platform, controller='PID', test_id='A-L2', speed_mps='0.5',
                      rep=str(i + 1), status='ok', status_reason='', e_p_rms=repr(v),
-                     e_psi_rms=repr(0.01 + i * 0.001))
+                     e_psi_rms=repr(0.01 + i * 0.001), r_t_cat_s=repr(M.R_T_CAT_S['A-L2']))
             if not no_label:
                 r['r_nhan'] = 'chan_doan' if i in chan else ''
             out.append(r)

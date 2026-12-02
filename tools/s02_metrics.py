@@ -787,6 +787,11 @@ def score_run(log, test_id, platform='', prep_s=None, us_cut=None, plant=None, p
     t = (ts - t0) * 1e-6
     T = s02_ref.t_cmd(test_id)
     win = (t >= WINDOW_SKIP_S - WINDOW_EPS_S) & (t <= T + WINDOW_EPS_S)
+    if np.nanmax(t) < T - 2 * TICK_S:              # SC1-2 (Sol 02/12): the log stops before T_cmd, no metric
+        m['metric_reason'] = 'log_ngan'
+        if r_family:
+            m['r_reason'] = 'log_ngan'
+        return m
     if np.count_nonzero(win) < 2:
         m['metric_reason'] = 'no_window_rows'
         if r_family:

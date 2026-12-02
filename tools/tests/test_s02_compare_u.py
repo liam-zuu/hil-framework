@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 sys.path.insert(0, HERE)
 import s02_compare as C  # noqa: E402
+import s02_metrics as M  # noqa: E402
 from test_s02_compare import write  # noqa: E402
 
 OLD = ['test_id', 'controller', 'metric', 'family', 'unit', 'platform_a', 'platform_b', 'mean_a', 'mean_b', 'n_a',
@@ -31,8 +32,9 @@ NEAR = [0.01, 0.05, 0.02, 0.06, 0.0]                     # mean 0.028: 0.017 abo
 
 def mk(platform, ctrl, test, **cols):
     n = len(next(iter(cols.values())))
+    cut = {'r_t_cat_s': repr(M.R_T_CAT_S[test])} if test in M.R_T_CAT_S else {}   # S02 v1.23 window of A-L
     return [dict(run_id=f'{platform}_{ctrl}_{test}_{i}', platform=platform, controller=ctrl, test_id=test,
-                 speed_mps='0.5', rep=str(i + 1), status='ok', status_reason='',
+                 speed_mps='0.5', rep=str(i + 1), status='ok', status_reason='', **cut,
                  **{k: repr(v[i]) for k, v in cols.items()}) for i in range(n)]
 
 

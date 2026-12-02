@@ -537,3 +537,18 @@ def test_map_refused_counts_only_ok_hil_runs_without_a_sender_t0():
     assert M.cell_map_refused(rows) == {
         ('A-L2', 'hil', 'PID'): {'map_apply_window_too_wide': 1, 'no_sender_t0': 1, 'no_map_file': 1},
         ('A-L2', 'HIL ', 'PID'): {'map_apply_window_too_wide': 1}}
+
+
+def test_a_log_that_stops_before_t_cmd_has_no_metric():
+    """SC1-2 (Sol 02/12): a run whose log ends before T_cmd (stopped at 3 s of A-L2, T_cmd 6 s) gets metric_reason
+    and r_reason log_ngan and no number, even with a clean start and a plant pose."""
+    log = mk()
+    pl = plant_of(log)
+    t = (log['timestamp_us'] - T0) * 1e-6
+    keep = t <= 3.0
+    for c in list(log):
+        if not c.startswith('_'):
+            log[c] = log[c][keep]
+    m = hil(log, plant=pl)
+    assert m['metric_reason'] == 'log_ngan' == m['r_reason']
+    assert math.isnan(m['e_vx']) and math.isnan(m.get('e_p_max', float('nan')))

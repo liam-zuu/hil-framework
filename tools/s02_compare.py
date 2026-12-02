@@ -220,6 +220,8 @@ def _huong(line, u):
             line['U_c8'] = repr(got[0])
     if line.get('label') == 'insufficient':
         why.append('khong_du_gia_tri')
+    elif line.get('label') == 'cua_so_R_lech':           # SC1-3: no delta on a window mismatch
+        why.append('cua_so_R_lech')
     elif got is not None and got[0] is not None:
         trong = abs(line['delta']) <= got[0]
         ci0 = line['ci_low'] <= 0.0 <= line['ci_high']
@@ -231,6 +233,19 @@ def _huong(line, u):
         if not trong and not ci0:
             line['huong_delta'] = 'duong' if line['delta'] > 0.0 else 'am'
     line['ly_do_huong'] = ';'.join(why)
+
+
+def _cua_so_r_khop(tid, rows):
+    """SC1-3 (Sol 02/12): every row of an A-L cell carries r_t_cat_s = the t_cat of s02_metrics (spec S02 v1.23 P2-3);
+    a row without it (a metrics.csv scored before the cut) or with another value is refused for family R."""
+    want = s02_metrics.R_T_CAT_S[tid]
+    for r in rows:
+        try:
+            if abs(float(r.get('r_t_cat_s', '')) - want) > 1e-9:
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def compare(rows, info, u=None):
@@ -264,6 +279,11 @@ def compare(rows, info, u=None):
                             n_undef_a=len(va) - len(fa), n_undef_b=len(vb) - len(fb),
                             mean_a=float(np.mean(fa)) if fa else math.nan,
                             mean_b=float(np.mean(fb)) if fb else math.nan)
+                if tid in s02_metrics.R_T_CAT_S and i.get('family') == 'R' and not _cua_so_r_khop(tid, ra_main + rb_main):
+                    line.update(label='cua_so_R_lech')   # SC1-3 (Sol 02/12): a metrics.csv of another A-L window
+                    _huong(line, u)
+                    out.append(line)
+                    continue
                 if len(fa) < MIN_N or len(fb) < MIN_N:
                     line.update(label='insufficient')
                     _huong(line, u)
