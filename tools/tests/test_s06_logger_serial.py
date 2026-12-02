@@ -163,6 +163,18 @@ def test_run_waits_for_run_start_past_the_plant_delay(monkeypatch, tmp_path):
     assert L.run(args) == 0
 
 
+def test_run_start_fw_gives_the_s06_esp32_id():
+    """Lượt thử 02/12 run00_thu8: log lượt S06 không có dòng #fw (chỉ phát lúc khởi động) → lượt 'không sạch' dù
+    #run_start mang đúng fw. run_start_fw đọc nhận dạng từ #run_start; fw_problem với --expect-esp32 thì đạt."""
+    lines = ["38277287\t#ack,t_us=1,ok=1",
+             "38280000\t#run_start,run=1,first_data_seq=3684,timestamp_us=38279000,profile=heavy,duration_s=212,"
+             "auto_end=1,fw=16abec0913b4,dirty=0,env=s06_load,cfg_hash=0a1b2c3d,imu_init=0,imu_init_ms=459,qseq=40"]
+    fws = H.run_start_fw(lines)
+    assert fws == [dict(sha="16abec0913b4", dirty=0, env="s06_load")]
+    assert H.fw_problem(fws, "16abec0") is None
+    assert H.fw_lines(lines) == []
+
+
 def test_s06_run_cmd_passes_serial_to_logger():
     s06 = dict(profile="heavy", duration=212, logger_first=True)
     cmd = H.s06_run_cmd("~/d", "T3b", "--steps 222000", s06, "192.168.1.181", "/dev/serial/by-id/usb-1a86_X")

@@ -285,6 +285,23 @@ def fw_lines(lines):
     return out
 
 
+RUN_START_FW_RE = re.compile(r'#run_start,.*?fw=([0-9a-f]+|unknown),dirty=([01]),env=([A-Za-z0-9_\-]+)')
+
+
+def run_start_fw(lines):
+    """S06 run: the ESP32 id from its `#run_start,…,fw=..,dirty=..,env=..` line (s06_load.c start_run). The `#fw` line of
+    s06_load goes out once at boot, before the logger of the run opens (UDP or UART), so an S06 run log never holds it
+    (lượt thử 02/12 run00_thu4, thu8: 'không thấy dòng #fw của ESP32' with a correct #run_start). Same shape as fw_lines."""
+    out = []
+    for s in lines:
+        m = RUN_START_FW_RE.search(s)
+        if m:
+            d = dict(sha=m[1], dirty=int(m[2]), env=m[3])
+            if d not in out:
+                out.append(d)
+    return out
+
+
 def fw_problem(fws, expect):
     """Why the ESP32 firmware seen does not match --expect-esp32 (a SHA prefix), else None. Not seen, more
     than one id, another SHA, or dirty=1 are all refused: meta.yaml takes the commit from this line."""
@@ -1289,8 +1306,11 @@ def bench(a):
                 run_rec['logger_cmd'] = dict(strict=src is not None, src_ip=src, src_from=src_from)    # A5
             evs = [os.path.join(a.out, 'pi', f'{name}_esp', f) for f in ('esp32_data.txt', 'esp32_events.txt')] \
                 if name in s06 else [os.path.join(a.out, 'pi', f'{name}.csv.events.txt')]
-            run_fw = fw_lines([ln for ev in evs if os.path.exists(ev)
-                               for ln in open(ev, encoding='utf-8', errors='replace').read().splitlines()])
+            ev_lines = [ln for ev in evs if os.path.exists(ev)
+                        for ln in open(ev, encoding='utf-8', errors='replace').read().splitlines()]
+            run_fw = fw_lines(ev_lines)
+            if name in s06 and not run_fw:
+                run_fw = run_start_fw(ev_lines)          # S06: the id of the #run_start line
             run_rec['esp32_fw'] = run_fw                 # from the UDP log of this run (none with --no-logger)
             if stop_rec:
                 run_rec['pi_stop'] = stop_rec
