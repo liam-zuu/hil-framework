@@ -759,8 +759,12 @@ def _t1_gate(cat: bool, gf=None):
 
 
 def test_c9d2_2_h1_goes_through_the_floor_rule_of_t1(demo_ds):
-    g = _t1_gate(False, _gf(demo_ds))
-    assert rl.validate_gate(g, 'HW')['outcome_decide'] == 'dat'          # the gate alone still says dat
+    gf = _gf(demo_ds)
+    g = _t1_gate(False, gf)
+    # L197 (Liam 04/12, O1 v11.48 2b): the floor F05 run has so_do g2-g5 from the gate file, given to validate_gate
+    # (was none at F05 in the FAKE gate file, so the call had no so_do)
+    sd = gf.run_so_do('O1-F05', 'HW', 'final', 'A-PID')
+    assert rl.validate_gate(g, 'HW', sd)['outcome_decide'] == 'dat'      # the gate alone still says dat
     _drop_so_h(demo_ds, 'FAKE-A1:2')
     with pytest.raises(rl.LogError, match='C9D-5'):
         rl.so_h(demo_ds, 'FAKE-A1:2', _score_final(demo_ds, 'FAKE-A1:2', 3.0, 'dat', h1_gate=g))
