@@ -11,8 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'stra_a'))
 import hoi_codex as H  # noqa: E402
 
-GOOD_LOG = ('OpenAI Codex v0.163.0\n--------\nworkdir: D:\\STRA_A\nmodel: gpt-6.1-sol\nprovider: openai\n'
-            'approval: never\nsandbox: custom permissions\nreasoning effort: high\n--------\n')
+# 03/12: model / effort lines = hoi_codex.MODEL / EFFORT (gpt-6.2-sol xhigh since 778650b, L126); was gpt-6.1-sol high
+GOOD_LOG = ('OpenAI Codex v0.163.0\n--------\nworkdir: D:\\STRA_A\nmodel: ' + H.MODEL + '\nprovider: openai\n'
+            'approval: never\nsandbox: custom permissions\nreasoning effort: ' + H.EFFORT + '\n--------\n')
 # D:\STRA_A\.claude\settings.json deny patterns (design 4 step 8)
 BLOCKED = ('.codex', 'CLAUDE_THESIS', 'HIL_WT', 'HIL_BACKUP', 'TUNE_A', '.claude/projects', 'Claude-Data', '--cd',
            ' -C ', 'sandbox_mode', 'default_permissions', 'dangerously', 'danger-full-access')
@@ -54,7 +55,7 @@ def test_good_call_prints_answer(root, capsys):
     assert 'kp_xy 1,8' in out and '#ket_qua,ma=0' in out
     cmd, stdin, cwd = calls[0]
     assert cwd == str(r) and cmd[0] == H.CODEX_EXE and cmd[1:9] == ['exec', '--skip-git-repo-check', '-m',
-                                                                     'gpt-6.1-sol', '-c', 'model_reasoning_effort=high',
+                                                                     H.MODEL, '-c', f'model_reasoning_effort={H.EFFORT}',
                                                                      '-o', cmd[8]]
     assert os.path.basename(cmd[8]).startswith('.tam_tra_loi_')                  # SA-21: temp, then published
     assert not os.path.exists(cmd[8]) and any(n.startswith('tra_loi_') for n in os.listdir(r / 'CODEX'))
@@ -63,7 +64,7 @@ def test_good_call_prints_answer(root, capsys):
     assert len(qs) == 1 and (q / qs[0]).read_bytes() == stdin
     assert 'Lượt 7 lệch ngang nhiều'.encode('utf-8') in stdin and b'mien_A.csv' in stdin
     rows = list(csv.DictReader(open(r / 'CODEX' / 'thoi_gian.csv', encoding='utf-8')))
-    assert rows[0]['model'] == 'gpt-6.1-sol' and rows[0]['effort'] == 'high' and rows[0]['luot'] == 'A-PID__A1__007'
+    assert rows[0]['model'] == H.MODEL and rows[0]['effort'] == H.EFFORT and rows[0]['luot'] == 'A-PID__A1__007'
 
 
 def test_numbering_never_overwrites(root):
@@ -76,8 +77,8 @@ def test_numbering_never_overwrites(root):
 
 
 @pytest.mark.parametrize('log', [GOOD_LOG.replace('sandbox: custom permissions', 'sandbox: danger-full-access'),
-                                 GOOD_LOG.replace('gpt-6.1-sol', 'gpt-5'),
-                                 GOOD_LOG.replace('reasoning effort: high', 'reasoning effort: xhigh'),
+                                 GOOD_LOG.replace(H.MODEL, 'gpt-5'),
+                                 GOOD_LOG.replace('reasoning effort: ' + H.EFFORT, 'reasoning effort: high'),
                                  GOOD_LOG.replace('workdir: D:\\STRA_A', 'workdir: D:\\CLAUDE_THESIS')])
 def test_wrong_lock_hides_answer(root, capsys, monkeypatch, log):
     r, _ = root
@@ -95,7 +96,7 @@ def test_lock_lines_after_the_header_do_not_count(root, capsys, monkeypatch):
     f = H.run_codex
     monkeypatch.setattr(H, 'run_codex', lambda c, s, w: f(c, s, w, log=bad))
     assert H.main(['--thu']) == 2 and 'kp_xy' not in capsys.readouterr().out
-    two = GOOD_LOG.replace('model: gpt-6.1-sol\n', 'model: gpt-6.1-sol\nmodel: gpt-5\n')
+    two = GOOD_LOG.replace('model: ' + H.MODEL + '\n', 'model: ' + H.MODEL + '\nmodel: gpt-5\n')
     monkeypatch.setattr(H, 'run_codex', lambda c, s, w: f(c, s, w, log=two))
     assert H.main(['--thu']) == 2
     wrong = GOOD_LOG.replace('sandbox: custom permissions', 'sandbox: danger-full-access')
