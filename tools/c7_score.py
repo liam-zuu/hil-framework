@@ -1098,6 +1098,19 @@ def g1_block(t_done, t_deadline, t1, cat):
 
 
 # ---------------------------------------------------------------- scoring
+def e_bao_of(lane, x, y, psi, e_perp, head, w_lo, w_hi):
+    """G4 value q_k of a frame (e_bao). O1 v11.48 3.9 rule 2b (Liam 04/12 at THESIS, "Lấy lớn nhất"; L197): on the
+    floor figure 8 a tie of projection solutions takes the LARGEST g4_value over them, as fwsim/HIL
+    (o1_gate_eval.g4_frames): the grid solutions of o1_gate_eval.grid_projections in [w_lo, w_hi] within TIE_GRID of
+    e_perp, plus the heading of lane.project (the grid argmin, or a window end when strictly nearer). Before L197 only
+    the heading of lane.project (Path8.nearest argmin). K lanes: their one projection, unchanged."""
+    heads = [float(head)]
+    if isinstance(lane, Fig8Task):
+        idx, dist, _ = o1_gate_eval.grid_projections(lane.path, x, y, w_lo, w_hi)
+        heads += [float(lane.path.head[i]) for i, di in zip(idx, dist) if di <= e_perp + o1_gate_eval.TIE_GRID]
+    return max(o1_gate_eval.g4_value(e_perp, psi, h, *lane.nominal(h)) for h in heads)
+
+
 def _speeds(t, x, y, psi, idx):
     """(speed, wz) of the frames idx from the chain of those frames only, by the derivative of c7_measure (NaN
     elsewhere and with fewer than 5 frames)."""
@@ -1205,8 +1218,7 @@ def evaluate(t, x, y, psi, speed, wz, lane, hs, upsi_k, u_t, upk_add=None, rel_m
         s_c, px, py, hc = lane.command(float(tw[j]))
         e_trk = math.hypot(xw[j] - px, yw[j] - py)
         eth = float(lane.theta_err(pw[j], hc))
-        psi0, al, bl = lane.nominal(r['head'])
-        e_bao = o1_gate_eval.g4_value(r['e_perp'], pw[j], r['head'], psi0, al, bl)
+        e_bao = e_bao_of(lane, xw[j], yw[j], pw[j], r['e_perp'], r['head'], r['w_lo'], r['w_hi'])
         up, us = float(upk_p[j]), float(usw[j])
         q['g2'][j], q['g3'][j], q['g4'][j], q['g5'][j] = r['e_perp'], e_trk, e_bao, abs(math.degrees(eth))
         lo['g2'][j], hi['g2'][j] = r['e_perp'] - up - hg / 2.0, r['e_perp'] + up
