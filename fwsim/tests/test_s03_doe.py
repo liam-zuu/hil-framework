@@ -708,7 +708,7 @@ FAKE_DEFAULTS = dict(PID=dict(kp_xy=1.5, ki_xy=0.05, kp_wz=1.0, ki_wz=0.05, pos_
 def test_v88_shared_integral_has_two_positive_floors():
     pid, _ = s3.sweep_grid('PID', 'pos_ki', 3.0)
     adrc, _ = s3.sweep_grid('ADRC', 'pos_ki', 3.0)
-    assert pid[:2] == [0., 9.4e-6] and adrc[:2] == [0., 1.49e-5]
+    assert pid[:2] == [0., 9.76e-6] and adrc[:2] == [0., 1.49e-5]          # bang_v6 (plant 03/12); v5 9.4e-6
 
 
 def test_v88_campaign_sweep_count():
@@ -719,7 +719,7 @@ def test_v88_campaign_sweep_count():
         counts.append(sum(map(len, grids)))
         triangles.append(sum(s3.outside_triangle(ctrl, dict(base, **{n: x}))
                              for n, grid in zip(s3.FACTORS[ctrl], grids) for x in grid))
-    assert counts == [204, 225] and triangles == [0, 6]
+    assert counts == [204, 225] and triangles == [0, 5]                   # bang_v6: 5 outside (v5: 6)
     runs = [3 * n + 9 for n in counts]
     assert runs == [621, 684] and sum(runs) == 1305
 
@@ -2461,9 +2461,9 @@ def test_v86_bounds_check_gain_table():
     gain table (bounds themselves pass, 0 accepted where the lower bound is 0); the triangle is
     NOT checked there. check_bounds keeps its v8 behaviour: a gain outside the table but inside
     [L, H] does not raise. Only integral gains accept zero."""
-    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.000311, pos_ki=0.0, k_psi=0.00522)
+    lo_pid = dict(kp_xy=0.001, ki_xy=0.0, kp_wz=0.001, ki_wz=0.0, pos_kp=0.000323, pos_ki=0.0, k_psi=0.00557)
     lv = {n: (lo_pid[n], 1.0, 'lin') for n in s3.FACTORS['PID']}
-    lv['kp_wz'] = (0.001, 7.249, 'lin')
+    lv['kp_wz'] = (0.001, 6.757, 'lin')                   # bang_v6 ceiling (v5 7.249)
 
     def gains_at(codes):
         return {n: s3.decode(c, *lv[n]) for n, c in zip(s3.FACTORS['PID'], codes)}
@@ -2476,9 +2476,9 @@ def test_v86_bounds_check_gain_table():
             s3.check_table('PID', pts, gains_at)
         lv.clear()
         lv.update(lv0)
-    lv['kp_wz'] = (0.001, 7.24900001, 'lin')                # rounds to the ceiling
+    lv['kp_wz'] = (0.001, 6.75700001, 'lin')                # rounds to the ceiling
     s3.check_table('PID', pts, gains_at)
-    lv['kp_wz'] = (0.001, 7.2490005, 'lin')                 # rounds to the next float32
+    lv['kp_wz'] = (0.001, 6.7570005, 'lin')                 # rounds to the next float32
     s3.check_bounds('PID', lv, pts, gains_at)               # inside [L, H]: the v8 check does not raise
     with pytest.raises(s3.S03Stop, match='gain table'):
         s3.check_table('PID', pts, gains_at)
@@ -2561,11 +2561,11 @@ def test_v86_candidate_check_and_outside_triangle():
     Wp = {n: (0.0, 10.0) for n in s3.FACTORS['PID']}
     Wp['kp_wz'] = (0.0, 8.0)
     assert s3.check_candidate('PID', gp, Wp) == 'ok' and s3.outside_triangle('PID', gp) is False
-    assert s3.check_candidate('PID', dict(gp, kp_wz=7.249), Wp) == 'ok'
+    assert s3.check_candidate('PID', dict(gp, kp_wz=6.757), Wp) == 'ok'      # bang_v6 ceiling (v5 7.249)
     with pytest.raises(s3.S03Stop, match='step 3'):
-        s3.check_candidate('PID', dict(gp, kp_wz=7.2490005), Wp)  # one float32 above the ceiling
+        s3.check_candidate('PID', dict(gp, kp_wz=6.7570005), Wp)  # one float32 above the ceiling
     with pytest.raises(s3.S03Stop, match='step 3'):
-        s3.check_candidate('PID', dict(gp, kp_xy=41.1), dict(Wp, kp_xy=(0.0, 50.0)))  # 41.1 > 41.0
+        s3.check_candidate('PID', dict(gp, kp_xy=41.1), dict(Wp, kp_xy=(0.0, 50.0)))  # 41.1 > 37.28
     # malformed input: a wrong key set of g or w -> ValueError
     with pytest.raises(ValueError):
         s3.check_candidate('PID', {k: x for k, x in gp.items() if k != 'k_psi'}, Wp)
@@ -4338,8 +4338,8 @@ def test_x5v3_6_failed_futures_are_not_counted_as_runs(monkeypatch):
 
 
 def test_x5s9_main_run_checks_the_dll_build_against_the_campaign_binary():
-    """X5S-9 (S03 v8.10 3.3, 8.1, 11.7 a): the default DLL was built from AGV 1882010; 1882010..58b08be
-    changes only gain_set.c, outside the DLL sources, so it passes; a build record naming a commit
+    """X5S-9 (S03 v8.10 3.3, 8.1, 11.7 a): the default DLL was built from AGV 1882010; 1882010..dc993cf
+    (campaign binary since 03/12, L187; before 58b08be) changes only gain_set.c, outside the DLL sources, so it passes; a build record naming a commit
     whose DLL sources differ, or with no commit, stops S03 before the sweep."""
     import json
     from pathlib import Path

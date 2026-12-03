@@ -1094,7 +1094,8 @@ def test_scorer_cli_esp_log_errors(tmp_path):
 AGV_FULL_SHA = {'16702ff0e688': '16702ff0e6884d776c3fcc4d563d5ab8bd6d084e',
                 '5bde4c55bf3a': '5bde4c55bf3a645bad3ad84b90aca5d872204b64',
                 '18820107799e': '18820107799e417019cfa4c1be2fc4fef9a3b5eb',
-                '58b08be22e7c': '58b08be22e7c10670b36cc8cb491948c12da95b0'}   # campaign binary (CODE 29/11)
+                '58b08be22e7c': '58b08be22e7c10670b36cc8cb491948c12da95b0',   # campaign binary (CODE 29/11)
+                'dc993cf8e313': 'dc993cf8e31355534bade555ee86d20b35ddf35e'}   # campaign binary since 03/12 (L187)
 AGV_DEFAULT = r'D:/CLAUDE_THESIS/03_CODE/AGV_FIRMWARE'
 
 

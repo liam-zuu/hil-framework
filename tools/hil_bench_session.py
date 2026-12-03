@@ -85,7 +85,7 @@ CLOSED_LOOP sạch tới 01/12: |gz| lớn nhất 2,8 rad/s, |az| 9,81).
 
 Usage:
   python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --esp-port none --boot \
-      --esp32-ip 192.168.1.181 --expect-esp32 58b08be --run k1='--test A-K1'
+      --esp32-ip 192.168.1.181 --expect-esp32 dc993cf --run k1='--test A-K1'
   python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --boot \
       --run b2_AL1='--test A-L1' --run b3_AC1='--test A-C1' \
       --run b4_PCNT='--traj circle --speed 0.3 --radius 0.5 --duration 60'
