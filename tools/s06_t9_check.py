@@ -32,8 +32,8 @@ Two commands, exit code 0 pass, 1 fail, 3 bad input / not enough evidence (as th
         luot        t2 for the operations made during the T2 run with the panel, else empty
       Checked by machine where the files allow it: start_stop rows need an ok ack.json; chon_cau_hinh rows need a
       meta.json among the evidence whose 'test' is mong_doi; bao_loi rows need a meta.json with an 'error' or outcome
-      'error'. A function passes with >= N_PER_FUNC rows 'dung' that pass their checks and no row 'sai' [ĐỀ XUẤT:
-      a wrong behaviour of the panel is a defect, not a trial to drop]. With --capture-t2 (the s06_logger folder of
+      'error'. A function passes with >= N_PER_FUNC rows 'dung' that pass their checks and no row 'sai' (reading
+      of spec line 135 "mỗi chức năng 3 lần làm đúng", CODE 04/12: one wrong time fails the function). With --capture-t2 (the s06_logger folder of
       the T2 run): the rows with luot t2 must hold >= 3 xem_trang_thai and >= 1 bao_loi inside the scored 10 minutes
       [t_rx(#run_start) + 10 s, t_rx(#run_start) + 610 s] (wall time mapped to the Pi clock by capture.yaml
       started_wall / t0_rx_us; started_wall has 1 s resolution, so a row within 2 s of an edge is reported, not
