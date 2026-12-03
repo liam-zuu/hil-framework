@@ -43,8 +43,15 @@ def sp_golden(t):
 
 
 def golden_run(fw):
-    """4 s: drive, stop, standstill hold; default plant, position loop on, IMU 20 Hz noise-free."""
-    return fwsim.simulate(fw, sp_golden, 4.0, seed=1, mode='PID', imu={}, pid=GOLDEN_PID)
+    """4 s: drive, stop, standstill hold; default plant WITHOUT the floor load, position loop on, IMU 20 Hz
+    noise-free. 03/12 (feat/plant-truot-cheo): floor_Tc = floor_b = 0 here (before: the default plant, no params
+    argument). With the floor load the wz integral of this scenario no longer reaches its clamp (kep_n_wz 0), and
+    test_golden_run_flags needs both clamps hit to check the clamp-flag logic of the firmware; the scenario is a
+    byte source for that logic, not a plant check (the golden digest test is skipped off its identity anyway)."""
+    p = fwsim.MecanumParams()
+    p.floor_Tc = np.zeros(4)
+    p.floor_b = np.zeros(4)
+    return fwsim.simulate(fw, sp_golden, 4.0, p, seed=1, mode='PID', imu={}, pid=GOLDEN_PID)
 
 
 def old_digest(log):

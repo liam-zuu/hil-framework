@@ -198,7 +198,13 @@ function params = params_mecanum()
     % Lines kept here so the two parameter files stay in step.
     params.ground_model = 'rigid';         % MATLAB has 'rigid' only; Python default is 'traction' since 28/10
     params.mu_hd        = 0.436 * ones(1,4); % effective mu = F_max/(m g) of the force-gauge test [measured: mean of 10 runs, 05_DATA/results/MU_FLOOR/2026-11-09_run02; 0.5 assumed before 09/11]
-    params.slip_omega_s = 0.1;             % traction smoothing band (rad/s) [ASSUMPTION — numerical smoothing]
+    params.slip_omega_s = 0.1;             % traction smoothing band (rad/s) [ASSUMPTION — numerical smoothing]; kept 0.1 (S03 v8.6 s8 c12 / S04 v6.8 s6); refit with the floor load: 0.33 (05_DATA/results/PLANT_TRUOT_CHEO/2026-12-03_run01/fit_ws.txt)
+    % Floor load (rolling resistance on the floor), Python 'traction' only (03/12/2026, see params.py): extra
+    % Coulomb (also added to Ts) and viscous friction at the wheel shaft, same for the four wheels (form F2).
+    % [measured: replay of the logged floor PWM, fit 2026-11-20 C8 run02 + HC, out of sample C7_VIDEO 2026-11-16 and
+    % CAR_FLOOR 2026-11-10, wheel speed rms 1.347 -> 0.870 rad/s; 05_DATA/results/PLANT_TRUOT_CHEO/2026-12-03_run01/fit_floor_ws0.1.txt]
+    params.floor_Tc     = 0.03310 * ones(1,4);   % N.m
+    params.floor_b      = 0.000769 * ones(1,4);  % N.m.s/rad
 
     %% --- Load Disturbance (M6) ---
     % External torque disturbance applied to wheels (step/ramp/random)

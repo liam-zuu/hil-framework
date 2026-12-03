@@ -233,7 +233,9 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
       omega_c,i = H_inv[i] . v_body                     contact speed seen by wheel i
       tau_c,i   = C_i * sat((omega_i - omega_c,i) / omega_s),  C_i = mu_hd,i * (M g / 4) * r
       J_i domega_i/dt = tau_m,i - tau_f,i - tau_c,i      motor and friction as _dc_wheel_step,
-                                                        static friction holds when |tau_m - tau_c| <= Ts
+                                                        static friction holds when |tau_m - tau_c| <= Ts;
+                                                        on the floor (since 03/12) Tc + floor_Tc,
+                                                        Ts + floor_Tc, b + floor_b (floor load)
     Body: [Fx, Fy, Mz] = H_inv^T tau_c (body frame), integrated in the world frame
     (no Coriolis term needed), then the pose. Power check: the wheels lose tau_c.omega,
     the body gains tau_c.omega_c, the rest tau_c.(omega - omega_c) >= 0 is dissipated.
@@ -251,7 +253,12 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
     kk = p.motor_K.tolist()
     u0, ak, uzp, uzn = p.motor_u0.tolist(), p.motor_knee_u.tolist(), p.motor_uz_pos.tolist(), p.motor_uz_neg.tolist()
     ue_l = [_ueff_scalar(u[i], pol[i], u0[i], ak[i], uzp[i], uzn[i]) for i in range(4)]   # u is fixed over dt
-    tc_f, ts, bv, jw = p.motor_Tc.tolist(), p.motor_Ts.tolist(), p.motor_b.tolist(), p.J_wheels.tolist()
+    # Floor load (rolling resistance on the floor, since 03/12; 'traction' only, wheels_lifted never gets here):
+    # Coulomb floor_Tc added to Tc and to the static breakaway Ts, viscous floor_b added to b (params.py floor_*).
+    ftc = np.broadcast_to(getattr(p, 'floor_Tc', 0.0), (4,))
+    fbv = np.broadcast_to(getattr(p, 'floor_b', 0.0), (4,))
+    tc_f, ts = (p.motor_Tc + ftc).tolist(), (p.motor_Ts + ftc).tolist()
+    bv, jw = (p.motor_b + fbv).tolist(), p.J_wheels.tolist()
     vb, en = p.V_batt, p.motor_enable
     m, iz = p.M, p.Iz
     bb = getattr(p, 'motor_brake_B', None)          # static brake at duty 0 (brake_torque)
