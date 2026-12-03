@@ -490,8 +490,8 @@ def test_integer_beyond_float():
 
 @pytest.mark.parametrize('level, platform, stage, campaign, want', [
     ('O1-F08', 'SIM', 'script', 'B-chung', ()),
-    ('O1-F08', 'HW', 'screen', 'A-PID', ('g5',)),
-    ('O1-F05', 'HW', 'confirm', 'A-PID', ()),
+    ('O1-F08', 'HW', 'screen', 'A-PID', ('g2', 'g3', 'g4', 'g5')),     # L197 (Liam 04/12): G2-G5 by q on the floor
+    ('O1-F05', 'HW', 'confirm', 'A-PID', ('g2', 'g3', 'g4', 'g5')),    # L197: whatever the Uhat of the file
     ('O1-K1', 'HW', 'final', 'A-PID', ()),
     ('O1-F08', 'HIL', 'hil_check', 'B-PID', ('g5',)),
     ('O1-F08', 'HIL', 'final_hil', 'RQ2', ()),

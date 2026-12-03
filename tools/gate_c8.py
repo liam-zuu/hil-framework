@@ -64,6 +64,10 @@ from o1_tasks import FIG8                                               # noqa: 
 FORMAT = 'gate_c8_v2'
 OLD_FORMATS = ('gate_c8_v1',)
 MASKABLE = ('g2', 'g3', 'g5')           # O1 3.9 rule 2b: G1, G4 always take the three branches
+SO_DO_SAN = ('g2', 'g3', 'g4', 'g5')   # L197 (Liam 04/12 at CODE local_fcc9a7cb, "duyet ca 5"): on the floor every
+# figure-8 condition G2-G5 is decided by its measured value q (rule 2b steps 1-5), G1 keeps its rule; the bounds U are
+# reported only. The C8 gate file (locked) keeps MASKABLE for its own blocks (Uhat, thresholds, per_level.so_do).
+SO_DO_OK = SO_DO_SAN                    # the conditions a run gate may decide by q (apply_so_do, check_so_do)
 NHANH_SO_DO = 'so_do'                   # the branch of a masked condition: decided by q (CODE 23/11, Liam)
 GATE_VERSION_SO_DO = 'gate_v3.4'        # a run gate with the so_do conditions of its level (o1_gate.py is in the
 # S04 SIM_SOURCES lock, fwsim/s04_ga.py, so the branch is applied here on its gate_v3.2 / v3.3 dict)
@@ -763,9 +767,9 @@ def apply_so_do(gate: dict, so_do: Iterable[str], level: str, gate_file_sha256: 
     the middle node); missing: q_so_do_default. level, gate_file_sha256: the task and the C8 gate file (or the J
     source) giving so_do; written even when so_do is empty."""
     sd = list(so_do)
-    if len(set(sd)) != len(sd) or set(sd) - set(MASKABLE):
-        raise GateFileError(f'so_do {sd!r}: distinct conditions of {MASKABLE}')
-    sd = [c for c in MASKABLE if c in set(sd)]
+    if len(set(sd)) != len(sd) or set(sd) - set(SO_DO_OK):
+        raise GateFileError(f'so_do {sd!r}: distinct conditions of {SO_DO_OK}')
+    sd = [c for c in SO_DO_OK if c in set(sd)]
     if gate.get('version') not in (o1_gate.GATE_VERSION, o1_gate.GATE_VERSION_V1133):
         raise GateFileError(f'gate version {gate.get("version")!r}: so_do is applied to a {o1_gate.GATE_VERSION} or '
                             f'{o1_gate.GATE_VERSION_V1133} gate')
@@ -1862,9 +1866,9 @@ def _grid_outcome(fc: dict, nodes: list, w: str) -> None:
                             '(CODE, Liam "duyệt bảng luật mới"); the grid is scored again with so_do')
     st, sd = fc.get('states'), fc.get('so_do')
     if not isinstance(st, dict) or any(st.get(c) not in GRID_STATES for c in o1_gate.CONDS) \
-            or not isinstance(sd, list) or any(c not in MASKABLE for c in sd):
+            or not isinstance(sd, list) or any(c not in SO_DO_OK for c in sd):
         raise GateFileError(f'{w}: luoi.json states {{g1..g5: dat / khong_dat / chua_ket_luan}}, so_do of '
-                            f'{MASKABLE} (GC9-5)')
+                            f'{SO_DO_OK} (GC9-5)')
     ds = [st[c] for c in o1_gate.CONDS]
     if fc.get('fail_cause') == 'vi_pham_truoc_loi_he_do':
         want = 'khong_dat' if nodes and all(s.get('outcome') == 'khong_dat' for s in nodes) else None
@@ -3477,11 +3481,11 @@ def check_nguon(d: dict, goc: str) -> dict:
 # ── reader ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def check_so_do(so_do: Iterable[str]) -> Tuple[str, ...]:
-    """so_do as distinct conditions of MASKABLE, in MASKABLE order."""
+    """so_do as distinct conditions of SO_DO_OK, in SO_DO_OK order (L197: G4 too)."""
     sd = list(so_do)
-    if len(set(sd)) != len(sd) or set(sd) - set(MASKABLE):
-        raise GateFileError(f'so_do {sd!r}: distinct conditions of {MASKABLE}')
-    return tuple(c for c in MASKABLE if c in set(sd))
+    if len(set(sd)) != len(sd) or set(sd) - set(SO_DO_OK):
+        raise GateFileError(f'so_do {sd!r}: distinct conditions of {SO_DO_OK}')
+    return tuple(c for c in SO_DO_OK if c in set(sd))
 
 
 def mask_applies(platform: str, stage: str, campaign: str) -> bool:
@@ -3517,7 +3521,11 @@ class GateC8:
             # the mask, also when F08 is no gate level (J section 4: a dropped level still runs its check); decided by
             # q since 23/11 (CODE, Liam "duyệt bảng luật mới")
             sd.add('g5')
-        return tuple(c for c in MASKABLE if c in sd)
+        if platform == 'HW' and (level in self.data['dieu_2b']['per_level'] or level == G5_F08):
+            # L197 (Liam 04/12, "duyet ca 5"): a floor run of the figure 8 decides G2-G5 by q, whatever the Uhat of
+            # the locked C8 gate file; HIL (U = 0) and the K tasks keep the list of the gate file (none for K)
+            sd = set(SO_DO_SAN)
+        return tuple(c for c in SO_DO_OK if c in sd)
 
 
 def _finite(x, what: str, lo: float, strict: bool = False) -> float:
