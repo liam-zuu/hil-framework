@@ -50,12 +50,21 @@ def _same(a, b):
 
 @needs_dll
 @pytest.mark.parametrize('ctrl', ('PID', 'ADRC'))
-def test_ref_equals_direct(ctrl, fw, path):
-    """The reference combo (delay 0, omega_s 0.1 = params.py default) through run_case is
-    s03_doe.run_one bit for bit: same row values, same log arrays; fwsim.simulate restored."""
+def test_ref_equals_direct(ctrl, fw, path, monkeypatch):
+    """The reference combo (delay 0, omega_s 0.1 = the params.py default of 22/11, slip_nsub from the bound) through
+    run_case is s03_doe.run_one on that plant bit for bit: same row values, same log arrays; fwsim.simulate restored.
+    03/12 (params.py omega_s 0.33, slip_nsub 7): the direct run gets the 22/11 values through plant_params (before:
+    the params.py default was that plant)."""
     orig = fwsim.simulate
     row1, log1 = sens.run_case(fw, path, ctrl, 0.8, 0.436, 0, 0.1)
     assert fwsim.simulate is orig
+    real_pp = fwsim.plant_params
+
+    def old_plant(a, *k, **kw):
+        p = real_pp(a, *k, **kw)
+        p.slip_omega_s, p.slip_nsub = 0.1, None
+        return p
+    monkeypatch.setattr(fwsim, 'plant_params', old_plant)
     row2, log2 = s03.run_one(fw, path, ctrl, s03.defaults(fw, ctrl), 0.8, 0.436)
     for k in row2:
         assert _same(row1[k], row2[k]), f'{k}: {row1[k]!r} != {row2[k]!r}'
@@ -67,7 +76,9 @@ def test_ref_equals_direct(ctrl, fw, path):
 @needs_dll
 def test_slip_omega_reaches_plant(monkeypatch, fw):
     """patched_simulate sets slip_omega_s on the params of that run only: plant_step sees it
-    at every call, slip_nsub follows traction_nsub, MecanumParams() keeps the 0.1 default."""
+    at every call, slip_nsub follows traction_nsub (None set by patched_simulate, 03/12), MecanumParams() keeps its
+    default (0.33 since 03/12; was 0.1)."""
+    default = fwsim.MecanumParams().slip_omega_s
     seen = []
     orig_step = fwsim.plant_step
 
@@ -88,11 +99,12 @@ def test_slip_omega_reaches_plant(monkeypatch, fw):
         assert len(rec) == 1 and rec[0]['slip_omega_s'] == w
         p_w = fwsim.plant_params(argparse.Namespace(ground='traction', mu=0.436))
         p_w.slip_omega_s = w
+        p_w.slip_nsub = None                             # 03/12: as patched_simulate (the 22/11 study)
         nsub[w] = fwsim.traction_nsub(p_w)
         assert rec[0]['slip_nsub'] == nsub[w]
         assert p.slip_omega_s == w                       # in-memory on that params object
     assert nsub[0.05] != nsub[0.2]
-    assert fwsim.MecanumParams().slip_omega_s == 0.1     # params.py default untouched
+    assert fwsim.MecanumParams().slip_omega_s == default  # params.py default untouched (03/12: was == 0.1)
 
 
 @needs_dll
