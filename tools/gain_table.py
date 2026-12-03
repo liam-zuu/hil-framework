@@ -1,6 +1,7 @@
 """gain_table.py: the single PC-side source of the gain range table for tools/gain_send.py.
 
-S03 v8.8 §2.1, approved 2026-11-28. The printed bounds are checked against bang_v5.json and gain_set.c.
+S03 v8.8 §2.1, approved 2026-11-28; recomputed for the merged plant 2026-12-03 (L187). The printed bounds are
+checked against bang_v6.json and gain_set.c (AGV fix/gain-set-v6 dc993cf).
 Integral gains may be switched off. Their positive sweep floors are controller-specific.
 
 check() looks at one gain set and reports:
@@ -18,22 +19,23 @@ import struct
 import typing
 from fractions import Fraction
 
-# Liam approved the §1h table on 2026-11-28. Hash the bytes of bang_v5.json (spec table v6)
-# after replacing CRLF with LF to reproduce the SHA-256 of the Git blob content.
-SOURCE_SHA256 = '55fe1fd71dd7b3fae874d020f3669deda18df312d4e0c6b39f433d93ce345295'
-TABLE_VERSION = 'S03 v8.8 v6 (bang_v5.json) ' + SOURCE_SHA256
+# Liam approved the §1h method on 2026-11-28; the table follows the merged plant since 2026-12-03 (L187, Liam
+# "dung, chuyen cho CODE"): 03_CODE/docs/_source/2026-12-03_bang_chan_plant_moi/bang_v6.json. Hash its bytes
+# after replacing CRLF with LF to reproduce the SHA-256 of the Git blob content (before: bang_v5.json 55fe1fd7...).
+SOURCE_SHA256 = '7276c0eca1fc623f662436cfc95e8edf0be3ccfc497904f71026fd441ed20965'
+TABLE_VERSION = 'S03 v8.8 v6 plant 2026-12-03 (bang_v6.json) ' + SOURCE_SHA256
 
 NAMES = {'PID': ['kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_psi'],
          'ADRC': ['omega_c_xy', 'omega_o_xy', 'omega_c_wz', 'omega_o_wz', 'pos_kp', 'pos_ki', 'k_psi']}
 ALIASES = {'wc_xy': 'omega_c_xy', 'wo_xy': 'omega_o_xy', 'wc_wz': 'omega_c_wz', 'wo_wz': 'omega_o_wz'}
-POSITIVE_LO = {'PID': (0.001, 0.00336, 0.001, 0.00699, 0.000311, 9.4e-06, 0.00522),
+POSITIVE_LO = {'PID': (0.001, 0.00336, 0.001, 0.00699, 0.000323, 9.76e-06, 0.00557),
                'ADRC': (0.00586, 0.00147, 0.0103, 0.00258, 0.000491, 1.49e-05, 0.00275)}
 # S05 §2.5 (C1): integral gains accept the interval from zero to the ceiling.
 LO = {ctrl: tuple(0.0 if name in ('ki_xy', 'ki_wz', 'pos_ki') else floor
                   for name, floor in zip(NAMES[ctrl], floors))
       for ctrl, floors in POSITIVE_LO.items()}
-HI = {'PID': (38.77, 1417.0, 7.249, 198.2, 196.0, 5298.0, 43.58),
-      'ADRC': (199.9, 99.8, 199.9, 96.32, 8663.0, 82910.0, 4096.0)}
+HI = {'PID': (37.28, 1366.0, 6.757, 182.4, 196.1, 5315.0, 43.63),
+      'ADRC': (199.9, 99.78, 199.9, 95.97, 8663.0, 81840.0, 4096.0)}
 SUM_MAX = 200.0                        # omega_c + 2*omega_o must stay below on each axis (hard, S03 v8.6 2.1)
 XY_SUM_MAX = SUM_MAX
 WZ_SUM_MAX = SUM_MAX
