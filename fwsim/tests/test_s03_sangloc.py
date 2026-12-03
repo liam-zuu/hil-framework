@@ -157,19 +157,29 @@ def test_load_screen_u_git_checks(tmp_path, monkeypatch):
 
 def _W():
     """The reference box of the fake steps: five geometric nodes per factor, ends inside the
-    gain table (omega_o* ends at 48, kp_wz at 4.5 < 4.6, omega_c* at 150 < 200 so a high-u ADRC
-    row can break the triangle)."""
+    gain table (omega_o* ends at 48, kp_wz at 4.5, PID ki_wz at 170 < 178.6 of bang_san, 190
+    before; omega_c* at 150 < 200 so a high-u ADRC row can break the triangle). Checked by
+    test_W_ends_inside_the_gain_table."""
     def g5(a, b):
         return list(np.geomspace(a, b, 5))
     common = dict(pos_kp=g5(1.0, 150.0), pos_ki=g5(1.0, 5000.0), k_psi=g5(0.5, 42.0))
     return {'PID': dict(common, kp_xy=g5(1.0, 32.0), ki_xy=g5(1.0, 1000.0), kp_wz=g5(0.5, 4.5),
-                        ki_wz=g5(1.0, 190.0)),
+                        ki_wz=g5(1.0, 170.0)),
             'ADRC': dict(common, omega_c_xy=g5(1.0, 150.0), omega_o_xy=g5(1.0, 48.0),
                          omega_c_wz=g5(1.0, 150.0), omega_o_wz=g5(1.0, 48.0))}
 
 
 def _quet(W):
     return {c: {n: (ns[0], ns[-1]) for n, ns in W[c].items()} for c in W}
+
+
+def test_W_ends_inside_the_gain_table():
+    """Precondition of the fake steps: every node of _W is inside the campaign table, so only the
+    ADRC triangle (high u) makes a row ngoai_bang; a new table that cuts _W fails here first."""
+    gt = s3.gain_table
+    for ctrl, names in _W().items():
+        for n, ns in names.items():
+            assert gt.lower(ctrl, n) <= ns[0] and ns[-1] <= gt.upper(ctrl, n), (ctrl, n, ns[-1])
 
 
 def test_gains_of_row_and_classify():

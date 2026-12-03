@@ -499,9 +499,18 @@ def _recheck(fake, src, out, levels, a_r='0.4'):
                   '--dll', str(fake), '--jobs', '1', '--expect-fw', FAKE_FW])
 
 
-def test_recheck_intersection_set_and_a_r(fake, tmp_path):
+def test_recheck_intersection_set_and_a_r(fake, tmp_path, monkeypatch):
     out = tmp_path / 'run'
     _search(fake, out)
+    # The recheck keeps only witnesses inside the campaign table. The fake search draws the PID witness in
+    # its own box, not in that table (bang_san cut its kp_wz 7.23 at 6.65), so here the PID ceilings are
+    # raised to the search box: the witness is inside whatever the campaign table is. The cut by the table
+    # is checked at the end of this test.
+    gt = F.s3.gain_table
+    box_b = {b['name']: b['b'] for b in F.box_of('PID', DEFAULTS['PID'])}
+    monkeypatch.setitem(gt.HI, 'PID', tuple(max(h, box_b[n]) for n, h in zip(gt.NAMES['PID'], gt.HI['PID'])))
+    wit = F.read_source(out)[0]['PID', F.SET_NAMES[0]]['gains']
+    assert gt.classify('PID', wit).trong_bang
     FakeRunner.calls = []
     code, text = _recheck(fake, out, tmp_path / 'rc', '0.8,0.2')        # an intersection set (C12-2)
     assert code == 0, text
@@ -518,6 +527,15 @@ def test_recheck_intersection_set_and_a_r(fake, tmp_path):
     assert 'gain' not in text
     code, _ = _recheck(fake, out, tmp_path / 'rc2', '0.5')
     assert code == 0                                                    # {0.5}: T3, T2 hold it
+    # a table whose kp_wz ceiling is below the witness: the same runs pass the gate, but the witness is
+    # outside the table, so PID no longer holds
+    monkeypatch.setitem(gt.HI, 'PID', tuple(0.99 * wit['kp_wz'] if n == 'kp_wz' else h
+                                            for n, h in zip(gt.NAMES['PID'], gt.HI['PID'])))
+    assert not gt.classify('PID', wit).trong_bang
+    code, text = _recheck(fake, out, tmp_path / 'rc3', '0.8,0.2')
+    assert code == 0, text
+    res = {r['controller']: r['result'] for r in _csv(tmp_path / 'rc3' / 'labels_recheck.csv')}
+    assert res == {'PID': 'khong_con_dat', 'ADRC': 'khong_con_dat'}
 
 
 @pytest.mark.parametrize('levels', ['0.3', '0.2,0.2', '', '0.2,x'])
