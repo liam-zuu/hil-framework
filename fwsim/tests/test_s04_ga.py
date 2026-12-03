@@ -1729,14 +1729,29 @@ def test_each_constraint_through_the_real_evaluator(monkeypatch, bad, row_mod):
 
 # ── S04 v6.8: gain table, GA condition, pre-HIL check, sens_after ─────────────────────
 
+# The PID kp_xy ceiling comes from gain_table, not a literal (38.77 in bang_v6, 36.29 in bang_san), as in
+# test_rsm_compare: the ceiling itself, a binary64 above it whose float32 is the float32 ceiling, and the
+# next float32 above the ceiling.
+_HI_KP = s4.gain_table.upper('PID', 'kp_xy')
+_HI_KP_F32 = float(np.float32(_HI_KP))
+_KP_SAME_F32 = float(np.nextafter(max(_HI_KP, _HI_KP_F32), np.inf))
+_KP_OUT = float(np.nextafter(np.float32(_HI_KP), np.float32(np.inf)))
+
+
+def test_kp_xy_ceiling_cases_keep_their_meaning():
+    """Preconditions of the derived kp_xy values (fail here, not silently, if a table makes them moot)."""
+    assert _KP_SAME_F32 > _HI_KP and float(np.float32(_KP_SAME_F32)) == _HI_KP_F32
+    assert _KP_OUT > _HI_KP_F32
+
+
 def test_gain_check_table_and_triangle():
     """S04 v6.8 section 2: tools/gain_table.check on the float32 values the firmware gets; the range
     violations start with '<gain>=', the ADRC triangle violation is the only other kind; the warnings
     of check() are not violations."""
     assert s4.gain_check('PID', G_PID) == ([], [])
-    assert s4.gain_check('PID', dict(G_PID, kp_xy=38.77)) == ([], [])          # the bound is allowed
-    assert s4.gain_check('PID', dict(G_PID, kp_xy=38.7700001)) == ([], [])    # float32 is exactly 41.0
-    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=38.77001))
+    assert s4.gain_check('PID', dict(G_PID, kp_xy=_HI_KP)) == ([], [])          # the bound is allowed
+    assert s4.gain_check('PID', dict(G_PID, kp_xy=_KP_SAME_F32)) == ([], [])    # float32 is the float32 bound
+    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=_KP_OUT))
     assert len(t) == 1 and t[0].startswith('kp_xy=') and tri == []
     assert s4.gain_check('PID', dict(G_PID, kp_wz=-0.1))[0]
     t, _ = s4.gain_check('PID', dict(G_PID, ki_xy=float('nan')))
@@ -1782,9 +1797,9 @@ def test_gain_check_uses_classify_when_the_table_has_it(monkeypatch):
     monkeypatch.setattr(s4.gain_table, 'classify', _fake_classify, raising=False)
     assert s4.gain_check('PID', G_PID) == ([], [])
     assert s4.gain_check('ADRC', G_ADRC) == ([], [])
-    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=38.77001))
+    t, tri = s4.gain_check('PID', dict(G_PID, kp_xy=_KP_OUT))
     assert len(t) == 1 and t[0].startswith('ngoai bang: kp_xy') and tri == []
-    assert s4.gain_check('PID', dict(G_PID, kp_xy=38.7700001)) == ([], [])    # float32 is exactly 41.0
+    assert s4.gain_check('PID', dict(G_PID, kp_xy=_KP_SAME_F32)) == ([], [])    # float32 is the float32 bound
     # Codex: 150 + 2 x 25 = 200 must block (the fake writes its own text for it)
     assert s4.gain_check('ADRC', dict(G_ADRC, omega_c_wz=150.0, omega_o_wz=25.0)) == \
         ([], ['ngoai tam giac truc wz'])
