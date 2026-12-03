@@ -151,6 +151,9 @@ class HILConfig:
     # IMU values every frame; None = noise-free plant values. Not applied to
     # imu_static / imu_profile (those are locked test sequences).
     imu_noise:         Optional[object] = None
+    # enc_ripple.EncoderRipple (travel-indexed replay of the measured encoder
+    # ripple) applied to the wheel speeds sent to the H7 every frame; None = off
+    enc_ripple:        Optional[object] = None
     # Timing of the 1 kHz loop: lock memory, stop the cyclic GC and touch the
     # frame log before the loop. False = the run without them, to compare
     rt_tune:           bool  = True
@@ -450,6 +453,12 @@ class HILNode:
         # O1 v11.15 3.5 (B81-15): the plant state as it comes, before the IMU sample (which may raise on it) and
         # the S06 heavy block (which may overwrite omega), then the frame as encoded (Codex B8C-R1-2)
         self._check_state(frame_state, 'plant')
+        if self.cfg.enc_ripple is not None:
+            # frame order omega first; copy for non-mecanum plants (frame_state is
+            # then the list get_state returned) so the plant's own state is never touched
+            frame_state = frame_state if self._mecanum else list(frame_state)
+            frame_state[0:4] = self.cfg.enc_ripple.omega_out(frame_state[0:4],
+                                                           self.cfg.period_us / 1e6).tolist()
         imu, imu_seq = self._imu_sample(state)
         if self._heavy is not None:
             self._heavy.apply(self._step, frame_state)   # S06 Z8: omega to the H7 only, the plant goes on
@@ -653,6 +662,8 @@ class HILNode:
                         imu_source=imu_source, imu_profile=self.cfg.imu_profile, imu_static=self.cfg.imu_static,
                         imu_noise=(None if self.cfg.imu_noise is None or imu_source != 'plant' else
                                    self.cfg.imu_noise.describe()),
+                        enc_ripple=(None if self.cfg.enc_ripple is None else
+                                    self.cfg.enc_ripple.describe()),
                         plant=type(self.plant).__name__, plant_src=self._plant_src,     # L34
                         heavy_block=self.cfg.heavy_block, faults=self.fault_summary(),    # L82
                         load_schedule=self.cfg.load_schedule, rt=self._rt, uname=' '.join(platform.uname()),     # X8: the kernel the run ran on
