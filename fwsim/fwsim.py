@@ -442,10 +442,10 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         x_prev = x
         x = plant_step(x, duty_q[0], p, dt, rng)
         theta_w += x[6:10] * dt
-    out = {k: np.asarray(v, dtype=float) for k, v in log.items()}
-    if enc is not None:
-        out['enc_ripple'] = enc.describe()
-    return out
+    # no 'enc_ripple' entry in the log: the log holds arrays only (digests, BIT_EXACT_KEYS, isnan
+    # of S03 / S04 / kep); the replay file, its SHA-256 and the seed rule go into meta.yaml through
+    # plant_meta(), and the seed used is the run seed (or the forced one) of this call
+    return {k: np.asarray(v, dtype=float) for k, v in log.items()}
 
 
 def body_velocity(x):

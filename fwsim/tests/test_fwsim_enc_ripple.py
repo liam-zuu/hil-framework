@@ -48,7 +48,10 @@ def test_off_is_the_old_behaviour(fw):
     ns = argparse.Namespace(ground=None, mu=None, enc_ripple='off', enc_ripple_seed=0)
     c = fwsim.simulate(fw, const(vx=0.3), 2.0, seed=0, mode='PID', params=fwsim.plant_params(ns))
     for log in (a, b, c):
-        assert 'enc_ripple' not in log
+        assert 'enc_ripple' not in log                      # the log holds arrays only, on or off
+    on = fwsim.simulate(fw, const(vx=0.3), 2.0, seed=0, mode='PID', enc_ripple={'seed': 0})
+    assert 'enc_ripple' not in on and set(on) == set(a)
+    assert not np.array_equal(on['count'], a['count'])
     _same_arrays(a, b)
     _same_arrays(a, c)
 
@@ -57,7 +60,8 @@ def test_on_reproducible_and_meta(fw):
     a = fwsim.simulate(fw, const(vx=0.3), 2.0, seed=0, mode='PID', enc_ripple={'seed': 5})
     b = fwsim.simulate(fw, const(vx=0.3), 2.0, seed=0, mode='PID', enc_ripple={'seed': 5})
     _same_arrays(a, b)
-    assert a['enc_ripple']['file_sha256'] == _sha() and a['enc_ripple']['seed'] == 5
+    e = fwsim.simulate(fw, const(vx=0.3), 2.0, seed=0, mode='PID', enc_ripple={'seed': 6})
+    assert not np.array_equal(a['count'], e['count'])       # the seed picks the start rows
     p = fwsim.MecanumParams()
     p.enc_ripple = {'seed': 5}
     c = fwsim.simulate(fw, const(vx=0.3), 2.0, seed=0, mode='PID', params=p)
@@ -151,14 +155,17 @@ def test_default_seed_is_run_seed(fw):
     for s in (1, 3):
         p = fwsim.plant_params(argparse.Namespace(ground='traction', mu=0.5))
         a = fwsim.simulate(fw, const(vx=0.3), 1.0, params=p, seed=s, mode='PID')
-        assert a['enc_ripple']['seed'] == s
-        assert a['enc_ripple']['start_rows'] == EncoderRipple(s).describe()['start_rows']
         b = fwsim.simulate(fw, const(vx=0.3), 1.0, params=fwsim.plant_params(
             argparse.Namespace(ground='traction', mu=0.5)), seed=s, mode='PID', enc_ripple={'seed': s})
-        _same_arrays(a, b)
+        _same_arrays(a, b)                                  # ripple seed = run seed s
+        o = fwsim.simulate(fw, const(vx=0.3), 1.0, params=fwsim.plant_params(
+            argparse.Namespace(ground='traction', mu=0.5)), seed=s, mode='PID', enc_ripple={'seed': s + 10})
+        assert not np.array_equal(a['count'], o['count'])
     # forced seed overrides the run seed
     ap = argparse.ArgumentParser()
     fwsim.add_plant_imu_args(ap)
     pf = fwsim.plant_params(ap.parse_args(['--enc-ripple-seed', '11']))
     c = fwsim.simulate(fw, const(vx=0.3), 1.0, params=pf, seed=3, mode='PID')
-    assert c['enc_ripple']['seed'] == 11
+    d = fwsim.simulate(fw, const(vx=0.3), 1.0, params=fwsim.plant_params(ap.parse_args(['--enc-ripple', 'off'])),
+                       seed=3, mode='PID', enc_ripple={'seed': 11})
+    _same_arrays(c, d)
