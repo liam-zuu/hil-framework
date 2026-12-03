@@ -2471,20 +2471,25 @@ def test_io_delay_only_with_sens_after(tmp_path, monkeypatch, ph):
 
 
 def test_run_gate_stops_on_another_slip_omega_s(monkeypatch):
-    """S04 v6.8 section 6 / S03 v8.6 section 8 condition 12: the GA condition is slip_omega_s 0.1
-    and io_delay_ms 0; another plant slip_omega_s stops as a tool error, also through safe_run_gate."""
-    assert (s4.GA_IO_DELAY_MS, s4.GA_SLIP_OMEGA_S) == (0, 0.1)
-    monkeypatch.setattr(s4.fwsim, 'plant_params',
-                        lambda a: types.SimpleNamespace(slip_omega_s=0.2, lx=0.1, ly=0.1))
-    with pytest.raises(s3.S03Stop, match='slip_omega_s'):
-        s4.run_gate(None, None, 'PID', G_PID, 0.2, 0.5)
-    with pytest.raises(s3.S03Stop, match='slip_omega_s'):
-        s4.safe_run_gate(None, None, 'PID', G_PID, 0.2, 0.5)
+    """S04 v6.14 section 6 / S03 v8.12 section 8 condition 12: the GA condition is slip_omega_s 0.33, slip_nsub 7
+    and io_delay_ms 0; another plant slip_omega_s or slip_nsub stops as a tool error, also through safe_run_gate.
+    03/12 (L196): was slip_omega_s 0.1 (v6.8 / v8.6), no slip_nsub condition."""
+    assert (s4.GA_IO_DELAY_MS, s4.GA_SLIP_OMEGA_S, s4.GA_SLIP_NSUB) == (0, 0.33, 7)
+    p = fwsim.MecanumParams()
+    assert (p.slip_omega_s, p.slip_nsub) == (s4.GA_SLIP_OMEGA_S, s4.GA_SLIP_NSUB)    # the default plant is the GA one
+    for bad in (dict(slip_omega_s=0.2, slip_nsub=7), dict(slip_omega_s=0.1, slip_nsub=7),
+                dict(slip_omega_s=0.33, slip_nsub=None), dict(slip_omega_s=0.33, slip_nsub=2)):
+        monkeypatch.setattr(s4.fwsim, 'plant_params',
+                            lambda a, bad=bad: types.SimpleNamespace(lx=0.1, ly=0.1, **bad))
+        with pytest.raises(s3.S03Stop, match='slip_omega_s'):
+            s4.run_gate(None, None, 'PID', G_PID, 0.2, 0.5)
+        with pytest.raises(s3.S03Stop, match='slip_omega_s'):
+            s4.safe_run_gate(None, None, 'PID', G_PID, 0.2, 0.5)
 
 
 @needs_dll
 def test_run_gate_runs_the_ga_condition(monkeypatch):
-    """S04 v6.8 section 6: run_gate simulates with io_delay_ms = 0 and slip_omega_s = 0.1 (the GA
+    """S04 v6.14 section 6: run_gate simulates with io_delay_ms = 0, slip_omega_s = 0.33, slip_nsub 7 (03/12; was 0.1) (the GA
     condition), explicit in the fwsim.simulate call."""
     fw = fwsim.FirmwareSim(_DLL)
     if not fw.pos_cols:
@@ -2494,11 +2499,11 @@ def test_run_gate_runs_the_ga_condition(monkeypatch):
     real = s4.fwsim.simulate
 
     def spy(fw_, sp, dur, params=None, **kw):
-        seen.append((kw.get('io_delay_ms'), params.slip_omega_s))
+        seen.append((kw.get('io_delay_ms'), params.slip_omega_s, params.slip_nsub))
         return real(fw_, sp, dur, params=params, **kw)
     monkeypatch.setattr(s4.fwsim, 'simulate', spy)
     s4.run_gate(fw, o1.Path8(), 'PID', s3.defaults(fw, 'PID'), 0.2, 0.436)
-    assert seen == [(0, 0.1)]
+    assert seen == [(0, 0.33, 7)]                       # 03/12: was [(0, 0.1)]
 
 
 @needs_dll

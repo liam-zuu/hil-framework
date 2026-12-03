@@ -162,7 +162,8 @@ EVAL_COLS = ['controller', 'budget_level', 'ga_seed', 'gen', 'cand_id', 'v', 'mu
                                                                                     'log_sha256_full']
 GATE_STATE_COLS = [f'{c}_state' for c in og.CONDS]   # g1_state .. g5_state of the gate scorer (o1_gate.gate)
 GA_IO_DELAY_MS = 0            # S04 v6.8 section 6 / S03 v8.6 section 8 condition 12: the GA condition
-GA_SLIP_OMEGA_S = 0.1
+GA_SLIP_OMEGA_S = 0.33        # S04 v6.14 / S03 v8.12 (L196, Liam 03/12): omega_s 0.33 (was 0.1), slip_nsub fixed 7
+GA_SLIP_NSUB = 7
 SENS_AFTER_DIR = 'sens_after'  # S04 v6.8 section 6: sensitivity check after selection, its own folder
 DELAY_DEFAULT_MS = (1, 2)     # S04 v6.8 section 6: no measured bench loop delay yet
 DELAY_INT_TOL = 1e-9          # ms: a measured delay this close to a whole number of 1 ms steps is that number
@@ -949,9 +950,11 @@ def run_gate(fw, path, ctrl, g, v, mu):
     adds e_bao_max. Returns (row, log); raises on a DLL / NaN error, as run_one."""
     sch = o1.Schedule(v)
     p = fwsim.plant_params(argparse.Namespace(ground='traction', mu=mu))
-    if p.slip_omega_s != GA_SLIP_OMEGA_S:        # S04 v6.8 section 6 / S03 v8.6 section 8 condition 12
-        raise s3.S03Stop(f'plant slip_omega_s {p.slip_omega_s!r} is not {GA_SLIP_OMEGA_S}: the GA runs with '
-                         f'slip_omega_s = {GA_SLIP_OMEGA_S} and io_delay_ms = {GA_IO_DELAY_MS}')
+    if p.slip_omega_s != GA_SLIP_OMEGA_S or getattr(p, 'slip_nsub', None) != GA_SLIP_NSUB:
+        # S04 v6.14 section 6 / S03 v8.12 section 8 condition 12 (v6.8 / v8.6: slip_omega_s 0.1, nsub from the bound)
+        raise s3.S03Stop(f'plant slip_omega_s {p.slip_omega_s!r}, slip_nsub {getattr(p, "slip_nsub", None)!r} is not '
+                         f'{GA_SLIP_OMEGA_S}, {GA_SLIP_NSUB}: the GA runs with slip_omega_s = {GA_SLIP_OMEGA_S}, '
+                         f'slip_nsub = {GA_SLIP_NSUB} and io_delay_ms = {GA_IO_DELAY_MS}')
     log = fwsim.simulate(fw, sch.setpoint, sch.Tcmd + o1.T_LATE, p, seed=s3.SEED, mode=ctrl, imu=dict(s3.IMU),
                          io_delay_ms=GA_IO_DELAY_MS, **s3.sim_kwargs(fw, ctrl, g))
     for k in ('pose', 'v_true', 'duty', 'pwm'):
@@ -1925,7 +1928,8 @@ def main():
         ap.error('--failed-attempt belongs to --phase retry_hil')
     if a.io_delay_ms is not None and a.phase != 'sens_after':
         sys.exit('--io-delay-ms only with --phase sens_after: the GA, its trial and the post checks run with '
-                 'io_delay_ms = 0 and slip_omega_s = 0.1 (S04 v6.8 section 6; S03 v8.6 section 8 condition 12)')
+                 f'io_delay_ms = 0, slip_omega_s = {GA_SLIP_OMEGA_S} and slip_nsub = {GA_SLIP_NSUB} '
+                 '(S04 v6.14 section 6; S03 v8.12 section 8 condition 12)')
     if a.phase == 'doi_chung_s3':
         return random_control(a)
     if a.phase in ('post', 'retry_hil'):
@@ -3427,7 +3431,7 @@ interpretations:   # of this script, not written in S04 v5; Liam or THESIS corre
   - "S04 v6.8 2: every candidate is checked by tools/gain_table.py (gain_check) before it runs (float32 values): a gain outside the range table stops the run (tool error); an ADRC candidate outside the triangle is not run: penalty of a run_error candidate, status ngoai_bang in history.csv, no evals.csv row (so in neither part of the seed error rate), n_runs 0, pen_f1 1; the number per seed is n_ngoai_bang_per_seed of meta_<controller>.yaml; what counts as a table or a triangle violation is decided by tools/gain_table.py alone: its classify() Verdict (C3-11; C3-25: required, the check() text fallback is removed - a module without callable classify() is a tool error and nothing is simulated); C3-10: a seed whose candidates were all ngoai_bang has no evals.csv row and is reported in seed_error_rates with n 0 and rate null"
   - "S04 v6.10 section 3 / S03 v8.8 section 3.1a: a missing or non-finite scored quantity takes 1e6 with its pen_<quantity> flag; penalised tv_duty sets f2 to 1e6 and that run violates g1. The recorded status is preserved. n_run_error counts first attempts with status run_error or any penalty flag, once per run. Only status run_error triggers a diagnosis rerun."
   - "S04 v6.8 6: before HIL (post) the selected gains are checked against the range table and the triangle (post_checks/notes.json '<controller> pre_hil', copied to meta.yaml pre_hil; a failure is reported with exit code 2, no reselection); the same entry holds the spectral radius of the linear sub-model of one translation axis (tools/mo_hinh_con.ban_kinh_pho_va_trang_thai, with the kept and dropped states and the model parameters and file hash): report only, NOT a GA constraint, but rho >= 1 (or not computable although the set is inside the table) is a cho_liam item 'spectral_radius'; C3-8: a run of the three-mu check that does not pass G1-G5 (three mu levels, check done) is a cho_liam item 'three_mu'; a sensitive b0_factor / r_factor result of judge() is a cho_liam item under its own check name; cho_liam not empty -> post returns 2 (no reselection)"
-  - "S04 v6.8 6 / v6.1 6 (RB-1): --phase sens_after (sensitivity check after selection, report only) runs the loop-delay variant (io_delay_ms; --io-delay-ms is the measured bench delay: not whole -> rounding down and up, within 1e-9 ms of a whole number -> that number; not given -> 1 and 2 ms) and the four plant variants of PLANT_VARIANTS (apply_plant_variant, ONE update_physical call per variant, the changed keys checked against the declared ones); one baseline run (io_delay_ms 0, no variant) per (controller, mu, v) serves both delay.csv and plant.csv; plant_params.json holds the before/after dumps and slip_nsub; output in sens_after/ only (phases.json, meta.yaml, post_checks/ not written); the GA, the trial and the post checks run with io_delay_ms = 0 and slip_omega_s = 0.1 (run_gate stops on another slip_omega_s)"
+  - "S04 v6.8 6 / v6.1 6 (RB-1): --phase sens_after (sensitivity check after selection, report only) runs the loop-delay variant (io_delay_ms; --io-delay-ms is the measured bench delay: not whole -> rounding down and up, within 1e-9 ms of a whole number -> that number; not given -> 1 and 2 ms) and the four plant variants of PLANT_VARIANTS (apply_plant_variant, ONE update_physical call per variant, the changed keys checked against the declared ones); one baseline run (io_delay_ms 0, no variant) per (controller, mu, v) serves both delay.csv and plant.csv; plant_params.json holds the before/after dumps and slip_nsub; output in sens_after/ only (phases.json, meta.yaml, post_checks/ not written); the GA, the trial and the post checks run with io_delay_ms = 0, slip_omega_s = 0.33 and slip_nsub = 7 (S04 v6.14; v6.8: 0.1; run_gate stops on another slip_omega_s or slip_nsub)"
   - "S04 v6.7 9.6: the GA domain and the S03 design come from the SEALED files of the S03 v8.5 screening (sealed/levels_sangloc.csv with nguon_mien, ly_do; sealed/design.csv), never the public levels.csv / design.csv; the v6.6 original-grid refusal applies only to nguon_mien 'du_phong' ('sang_loc' may reach b_n); inside it, the C3-7 / C3-26 exception accepts H = T = b_n when the sweep.csv rows at H are all tran 'true' (S03 v8.6 3.1 rule (2)); lock.yaml holds nguon_mien / ly_do and the main phase stops when they differ; --tool-check still takes an S03 --trial run but now reads the two sealed files it needs (checked before anything under sealed/ is opened)"
   - "S04 v6.7 8 / S03 v8.5 8 (9): the fingerprint locks meta.yaml, levels.csv, sweep.csv, the four files of S03_SEALED_LOCK, sealed/runs.csv when unsealed, kiem_ngoai_mien.csv and the root number file (sang_loc.file_so in the S03 meta.yaml). The number file's bytes or their CRLF->LF form must hash to the recorded sha256. A main run requires the four sealed files, the number file and sealed/runs.csv. A tool check requires the sealed levels and design. check_s03_source also compares the blobs of this script and fwsim/s03_sangloc.py"
   - "C3-41 (S03 v8.6 3.1b item 11): before anything is locked, sealed/sangloc/ket_qua.json must exist, be a JSON object and hold trang_thai 'hoan_tat' for the controller (a main run for both), and every sealed S03 file the fingerprint hashed must equal the raw-byte sha256 the S03 run itself sealed in sealed/manifest.json (a file absent in both passes); the manifest itself is not locked"

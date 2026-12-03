@@ -379,11 +379,28 @@ def test_bench_row(tmp_path, fake_check):
     assert r['blank'] == 'r_th;imu_rows;imu_dropped;base_imu_rows'
 
 
-def test_bench_r_true_over_0_duration(tmp_path, fake_check):
-    """C7T1-8: r_true over (0, duration] as fwsim's ticks 0.01 .. 9.00 s: the frame at t0 + 9 s counts, t0 not."""
+def test_bench_r_true_over_0_duration(tmp_path, fake_check, monkeypatch):
+    """C7T1-8: r_true over (0, duration] as fwsim's ticks 0.01 .. 9.00 s: the frame at t0 + 9 s counts, t0 not.
+    03/12 (L194 follow-up, Liam at CODE): the table reads H_fwd of the IDEAL plant (rpi5/ideal_params.py, lxy_eff 0.24),
+    the expected value kept. Before: the default plant (lxy_eff 0.23363 gives 2.066). Real plant:
+    test_bench_r_true_real_plant_lxy."""
+    import ideal_params
+    import params
+    monkeypatch.setattr(params, 'MecanumParams', ideal_params.IdealParams)   # table() does import params as _params
     write_bench(str(tmp_path), 'endpoint')
     r = ct.table(str(tmp_path))[0]
     assert r['r_true_max'] == pytest.approx(4 * 0.0505208 * 10 - 0.01, abs=5e-3)
+
+
+def test_bench_r_true_real_plant_lxy(tmp_path, fake_check):
+    """Same frames with the DEFAULT plant: r_true scales as 1 / lxy_eff (H_fwd row 2 = r / (4 lxy_eff)), so the value
+    is the ideal one with 0.24 replaced by lxy_eff (0.23363, XE_THAT b2): 4 r / (4 lxy_eff) 10 - 0.01. 03/12: 2.066."""
+    import params
+    p = params.MecanumParams()
+    write_bench(str(tmp_path), 'endpoint')
+    r = ct.table(str(tmp_path))[0]
+    print(f'real plant r_true_max {r["r_true_max"]:.4f} (lxy_eff {p.lxy_eff})')
+    assert r['r_true_max'] == pytest.approx(p.r / p.lxy_eff * 10 - 0.01, abs=5e-3)
 
 
 def test_bench_args_in_another_order(tmp_path, fake_check):

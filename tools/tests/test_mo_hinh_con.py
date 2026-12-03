@@ -41,8 +41,15 @@ def bo(ctrl, **kw):
     return dict(PID0 if ctrl == 'PID' else ADRC0, **kw)
 
 
+def v6(kw):
+    """The V3-V6 document numbers are of tau 0.171, G 1.0 unless a row says otherwise. 03/12 (plant f169b17): the module
+    default tau, G now come from rpi5/params.py (0.15875 s, 1.1016), so the document checks pass the V6 values
+    explicitly (before: the module defaults were the V6 values)."""
+    return dict(dict(G=mh.G_V6, tau=mh.TAU_V6), **kw)
+
+
 def on_dinh(ctrl, g, **kw):
-    return mh.ban_kinh_pho(ctrl, g, **kw) < 1.0
+    return mh.ban_kinh_pho(ctrl, g, **v6(kw)) < 1.0
 
 
 def khop(value, doc, dec):
@@ -206,7 +213,7 @@ KHONG_CO = [
 
 def _rho(row):
     ma, nguon, mo_ta, ctrl, g, doc, dec, kw = row
-    return mh.ban_kinh_pho(ctrl, bo(ctrl, **g), **kw)
+    return mh.ban_kinh_pho(ctrl, bo(ctrl, **g), **v6(kw))
 
 
 def _bien(row):
@@ -224,7 +231,7 @@ def test_so_kiem_ban_kinh_pho(row):
 @pytest.mark.parametrize('row', DINH_TINH, ids=[r[0] for r in DINH_TINH])
 def test_so_kiem_on_dinh_hay_khong(row):
     ma, nguon, mo_ta, ctrl, g, stable, kw = row
-    rho = mh.ban_kinh_pho(ctrl, bo(ctrl, **g), **kw)
+    rho = mh.ban_kinh_pho(ctrl, bo(ctrl, **g), **v6(kw))
     assert (rho < 1.0) == stable, (row[:3], rho)
     assert mh.trang_thai(rho) == (mh.ON_DINH if stable else mh.KHONG_ON_DINH)
 
@@ -262,7 +269,7 @@ def test_so_kiem_cuc_dai_va_ti_so():
 def test_so_kiem_tai_lieu_lech():
     """Numbers of the documents the model does not give as printed; the cause is in BAO_CAO.md."""
     # V4:113 prints 0.75 without saying which G: that is G = 1.127 (row R5); at G = 1 it is 0.713
-    rho = mh.ban_kinh_pho('ADRC', bo('ADRC', omega_c_xy=50.0, omega_o_xy=49.0, **TAT_VI_TRI))
+    rho = mh.ban_kinh_pho('ADRC', bo('ADRC', omega_c_xy=50.0, omega_o_xy=49.0, **TAT_VI_TRI), **v6({}))
     assert khop(rho, 0.713, 3) and not khop(rho, 0.75, 2)
     # V6:149 prints the triangle as 180 / 140 / 102; the model gives 101 at omega_o = 49 (V4:112, row
     # B08_49), 102 = 200 - 2*49 is the triangle formula
@@ -279,7 +286,7 @@ def test_so_kiem_tai_lieu_lech():
 
 
 # -- the matrix against a time simulation written in the order of the firmware code (V6:37) --
-def mo_phong(ctrl, g, s0, n, G=1.0, tau=0.171, b0=5.85):
+def mo_phong(ctrl, g, s0, n, G=mh.G_MAC_DINH, tau=mh.TAU, b0=5.85):   # 03/12: module defaults; was G=1.0, tau=0.171
     """n ticks of one axis, float64, no saturation, reference 0. g: plain floats. s0 and every row of the
     result: the state in the order of mh.TEN[ctrl]. The plant is the exact solution of
     tau*dv/dt = -v + G*u over one tick with u held (not written with alpha)."""
@@ -344,7 +351,7 @@ def test_mo_phong_hoi_tu_phan_ky_V6_37(ctrl, pos_kp, tang, pos_ki):
     """V6:37: the time simulation converges at pos_kp 184 and diverges at 186 (PID), 555 and 565 (LADRC)."""
     g = bo(ctrl, pos_kp=pos_kp, pos_ki=pos_ki)
     s0 = [0.0, 0.01] + [0.0] * (len(mh.TEN[ctrl]) - 2)
-    x = np.abs(mo_phong(ctrl, g, s0, 20000)[:, 0])
+    x = np.abs(mo_phong(ctrl, g, s0, 20000, **v6({}))[:, 0])     # V6 numbers: tau 0.171, G 1 (03/12)
     dau, cuoi = x[:2000].max(), x[-2000:].max()
     assert (cuoi > 10.0 * dau) if tang else (cuoi < 0.01 * dau), (dau, cuoi)
     assert on_dinh(ctrl, g) == (not tang)
@@ -371,7 +378,9 @@ def test_cau_truc_mo_dun():
     assert A.shape == (5, 5) and ten == mh.TEN['PID']
     A, ten = mh.ma_tran('ADRC', ADRC0)
     assert A.shape == (6, 6) and ten == mh.TEN['ADRC']
-    assert mh.T_TICK == 0.01 and mh.TAU == 0.171 and mh.G_MAC_DINH == 1.0 and mh.B0_XY == 5.85
+    assert mh.T_TICK == 0.01 and mh.B0_XY == 5.85 and mh.W_MAX == 34.56
+    assert mh.TAU_V6 == 0.171 and mh.G_V6 == 1.0               # 03/12: before, TAU == 0.171 and G_MAC_DINH == 1.0
+    assert (mh.TAU, mh.G_MAC_DINH) == mh._tham_so_plant()       # defaults from rpi5/params.py since 03/12
     assert mh.ON_DINH == 'on_dinh' and mh.KHONG_ON_DINH == 'khong_on_dinh'
 
 
@@ -511,7 +520,7 @@ def test_nguong_dung_1_tu_mo_hinh():
 def test_nguong_khong_co_dai_dung_sai(capsys):
     """Within 1e-9 of 1 there is no tolerance band; the CLI prints the float64 so it reads back."""
     g = bo('PID', pos_kp=185.0, pos_ki=0.0)
-    f = lambda G: mh.ban_kinh_pho('PID', g, G=G)
+    f = lambda G: mh.ban_kinh_pho('PID', g, G=G, tau=mh.TAU_V6)      # 03/12: tau of V6 (was the module default)
     lo, hi = 1.0, 1.01
     assert f(lo) < 1.0 <= f(hi)
     while hi - lo > 1e-12:
@@ -526,7 +535,7 @@ def test_nguong_khong_co_dai_dung_sai(capsys):
     # the radius itself rounded to float32 crosses the threshold; the state is not changed by it
     assert f32(r_lo) == 1.0
     capsys.readouterr()
-    assert mh.main(['--ctrl', 'PID', '--gains', json.dumps(g), '--G', repr(lo)]) == 0
+    assert mh.main(['--ctrl', 'PID', '--gains', json.dumps(g), '--G', repr(lo), '--tau', repr(mh.TAU_V6)]) == 0   # 03/12
     lines = capsys.readouterr().out.splitlines()
     assert float(lines[4].split('=', 1)[1]) == r_lo and lines[-1] == 'trang_thai=on_dinh'
 
@@ -535,7 +544,7 @@ def test_gain_float32_qua_nguong():
     """A float64 gain a hair under the limit is stable unrounded; the float32 the firmware gets is not."""
     g = mh.chuan_hoa('PID', bo('PID', pos_ki=0.0))                    # float32 values
     def f(q):                                                         # q NOT rounded
-        return mh._ban_kinh(mh._dung('PID', dict(g, pos_kp=q))[0]) < 1.0
+        return mh._ban_kinh(mh._dung('PID', dict(g, pos_kp=q), mh.G_V6, mh.TAU_V6)[0]) < 1.0   # 03/12: V6 tau, G
     b = bien(f, 180.0, 190.0, 'tren')
     lo32 = f32(b)
     if lo32 > b:
@@ -546,29 +555,31 @@ def test_gain_float32_qua_nguong():
     q = 0.5 * (b + mid)                       # between the limit and the rounding midpoint
     q32 = f32(q)
     assert q32 == (hi32 if b > mid else lo32) and f(q) != f(q32)      # rounding changes the side
-    rho = mh.ban_kinh_pho('PID', bo('PID', pos_kp=q, pos_ki=0.0))
-    assert rho == mh.ban_kinh_pho('PID', bo('PID', pos_kp=q32, pos_ki=0.0))
+    rho = mh.ban_kinh_pho('PID', bo('PID', pos_kp=q, pos_ki=0.0), **v6({}))
+    assert rho == mh.ban_kinh_pho('PID', bo('PID', pos_kp=q32, pos_ki=0.0), **v6({}))
     assert (rho < 1.0) == f(q32)
     assert mh.trang_thai(rho) == (mh.ON_DINH if f(q32) else mh.KHONG_ON_DINH)
 
 
 def test_tham_so_plant_tu_params_py():
-    """tau and G as computed from rpi5/params.py (V3:65-66, V6:29); the matrix uses them."""
+    """tau and G as computed from rpi5/params.py (V3:65-66, V6:29 formula; floor_b since 03/12); the module defaults are
+    these values. 03/12 (plant f169b17): before, the check pinned the plant of 21/11 (sum J + M r^2 0.018671, damping
+    0.10916, tau 0.171, G 1.127); the plant has since new J (set A+J), b, RR refit and the floor load, so the check now
+    recomputes them from the file: 0.017732, 0.11170 (0.10862 + floor_b 4 x 0.000769), 0.15875 s, 1.1016."""
     spec = importlib.util.spec_from_file_location('params', os.path.join(ROOT, 'rpi5', 'params.py'))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     p = mod.PARAMS
     num = float(p.J_wheels.sum() + p.M * p.r ** 2)
-    assert abs(num - 0.018671) < 5e-7                                     # V3:65
-    den = float((p.motor_K ** 2 / p.motor_R + p.motor_b).sum())
-    assert abs(den - 0.10916) < 5e-6                                      # V3:65
-    assert round(num / den, 3) == mh.TAU                                  # V3:65 "0,1710 s"; V6:29
+    den = float((p.motor_K ** 2 / p.motor_R + p.motor_b + p.floor_b).sum())
+    assert num / den == pytest.approx(mh.TAU, rel=1e-12)
     G = float(p.V_batt * (p.motor_K / p.motor_R).sum() / (34.56 * den))   # 34.56 = W_MAX, kinematics.c:6
-    assert round(G, 3) == 1.127                                           # V3:65; V6:29
+    assert G == pytest.approx(mh.G_MAC_DINH, rel=1e-12)
+    assert round(num, 6) == 0.017732 and round(den, 5) == 0.1117 and round(mh.TAU, 5) == 0.15875         and round(mh.G_MAC_DINH, 4) == 1.1016                            # f169b17, printed for the record
     a = math.exp(-0.01 / TAU_V3)
     alpha = TAU_V3 * (1 - a) / 0.01
     assert round(a, 5) == 0.94321 and round(alpha, 5) == 0.97133          # V3:66
-    A, ten = mh.ma_tran('PID', bo('PID', kp_xy=2.0, ki_xy=0.0, **TAT_VI_TRI), tau=TAU_V3)
+    A, ten = mh.ma_tran('PID', bo('PID', kp_xy=2.0, ki_xy=0.0, **TAT_VI_TRI), tau=TAU_V3, G=mh.G_V6)   # 03/12: G 1 explicit
     assert ten == ('v', 'u')
     assert np.allclose(A, [[a, 1 - a], [-2.0 * alpha, -2.0 * (1 - alpha)]], rtol=1e-12, atol=1e-15)
 
@@ -611,7 +622,7 @@ def test_cli_ok_pid(capsys):
     """Happy path: six ASCII lines on stdout, exit 0."""
     rc, out, err = _cli(['--ctrl', 'PID', '--gains', json.dumps(PID0)], capsys)
     assert rc == 0 and err == '' and out.isascii()
-    assert out.splitlines() == ['ctrl=PID', 'G=1.0', 'tau=0.171',
+    assert out.splitlines() == ['ctrl=PID', f'G={mh.G_MAC_DINH!r}', f'tau={mh.TAU!r}',   # 03/12: was 'G=1.0', 'tau=0.171'
                                 'bien_trang_thai=x,v,i_pos,i_vel,u',
                                 f'ban_kinh_pho={mh.ban_kinh_pho("PID", PID0)!r}',
                                 'trang_thai=on_dinh']
@@ -620,7 +631,7 @@ def test_cli_ok_pid(capsys):
 def test_cli_khong_on_dinh_chi_bao(capsys):
     """(pos_kp; pos_ki) = (600; 300) is khong_on_dinh: reported, still exit 0."""
     g = bo('PID', pos_kp=600.0, pos_ki=300.0)
-    rc, out, err = _cli(['--ctrl', 'PID', '--gains', json.dumps(g)], capsys)
+    rc, out, err = _cli(['--ctrl', 'PID', '--gains', json.dumps(g), '--G', '1.0', '--tau', '0.171'], capsys)   # 03/12: V6
     assert rc == 0 and err == ''
     lines = out.splitlines()
     assert lines[-1] == 'trang_thai=khong_on_dinh'

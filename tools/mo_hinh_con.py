@@ -11,7 +11,9 @@ linear, discrete at the tick T = 10 ms, no saturation, loop delay 0. The wz axis
 not in it. The firmware lines quoted in the code are of AGV_FIRMWARE/src (controller/pos_ctrl.c,
 vel_ctrl.c, pid.c, adrc.c, encoder/encoder.c), as read on 22/11/2026.
 
-Plant (V6 a.1 line 29): first order, tau*dv/dt = -v + G*u, zero-order hold on u, so over one tick
+Plant (V6 a.1 line 29): first order, tau*dv/dt = -v + G*u, zero-order hold on u. Default tau, G since 03/12: from
+rpi5/params.py (_tham_so_plant: the plant fwsim and HIL run, floor viscous load included); before, the V6 constants
+0.171 s and 1.0 (TAU_V6, G_V6). Over one tick
     v[k+1]     = a*v[k] + G*(1 - a)*u[k]              a = exp(-T/tau)
     v_enc[k+1] = alpha*v[k] + G*(1 - alpha)*u[k]      alpha = tau*(1 - a)/T
 v_enc is the mean velocity over the tick: the encoder speed is the count difference of one tick
@@ -53,9 +55,11 @@ Exit code 0 for both states (the state is reported, it is not a constraint); 1, 
 stderr and no output line, when the arguments, the JSON or the gain set are refused.
 """
 import argparse
+import importlib.util
 import json
 import math
 import numbers
+import os
 import sys
 
 import numpy as np
@@ -66,8 +70,31 @@ else:
     import gain_table                        # run as tools/mo_hinh_con.py
 
 T_TICK = 0.01        # [s] control tick (V6 a.1 line 24)
-TAU = 0.171          # [s] time constant of the x, y axis (V6 a.1 line 29; adrc.c:16)
-G_MAC_DINH = 1.0     # static gain u -> v (V6 a.1 line 29 "G = 1 hoac 1,127"; the V6 tables a.3, a.4 are at G = 1)
+W_MAX = 34.56        # [rad/s] wheel speed of full PWM in the firmware kinematics (AGV kinematics.c:6, 34)
+TAU_V6 = 0.171       # [s] tau of V6 (a.1 line 29; adrc.c:16), the plant of 21/11; kept for the V6 checks
+G_V6 = 1.0           # V6 tables a.3, a.4 (a.1 line 29 "G = 1 hoac 1,127")
+
+
+def _tham_so_plant():
+    """(tau, G) of one translational axis of the plant fwsim and HIL run (rpi5/params.py, loaded from its file):
+    the rigid four-wheel axis, J_sum + M r^2 over the sum of the wheel damping, the floor viscous load included:
+        tau = (sum J_i + M r^2) / sum(K_i^2 / R_i + b_i + floor_b_i)
+        G   = V sum(K_i / R_i) / (W_MAX sum(K_i^2 / R_i + b_i + floor_b_i))     (u in m/s -> PWM through W_MAX)
+    Same formula as V3:65-66 / V6 a.1 line 29 (0.1710 s, 1.127 on the plant of 21/11), plus floor_b (plant 03/12,
+    feat/plant-truot-cheo 43b3a95). Dead zone, knee, Coulomb (Tc, floor_Tc) and slip are not in the linear model."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'rpi5', 'params.py')
+    spec = importlib.util.spec_from_file_location('_mo_hinh_con_params', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    p = mod.MecanumParams()
+    den = float(np.sum(p.motor_K ** 2 / p.motor_R + p.motor_b + np.broadcast_to(getattr(p, 'floor_b', 0.0), (4,))))
+    tau = float(np.sum(p.J_wheels) + p.M * p.r ** 2) / den
+    G = float(p.V_batt * np.sum(p.motor_K / p.motor_R)) / (W_MAX * den)
+    return tau, G
+
+
+TAU, G_MAC_DINH = _tham_so_plant()   # [s], [-] of the current plant [calculated from rpi5/params.py; 03/12 on
+                                     # f169b17: 0.15875 s, 1.1016]; before 03/12: TAU 0.171, G 1.0 (V6, fixed)
 B0_XY = 5.85         # [1/s] LADRC b0 of vx, vy, fixed in the firmware (V6 a.1 line 28; adrc.c:33)
 TEN = {'PID': ('x', 'v', 'i_pos', 'i_vel', 'u'),
        'ADRC': ('x', 'v', 'i_pos', 'z1', 'z2', 'u')}

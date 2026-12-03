@@ -149,6 +149,9 @@ def patched_simulate(delay_ms, omega_s, rec=None):
     def sim(fw_, setpoint, duration, params=None, *a, **kw):
         assert not a and 'io_delay_ms' not in kw
         params.slip_omega_s = omega_s                      # in-memory attribute only
+        # 03/12 (L196; S03 v8.12 / S04 v6.14: old plant variants keep their old values): params.py fixes slip_nsub 7
+        # since 03/12; this study (22/11) ran with slip_nsub from the stability bound of each omega_s, so None here.
+        params.slip_nsub = None
         if rec is not None:
             rec.append(dict(slip_omega_s=params.slip_omega_s, slip_nsub=fwsim.traction_nsub(params),
                             io_delay_ms=delay_ms, mu_hd=float(params.mu_hd[0])))

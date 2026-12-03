@@ -24,6 +24,23 @@ def ground(mu=0.5, **kw):
     return p
 
 
+def near_rigid_pair():
+    """(rigid, traction) parameter pair of the two near-rigid checks below. 03/12 (slip_omega_s 0.1 -> 0.33, L196;
+    Liam at CODE: logic checks on the IDEAL plant, thresholds kept): both on rpi5/ideal_params.py (identical wheels,
+    lxy_eff 0.24, no knee, no floor load; 'rigid' really rigid); 'almost no slip' as when the tests were written:
+    the same creep stiffness mu / slip_omega_s = 5 / 0.1 = 50, so mu = 50 slip_omega_s (16.5), slip_nsub from the
+    stability bound (the fixed 7 of params.py is for mu 0.5). Before: rigid = MecanumParams() (the default, which is
+    'traction' mu 0.436 since 28/10) and traction = ground(5.0) on the default plant."""
+    from ideal_params import ideal_params
+    pr = ideal_params()
+    pr.ground_model = 'rigid'
+    pt = ideal_params()
+    pt.ground_model = 'traction'
+    pt.mu_hd = np.full(4, 50.0 * pt.slip_omega_s)
+    pt.slip_nsub = None
+    return pr, pt
+
+
 def push_cmd(p, direction, duty=1.0):
     """Duty command (before motor polarity) that turns every wheel the way that pushes
     the body along direction = (vx, vy, wz)."""
@@ -152,10 +169,11 @@ def test_deterministic_and_no_rng_use():
 # body velocity within 2 % of the forward speed on every axis. Not equal: the rigid plant
 # lets the wheels "fight" (pattern [-1, -1, +1, +1], design note §3.6), traction does not.
 def test_large_mu_close_to_rigid():
-    u = push_cmd(MecanumParams(), (1, 0, 0), duty=0.3)
+    pr, pt = near_rigid_pair()
+    u = push_cmd(pr, (1, 0, 0), duty=0.3)
     v = {}
     for model in ('rigid', 'traction'):
-        p = ground(5.0) if model == 'traction' else MecanumParams()
+        p = pt if model == 'traction' else pr
         x, rng = np.zeros(10), np.random.default_rng(0)
         for _ in range(1000):
             x = plant_step(x, u, p, DT, rng)
@@ -167,12 +185,13 @@ def test_large_mu_close_to_rigid():
 # lateral force as the traction plant (which integrates the body in the world frame).
 # Without the rotating-frame term the rigid body vy was off by far more than 2 %.
 def test_turning_rigid_matches_traction():
-    p0 = MecanumParams()
+    pr, pt = near_rigid_pair()
+    p0 = pr
     sgn = np.sign(p0.H_inv @ np.array([1.0, 0.0, 0.0])) + 0.5 * np.sign(p0.H_inv @ np.array([0.0, 0.0, 1.0]))
     u = 0.4 * sgn * p0.motor_polarity               # forward + yaw: an arc
     v = {}
     for model in ('rigid', 'traction'):
-        p = ground(5.0) if model == 'traction' else MecanumParams()
+        p = pt if model == 'traction' else pr
         x, rng = np.zeros(10), np.random.default_rng(0)
         for _ in range(1500):
             x = plant_step(x, u, p, DT, rng)
