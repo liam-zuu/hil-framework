@@ -650,11 +650,11 @@ def test_v88_table_edges_reach_packet_builder(packets):
 
 
 @pytest.mark.parametrize('ctrl,name,lo,hi', [
-    ('PID', 'kp_wz', 0.001, 7.249),
-    ('PID', 'pos_kp', 0.000311, 196.0),
+    ('PID', 'kp_wz', 0.001, 6.65),                # bang_san (plant floor 03/12); v6 6.757, v5 7.249
+    ('PID', 'pos_kp', 0.000332, 196.1),           # v6 0.000323; v5 0.000311, 196.0
     ('ADRC', 'omega_c_xy', 0.00586, 199.9),
     ('ADRC', 'pos_kp', 0.000491, 8663.0),
-    ('ADRC', 'pos_ki', 0.0, 82910.0),
+    ('ADRC', 'pos_ki', 0.0, 81570.0),             # v6 81840, v5 82910
 ])
 def test_v88_changed_gain_send_float32_bounds(ctrl, name, lo, hi, packets, capsys):
     # Keep the xy triangle valid even at the omega_c_xy ceiling.
