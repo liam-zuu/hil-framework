@@ -54,8 +54,12 @@ def good_miso(mosi) -> bytes:
 
 
 def moving_plant():
-    """A plant that turns from its first step (wheels and body moving), so that every fault changes bytes."""
-    p = MecanumPlant(dt=0.001, seed=0)
+    """A plant that turns from its first step (wheels and body moving), so that every fault changes bytes.
+    03/12 (L194 follow-up, Liam at CODE: logic checks on the IDEAL plant): rpi5/ideal_params.py; before the default
+    plant, on which (floor load, slip_omega_s 0.33) the car stops before 350 ms under the near-zero duty, so fewer
+    delayed-IMU frames differ (frames_injected 198 < 230)."""
+    import ideal_params
+    p = MecanumPlant(params=ideal_params.ideal_params(), dt=0.001, seed=0)
     p.reset([0, 0, 0, 0.2, 0, 0.8, 10, 12, 14, 16])
     return p
 

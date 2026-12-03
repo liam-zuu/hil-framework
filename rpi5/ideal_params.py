@@ -8,6 +8,8 @@ ideal(p) changes, in place, only what the plant gained from the car measurements
   - no low-duty knee and no dead zone by direction: motor_knee_u = motor_u0, motor_uz_pos = motor_uz_neg = 0,
     i.e. u_eff = max(|u| - u0, 0), the 'dc' model before 03/12 (plant part 2, feat/plant-chieu);
   - no floor load: floor_Tc = floor_b = 0 (feat/plant-truot-cheo 43b3a95).
+  - the traction creep band of before 03/12: slip_omega_s 0.1, slip_nsub from the stability bound (None); params.py
+    has 0.33 and 7 since 03/12 (L196, fitted on the floor logs).
   - four identical wheels (same_wheels, default True): every per-wheel motor array (K, R, u0, Tc, Ts, b, J, brake)
     set to the mean of the four, so straight driving has no wheel-to-wheel mismatch (no yaw, no zero mode).
 Everything else (M, Iz, mu_hd, r, slip_omega_s, ground_model, IMU, encoder) is the default plant.
@@ -31,6 +33,8 @@ def ideal(p: MecanumParams, same_wheels: bool = True) -> MecanumParams:
     p.motor_uz_neg = np.zeros(4)
     p.floor_Tc = np.zeros(4)
     p.floor_b = np.zeros(4)
+    p.slip_omega_s = 0.1
+    p.slip_nsub = None
     p._compute_kinematics()
     return p
 
