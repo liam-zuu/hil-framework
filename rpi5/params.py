@@ -165,6 +165,20 @@ class MecanumParams:
         # 2026-11-09_run02 (min 0.413, max 0.473); before 09/11: 0.5, assumed]
         self.mu_hd        = np.full(4, 0.436)
         self.slip_omega_s = 0.1               # [rad/s] traction smoothing band [ASSUMPTION — numerical smoothing]
+        # (kept 0.1: S03 v8.6 section 8 condition 12 / S04 v6.8 section 6, Liam "Giu, xet lai sau S06"; refit on the
+        # floor logs with the floor load below gives 0.33, 05_DATA/results/PLANT_TRUOT_CHEO/2026-12-03_run01/fit_ws.txt)
+        # Floor load (rolling resistance of the rollers on the floor), ground_model 'traction' only (wheels_lifted
+        # and 'rigid' unchanged): extra Coulomb floor_Tc (also added to the static breakaway Ts) and extra viscous
+        # floor_b at the wheel shaft, same for the four wheels (form F2, chosen out of sample over F1 common Coulomb,
+        # F3 Coulomb per wheel, F4 Coulomb + viscous per wheel). Before 03/12: none (open loop the plant turned the
+        # wheels 1.08-1.59 x the real car on the floor at the same PWM).
+        # [measured: replay of the logged PWM of the real car on the floor, open-loop windows of 1 s from the measured
+        # state, fit on 2026-11-20 (05_DATA/results/C8/2026-11-20_run02/pi: 17 C8 logs + 5 HC logs), out of sample
+        # 2026-11-16 (C7_VIDEO/2026-11-16_buoi_thu) and 2026-11-10 (CAR_FLOOR/2026-11-10_run01): wheel speed rms
+        # 1.347 -> 0.870 rad/s; fit 05_DATA/results/PLANT_TRUOT_CHEO/2026-12-03_run01/fit_floor_ws0.1.txt (fit_floor.py);
+        # V_batt 12.4 as the plant (battery voltage not logged on the floor: the fit absorbs it)]
+        self.floor_Tc     = np.full(4, 0.03310)    # [N.m]
+        self.floor_b      = np.full(4, 0.000769)   # [N.m.s/rad]
         self.slip_nsub    = None              # sub-steps per dt; None = from the stability bound [calculated]
 
         # ── Encoder parameters ───────────────────────────────────────────
