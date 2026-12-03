@@ -484,6 +484,10 @@ def test_summary_recomputes_gate_rows(ds, edit, match):
     rows[-1].update(edit)
     rows[-1].update({k + '_chung': v for k, v in edit.items() if k[:3] in ('g2_', 'g3_', 'g4_', 'g5_')
                      and k[3:] in rl.DOMAIN_FIELDS})
+    # L197 report columns (REPORT_U_COLS) of every edited condition emptied, as on a row before L197: they are
+    # recomputed from q and the state and would refuse the row before the check tested here
+    for c in {k[:2] for k in edit if k[:3] in ('g2_', 'g3_', 'g4_', 'g5_')}:
+        rows[-1].update({f'{c}_dat_khi_xet_U': '', f'{c}_cach_nguong': ''})
     rl._write_all(path, rl.TUNING_COLS, rows)
     with pytest.raises(rl.LogError, match=match):
         rl.summary(d)
@@ -613,6 +617,7 @@ def test_g32_1_unknown_q_and_lo_never_pass(ds):
     _end(d, 'dat', gate=_gate(), results_dir='r')
     rows = _rows(d)
     rows[-1].update(g2_q='', g2_lo='')
+    rows[-1].update(g2_dat_khi_xet_U='', g2_cach_nguong='')   # L197 report cells emptied as on a row before L197
     rl._write_all(os.path.join(d, rl.TUNING), rl.TUNING_COLS, rows)
     with pytest.raises(rl.LogError, match='n_undef 0'):
         rl.summary(d)
