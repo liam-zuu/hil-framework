@@ -508,6 +508,34 @@ def test_g_range_against_dense_sampling(a, b):
         assert mn >= g.min() - 2e-4 and mx <= g.max() + 2e-4      # the grid misses a kink by < a x step / 2
 
 
+def test_l197_g4_tie_takes_the_largest():
+    """O1 v11.48 2b (Liam 04/12 "Lấy lớn nhất"): a frame with two projection solutions tied on the lane grid takes the
+    largest g4_value over them, as fwsim (o1_gate_eval.g4_frames). The point (0.05, 0) inside the right lobe, beyond
+    the centre of curvature of its tip, with the window +-1.5 m around the tip: two interior grid solutions at the
+    same distance (mirror points), headings about 45 and 135 deg."""
+    lane = lane_of('O1-F05')
+    P = lane.path
+    s0 = float(P.s[int(np.argmin(np.abs(P.tau - math.pi / 2)))])
+    x, y, w_lo, w_hi = 0.05, 0.0, s0 - 1.5, s0 + 1.5
+    idx, dist, dmin = cs.o1_gate_eval.grid_projections(P, x, y, w_lo, w_hi)
+    assert len(idx) == 2 and abs(dist[0] - dist[1]) <= cs.o1_gate_eval.TIE_GRID
+    _, e, head = lane.project(x, y, w_lo, w_hi)
+    assert e == dmin
+    heads = [float(P.head[i]) for i in idx]
+    other = next(h for h in heads if abs(cs.wrap(h - head)) > 0.1)          # the solution project() did not take
+    psi = other + math.pi / 2                                                # body across the other solution
+    g = lambda h: cs.o1_gate_eval.g4_value(e, psi, h, *lane.nominal(h))      # noqa: E731
+    assert g(other) > g(head) + 0.01                                         # the tie matters here (25 mm)
+    assert cs.e_bao_of(lane, x, y, psi, e, head, w_lo, w_hi) == max(g(h) for h in heads) == g(other)
+    # no tie (a window around one solution only): the value of project()'s heading, as before L197
+    _, e1, h1 = lane.project(x, y, s0 - 1.5, s0)
+    assert cs.e_bao_of(lane, x, y, psi, e1, h1, s0 - 1.5, s0) == g4_one(lane, e1, psi, h1)
+
+
+def g4_one(lane, e, psi, h):
+    return cs.o1_gate_eval.g4_value(e, psi, h, *lane.nominal(h))
+
+
 def test_g4_bounds_near_a_centre_of_curvature():
     """Measured centre 2 mm from the centre of the tightest curve: the lane points of a long arc are almost equally
     far, so a true centre within U_p projects far along the arc with a very different heading. J_k must take the
@@ -1630,7 +1658,8 @@ def test_v11_33_tick_branch_value_checked(tmp_path):
 # ---------------------------------------------------------------- O1 v11.33 3.5 (OG2-3): report-only conditions and R2V-4
 def test_code_23_11_so_do_condition_violates_before_t1_by_q(tmp_path):
     """CODE 23/11 (3): before t1 a so_do condition (rule 2b by the measured value; report only and not looked at
-    before) violates when q_k is above the threshold, the others when lo_k is; G4 is never so_do."""
+    before) violates when q_k is above the threshold, the others when lo_k is; G4 so_do too since L197 (Liam 04/12,
+    O1 v11.48 2b; was 'G4 is never so_do'), G1 never."""
     n = 4
     lo = {c: np.zeros(n) for c in cs.o1_gate.MEASURED}
     q = {c: np.zeros(n) for c in cs.o1_gate.MEASURED}
@@ -1646,8 +1675,10 @@ def test_code_23_11_so_do_condition_violates_before_t1_by_q(tmp_path):
     assert cs.certain_violations(lo, mask, frozenset({'g3', 'g5'}), q, hi) == ['g3']
     with pytest.raises(ValueError, match='per-frame q'):
         cs.certain_violations(lo, mask, frozenset({'g5'}))
-    with pytest.raises(ValueError, match='so_do'):
-        run(tmp_path, so_do=frozenset({'g4'}), so_do_sha='a' * 64)
+    q['g4'][3], hi['g4'][3] = 0.11, 0.12                   # L197: a so_do G4 violates by q as G2, G3, G5
+    assert cs.certain_violations(lo, mask, frozenset({'g3', 'g4'}), q, hi) == ['g3', 'g4']
+    with pytest.raises(ValueError, match='so_do'):         # L197: g1 is the condition never decided by q (was g4)
+        run(tmp_path, so_do=frozenset({'g1'}), so_do_sha='a' * 64)
     with pytest.raises(ValueError, match='so-do-sha'):
         run(tmp_path, so_do=frozenset({'g3'}))
 

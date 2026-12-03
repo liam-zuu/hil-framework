@@ -740,7 +740,9 @@ def so_do_of(gate_file, task):
     if not gate_file:
         return j, (J_V6_SHA256 if j else None)
     g = gate_c8.read_gate_c8(gate_file)
-    return j | frozenset(g.so_do(task) if task in g.levels else ()), g.sha256
+    # L197 (Liam 04/12): the floor mask is gate_c8 run_so_do 'HW' (G2-G5 at a gate level and F08), not the 2b list of
+    # the locked file; stage and campaign do not matter on the floor
+    return j | frozenset(g.run_so_do(task, 'HW', '', '') if task in g.levels or task == 'O1-F08' else ()), g.sha256
 
 
 J_V6_SHA256 = '98767aa41ac176363795ca87d37f8a7efb4944e6d8d2925d4da293ceafd29d00'   # = c7_score.J_V6_SHA256 (tested)

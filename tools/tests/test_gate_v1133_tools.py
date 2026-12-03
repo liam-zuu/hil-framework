@@ -16,6 +16,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 import gate_c8 as GC          # noqa: E402
+import c8b_luoi               # noqa: E402
 from test_rq3_log import end_with_trial, gain_file
 import rq3_log as rl          # noqa: E402
 import hil_o1_score as H      # noqa: E402
@@ -176,6 +177,9 @@ def test_summary_refuses_a_row_whose_so_do_was_edited(ds):
     p = os.path.join(d, rl.TUNING)
     rows = rl.read_rows(p)
     rows[-1]['gate_so_do'] = 'g3,g5'
+    # L197 report columns (REPORT_U_COLS): the edit makes g3 so_do without its q cells, so its cach_nguong cell is
+    # emptied too (as on a row before L197), else gate_from_row refuses that cell before the so_do check tested here
+    rows[-1]['g3_dat_khi_xet_U'] = rows[-1]['g3_cach_nguong'] = ''
     rl._write_all(p, rl.TUNING_COLS, rows)
     with pytest.raises(rl.LogError, match='gate file gives'):
         rl.summary(d, gate_file=gf)
@@ -189,7 +193,7 @@ def test_floor_run_masked_at_f08(ds):
     assert g['outcome_decide'] == 'dat' and g['g5']['state'] == 'dat' and g['g5']['state_ba_nhanh'] == 'chua_ket_luan'
     row = end_with_trial(d, 'dat', completed=1, e_perp_max=0.02, results_dir=str(tmp), gate=g, gate_file=gf,
                  queries=rl.fake_queries())
-    assert row['gate_so_do'] == 'g5'
+    assert row['gate_so_do'] == 'g2,g3,g4,g5'    # L197 (Liam 04/12, O1 v11.48 2b): floor figure 8 G2-G5 by q; was 'g5'
     rl.summary(d, gate_file=gf)
 
 
@@ -272,6 +276,16 @@ def _grid_gate(gf, g1_nut, hong=None, cat=None, nut_tam=None, base=None):
                      d_cuoi_s=0.010 + 0.001 * (n - 1), buoc_max_s=0.001 if n > 1 else 0.0, nut_tam=k,
                      g1_nut=list(g1_nut), hong_nut=list(hong or [False] * n), cat_nut=list(cat or [False] * n),
                      g1_state=rl.luoi_g1(g1_nut))
+    # L197 (Liam 04/12, O1 v11.48 2b): the floor F05 run now has so_do g2-g5 (was none at F05 in the FAKE gate file);
+    # on a C8b grid the q of a so_do condition is the one of the scored node nearest the middle (c8b_luoi.nut_giua;
+    # none scored: nut, q null and chua_ket_luan, as c8b_luoi.combine)
+    m = c8b_luoi.nut_giua(None, [not h for h in g['luoi']['hong_nut']])
+    for c in g.get('so_do') or ():
+        if m is None:
+            g[c]['q_so_do'] = dict(nut=None, q=None, q_chung=None)
+            g[c]['state'] = 'chua_ket_luan'
+        else:
+            g[c]['q_so_do']['nut'] = m
     st = g['luoi']['g1_state']
     g['g1'].update(state=st, q={'dat': 'true', 'khong_dat': 'false'}.get(st, 'inconclusive'))
     g.update(o1_gate.evaluate_outcomes(g, g['decide'], g.get('required')))
@@ -362,9 +376,12 @@ def test_grid_skips_the_one_domain_equality(ds):
     g = rl.floor_gate(_gate(gf, level='O1-F05', platform='HW', stage='screen', campaign='A-PID', th=3.0))
     g['g3']['chung']['lo'] = g['g3']['lo'] - 0.001                            # grid numbers: common below union
     g['g3']['chung']['q'] = g['g3']['q'] - 0.001
+    g['g3']['q_so_do']['q_chung'] = g['g3']['chung']['q']   # L197: g3 so_do, its common-domain q of the defined frames
+    # L197 (Liam 04/12, O1 v11.48 2b): the floor F05 run has so_do g2-g5 from the gate file, given to validate_gate
+    # (was none at F05 in the FAKE gate file, so the call had no so_do)
     with pytest.raises(rl.LogError, match='one frame domain'):
-        rl.validate_gate(g, 'HW')
-    rl.validate_gate(_grid_gate(gf, ['dat'] * 2, base=g), 'HW')
+        rl.validate_gate(g, 'HW', _req(gf))
+    rl.validate_gate(_grid_gate(gf, ['dat'] * 2, base=g), 'HW', _req(gf))
 
 
 @pytest.mark.parametrize('edit, msg', [
@@ -386,14 +403,14 @@ def test_grid_block_refusals(ds, edit, msg):
     g = _grid_gate(gf, ['dat'] * 3)
     edit(g['luoi'])
     with pytest.raises(rl.LogError, match=msg):
-        rl.validate_gate(g, 'HW')
+        rl.validate_gate(g, 'HW', _req(gf))      # L197: the so_do g2-g5 of the floor F05 run (was no so_do)
 
 
 def test_grid_only_on_the_floor(ds):
     d, gf, tmp = ds
     g = _grid_gate(gf, ['dat'] * 3)
     with pytest.raises(rl.LogError, match='floor gate|2 way'):          # refused either way
-        rl.validate_gate(g, 'HIL')
+        rl.validate_gate(g, 'HIL', _req(gf))     # L197: the so_do g2-g5 of the floor F05 run (was no so_do)
 
 
 # ── design v2 section 6: reruns after the C8b time check (O1 v11.37 D1, S05 v3.43 D2, D3; Liam 17/11 THESIS "Chỉ lượt
@@ -943,7 +960,16 @@ def _undef(g):
     for c, thr in o1_gate.THRESHOLDS.items():
         g[c]['n_undef'] = 1
         com = g[c].get('chung') or g[c]
-        g[c]['state'] = rl.cond_state2(com['lo'], g[c]['lo'], g[c]['hi'], 1, thr)
+        ba = rl.cond_state2(com['lo'], g[c]['lo'], g[c]['hi'], 1, thr)
+        if g[c].get('nhanh') == GC.NHANH_SO_DO:
+            # L197 (Liam 04/12, O1 v11.48 2b): the floor F05 run has so_do g2-g5 now; a so_do condition keeps its
+            # three-branch state in state_ba_nhanh and takes the so_do state from q with n_undef 1 (was: every
+            # condition three-branch, none so_do at F05 in the FAKE gate file)
+            x = g[c]['q_so_do']
+            g[c]['state_ba_nhanh'] = ba
+            g[c]['state'] = GC.so_do_state(x['q_chung'], x['q'], 1, thr)
+        else:
+            g[c]['state'] = ba
     g.update(o1_gate.evaluate_outcomes(g, g['decide'], g.get('required')))
     return g
 
@@ -1032,9 +1058,10 @@ def test_gt1_6_a_lost_run_without_gate_keeps_its_gate_file_for_so_h(ds):
     assert rl.main(['--dataset', d, 'end', '--outcome', 'hong_he_do', '--fail-cause', 'mat_khung_FAKE',
                     '--results-dir', folder, '--gate-json', sp, '--gate-file', str(tmp / 'gate_c8.json'), '--gate-file-fake']) == 0
     row = rl.read_rows(os.path.join(d, rl.TUNING))[-1]
-    assert (row['gate_file_sha256'], row['gate_so_do']) == (gf.sha256, 'g5') and not rl.has_gate(row)
+    # L197 (Liam 04/12, O1 v11.48 2b): floor figure 8 G2-G5 by q (was 'g5', ['g5'] at F08)
+    assert (row['gate_file_sha256'], row['gate_so_do']) == (gf.sha256, 'g2,g3,g4,g5') and not rl.has_gate(row)
     h1 = rl.floor_gate(rl.fake_gate(gate_file=gf, level='O1-F08', platform='HW', stage='screen', campaign='A-PID'))
-    assert h1['so_do'] == ['g5'] and h1['outcome_decide'] == 'dat'
+    assert h1['so_do'] == ['g2', 'g3', 'g4', 'g5'] and h1['outcome_decide'] == 'dat'
     sf = rl.fake_score_final(folder, 3.0, h1=dict(FAKE=True, outcome='dat', gate_v3=h1))   # above eps_H
     assert rl.so_h(d, row['run_uid'], sf)['outcome_sau'] == 'hong_he_do'
     rl.summary(d, gate_file=gf)
@@ -1592,26 +1619,34 @@ def test_code_23_11_grid_so_do_at_the_middle_node_through_rq3_log(ds):
     d, gf, tmp = ds
     base = rl.floor_gate(_gate(gf, platform='HW', stage='screen', campaign='A-PID', th=7.4))
     g = _grid_gate(gf, ['dat'] * 3, base=base)
-    assert g['version'] == 'gate_v3.4' and g['so_do'] == ['g5']
+    # L197 (Liam 04/12, O1 v11.48 2b): the floor figure 8 has so_do G2-G5 (was ['g5'] at F08); G5 is the one edited
+    sd = ('g2', 'g3', 'g4', 'g5')
+    assert g['version'] == 'gate_v3.4' and g['so_do'] == list(sd)
     g['g5']['q'] = g['g5']['chung']['q'] = 7.4                  # the grid maxima
     g['g5']['q_so_do'] = dict(nut=1, q=7.2, q_chung=7.2)
     g['g5']['state'] = 'dat'
     g.update(o1_gate.evaluate_outcomes(g, g['decide'], None))
-    rl.validate_gate(g, 'HW', ('g5',))
+    rl.validate_gate(g, 'HW', sd)
     cols = rl.gate_columns(g, 'a' * 64)
-    assert (cols['g5_so_do_nut'], cols['g5_so_do_q']) == ('1', repr(7.2)) and cols['g2_so_do_nut'] == ''
+    # L197: g2 is so_do too, so its node column is filled (was '')
+    assert (cols['g5_so_do_nut'], cols['g5_so_do_q']) == ('1', repr(7.2)) and cols['g2_so_do_nut'] == '1'
     back = rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08'))
     assert back['g5']['q_so_do'] == dict(nut=1, q=7.2, q_chung=7.2)
-    rl._recompute(back, 'HW', ('g5',))
+    rl._recompute(back, 'HW', sd)
     for edit, msg in [(lambda x: x['g5']['q_so_do'].update(nut=3), 'q_so_do'),
                       (lambda x: x['luoi']['hong_nut'].__setitem__(1, True), 'q_so_do|lost|n_undef'),
                       (lambda x: x['g5']['q_so_do'].update(q=7.6), 'above q of the block'),      # SD1-3
                       (lambda x: x['g5']['q_so_do'].update(q=7.4 * (1 + 5e-10)), 'above q of the block'),   # SD2-2
-                      (lambda x: x['g5'].update(state='chua_ket_luan'), 'so_do')]:
+                      (lambda x: x['g5'].update(state='chua_ket_luan'), 'so_do'),
+                      # L197 04/12: a null node (no node scored) only when every grid node is lost
+                      (lambda x: x['g5']['q_so_do'].update(nut=None, q=None, q_chung=None),
+                       'null only when every grid node is lost')]:
         y = json.loads(json.dumps(g))
         edit(y)
         y.update(o1_gate.evaluate_outcomes(y, y['decide'], None))
         with pytest.raises(rl.LogError, match=msg):
-            rl.validate_gate(y, 'HW', ('g5',))
+            rl.validate_gate(y, 'HW', sd)
+    # L197: g2-g5 are all so_do here, so the row is made to say so_do g5 only: the filled g2-g4 node columns are then
+    # on conditions that are not so_do (was g3_so_do_nut='1' with so_do g5)
     with pytest.raises(rl.LogError, match='not so_do'):
-        rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08', g3_so_do_nut='1'))
+        rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08', gate_so_do='g5'))

@@ -379,7 +379,7 @@ def track(a):
 
 CONFIG_FILES = ('esp32', 'sender', 'clip', 'session', 'hang_so', 'a6', 'xoay', 'truc_xe', 'khoa_gop')
 GATES = ('g1', 'g2', 'g3', 'g4', 'g5')
-SO_DO_OK = ('g2', 'g3', 'g5')      # = c7_score.SO_DO_OK (O1 3.9 rule 2b; tested)
+SO_DO_OK = ('g2', 'g3', 'g4', 'g5')      # = c7_score.SO_DO_OK (O1 3.9 rule 2b; G4 since L197, Liam 04/12; tested)
 
 
 def load_config(path):

@@ -193,7 +193,13 @@ G1_COLS = ['g1_ways', 'g1_t_deadline', 'g1_t_done_1', 'g1_t_done_2', 'g1_t1', 'g
 # decides; a gate_v3.3 gate / row carries no mask (its report_only, gate_report_only refused: the rule of before 23/11).
 GATE_V1133_COLS = ['gate_file_sha256', 'gate_so_do']
 # CODE 23/11 (2): on a C8b grid a so_do condition is decided at the middle node (gate block q_so_do {nut, q, q_chung})
-SO_DO_NUT_COLS = [f'{c}_so_do_{k}' for c in gate_c8.MASKABLE for k in ('nut', 'q', 'q_chung')]
+SO_DO_NUT_COLS = [f'{c}_so_do_{k}' for c in gate_c8.SO_DO_OK for k in ('nut', 'q', 'q_chung')]   # L197: g4 too
+# L197 (Liam 04/12, "duyet ca 5", item 3; O1 v11.48, S05 v3.61): two report columns per condition G2-G5, never a
+# decision. <g>_dat_khi_xet_U: the three-branch state with the bounds U (state_ba_nhanh of a so_do condition, the
+# state itself otherwise): "pass when the uncertainty is taken into account". <g>_cach_nguong: threshold minus the
+# measured value that decides (q_so_do.q of a so_do condition, q otherwise), in the unit of the condition (m; deg for
+# G5); negative above the threshold; empty without a finite value.
+REPORT_U_COLS = [f'{c}_{k}' for c in o1_gate.MEASURED for k in ('dat_khi_xet_U', 'cach_nguong')]
 # C8b time grid (CODE_GATE design v2 section 2; Liam 17/11 at CODE_GATE "Duyệt, code luôn (Recommended)", the exception
 # before t1 "Khi mọi nút đều có (Recommended)"): a floor gate scored on the nodes of the C8b time grid carries a block
 # 'luoi' (format luoi_v1): G1 per node, lost / exception-before-t1 per node; G1 of the run is recomputed from it
@@ -206,7 +212,7 @@ _G1_LETTER = {'dat': 'd', 'khong_dat': 'k', 'chua_ket_luan': 'c'}
 GATE_COLS = (['gate_version', 'gate_decide', 'gate_json_sha256', 'gate_u_t', 'g1_q', 'g1_state']
              + [f'{g}_{x}' for g in o1_gate.MEASURED for x in GATE_FIELDS]
              + [f'{g}_{x}_chung' for g in o1_gate.MEASURED for x in DOMAIN_FIELDS] + G1_COLS + GATE_V1133_COLS
-             + LUOI_COLS + SO_DO_NUT_COLS)
+             + LUOI_COLS + SO_DO_NUT_COLS + REPORT_U_COLS)
 TUNING_COLS = TUNING_OLD + TUNING_NEW + GATE_COLS
 EFFORT_OLD = ['ngay', 'bat_dau', 'ket_thuc', 'gio', 'buoc', 'giai_doan', 'mot_lan_hay_thich_nghi', 'dut',
               'ghi_chu', 'chien_dich', 'lap_lai']
@@ -1058,7 +1064,12 @@ def _recompute(gate: dict, platform: Optional[str] = None, so_do=None) -> dict:
                 qs = gate_c8.check_q_so_do(gate[c].get('q_so_do'), gate[c], f'gate {c}', lb is not None)
             except gate_c8.GateFileError as exc:
                 raise LogError(str(exc))
-            if lb is not None and (qs['nut'] >= lb['n_nut'] or qs['nut'] < 0 or lb['hong_nut'][qs['nut']]):
+            if lb is not None and qs['nut'] is None:
+                # no node scored (c8b_luoi.combine: q_so_do null, chua_ket_luan); L197 04/12: only when every node is
+                # lost (the run is then hong_he_do, viol_before_problem)
+                if not all(lb['hong_nut']):
+                    raise LogError(f'gate {c} q_so_do.nut None: null only when every grid node is lost')
+            elif lb is not None and (qs['nut'] >= lb['n_nut'] or qs['nut'] < 0 or lb['hong_nut'][qs['nut']]):
                 raise LogError(f'gate {c} q_so_do.nut {qs["nut"]!r}: a scored node of the grid (not lost)')
             st = gate_c8.so_do_state(qs['q_chung'], qs['q'], union[3], thr)
             if st != gate[c].get('state'):
@@ -1135,7 +1146,7 @@ def gate_so_do(gate: dict, so_do=None) -> tuple:
     file gives for the run (`so_do`, gate_c8.GateC8.run_so_do; None = no gate file: none). A gate_v3.2 gate and a
     gate_v3.3 gate have none (a gate_v3.3 report_only list, the rule of before 23/11, is refused). A gate_v3.4 gate
     states its so_do, level and gate_file_sha256 (OG2-7: never taken from the run record)."""
-    want = () if so_do is None else tuple(c for c in gate_c8.MASKABLE if c in set(so_do))
+    want = () if so_do is None else tuple(c for c in gate_c8.SO_DO_OK if c in set(so_do))
     if gate.get('version') in (o1_gate.GATE_VERSION, o1_gate.GATE_VERSION_V1133):
         for k in ('report_only', 'required', 'so_do'):
             if gate.get(k) not in (None, []) and not (k == 'required' and gate.get(k) == list(GATE_CONDS)):
@@ -1155,7 +1166,7 @@ def gate_so_do(gate: dict, so_do=None) -> tuple:
         except gate_c8.GateFileError as exc:
             raise LogError(f'gate {exc}')
         if list(got) != sd:
-            raise LogError(f'gate so_do {sd!r}: in the order {gate_c8.MASKABLE}')
+            raise LogError(f'gate so_do {sd!r}: in the order {gate_c8.SO_DO_OK}')
         if not isinstance(sha, str) or len(sha) != 64 or any(ch not in '0123456789abcdef' for ch in sha):
             raise LogError(f'gate gate_file_sha256 {sha!r}: the source of so_do (OG2-7), 64 lowercase hex digits')
     if got != want:
@@ -1283,13 +1294,33 @@ def gate_from_row(row: dict) -> dict:
         g[c].update(n_undef=num(row.get(f'{c}_n_undef'), whole=True), state=row.get(f'{c}_state'))
         if any(row.get(f'{c}_{k}_chung') for k in DOMAIN_FIELDS):
             g[c]['chung'] = {k: num(row.get(f'{c}_{k}_chung'), whole=k == 'n_undef') for k in DOMAIN_FIELDS}
-    for c in gate_c8.MASKABLE:                         # CODE 23/11 (2); SD1-1, SD1-3: every so_do condition
+    for c in gate_c8.SO_DO_OK:                         # CODE 23/11 (2); SD1-1, SD1-3: every so_do condition
         cols = [row.get(f'{c}_so_do_{k}', '') for k in gate_c8.SO_DO_KEYS]
         if c in (g.get('so_do') or []):
             g[c]['q_so_do'] = dict(nut=num(cols[0], whole=True), q=num(cols[1]), q_chung=num(cols[2]))
         elif any(cols):
             raise LogError(f"{row.get('run_uid')}: {c}_so_do_* on a condition that is not so_do")
+    for c in o1_gate.MEASURED:                         # L197 report columns: empty (rows before L197) or consistent
+        dk, cn = row.get(f'{c}_dat_khi_xet_U', ''), row.get(f'{c}_cach_nguong', '')
+        if not dk and not cn:
+            continue
+        if c in (g.get('so_do') or []):
+            g[c]['state_ba_nhanh'] = dk                # checked against lo, hi by _recompute
+        elif dk != g[c].get('state'):
+            raise LogError(f"{row.get('run_uid')}: {c}_dat_khi_xet_U {dk!r} is not the state {g[c].get('state')!r}")
+        want = report_u_cells(g[c], c)[f'{c}_cach_nguong']
+        if (want == '') != (cn == '') or (want and abs(float(want) - float(cn)) > 1e-9 * max(1.0, abs(float(want)))):
+            raise LogError(f"{row.get('run_uid')}: {c}_cach_nguong {cn!r}, recomputed {want!r}")
     return g
+
+
+def report_u_cells(b: dict, c: str) -> dict:
+    """The two L197 report cells of condition c from its gate block b (REPORT_U_COLS)."""
+    qs = b.get('q_so_do') if isinstance(b.get('q_so_do'), dict) else None
+    q = qs.get('q') if qs is not None else b.get('q')
+    ok = isinstance(q, (int, float)) and not isinstance(q, bool) and math.isfinite(q)
+    return {f'{c}_dat_khi_xet_U': b.get('state_ba_nhanh', b.get('state', '')) if b else '',
+            f'{c}_cach_nguong': _num(o1_gate.THRESHOLDS[c] - q) if ok else ''}
 
 
 def map_refused(decide) -> bool:
@@ -2241,12 +2272,14 @@ def gate_columns(gate: dict, gate_sha256: str = '') -> dict:
         for k in ('q', 'lo', 'hi'):
             out[f'{g}_{k}_chung'] = cell(com.get(k))
         out[f'{g}_n_undef_chung'] = str(int(com['n_undef'])) if com.get('n_undef') is not None else ''
-    for g in gate_c8.MASKABLE:                         # CODE 23/11 (2): the middle node of a grid so_do condition
+    for g in gate_c8.SO_DO_OK:                         # CODE 23/11 (2): the middle node of a grid so_do condition
         qs = (gate.get(g) or {}).get('q_so_do')
         out.update({f'{g}_so_do_{k}': '' for k in ('nut', 'q', 'q_chung')})
         if qs is not None:
             out.update({f'{g}_so_do_nut': '' if qs['nut'] is None else str(int(qs['nut'])), f'{g}_so_do_q': cell(qs['q']),
                         f'{g}_so_do_q_chung': cell(qs['q_chung'])})
+    for g in o1_gate.MEASURED:                         # L197 report columns (REPORT_U_COLS), never a decision
+        out.update(report_u_cells(gate.get(g) or {}, g))
     g1 = gate.get('g1') or {}
     if g1.get('t_done') is not None:                   # B81-3: the G1 fields (checked by validate_gate first)
         td = g1['t_done']
