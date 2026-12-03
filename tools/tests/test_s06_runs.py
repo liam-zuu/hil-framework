@@ -129,6 +129,8 @@ def test_required_tools_are_the_spec_table():
     # la_duty on T6 (u_duty only from a la_duty code-0 run)
     # TS-2 (sau khóa 03/12, gốc 5b27f96ac): s06_clock_sync on every test whose tools use the ESP32 → Pi clock
     # (T2/T1/T10, T3, T3b, T4, T5, T6; CB5 = a T2 run, its s06_t2_check runs with --clock-json like T2); not T2_S02
+    # TS-5 (sau khóa 03/12, Liam ở THESIS "Duyệt, áp", gốc 9b8b97e33): T6 không dùng logic analyzer, u_duty = 0,0005
+    # theo cấu hình PWM ESP32 (--u-duty), nên s06_la_duty.py không còn bắt buộc ở T6
     z8, ck = 's06_z8_check.py', 's06_clock_sync.py'
     t2 = ['s06_t2_check.py', 's06_t1_check.py', 's06_h7_serial.py', 's06_load_activity.py', 's06_esp32_check.py',
           's06_relay_check.py', z8, ck]
@@ -136,7 +138,7 @@ def test_required_tools_are_the_spec_table():
         'T1': t2, 'T2': t2, 'T10': t2, 'T3b': ['t3b_score.py', 's06_esp32_check.py', z8, ck],
         'T4': ['s06_t4_values.py', 's06_esp32_check.py', z8, ck],
         'T5': ['s06_t5_score.py', 's06_esp32_check.py', z8, ck],
-        'T6': ['s06_t6_check.py', 's06_la_duty.py', 's06_esp32_check.py', z8, ck],
+        'T6': ['s06_t6_check.py', 's06_esp32_check.py', z8, ck],                # TS-5: không s06_la_duty.py
         'CB5': ['s06_t2_check.py', 's06_esp32_check.py', 's06_frames_decode.py', 's06_enc_alive.py', ck],
         'T3': ['s06_t3_score.py', 's06_esp32_check.py', z8, ck],        # CB3 17/11 (THESIS 6102a2b6)
         'T2_S02': ['s06_t2_check.py']}                                   # v3.7 K30 (S6K5-03)
@@ -229,6 +231,16 @@ def rescore(f, tmp_path, text, tool='s06_t6_check', why='sửa bộ đọc', cha
                     '--cham-lai-ly-do', why, '--da-doi', changed])
 
 
+def test_ts5_t6_closes_without_la_duty(f, tmp_path, capsys):
+    # TS-5 (Liam ở THESIS 03/12 "Duyệt, áp", gốc 9b8b97e33): T6 với --u-duty 0.0005, không lượt LA; trước TS-5 lượt
+    # có đủ s06_t6_check, s06_esp32_check, s06_z8_check, s06_clock_sync mã 0 vẫn "chưa đóng" vì thiếu s06_la_duty
+    opened(f, test='T6')
+    for t in ('s06_t6_check.py', 's06_esp32_check.py', 's06_z8_check.py', 's06_clock_sync.py'):
+        assert result(f, tmp_path, '#ket_qua,ma=0\n', 'r1', t) == 0
+    code, out = status(f, capsys)
+    assert code == 0 and '1 lượt, 0 chưa đóng' in out
+
+
 def test_better_result_does_not_replace_a_bad_one_without_a_reason(f, tmp_path, capsys):
     # C3-7, CB3 (8): both rows stay; with no reason the worse one holds
     opened(f, test='T6')
@@ -236,11 +248,10 @@ def test_better_result_does_not_replace_a_bad_one_without_a_reason(f, tmp_path, 
     assert status(f, capsys)[0] == 1
     assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_t6_check.py') == 0
     assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_esp32_check') == 0
-    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_la_duty') == 0
     assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_z8_check') == 0
-    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_clock_sync') == 0        # TS-2: T6 has 5 tools
+    assert result(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_clock_sync') == 0        # TS-5: T6 has 4 tools
     code, out = status(f, capsys)
-    assert code == 1 and 'chưa ghi nhóm nguyên nhân' in out and len(rows(f)) == 11
+    assert code == 1 and 'chưa ghi nhóm nguyên nhân' in out and len(rows(f)) == 9
     assert out.count('s06_t6_check') >= 2                                        # status prints every row
 
 
@@ -249,9 +260,8 @@ def test_rescore_with_reason_and_change_replaces(f, tmp_path, capsys):
     all_tools(f, tmp_path, 'T6', text='#ket_qua,ma=3,ly_do=thieu_bang_chung\n')
     assert rescore(f, tmp_path, '#ket_qua,ma=0\n') == 0
     assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_esp32_check') == 0
-    assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_la_duty') == 0
     assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_z8_check') == 0
-    assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_clock_sync') == 0       # TS-2: T6 has 5 tools
+    assert rescore(f, tmp_path, '#ket_qua,ma=0\n', tool='s06_clock_sync') == 0       # TS-5: T6 has 4 tools
     code, out = status(f, capsys)
     assert code == 0 and '[chấm lại: sửa bộ đọc; đã đổi: abc123, lệnh mới]' in out
 

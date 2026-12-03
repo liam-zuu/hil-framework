@@ -709,6 +709,11 @@ def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
             cb_by_j[id(i['j'])].append(i)
 
     def inside_h7(r):
+        # 03/12 (S06/2026-12-03_thu_T3b2, 2026-12-02_run01): a report built from a frame before the log
+        # (src_before_log: tail of the link period before, made many CYCCNT wraps earlier, Pi time not known)
+        # belongs to that period, not to this run: never scored, counted in h7_before_log_unscored
+        if r.get('src_before_log'):
+            return False
         return window is None or (r.get('t_pi_us') is not None and window[0] <= r['t_pi_us'] <= window[1])
 
     def inside_j(j):
@@ -731,6 +736,7 @@ def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
     extra = [j for k, j in jk.items() if k not in h7k and inside_j(j)]
     return dict(epoch_offset_esp32_minus_h7=off, epoch_note=note, seq_shift=shift_info, window_pi_us=window,
                 h7_reports=len(h7), h7_scored=len(sc), matched_spi=matched,
+                h7_before_log_unscored=sum(1 for r in h7 if r.get('src_before_log')),
                 not_at_esp32_spi=len(sc) - matched if off is not None else len(sc),
                 at_spi_not_cb=sum(1 for r in sc if r['esp32_spi'] and not r['esp32_cb']),
                 esp32_without_h7=len(extra) if off is not None else sum(1 for j in J if inside_j(j)),
