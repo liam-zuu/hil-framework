@@ -919,9 +919,10 @@ def child_main(job_path):
         pickle.dump(out, f)
 
 
-# The campaign AGV binary (X5S-9; tools/hil_edge_map FW_COUNTS_AT_TICK): dc993cf since 03/12 (L187, Liam: the new AGV
-# binary with the range table of the merged plant replaces 58b08be; history_CODE 03/12); before 58b08be22e7c (CODE 29/11).
-AGV_CAMPAIGN = 'dc993cf8e313'
+# The campaign AGV binary (X5S-9; tools/hil_edge_map FW_COUNTS_AT_TICK): f8bd538 since 03/12 (L187, L194, Liam: the new
+# AGV binary with the range table of the merged plant with floor load replaces 58b08be; history_CODE 03/12); before
+# 58b08be22e7c (CODE 29/11); dc993cf (bang_v6) was never flashed.
+AGV_CAMPAIGN = 'f8bd5383a55b'
 
 
 def agv_repo():

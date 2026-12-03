@@ -19,9 +19,9 @@ import gain_send as gs  # noqa: E402
 import gain_table as gt  # noqa: E402
 
 AGV_REPO = os.environ.get('AGV_REPO', 'D:/CLAUDE_THESIS/03_CODE/AGV_FIRMWARE')
-# CODE 03/12 (L187): the AGV commit with the range table of the merged plant (bang_v6); was 58b08be22e7c
-# (CODE 29/11: the campaign AGV binary, X5S-17, RX5-10)
-AGV_CAMPAIGN = 'dc993cf8e313'
+# CODE 03/12 (L187, L194): the AGV commit with the range table of the merged plant with floor load (bang_san);
+# before dc993cf8e313 (bang_v6, never flashed), 58b08be22e7c (CODE 29/11: the campaign AGV binary, X5S-17, RX5-10)
+AGV_CAMPAIGN = 'f8bd5383a55b'
 _BLOB = None
 
 
@@ -32,7 +32,7 @@ def _campaign_blob():
                                capture_output=True, check=True).stdout
     return _BLOB
 SOURCE = Path(os.environ.get('S03_SOURCE_DIR',
-                             'D:/CLAUDE_THESIS/03_CODE/docs/_source/2026-12-03_bang_chan_plant_moi')) / 'bang_v6.json'
+                             'D:/CLAUDE_THESIS/03_CODE/docs/_source/2026-12-03_bang_chan_plant_moi/san_a630252')) / 'bang_san.json'
 
 
 @pytest.fixture
@@ -45,10 +45,10 @@ def fw(tmp_path):
 PID = dict(kp_xy=1.2, ki_xy=0.4, kp_wz=1.0, ki_wz=0.05, pos_kp=6, pos_ki=3, k_psi=1)
 ADRC = dict(omega_c_xy=8, omega_o_xy=30, omega_c_wz=8, omega_o_wz=30, pos_kp=6, pos_ki=3, k_psi=1)
 
-EXPECT_LO = {'PID': (0.001, 0.0, 0.001, 0.0, 0.000323, 0.0, 0.00557),
+EXPECT_LO = {'PID': (0.001, 0.0, 0.001, 0.0, 0.000332, 0.0, 0.00566),
              'ADRC': (0.00586, 0.00147, 0.0103, 0.00258, 0.000491, 0.0, 0.00275)}
-EXPECT_HI = {'PID': (37.28, 1366.0, 6.757, 182.4, 196.1, 5315.0, 43.63),
-             'ADRC': (199.9, 99.78, 199.9, 95.97, 8663.0, 81840.0, 4096.0)}
+EXPECT_HI = {'PID': (36.29, 1332.0, 6.65, 178.6, 196.1, 5324.0, 43.75),
+             'ADRC': (199.9, 99.77, 199.9, 95.82, 8663.0, 81570.0, 4096.0)}
 PC_FW = '''
 static const float LO_PID[GAIN_N]  = { 0.001f, 0.0f, 0.001f, 0.0f, 0.0004f, 0.0f, 0.0027f };
 static const float HI_PID[GAIN_N]  = { 41.0f, 1500.0f, 4.6f, 230.0f, 200.0f, 5500.0f, 50.0f };
@@ -85,7 +85,7 @@ def test_table_values_and_float32_bits():
         ctrl = 'PID' if arr.endswith('PID') else 'ADRC'
         exp = EXPECT_LO[ctrl] if arr.startswith('LO') else EXPECT_HI[ctrl]
         assert pc[arr] == [gt._f32(x) for x in exp]
-    assert f32_bits(pc['HI_PID'][2]) == 0x40d83958        # kp_wz = f32(6.757)
+    assert f32_bits(pc['HI_PID'][2]) == 0x40d4cccd        # kp_wz = f32(6.65)
 
 
 def test_base_sets_are_clean():
@@ -104,7 +104,7 @@ def test_bounds_themselves_are_allowed(ctrl, base):
 
 
 def test_pid_kp_wz_bound_is_the_f32():
-    assert gt.check('PID', dict(PID, kp_wz=gt._f32(6.757))) == ([], [])
+    assert gt.check('PID', dict(PID, kp_wz=gt._f32(6.65))) == ([], [])
 
 
 @pytest.mark.parametrize('ctrl,base', [('PID', PID), ('ADRC', ADRC)])
@@ -247,7 +247,7 @@ def test_upper_lower_by_name():
             assert gt.upper(c, n) == EXPECT_HI[c][i]
             assert gt.lower(c, n) == EXPECT_LO[c][i]
             assert gt._f32(gt.upper(c, n)) == gt.pc_arrays()['HI_' + c][i]
-    assert gt.upper('PID', 'kp_wz') == 6.757         # the table number as written, binary64
+    assert gt.upper('PID', 'kp_wz') == 6.65          # the table number as written, binary64
     assert gt.upper('ADRC', 'wc_xy') == 199.9       # aliases accepted
     assert gt.lower('ADRC', 'wo_wz') == 0.00258
     with pytest.raises(ValueError, match='PID or ADRC'):
@@ -259,12 +259,12 @@ def test_upper_lower_by_name():
 def test_classify_parts():
     assert gt.classify('PID', dict(PID)) == gt.Verdict(True, True, (), ())
     assert gt.classify('ADRC', dict(ADRC)) == gt.Verdict(True, True, (), ())
-    v = gt.classify('PID', dict(PID, kp_xy=ulp_up(37.28)))
+    v = gt.classify('PID', dict(PID, kp_xy=ulp_up(36.29)))
     assert v.trong_bang is False and v.trong_tam_giac is True and v.vi_pham_tam_giac == ()
     assert len(v.vi_pham_bang) == 1 and 'kp_xy' in v.vi_pham_bang[0] and 'upper bound' in v.vi_pham_bang[0]
-    assert gt.classify('PID', dict(PID, kp_xy=37.2800001)).trong_bang is True
-    assert gt.classify('PID', dict(PID, kp_wz=6.75700001)).trong_bang is True     # rounds to the ceiling
-    assert gt.classify('PID', dict(PID, kp_wz=ulp_up(6.757))).trong_bang is False
+    assert gt.classify('PID', dict(PID, kp_xy=36.2900001)).trong_bang is True
+    assert gt.classify('PID', dict(PID, kp_wz=6.65000001)).trong_bang is True     # rounds to the ceiling
+    assert gt.classify('PID', dict(PID, kp_wz=ulp_up(6.65))).trong_bang is False
     # 0 is in the table exactly where LO is 0 (the integral gains)
     assert gt.classify('PID', dict(PID, ki_xy=0, ki_wz=0, pos_ki=0)).trong_bang is True
     assert gt.classify('ADRC', dict(ADRC, pos_ki=0)).trong_bang is True
@@ -393,8 +393,8 @@ def test_diff_empty_when_equal(tmp_path):
     campaign = _campaign_blob().decode('utf-8')
     f.write_text(campaign, encoding='utf-8')
     assert gt.diff_with_firmware(str(f)) == [] and _oracle_diff(campaign) == []
-    f.write_text(campaign.replace('37.28f', '38.0f', 1), encoding='utf-8')
-    assert gt.diff_with_firmware(str(f)) == [f'HI_PID[0] kp_xy: PC {gt._f32(37.28):.9g}, firmware 38']
+    f.write_text(campaign.replace('36.29f', '38.0f', 1), encoding='utf-8')
+    assert gt.diff_with_firmware(str(f)) == [f'HI_PID[0] kp_xy: PC {gt._f32(36.29):.9g}, firmware 38']
     f.write_text(GOOD_FW)
     got = gt.diff_with_firmware(str(f))
     want = _oracle_diff(GOOD_FW)
