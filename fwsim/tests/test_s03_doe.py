@@ -2634,7 +2634,9 @@ def test_v86_main_ngoai_tam_giac_columns_and_count(tmp_path, monkeypatch, capsys
     # (the tmp path itself contains the test name)
     with open(out / 'sweep.csv', encoding='utf-8') as f:
         sweep = list(_csv.DictReader(f))
-    assert sum(row['ngoai_tam_giac'] == 'true' for row in sweep) == 6 * 3
+    # bang_v6 (plant 03/12): 5 sweep points outside the triangle (v5: 6; the omega_o_wz ceiling 95.97 gives
+    # 8 + 2 x 95.97 < 200 where 96.32 did not), x 3 mu
+    assert sum(row['ngoai_tam_giac'] == 'true' for row in sweep) == 5 * 3
 
 
 @needs_dll
