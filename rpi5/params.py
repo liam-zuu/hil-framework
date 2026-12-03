@@ -164,9 +164,14 @@ class MecanumParams:
         # [measured: mean of 10 runs, floor of the task (indoor tiles), 05_DATA/results/MU_FLOOR/
         # 2026-11-09_run02 (min 0.413, max 0.473); before 09/11: 0.5, assumed]
         self.mu_hd        = np.full(4, 0.436)
-        self.slip_omega_s = 0.1               # [rad/s] traction smoothing band [ASSUMPTION — numerical smoothing]
-        # (kept 0.1: S03 v8.6 section 8 condition 12 / S04 v6.8 section 6, Liam "Giu, xet lai sau S06"; refit on the
-        # floor logs with the floor load below gives 0.33, 05_DATA/results/PLANT_TRUOT_CHEO/2026-12-03_run01/fit_ws.txt)
+        # Creep band of the traction law [rad/s] (C_i / slip_omega_s = creep stiffness): the wheel-to-wheel mismatch
+        # (zero mode n = (FL + FR - RL - RR)/4 of the wheel distance) of the real car on the floor.
+        # [measured: replay of the logged floor PWM with the floor load below, n per (log, motion class) as XE_THAT
+        # b5_che_do_khong.py; fit on 2026-11-20 (C8 run02 + HC), grid + parabola 0.332; n rms fit 13.47 -> 9.86 mm,
+        # out of sample (C7_VIDEO 2026-11-16, CAR_FLOOR 2026-11-10) 6.96 -> 6.38 mm; 05_DATA/results/PLANT_TRUOT_CHEO/
+        # 2026-12-03_run01/fit_ws.txt (fit_ws.py), thesis repo 647eb5902; Liam 03/12 at CODE (L196): "doi chu, 0,33 da
+        # khop voi may log san roi ma"]. Before 03/12: 0.1 [ASSUMPTION — numerical smoothing].
+        self.slip_omega_s = 0.33
         # Floor load (rolling resistance of the rollers on the floor), ground_model 'traction' only (wheels_lifted
         # and 'rigid' unchanged): extra Coulomb floor_Tc (also added to the static breakaway Ts) and extra viscous
         # floor_b at the wheel shaft, same for the four wheels (form F2, chosen out of sample over F1 common Coulomb,
@@ -179,7 +184,12 @@ class MecanumParams:
         # V_batt 12.4 as the plant (battery voltage not logged on the floor: the fit absorbs it)]
         self.floor_Tc     = np.full(4, 0.03310)    # [N.m]
         self.floor_b      = np.full(4, 0.000769)   # [N.m.s/rad]
-        self.slip_nsub    = None              # sub-steps per dt; None = from the stability bound [calculated]
+        # Sub-steps per dt of 'traction' (None = from the stability bound, plant_step.traction_nsub). 7 since 03/12:
+        # keeps the accuracy and the Pi time of slip_omega_s 0.1 (whose bound gave 7); with 0.33 the bound gives 2, and
+        # 2 sub-steps err up to 0.0028 rad/s in wz (1.6 % of 0.179) and 0.022 rad/s in wheel speed against 50
+        # sub-steps (mu 0.436, 4 s open loop), 7 sub-steps 0.00068 (0.4 %) and 0.0056, the level of 0.1 with 7
+        # (0.0007, 0.0058). [calculated: CODE check 03/12 (nsub_check.py), via CODE local_a5170e23]. Before: None.
+        self.slip_nsub    = 7
 
         # ── Encoder parameters ───────────────────────────────────────────
         self.enc_ppr          = 1320    # counts/rev, 4x (GB37-520: 11 PPR x 30:1 = 330/ch; x4). Not used by HIL path: H7 ENC_PPR=330 generates pulses
