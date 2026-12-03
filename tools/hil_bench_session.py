@@ -285,6 +285,23 @@ def fw_lines(lines):
     return out
 
 
+RUN_START_FW_RE = re.compile(r'#run_start,.*?fw=([0-9a-f]+|unknown),dirty=([01]),env=([A-Za-z0-9_\-]+)')
+
+
+def run_start_fw(lines):
+    """S06 run: the ESP32 id from its `#run_start,…,fw=..,dirty=..,env=..` line (s06_load.c start_run). The `#fw` line of
+    s06_load goes out once at boot, before the logger of the run opens (UDP or UART), so an S06 run log never holds it
+    (lượt thử 02/12 run00_thu4, thu8: 'không thấy dòng #fw của ESP32' with a correct #run_start). Same shape as fw_lines."""
+    out = []
+    for s in lines:
+        m = RUN_START_FW_RE.search(s)
+        if m:
+            d = dict(sha=m[1], dirty=int(m[2]), env=m[3])
+            if d not in out:
+                out.append(d)
+    return out
+
+
 def fw_problem(fws, expect):
     """Why the ESP32 firmware seen does not match --expect-esp32 (a SHA prefix), else None. Not seen, more
     than one id, another SHA, or dirty=1 are all refused: meta.yaml takes the commit from this line."""
@@ -860,13 +877,15 @@ def s06_timeout(run_timeout: float, s06: dict) -> float:
     return max(run_timeout, s06['steps'] / 1000.0 + S06_TIMEOUT_EXTRA_S)
 
 
-def s06_run_cmd(pi_dir, name, args, s06, esp_ip):
+def s06_run_cmd(pi_dir, name, args, s06, esp_ip, serial=None):
     """Pi command of one S06 run: run_hil.py (PID file <name>.pid as run_cmd, B) and tools/s06_logger.py (PID file
     <name>_logger.pid, T3T-5) into <pi_dir>/<name>_esp, in the order of `s06`; prints logger_exit=, exits with the
     run_hil.py code. T3T-1: no --finite-run (an S06 run ends by --steps; --finite-run excludes --steps,
     --load-schedule and the omega modes). T3T-4: exit 2 before starting anything when an output of this run name
-    is already in pi_dir (an earlier session with the same --pi-dir)."""
+    is already in pi_dir (an earlier session with the same --pi-dir). serial (--s06-serial, CODE 02/12 "A + C"): the
+    logger reads the ESP32 log on that Pi serial port (AGV fix/s06-log-uart) instead of UDP 5005/5007."""
     outs = ' '.join(f'{pi_dir}/{name}{s}' for s in ('_esp', '_logger.txt', '_frames.npz'))
+    ser = f' --serial {serial}' if serial else ''
     if s06.get('add_marker'):
         args = f'{args} --marker {s06["marker"]}'
     guard = (f'mkdir -p {pi_dir} || exit 2; for f in {outs}; do [ -e "$f" ] && {{ echo "s06_pi_exists=$f"; exit 2; }}; '
@@ -874,7 +893,7 @@ def s06_run_cmd(pi_dir, name, args, s06, esp_ip):
     hil = (f'cd ~/hil-framework/rpi5 || exit 2; python3 run_hil.py {args} '
            f'--frame-log {pi_dir}/{name}_frames.npz & H=$!; echo $H > {pi_dir}/{name}.pid')
     log = (f'cd ~/hil-framework || exit 2; python3 tools/s06_logger.py --esp32 {esp_ip} --profile {s06["profile"]} '
-           f'--duration {s06["duration"]} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
+           f'--duration {s06["duration"]}{ser} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
            f'echo $L > {pi_dir}/{name}_logger.pid')
     if s06['logger_first']:
         return (f'{guard}{log}; sleep {S06_PLANT_AFTER_S}; {hil}; wait $H; RC=$?; '
@@ -1241,7 +1260,8 @@ def bench(a):
                 timer.start()
             lim = s06_timeout(a.run_timeout, s06[name]) if name in s06 else a.run_timeout      # T3T-5
             try:
-                cmd = s06_run_cmd(a.pi_dir, name, args, s06[name], s_ip) if name in s06 else \
+                cmd = s06_run_cmd(a.pi_dir, name, args, s06[name], s_ip, getattr(a, 's06_serial', None)) \
+                    if name in s06 else \
                     run_cmd(a.pi_dir, name, args, not a.no_logger, src)
                 rc, txt = ssh(a.host, cmd, timeout=lim)
             except subprocess.TimeoutExpired:
@@ -1286,8 +1306,11 @@ def bench(a):
                 run_rec['logger_cmd'] = dict(strict=src is not None, src_ip=src, src_from=src_from)    # A5
             evs = [os.path.join(a.out, 'pi', f'{name}_esp', f) for f in ('esp32_data.txt', 'esp32_events.txt')] \
                 if name in s06 else [os.path.join(a.out, 'pi', f'{name}.csv.events.txt')]
-            run_fw = fw_lines([ln for ev in evs if os.path.exists(ev)
-                               for ln in open(ev, encoding='utf-8', errors='replace').read().splitlines()])
+            ev_lines = [ln for ev in evs if os.path.exists(ev)
+                        for ln in open(ev, encoding='utf-8', errors='replace').read().splitlines()]
+            run_fw = fw_lines(ev_lines)
+            if name in s06 and not run_fw:
+                run_fw = run_start_fw(ev_lines)          # S06: the id of the #run_start line
             run_rec['esp32_fw'] = run_fw                 # from the UDP log of this run (none with --no-logger)
             if stop_rec:
                 run_rec['pi_stop'] = stop_rec
@@ -1455,6 +1478,9 @@ def main(argv=None):
                     help='lượt S06: chạy tools/s06_logger.py (--profile, --duration) thay agv_logger; mặc định plant '
                          f'trước, logger sau {S06_LOGGER_AFTER_S} s; logger-first: logger trước, plant sau '
                          f'{S06_PLANT_AFTER_S} s (T5); --steps của lượt ≥ (GIÂY + {S06_PLANT_MARGIN_S}) × 1000')
+    ap.add_argument('--s06-serial', metavar='CỔNG_PI', default=None,
+                    help='lượt S06: s06_logger đọc log ESP32 qua cổng serial này trên Pi (cáp CH343, firmware AGV '
+                         'fix/s06-log-uart) thay UDP 5005/5007 (CODE 02/12 "A + C")')
     ap.add_argument('--expect-h7', metavar='SHA',
                     help='commit H7 phải chạy (tiền tố SHA): chờ dòng #fw của H7 (tối đa 11 s) trước lượt đầu; '
                          'khác SHA, dirty=1 hay không có thì dừng mã 2; lượt có #fw H7 khác thì không sạch')

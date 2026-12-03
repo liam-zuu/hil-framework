@@ -72,6 +72,9 @@ import s06_esp32_check as chk   # noqa: E402
 import s06_stream as stm        # noqa: E402
 
 MIN_PAIRS = 3                 # ít nhất 3 cặp mới khớp affine có phần dư
+# Spec S06 TS-1 (sau khóa, 03/12; Liam ở THESIS "Duyệt, áp", gốc 90bd5a08f, §4.1 dòng δ_sync): delta_sync_isr_us ≤ 250 µs
+# (luật ¼ áp cho biên APPLY_MAX_US = 1 ms của s06_z8_check); vượt thì mã 3 (a) chua_ket_luan
+DELTA_SYNC_ISR_MAX_US = 250.0
 MATCH_TOL_US = 3000.0         # cửa sổ ghép quanh giờ dự đoán (≪ 50 ms, khoảng cách nhỏ nhất của cạnh)
 REFIT_EVERY = 20
 ANCHOR_MAX_US = 40_000.0      # độ rộng khoảng kẹp tối đa: + 2·MATCH_TOL_US vẫn < 50 ms (khoảng cách cạnh nhỏ nhất)
@@ -100,11 +103,31 @@ def pi_marks(z) -> Tuple[np.ndarray, np.ndarray]:
     return (p0 + p1) / 2000.0, (p1 - p0) / 2000.0
 
 
-def esp_marks(events, run: Optional[int] = None) -> np.ndarray:
-    """Giờ ESP32 (µs) của các cạnh M theo gseq; `events` = kết quả s06_esp32_check.parse_events."""
+GLITCH_US = 1000.0  # S06 03/12: hai cạnh lên M cách nhau < 1 ms là xung nhiễu trên dây Pi GPIO17 → ESP32 GPIO38
+
+
+def drop_glitches(t: np.ndarray, gap_us: float = GLITCH_US) -> Tuple[np.ndarray, int]:
+    """Bỏ cạnh M cách cạnh giữ lại trước nó dưới gap_us, giữ cạnh đầu; trả (giờ giữ lại, số cạnh bỏ).
+    S06 03/12 (run03 47 µs, run06 335 µs, run01, run01b): ESP32 chỉ bắt cạnh lên của GPIO38 (s06_load.c
+    GPIO_INTR_POSEDGE) và có thêm một cạnh lên, mức 1, trong lúc Pi còn giữ chân cao (~420 µs mỗi marker):
+    chân sụt rồi lên lại (nhiễu dây). Pi không phát hai marker cách nhau dưới khoảng cách cạnh nhỏ nhất
+    (50 ms, MATCH_TOL_US), nên cạnh cách < 1 ms không thể là một marker riêng."""
+    keep, last = [], None
+    for x in t:
+        if last is not None and x - last < gap_us:
+            continue
+        keep.append(x)
+        last = x
+    return np.array(keep, dtype=np.float64), len(t) - len(keep)
+
+
+def esp_marks(events, run: Optional[int] = None, with_dropped: bool = False):
+    """Giờ ESP32 (µs) của các cạnh M theo gseq, đã bỏ xung nhiễu < GLITCH_US (drop_glitches); `events` = kết quả
+    s06_esp32_check.parse_events. with_dropped: trả (giờ, số cạnh bỏ)."""
     rows = sorted((r for r in events['T3'] if r['src'] == 'M' and (run is None or r['run'] == run)),
                   key=lambda r: r['gseq'])
-    return np.array([r['t_us'] for r in rows], dtype=np.float64)
+    t, n_drop = drop_glitches(np.array([r['t_us'] for r in rows], dtype=np.float64))
+    return (t, n_drop) if with_dropped else t
 
 
 def read_commands(path: str) -> List[Tuple[int, str]]:
@@ -345,6 +368,8 @@ def verdict(s: dict) -> Tuple[int, str]:
         return 1, ''
     if s['delta_sync_us'] is None:
         return 3, 'thieu_bang_chung'
+    if s['delta_sync_isr_us'] > DELTA_SYNC_ISR_MAX_US:     # spec S06 TS-1 (§4.1 dòng δ_sync)
+        return 3, 'chua_ket_luan'
     return 0, ''
 
 
@@ -366,7 +391,7 @@ def main(argv=None) -> int:
         if not raw:
             raise ValueError(f'{a.esp32_events}: không có dòng nào')
         ev = chk.parse_events(raw)
-        e = esp_marks(ev, a.run)
+        e, n_glitch = esp_marks(ev, a.run, with_dropped=True)
         if len(e) and np.any(np.diff(e) <= 0):
             raise ValueError('giờ ESP32 của cạnh M không tăng (ESP32 khởi động lại giữa file?): chọn --run')
         cap = a.capture or os.path.join(os.path.dirname(os.path.abspath(a.esp32_events)), 'capture.yaml')
@@ -388,11 +413,14 @@ def main(argv=None) -> int:
     ma, ly = verdict(s)
     res = {k: v for k, v in s.items() if not k.startswith('_')}
     res.update(run=a.run, frames=a.frames, esp32_events=a.esp32_events, loop_cal=cal, ma=ma, ly_do=ly or None,
+               esp_glitch_dropped=n_glitch, glitch_us=GLITCH_US,
                frames_abs=os.path.abspath(a.frames), esp32_events_abs=os.path.abspath(a.esp32_events))   # S6K5-02
     if os.path.dirname(os.path.abspath(a.out)):
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)   # dry run 02/12: cham/ not made yet
     with open(a.out, 'w', encoding='utf-8') as f:
         json.dump(res, f, ensure_ascii=False, indent=1, default=str)
+    if n_glitch:
+        print(f'bỏ {n_glitch} cạnh M ESP32 cách cạnh trước < {GLITCH_US:.0f} µs (xung nhiễu dây đánh dấu)')
     print(f"cạnh Pi {s['n_pi']}, cạnh ESP32 {s['n_esp']}, cặp {s['n_pairs']}" +
           (f"; {s['problem']}" if s['problem'] else ''))
     if cal is not None and not cal['ok']:

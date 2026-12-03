@@ -188,6 +188,9 @@ def encoder_windows(reads, t_fr, t_chg, raw, grid0, lo, hi, apply_max_us=APPLY_M
     """reads: t5s.Reads (ESP32 µs); t_fr: frame start times on the ESP32 clock (+ delay; len n+1); t_chg: the same
     without the delay (when the frame was sent); raw: int16 ω per frame (n, 4). Rows per (window, wheel)."""
     eff = omega_eff(raw)
+    # S06 03/12 (run05, run05b T6): the first window starts at or after the first read of the run, as the last one
+    # ends at or before the last read (S6G-4); before the first read the firmware has not read the encoder yet
+    lo = max(lo, float(reads.tb[0]))
     k0 = int(np.ceil((lo - grid0) / ENC_WIN_US))
     k1 = int(np.floor((hi - grid0) / ENC_WIN_US))
     ks = np.arange(k0, max(k1, k0))
@@ -499,8 +502,11 @@ def run_cfg(path, marks):
     return None
 
 
-def imu_check(j_rows, grid0, lo, hi, f_hz):
-    """T4 (2) on the scope: per 1 s window every kind in [f-1, f+1]; gyro gap <= T_age (with the neighbours)."""
+def imu_check(j_rows, grid0, lo, hi, f_hz, logger_first=False):
+    """T4 (2) on the scope: per 1 s window every kind in [f-1, f+1]; gyro gap <= T_age (with the neighbours).
+    logger_first (S06 03/12 run07b T3b): the scope starts at the first Pi frame and the H7 sends no report before
+    frames come, so there is no report before lo: the gap from lo to the first report is scored as a gap (hướng dẫn
+    buổi S06 mục 4 bảng "Mốc đầu": "khoảng frame Pi đầu → report IMU đầu có công cụ chấm"), not missing evidence."""
     k0 = int(np.ceil((lo - grid0) / IMU_WIN_US))
     k1 = int(np.floor((hi - grid0) / IMU_WIN_US))
     wins = list(range(k0, max(k1, k0)))
@@ -517,6 +523,8 @@ def imu_check(j_rows, grid0, lo, hi, f_hz):
     if inside:
         i0, i1 = max(inside[0] - 1, 0), min(inside[-1] + 1, len(g) - 1)
         seg = g[i0:i1 + 1]
+        if logger_first and seg[0] > lo:
+            seg = [lo] + seg
         edges_known = seg[0] <= lo and seg[-1] >= hi
         gap_max = max((b - a for a, b in zip(seg, seg[1:])), default=None)
     t_age = T_AGE_PERIODS * 1e6 / f_hz
@@ -700,7 +708,7 @@ def analyse(z, events, h7_log, affine, test='heavy', run=None, delay_us=0.0, app
                            'hai bộ đếm')
     if 'imu' in tasks and f_hz:
         _, j_rows = read_s_j(events)
-        imu_sum, imu_rows = imu_check(j_rows, t_start, lo, hi, f_hz)
+        imu_sum, imu_rows = imu_check(j_rows, t_start, lo, hi, f_hz, logger_first=logger_first)
         out['imu'] = imu_sum
         if imu_sum['windows_bad']:
             fails.append(f"IMU: {imu_sum['windows_bad']}/{imu_sum['windows']} cửa sổ 1 s ngoài [f − 1; f + 1]")
