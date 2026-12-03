@@ -48,6 +48,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -119,6 +120,17 @@ E_DUT_FW = 5       # DUT reported dirty or unexpected firmware during RUN
 # level 2 = SIGKILL to the group. A run ends only once its whole group is gone (_reap_group).
 STOP_TERM_S = 5.0   # [ĐỀ XUẤT]
 STOP_KILL_S = 3.0   # [ĐỀ XUẤT]
+# S06 T9 (spec S06 line 135, Z17; CODE 04/12 local_6051a2db, Liam 04/12 'phải làm chứ'): with --stop-udp, the first
+# STOP of a run also sends 'STOP <reason>' to the DUT's s06_load command port, so the DUT ends its run with
+# '#run_end ... reason=<reason>'; every copy is recorded in meta.json 'stop_udp' with t_mono_us =
+# time.monotonic_ns() // 1000 taken right before sendto (the clock of tools/s06_logger.py t_rx_us, so
+# tools/s06_t9_check.py ack measures STOP written -> '#run_end' received <= 100 ms). reason: the source of the
+# run (panel / web; the STOP button is not told apart, T9 scores panel runs only, Q5), 'dut_fw' for the firmware
+# check, 'shutdown' for the daemon stop. Copies against UDP loss; s06_load answers a STOP when idle with
+# '#ack ... why=idle' and changes nothing.
+S06_CMD_PORT = 5011            # s06_load.c S06_CMD_PORT
+STOP_UDP_COPIES = 3            # [ĐỀ XUẤT]
+STOP_UDP_GAP_S = 0.1           # [ĐỀ XUẤT] between copies (the ACK counts from the first)
 REAP_S = 3.0        # after the owner exits: the group's last processes get this long, then SIGKILL
 SHUTDOWN_S = 12.0   # daemon stop (Ctrl+C, systemd; TimeoutStopSec 15): wait this long for the run
 LOGGER_READY_S = 3.0
@@ -154,6 +166,16 @@ def _expected_sha(value: str) -> str:
     if not _SHA12.fullmatch(value):
         raise argparse.ArgumentTypeError('expected 12 hexadecimal digits')
     return value.lower()
+
+
+def parse_stop_udp(text: str) -> Tuple[str, int]:
+    """--stop-udp IP[:PORT] -> (IPv4, port); the port defaults to S06_CMD_PORT. ValueError if malformed."""
+    host, sep, port = str(text).partition(':')
+    ip = str(ipaddress.IPv4Address(host))
+    n = int(port) if sep else S06_CMD_PORT
+    if not 0 < n < 65536:
+        raise ValueError(f'--stop-udp port {n}')
+    return ip, n
 
 
 def _query_dut(ip: str) -> dict:
@@ -365,7 +387,8 @@ class HilDaemon:
                  stop_fn: Callable = _posix_stop, clock: Callable[[], float] = time.monotonic,
                  busy_check: Callable[[Optional[int]], bool] = other_run_hil_running,
                  dut_reset_gpio: int = DUT_RESET_GPIO, dut_ip: Optional[str] = None,
-                 expect_dut: Optional[str] = None):
+                 expect_dut: Optional[str] = None, stop_udp: Optional[str] = None,
+                 udp_sendto: Optional[Callable[[bytes, Tuple[str, int]], None]] = None):
         self.tests = list(tests) if tests is not None else panel_tests(mock)
         self.reset_index = next((i for i, (name, _) in enumerate(self.tests) if name == RESET_DUT),
                                 pp.PROFILE_NONE)
@@ -373,6 +396,8 @@ class HilDaemon:
         self.dut_reset_gpio = dut_reset_gpio
         self.dut_ip = str(ipaddress.IPv4Address(dut_ip)) if dut_ip is not None else None
         self.expect_dut = _expected_sha(expect_dut) if expect_dut is not None else None
+        self.stop_udp = parse_stop_udp(stop_udp) if stop_udp else None     # (ip, port) or None
+        self._udp_sendto = udp_sendto
         self.sha_state = pp.SHA_UNKNOWN if self.expect_dut or self.dut_ip else pp.SHA_NONE
         self.dut_sha = self.dut_env = self.note = ''
         self.run_source = ''                         # 'panel' / 'web' of the current or last run
@@ -671,15 +696,15 @@ class HilDaemon:
             with self._lock:
                 self._meta['logger'] = info
 
-    def stop(self) -> int:
+    def stop(self, source: Optional[str] = None) -> int:
         with self._lock:
             if self.state == pp.ST_ERROR:          # STOP acknowledges the fault
                 self._enter(pp.ST_IDLE)
                 self.error_code, self.error_text = 0, ''
                 return pp.RES_OK
-            return self._stop_run()
+            return self._stop_run(source)
 
-    def _stop_run(self) -> int:
+    def _stop_run(self, source: Optional[str] = None) -> int:
         if self.state not in pp.ST_ACTIVE:
             return pp.RES_NOT_IDLE
         if self.proc is None:                      # logger readiness, before the plant starts
@@ -689,6 +714,7 @@ class HilDaemon:
         if self._t_stop is not None:
             return pp.RES_OK                       # STOP again: the existing timer escalates
         self._t_stop = self.clock()
+        self._send_stop_udp(source or self.run_source or 'panel')
         try:
             threading.Thread(target=self._escalate, args=(self.proc,), name='stop-escalate', daemon=True).start()
         except RuntimeError:                       # Sol WEB-4: no thread left: still send STOP now,
@@ -843,7 +869,7 @@ class HilDaemon:
         if self.proc is not None and self.sha_state in (pp.SHA_DIRTY, pp.SHA_MISMATCH):
             self._fw_error = 'DUT FW dirty' if self.sha_state == pp.SHA_DIRTY else 'DUT FW wrong'
             self.error_code, self.error_text = E_DUT_FW, self._fw_error
-            self._stop_run()
+            self._stop_run('dut_fw')
 
     # ── H7 check while idle ───────────────────────────────────────────────
     def probe_h7(self, steps: int = 1500, timeout_s: float = 30.0, during=None, reserved: bool = False) -> bool:
@@ -945,6 +971,42 @@ class HilDaemon:
             return pp.RES_FAILED                   # effect unknown
         return pp.RES_OK
 
+    def _send_stop_udp(self, reason: str) -> None:
+        """Lock held, first STOP of a run: 'STOP <reason>' to --stop-udp, the first copy now (before the SIGINT),
+        the others from a thread; each recorded in meta.json 'stop_udp' (t_mono_us before sendto, sent, err)."""
+        if self.stop_udp is None:
+            return
+        text = f'STOP {reason}'
+        rec = self._meta.setdefault('stop_udp', [])
+        self._udp_copy(text, rec)
+        if STOP_UDP_COPIES > 1:
+            try:
+                threading.Thread(target=self._udp_more, args=(text, rec), name='stop-udp', daemon=True).start()
+            except RuntimeError:
+                pass                               # no thread left: the first copy went
+        self._write_meta()
+
+    def _udp_copy(self, text: str, rec: list) -> None:
+        t = time.monotonic_ns() // 1000
+        try:
+            if self._udp_sendto is not None:
+                self._udp_sendto(text.encode('ascii'), self.stop_udp)
+            else:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                    sk.sendto(text.encode('ascii'), self.stop_udp)
+            rec.append(dict(t_mono_us=t, text=text, to=f'{self.stop_udp[0]}:{self.stop_udp[1]}', sent=True))
+        except OSError as exc:
+            rec.append(dict(t_mono_us=t, text=text, to=f'{self.stop_udp[0]}:{self.stop_udp[1]}', sent=False,
+                            err=str(exc)))
+
+    def _udp_more(self, text: str, rec: list) -> None:
+        for _ in range(STOP_UDP_COPIES - 1):
+            time.sleep(STOP_UDP_GAP_S)
+            with self._lock:
+                self._udp_copy(text, rec)
+                if self.run_dir is not None and self._meta.get('stop_udp') is rec:
+                    self._write_meta()
+
     def _escalate(self, proc) -> None:
         """Timer thread from the first STOP (PPI-1): soft STOP may not end the run (child hung,
         handler not installed, plant stuck), so level 1 after stop_term_s and level 2 after
@@ -1001,7 +1063,7 @@ class HilDaemon:
             active = self.state in pp.ST_ACTIVE
             logger = self._logger_proc
         if active:
-            self.stop()
+            self.stop('shutdown')
         if logger is not None and logger.poll() is None:
             # Sol PDS-3: the logger closes in parallel with the run, not after it (its own stop
             # chain starts only at the end of the run and could outlast wait_s)
@@ -1256,6 +1318,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help='BCM GPIO wired to DUT EN for RESET DUT (-1 = no wire)')
     ap.add_argument('--dut-ip', type=ipaddress.IPv4Address, help='DUT IPv4 for firmware queries and strict UDP logging')
     ap.add_argument('--expect-dut', type=_expected_sha, help='expected DUT firmware SHA (12 hex digits)')
+    ap.add_argument('--stop-udp', type=parse_stop_udp, default=None, metavar='IP[:PORT]',
+                    help=f'S06 T9: the first STOP of a run also sends "STOP <reason>" to this DUT (s06_load, port '
+                         f'{S06_CMD_PORT}); recorded in meta.json stop_udp')
     ap.add_argument('--lock-dir', default=os.path.expanduser('~/.hil_panel_locks'),
                     help='lock folder: one daemon per account and folder (never change it in use)')
     # panel web (contract web-hil-v1, web_link.py): off unless --web-port is given
@@ -1300,7 +1365,8 @@ def main(argv=None) -> int:
     with pp._FileLock(os.path.join(a.lock_dir, 'hil_daemon.lock'), timeout_s=0.5), \
             pp._FileLock(a.epoch_file + '.owner', timeout_s=0.5):
         daemon = HilDaemon(a.runs_dir, ctrl=a.ctrl, mock=a.mock, dut_reset_gpio=a.dut_reset_gpio,
-                           dut_ip=a.dut_ip, expect_dut=a.expect_dut)
+                           dut_ip=a.dut_ip, expect_dut=a.expect_dut,
+                           stop_udp=None if a.stop_udp is None else f'{a.stop_udp[0]}:{a.stop_udp[1]}')
         web = None
         try:
             web = make_web(a, daemon)              # inside the cleanup (Sol WEB-1: Ctrl+C at start-up)
