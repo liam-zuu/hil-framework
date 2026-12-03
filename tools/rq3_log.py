@@ -1064,7 +1064,12 @@ def _recompute(gate: dict, platform: Optional[str] = None, so_do=None) -> dict:
                 qs = gate_c8.check_q_so_do(gate[c].get('q_so_do'), gate[c], f'gate {c}', lb is not None)
             except gate_c8.GateFileError as exc:
                 raise LogError(str(exc))
-            if lb is not None and (qs['nut'] >= lb['n_nut'] or qs['nut'] < 0 or lb['hong_nut'][qs['nut']]):
+            if lb is not None and qs['nut'] is None:
+                # no node scored (c8b_luoi.combine: q_so_do null, chua_ket_luan); L197 04/12: only when every node is
+                # lost (the run is then hong_he_do, viol_before_problem)
+                if not all(lb['hong_nut']):
+                    raise LogError(f'gate {c} q_so_do.nut None: null only when every grid node is lost')
+            elif lb is not None and (qs['nut'] >= lb['n_nut'] or qs['nut'] < 0 or lb['hong_nut'][qs['nut']]):
                 raise LogError(f'gate {c} q_so_do.nut {qs["nut"]!r}: a scored node of the grid (not lost)')
             st = gate_c8.so_do_state(qs['q_chung'], qs['q'], union[3], thr)
             if st != gate[c].get('state'):

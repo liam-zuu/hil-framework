@@ -731,8 +731,13 @@ def check_q_so_do(x, b: dict, w: str, grid: bool) -> dict:
     on a grid the block holds the maxima over the nodes and q_so_do the middle node's, so this is checked per node)."""
     if not isinstance(x, dict) or set(x) != set(SO_DO_KEYS):
         raise GateFileError(f'{w}.q_so_do {x!r}: an object {{nut, q, q_chung}} (SD1-3)')
-    if not ((type(x['nut']) is int) if grid else (x['nut'] is None)):     # SD1-3: null, nothing else, without a grid
-        raise GateFileError(f'{w}.q_so_do.nut {x["nut"]!r}: a node index on a C8b grid, null without one')
+    # SD1-3: null, nothing else, without a grid. On a grid a node index, or null with q, q_chung null when no node is
+    # scored (c8b_luoi.combine: nut_giua None; L197 04/12: so_do at every floor figure-8 level brought this case to
+    # every lost grid; the caller checks that no node is scored)
+    no_node = grid and x['nut'] is None and x.get('q') is None and x.get('q_chung') is None
+    if not (((type(x['nut']) is int) or no_node) if grid else (x['nut'] is None)):
+        raise GateFileError(f'{w}.q_so_do.nut {x["nut"]!r}: a node index on a C8b grid (null with q, q_chung null '
+                            'when no node is scored), null without one')
     for k in ('q', 'q_chung'):
         if x[k] is not None and not _fin(x[k]):
             raise GateFileError(f'{w}.q_so_do.{k} {x[k]!r}: null or a finite number')

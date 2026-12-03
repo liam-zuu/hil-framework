@@ -84,7 +84,9 @@ def test_builds_config_on_real_run(tmp_path):
     # the scored node carries them (rq3_log end, gate_file_problem)
     g = gate_c8.read_gate_c8(str(GATE))
     assert cfg['so_do'] == dict(dieu=list(g.run_so_do('O1-F02', 'HW', 'screen', 'A-LADRC')), sha256=sha(GATE))
-    assert cfg['so_do']['dieu'] == ['g2', 'g3', 'g5']
+    # L197 (Liam 04/12, O1 v11.48 2b): G2-G5 by q on the floor at every figure-8 level, whatever the gate file;
+    # was ['g2', 'g3', 'g5'] (the mask of 21f05e2)
+    assert cfg['so_do']['dieu'] == ['g2', 'g3', 'g4', 'g5']
     import c7_nhanh
     c7_nhanh.load_config(str(d / 'cau_hinh.json'))
     assert not list(d.glob('*.tmp'))

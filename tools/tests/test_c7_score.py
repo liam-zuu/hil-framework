@@ -1630,7 +1630,8 @@ def test_v11_33_tick_branch_value_checked(tmp_path):
 # ---------------------------------------------------------------- O1 v11.33 3.5 (OG2-3): report-only conditions and R2V-4
 def test_code_23_11_so_do_condition_violates_before_t1_by_q(tmp_path):
     """CODE 23/11 (3): before t1 a so_do condition (rule 2b by the measured value; report only and not looked at
-    before) violates when q_k is above the threshold, the others when lo_k is; G4 is never so_do."""
+    before) violates when q_k is above the threshold, the others when lo_k is; G4 so_do too since L197 (Liam 04/12,
+    O1 v11.48 2b; was 'G4 is never so_do'), G1 never."""
     n = 4
     lo = {c: np.zeros(n) for c in cs.o1_gate.MEASURED}
     q = {c: np.zeros(n) for c in cs.o1_gate.MEASURED}
@@ -1646,8 +1647,10 @@ def test_code_23_11_so_do_condition_violates_before_t1_by_q(tmp_path):
     assert cs.certain_violations(lo, mask, frozenset({'g3', 'g5'}), q, hi) == ['g3']
     with pytest.raises(ValueError, match='per-frame q'):
         cs.certain_violations(lo, mask, frozenset({'g5'}))
-    with pytest.raises(ValueError, match='so_do'):
-        run(tmp_path, so_do=frozenset({'g4'}), so_do_sha='a' * 64)
+    q['g4'][3], hi['g4'][3] = 0.11, 0.12                   # L197: a so_do G4 violates by q as G2, G3, G5
+    assert cs.certain_violations(lo, mask, frozenset({'g3', 'g4'}), q, hi) == ['g3', 'g4']
+    with pytest.raises(ValueError, match='so_do'):         # L197: g1 is the condition never decided by q (was g4)
+        run(tmp_path, so_do=frozenset({'g1'}), so_do_sha='a' * 64)
     with pytest.raises(ValueError, match='so-do-sha'):
         run(tmp_path, so_do=frozenset({'g3'}))
 

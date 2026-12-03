@@ -1652,7 +1652,9 @@ def test_gc6_7_g5_f08_needs_no_liam_choice_and_holds_off_the_gate_levels(tmp_pat
     with pytest.raises(GC.GateFileError, match='not needed'):
         GC.so_do_of('O1-F08', uh, {'g5': dict(chon='quyet')})
     gf = GC.read_gate_c8(_write(tmp_path, GC.fake_gate(('O1-F05',))))      # F08 not a gate level
-    assert gf.run_so_do('O1-F08', 'HW', 'final', 'A-PID') == ('g5',)
+    # L197 (Liam 04/12, O1 v11.48 2b): a floor run of the figure 8 decides G2-G5 by q, also at F08 when F08 is no
+    # gate level; was ('g5',) under GC6-7 alone
+    assert gf.run_so_do('O1-F08', 'HW', 'final', 'A-PID') == ('g2', 'g3', 'g4', 'g5')
     assert gf.run_so_do('O1-F08', 'SIM', 'script', 'B-chung') == ()
     assert gf.run_so_do('O1-K1', 'HW', 'final', 'A-PID') == ()
 
@@ -3123,7 +3125,9 @@ def test_code_23_11_apply_so_do_three_branch_kept_and_outcome_by_q():
 
 def test_code_23_11_apply_so_do_refuses():
     g = _gate_v32()
-    for args, msg in [((g, ['g4'], 'O1-F08', 'a' * 64), 'so_do'), ((g, ['g5', 'g5'], 'O1-F08', 'a' * 64), 'so_do'),
+    # L197 (Liam 04/12, O1 v11.48 2b): g4 is a so_do condition on the floor now, so the refused condition is g1 (never
+    # decided by q); was ['g4']
+    for args, msg in [((g, ['g1'], 'O1-F08', 'a' * 64), 'so_do'), ((g, ['g5', 'g5'], 'O1-F08', 'a' * 64), 'so_do'),
                       ((g, ['g5'], '', 'a' * 64), 'level'), ((g, ['g5'], 'O1-F08', 'A' * 64), 'gate_file_sha256'),
                       ((dict(g, report_only=['g5']), ['g5'], 'O1-F08', 'a' * 64), 'report only is no rule'),
                       ((dict(g, version='gate_v3.4'), ['g5'], 'O1-F08', 'a' * 64), 'gate version')]:
@@ -3298,8 +3302,10 @@ def test_sd1_3_q_so_do_required_and_bounded():
     cols = rl.gate_columns(a, 'a' * 64)
     back = rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08'))
     rl._recompute(back, 'HW', ('g5',))
+    # L197 report columns (REPORT_U_COLS): the q cells emptied, so the cach_nguong cell (THRESHOLD - q) is empty too,
+    # else gate_from_row refuses that cell before the undefined-q check tested here
     back = rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08', g5_so_do_q='', g5_so_do_q_chung='',
-                                 g5_state='chua_ket_luan'))
+                                 g5_state='chua_ket_luan', g5_cach_nguong=''))
     with pytest.raises(rl.LogError, match='is undefined'):
         rl._recompute(back, 'HW', ('g5',))
     # SD1-1: frames not all defined, no frame data (o1_gate block): q unknown, chua_ket_luan, never khong_dat
