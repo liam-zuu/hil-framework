@@ -71,6 +71,10 @@ def test_traction_step_brake_matches_dc_step():
     p = MecanumParams()
     p.mu_hd = np.zeros(4)           # no traction torque: the wheels see motor and friction only
     p.slip_nsub = 1
+    # Floor load off (03/12, feat/plant-truot-cheo): it is 'traction'-only by design (absent lifted), and this test
+    # compares the brake arithmetic of the two branches. Before: no such lines (no floor load existed).
+    p.floor_Tc = np.zeros(4)
+    p.floor_b = np.zeros(4)
     lifted = _lifted(True)
     u = np.array([0.0, 0.0, 0.0, 0.5])
     xt = _traction_step(_x(W0), u, p, 0.001)
