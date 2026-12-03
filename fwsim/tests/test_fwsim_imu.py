@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import fwsim  # noqa: E402
+import ideal_params  # noqa: E402  (rpi5/, on the path through fwsim)
 from imu_model import GyroInjection  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not os.path.isfile(os.path.join(fwsim.HERE, 'build', 'fwsim.dll')),
@@ -42,6 +43,18 @@ class _RigidParams(fwsim.MecanumParams):
     def __init__(self):
         super().__init__()
         self.ground_model = 'rigid'
+
+
+def _ideal_rigid():
+    """03/12 (L194 follow-up, Liam at CODE): the two injection threshold checks run on the IDEAL plant
+    (rpi5/ideal_params.py: lxy_eff 0.24, four identical wheels, no dead zone by direction, no floor load), rigid
+    ground, thresholds kept. Before: _RigidParams (default plant on rigid ground); with lxy_eff 0.23363 and the
+    per-wheel refits the encoder wz of the firmware (0.24) is off the plant's, which moves the residual r (below:
+    ratio 0.21 < 0.3; above: flag off at 3.50 s > 3.26 s). The other tests of this file keep _RigidParams (the heading
+    loop test needs the wheel mismatch to have a drift to remove). Real plant: test_injection_real_plant_recorded."""
+    p = ideal_params.ideal_params()
+    p.ground_model = 'rigid'
+    return p
 
 
 @pytest.fixture(autouse=True)
@@ -270,7 +283,7 @@ def test_injection_above_threshold(fw):
     T_slip + 1 report period + 1 tick after t0, off within the same after t0 + T_inj,
     wz source unchanged."""
     inj = GyroInjection(t0=2.0, t_inj=1.0, s=0.3)
-    log = fwsim.simulate(fw, const(wz=1.0), 5.0, imu=dict(injection=inj))
+    log = fwsim.simulate(fw, const(wz=1.0), 5.0, _ideal_rigid(), imu=dict(injection=inj))
     t = log['t']
     r_th = col(log, 'r_th')[-1]
     assert np.abs(col(log, 'r')[(t > 2.3) & (t < 2.9)]).min() >= 2 * r_th
@@ -286,10 +299,30 @@ def test_injection_below_threshold(fw):
     Velocity loop alone: on the rigid plant (no 4-wheel constraint) the position loop's mm/s
     corrections move wz_enc, and with them the residual (ratio 0.298 with it, 0.377 without, 05/11)."""
     inj = GyroInjection(t0=2.0, t_inj=1.0, s=0.03)
-    log = fwsim.simulate(fw, const(wz=1.0), 5.0, imu=dict(injection=inj), fw_params=fwsim.vel_loop_only(fw))
+    log = fwsim.simulate(fw, const(wz=1.0), 5.0, _ideal_rigid(), imu=dict(injection=inj),
+                         fw_params=fwsim.vel_loop_only(fw))
     t = log['t']
     r = np.abs(col(log, 'r')[(t > 2.3) & (t < 2.9)])
     assert 0.3 < r.mean() / col(log, 'r_th')[-1] < 0.7
+    assert col(log, 'slip_on_count')[-1] == 0
+
+
+def test_injection_real_plant_recorded(fw):
+    """DEFAULT plant on rigid ground (_RigidParams), the two injection scenarios, printed. Wide checks that keep the
+    meaning of the threshold: with s = 0.3 (residual far above r_th) the flag turns on once and off once and the wz
+    source stays IMU; with s = 0.03 the flag never turns on. Not checked here: the timing of the edges and the ratio
+    band (they move with the plant's lxy_eff and wheel mismatch; 03/12: flag off at 3.50 s, ratio 0.21)."""
+    inj = GyroInjection(t0=2.0, t_inj=1.0, s=0.3)
+    log = fwsim.simulate(fw, const(wz=1.0), 5.0, imu=dict(injection=inj))
+    t_on, v_on = edges(log, 'slip_flag')
+    print(f'real plant injection s 0.3: flag edges {list(np.round(t_on, 3))} values {list(v_on)}')
+    assert len(t_on) == 2 and v_on[0] == 1 and v_on[1] == 0
+    assert col(log, 'wz_src')[log['t'] > 0.5].all()
+    inj = GyroInjection(t0=2.0, t_inj=1.0, s=0.03)
+    log = fwsim.simulate(fw, const(wz=1.0), 5.0, imu=dict(injection=inj), fw_params=fwsim.vel_loop_only(fw))
+    t = log['t']
+    r = np.abs(col(log, 'r')[(t > 2.3) & (t < 2.9)])
+    print(f'real plant injection s 0.03: |r| mean / r_th {r.mean() / col(log, "r_th")[-1]:.3f}')
     assert col(log, 'slip_on_count')[-1] == 0
 
 

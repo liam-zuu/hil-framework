@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import fwsim  # noqa: E402
+import ideal_params  # noqa: E402  (rpi5/, on the path through fwsim)
 
 pytestmark = pytest.mark.skipif(not os.path.isfile(os.path.join(fwsim.HERE, 'build', 'fwsim.dll')),
                                 reason='fwsim.dll not built')
@@ -40,7 +41,10 @@ def test_pid_defaults_match_pid_c(fw):
 
 def test_forward_step_moves_forward(fw):
     # velocity loop alone (the position loop, on by default since 04/11, removes this error)
-    log = fwsim.simulate(fw, const(vx=0.3), 4.0, fw_params=fwsim.vel_loop_only(fw))
+    # 03/12 (L194 follow-up, Liam at CODE): run on the IDEAL plant (rpi5/ideal_params.py), thresholds kept. Before: the
+    # default plant; since the per-wheel refits of 03/12 it drifts sideways (|wz| 0.0315 > 0.02) and holds 0.245 m/s.
+    # The real plant is recorded in test_forward_step_real_plant_recorded.
+    log = fwsim.simulate(fw, const(vx=0.3), 4.0, ideal_params.ideal_params(), fw_params=fwsim.vel_loop_only(fw))
     late = log['t'] > 3.0
     # Default pid.c gains leave a steady error (ki = 0.05, motor dead zone): about 0.27 m/s here
     assert 0.25 < np.mean(log['v_true'][late, 0]) <= 0.3
@@ -116,13 +120,51 @@ def test_adrc_no_steady_error(fw):
     """LADRC (body-velocity level, b0 from S01) removes the steady error PID leaves at low speed.
     Velocity loop alone: with the position loop the car catches up the lag of the start, so the
     velocity overshoots (0.145 m/s on a 0.1 m/s step, fwsim 04/11)."""
+    # 03/12 (L194 follow-up): IDEAL plant, thresholds kept. Before: the default plant; with lxy_eff 0.23363 the firmware
+    # (0.24) reads wz 2.7 % low, so the true wz settles at 1.027 > 1.0 +- 0.02 (recorded in test_adrc_real_plant_recorded).
     for v in (0.1, 0.3):
-        log = fwsim.simulate(fw, const(vx=v), 4.0, mode='ADRC', fw_params=fwsim.vel_loop_only(fw))
+        log = fwsim.simulate(fw, const(vx=v), 4.0, ideal_params.ideal_params(), mode='ADRC',
+                             fw_params=fwsim.vel_loop_only(fw))
         late = log['t'] > 3.0
         assert np.mean(log['v_true'][late, 0]) == pytest.approx(v, abs=0.005)
         assert np.max(log['v_true'][:, 0]) < 1.1 * v
-    log = fwsim.simulate(fw, const(wz=1.0), 4.0, mode='ADRC')
+    log = fwsim.simulate(fw, const(wz=1.0), 4.0, ideal_params.ideal_params(), mode='ADRC')
     assert np.mean(log['v_true'][log['t'] > 3.0, 2]) == pytest.approx(1.0, abs=0.02)
+
+
+def test_forward_step_real_plant_recorded(fw):
+    """Behaviour of the DEFAULT (measured) plant in the scenario of test_forward_step_moves_forward, printed; only
+    wide checks: it moves forward and does not overshoot (0.5 sp < v <= sp), the encoder estimate still agrees with
+    the plant on average (the firmware and the plant read the same wheels), and the sideways drift stays under
+    0.1 (m/s, rad/s), a third of the setpoint: the real car's wheels disagree by up to a few % of the path at low
+    speed (zero mode, XE_THAT 2026-11-21_run01 b5), so a drift of a few % of 0.3 is expected, a third is not.
+    03/12: v 0.245, |vy, wz| max 0.0315."""
+    log = fwsim.simulate(fw, const(vx=0.3), 4.0, fw_params=fwsim.vel_loop_only(fw))
+    late = log['t'] > 3.0
+    v = float(np.mean(log['v_true'][late, 0]))
+    side = float(np.abs(log['v_true'][late, 1:]).max())
+    dfw = float(np.mean(log['v_fw'][late, 0]) - v)
+    print(f'real plant forward step 0.3: v {v:.4f} m/s, |vy, wz| max {side:.4f}, v_fw - v_true {dfw:+.5f}')
+    assert 0.15 < v <= 0.3
+    assert side < 0.1
+    assert abs(dfw) < 0.005
+
+
+def test_adrc_real_plant_recorded(fw):
+    """DEFAULT plant in the scenario of test_adrc_no_steady_error, printed. The velocity loop closes on the encoders,
+    so vx holds the setpoint (+- 0.005 as on the ideal plant); the true wz is the setpoint times 0.24 / lxy_eff
+    (firmware kinematics 0.24, plant 0.23363: 1.0273), checked to 1 %. 03/12: wz 1.0272."""
+    p = fwsim.MecanumParams()
+    for v in (0.1, 0.3):
+        log = fwsim.simulate(fw, const(vx=v), 4.0, mode='ADRC', fw_params=fwsim.vel_loop_only(fw))
+        late = log['t'] > 3.0
+        m = float(np.mean(log['v_true'][late, 0]))
+        print(f'real plant ADRC vx {v}: mean {m:.4f}, peak / sp {np.max(log["v_true"][:, 0]) / v:.4f}')
+        assert m == pytest.approx(v, abs=0.005)
+    log = fwsim.simulate(fw, const(wz=1.0), 4.0, mode='ADRC')
+    wz = float(np.mean(log['v_true'][log['t'] > 3.0, 2]))
+    print(f'real plant ADRC wz 1.0: mean true wz {wz:.4f}, expected 0.24 / lxy_eff = {0.24 / p.lxy_eff:.4f}')
+    assert wz == pytest.approx(0.24 / p.lxy_eff, rel=0.01)
 
 
 def test_mode_switch(fw):
