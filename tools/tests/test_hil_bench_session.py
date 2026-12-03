@@ -591,6 +591,25 @@ def test_s06_plan_parses_and_refuses():
     assert hb.plan_s06([], plan) == {}
 
 
+def test_s06_no_auto_end_tag_for_the_t9_panel_run():
+    """S06 T9 (Q6, CODE 04/12): the T2 run with the panel is started by hil_bench_session; the Pi ends it with STOP at
+    t_rx(#run_start) + the seconds: s06_logger --no-auto-end. Tags in any order, each once."""
+    plan = _plan('t9=--load-schedule s.csv --steps 620000')
+    for spec in ('t9=heavy,610,no-auto-end', 't9=heavy,610,logger-first,no-auto-end',
+                 't9=heavy,610,no-auto-end,logger-first'):
+        got = hb.plan_s06([spec], plan)['t9']
+        assert got['no_auto_end'] is True and got['logger_first'] == ('logger-first' in spec)
+    assert 'no_auto_end' not in hb.plan_s06(['t9=heavy,610'], plan)['t9']      # other runs: session.json as before
+    for spec in ('t9=heavy,610,no-auto-end,no-auto-end', 't9=heavy,610,auto-end', 't9=heavy,610,'):
+        with pytest.raises(ValueError):
+            hb.plan_s06([spec], plan)
+    s = hb.plan_s06(['t9=heavy,610,no-auto-end'], plan)['t9']
+    c = hb.s06_run_cmd('~/r', 't9', '--load-schedule s.csv --steps 620000', s, '10.0.0.2')
+    assert '--profile heavy --duration 610 --no-auto-end --out ~/r/t9_esp' in c
+    s = hb.plan_s06(['t9=heavy,610'], plan)['t9']
+    assert '--no-auto-end' not in hb.s06_run_cmd('~/r', 't9', '--steps 620000', s, '10.0.0.2')
+
+
 def test_s06_run_cmd_order_and_logger():
     s = dict(profile='heavy', duration=60, logger_first=False)
     c = hb.s06_run_cmd('~/r', 't2', '--steps 70000', s, '192.168.1.181')

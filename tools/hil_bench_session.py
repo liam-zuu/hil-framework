@@ -61,7 +61,7 @@ Dừng Pi giữa lượt (B, cùng lời Liam; bài học run05 b3_kill: `pkill 
 `/proc/PID/cmdline` có `run_hil.py`, không dò theo chuỗi lệnh. Trước phiên và sau mỗi lượt kiểm trên Pi không còn
 `run_hil.py`, `agv_logger.py` (`pgrep -a python3`); còn thì dừng mã 2 và in PID.
 
-Lượt S06 (Liam 15/11, CODE_S06: "Mở rộng hil_bench_session", "Code cả hai"): `--s06 TÊN=PROFILE,GIÂY[,logger-first]`
+Lượt S06 (Liam 15/11, CODE_S06: "Mở rộng hil_bench_session", "Code cả hai"): `--s06 TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end]`
 cho một `--run` chạy `tools/s06_logger.py --esp32 IP --profile PROFILE --duration GIÂY --out <pi-dir>/TÊN_esp` thay
 `agv_logger.py` (IP = `--esp32-ip`, không có thì dòng `Got IP:` ESP32 in ở serial; không có nữa thì dừng mã 2). Mặc
 định plant trước, logger sau 2 s (mẫu `s06_run.sh` buổi thử 15/11); `logger-first`: logger trước, plant sau 4 s (T5,
@@ -788,6 +788,7 @@ def scp(host, remote, local_dir, recursive=False):
 # s06_run_lf.sh: logger first, plant 4 s after). Lesson of that run (NOTES.md mục 3): the plant must outlast the
 # ESP32 run, or the IMU stops and the frames do not cover the run (S38).
 S06_PROFILES = ('zero', 'heavy', 't6', 't3')     # t3: Liam 17/11 CODE_S06 "Hồ sơ t3 riêng (Recommended)"
+S06_TAGS = ('logger-first', 'no-auto-end')     # --s06 NAME=PROFILE,SECONDS[,tag ...]
 S06_LOGGER_AFTER_S = 2          # plant first: the logger starts this long after run_hil.py
 S06_PLANT_AFTER_S = 4           # logger first: run_hil.py starts this long after the logger
 S06_PLANT_MARGIN_S = 10         # [ĐỀ XUẤT CODE_S06]: --steps >= (logger --duration + this) x 1000
@@ -835,7 +836,10 @@ def steps_of(args: str):
 
 
 def plan_s06(specs, plan, gain_query=False):
-    """--s06 TÊN=PROFILE,GIÂY[,logger-first] -> {name: dict(profile, duration, logger_first, steps)}. Raises
+    """--s06 TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end] -> {name: dict(profile, duration, logger_first,
+    steps, no_auto_end)}. no-auto-end (S06 T9, T2 run with the panel; Q6, CODE 04/12: hil_bench_session starts it):
+    s06_logger --no-auto-end, the ESP32 does not end the run by itself, the Pi sends STOP at t_rx(#run_start) +
+    the seconds (spec S06 line 135); key no_auto_end only with the tag. Raises
     ValueError on a run not in --run, a run given twice, a bad profile or duration, run_hil.py args without --steps
     or with fewer than (GIÂY + S06_PLANT_MARGIN_S) x 1000 steps (as run_hil.py's argparse reads them, T3T-9), or
     --gain-query (it reads the agv_logger UDP log)."""
@@ -844,9 +848,11 @@ def plan_s06(specs, plan, gain_query=False):
     for spec in specs:
         name, _, rest = spec.partition('=')
         parts = rest.split(',')
-        if name not in args_of or name in out or len(parts) not in (2, 3) or parts[0] not in S06_PROFILES \
-                or not parts[1].isdigit() or int(parts[1]) <= 0 or (len(parts) == 3 and parts[2] != 'logger-first'):
-            raise ValueError(f'--s06 không hợp lệ: {spec!r} (cần TÊN_LƯỢT=zero|heavy|t6|t3,GIÂY[,logger-first], '
+        tags = parts[2:]
+        if name not in args_of or name in out or len(parts) < 2 or parts[0] not in S06_PROFILES \
+                or not parts[1].isdigit() or int(parts[1]) <= 0 or len(set(tags)) != len(tags) \
+                or not set(tags) <= set(S06_TAGS):
+            raise ValueError(f'--s06 không hợp lệ: {spec!r} (cần TÊN_LƯỢT=zero|heavy|t6|t3,GIÂY[,logger-first][,no-auto-end], '
                              'mỗi lượt một lần, lượt có ở --run)')
         dur = int(parts[1])
         steps = steps_of(args_of[name])
@@ -864,11 +870,12 @@ def plan_s06(specs, plan, gain_query=False):
             raise ValueError(f'--s06 {name}: hồ sơ {parts[0]} cần run_hil.py --marker {want}, có --marker {got}')
         if parts[0] == 't3' and not has_opt(args_of[name], '--omega-schedule'):
             raise ValueError(f'--s06 {name}: hồ sơ t3 cần run_hil.py --omega-schedule <T3_schedule.csv>')
-        if parts[0] == 't3' and len(parts) != 3:
+        if parts[0] == 't3' and 'logger-first' not in tags:
             # T3C-14 (Codex vòng 1): lịch T3 có bậc từ giây 1; plant trước thì bậc đầu chạy khi ESP32 chưa START
             raise ValueError(f'--s06 {name}: hồ sơ t3 cần logger-first (ESP32 bật ngắt PF3 trước bậc đầu)')
-        out[name] = dict(profile=parts[0], duration=dur, logger_first=len(parts) == 3, steps=steps,
-                         marker=want, add_marker=got is None)
+        out[name] = dict(profile=parts[0], duration=dur, logger_first='logger-first' in tags, steps=steps,
+                         marker=want, add_marker=got is None,
+                         **({'no_auto_end': True} if 'no-auto-end' in tags else {}))   # only when given: session.json of other runs unchanged
     return out
 
 
@@ -886,6 +893,7 @@ def s06_run_cmd(pi_dir, name, args, s06, esp_ip, serial=None):
     logger reads the ESP32 log on that Pi serial port (AGV fix/s06-log-uart) instead of UDP 5005/5007."""
     outs = ' '.join(f'{pi_dir}/{name}{s}' for s in ('_esp', '_logger.txt', '_frames.npz'))
     ser = f' --serial {serial}' if serial else ''
+    nae = ' --no-auto-end' if s06.get('no_auto_end') else ''
     if s06.get('add_marker'):
         args = f'{args} --marker {s06["marker"]}'
     guard = (f'mkdir -p {pi_dir} || exit 2; for f in {outs}; do [ -e "$f" ] && {{ echo "s06_pi_exists=$f"; exit 2; }}; '
@@ -893,7 +901,7 @@ def s06_run_cmd(pi_dir, name, args, s06, esp_ip, serial=None):
     hil = (f'cd ~/hil-framework/rpi5 || exit 2; python3 run_hil.py {args} '
            f'--frame-log {pi_dir}/{name}_frames.npz & H=$!; echo $H > {pi_dir}/{name}.pid')
     log = (f'cd ~/hil-framework || exit 2; python3 tools/s06_logger.py --esp32 {esp_ip} --profile {s06["profile"]} '
-           f'--duration {s06["duration"]}{ser} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
+           f'--duration {s06["duration"]}{nae}{ser} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
            f'echo $L > {pi_dir}/{name}_logger.pid')
     if s06['logger_first']:
         return (f'{guard}{log}; sleep {S06_PLANT_AFTER_S}; {hil}; wait $H; RC=$?; '
@@ -1474,10 +1482,11 @@ def main(argv=None):
     ap.add_argument('--boot', action='store_true', help='--imu-static + reset ESP32 bằng RTS trước các lượt')
     ap.add_argument('--run', action='append', default=[], metavar='TÊN=ĐỐI_SỐ', help='đối số run_hil.py của một lượt')
     ap.add_argument('--no-logger', action='store_true', help='không chạy agv_logger trên Pi')
-    ap.add_argument('--s06', action='append', default=[], metavar='TÊN=PROFILE,GIÂY[,logger-first]',
+    ap.add_argument('--s06', action='append', default=[], metavar='TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end]',
                     help='lượt S06: chạy tools/s06_logger.py (--profile, --duration) thay agv_logger; mặc định plant '
                          f'trước, logger sau {S06_LOGGER_AFTER_S} s; logger-first: logger trước, plant sau '
-                         f'{S06_PLANT_AFTER_S} s (T5); --steps của lượt ≥ (GIÂY + {S06_PLANT_MARGIN_S}) × 1000')
+                         f'{S06_PLANT_AFTER_S} s (T5); no-auto-end: ESP32 không tự kết thúc, Pi gửi STOP lúc #run_start + GIÂY (T9); '
+                         f'--steps của lượt ≥ (GIÂY + {S06_PLANT_MARGIN_S}) × 1000')
     ap.add_argument('--s06-serial', metavar='CỔNG_PI', default=None,
                     help='lượt S06: s06_logger đọc log ESP32 qua cổng serial này trên Pi (cáp CH343, firmware AGV '
                          'fix/s06-log-uart) thay UDP 5005/5007 (CODE 02/12 "A + C")')
