@@ -2707,7 +2707,7 @@ def test_x5_complete_sweep_fallback_passes_design_table(tmp_path, monkeypatch, c
         sweep = list(csv.DictReader(f))
     assert all(r['completed'] == 'true' for r in sweep)
     # Three speeds per grid point, plus 3 default checks and 6 defaults at the other mu levels.
-    for ctrl, n_points in [('PID', 204), ('ADRC', 225)]:  # §1h: nodes plus separate defaults and integral zeros
+    for ctrl, n_points in [('PID', 203), ('ADRC', 225)]:  # §1h: nodes plus separate defaults and integral zeros (bang_san: PID 203; v6, v5: 204)
         assert sum(r['controller'] == ctrl for r in sweep) == 3 * n_points + 9
 
 
