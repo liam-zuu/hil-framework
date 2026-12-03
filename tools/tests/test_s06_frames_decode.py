@@ -287,6 +287,34 @@ def test_cut_at_the_log_start_after_reports_made_before_it():
     assert dec.problems(res) == []
 
 
+def test_reports_made_before_log_not_scored_against_esp32(tmp_path):
+    """03/12 (S06/2026-12-03_thu_T3b2, also 2026-12-02_run01): the 3 reports per kind the H7 built after the
+    link of the run before stopped (src_before_log; their build time is many CYCCNT wraps before the log, so
+    their Pi time is not known) fell inside the window of a logger-first run (window opens before the first
+    Pi frame) and were counted '9 report H7 không tới cổng SPI ESP32'. They belong to the link period before:
+    left out of the ESP32 match, counted apart. Fails on 3575f97 (not_at_esp32_spi == 9)."""
+    t, mosi, miso, seqs = build(n=6000, pre_reports=3)
+    skip = {(s, n) for s in range(3) for n in range(3)}       # never at the ESP32 in this run
+    ev = esp32_file(tmp_path, seqs, skip=skip, marks=(-3_000_000, 6000 * 1000 - 1_500_000))
+    res = dec.decode(t, mosi, miso, ev, logger_first=True)
+    m = res['esp32_match']
+    assert res['reports']['src_before_log'] == 9
+    assert m['not_at_esp32_spi'] == 0 and m['esp32_without_h7'] == 0
+    assert m['h7_before_log_unscored'] == 9
+    assert m['matched_spi'] == m['h7_scored'] > 0
+    assert not any('ghép ESP32' in x for x in dec.problems(res))
+
+
+def test_report_inside_log_missing_at_esp32_still_reported_with_reports_before_log(tmp_path):
+    # same start, plus one report of the log lost before the ESP32 SPI port: still reported
+    t, mosi, miso, seqs = build(n=6000, pre_reports=3)
+    skip = {(s, n) for s in range(3) for n in range(3)} | {(1, 200)}
+    ev = esp32_file(tmp_path, seqs, skip=skip, marks=(-3_000_000, 6000 * 1000 - 1_500_000))
+    res = dec.decode(t, mosi, miso, ev, logger_first=True)
+    assert res['esp32_match']['not_at_esp32_spi'] == 1
+    assert any('ghép ESP32: 1 report' in x for x in dec.problems(res))
+
+
 def test_cut_inside_the_log_still_reported():
     # no report built for 1.5 s inside the log (>= 128 periods of 10 ms): one cut per kind, still a fault,
     # also when the log starts with reports made before it
