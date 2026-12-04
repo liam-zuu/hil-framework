@@ -58,6 +58,19 @@ from s02_sender import PREP_S_DEFAULT, prep_spec        # noqa: E402
 from imu_model_motor import MotorImuNoise, motor_intervals   # noqa: E402  (rpi5/, on sys.path via fwsim)
 
 STOP_TAIL_S = 1.0
+# P2-SIM 02/12 (CODE local_7242d478 giao, Liam "Lam hom nay"; spec S02 P2-2 "Binary bai ke banh", P2-6 "File"):
+# the env each run stands for, as the car's runs.csv (S02/2026-11-30_run01 env column). The SIM has one DLL for
+# both conditions: the lifted mode goes in at run time (fwsim_set_run -> vel_ctrl_in.wheels_lifted, the only effect
+# of RUN_WHEELS_LIFTED in AGV main.c / imu_fusion.c), so env here names the binary the run is compared with.
+ENV = {('PID', 'lifted'): 'wheels_lifted', ('PID', 'floor'): 'esp32-s3-devkitc-1',
+       ('ADRC', 'lifted'): 'ladrc_wheels_lifted', ('ADRC', 'floor'): 'ladrc'}
+
+
+def condition_of(test_id):
+    """'lifted' for the A-K tests (plant wheels-lifted mode), else 'floor' (runs.csv condition, as the car's)."""
+    return 'lifted' if test_id in LIFTED_TESTS else 'floor'
+
+
 PLANT_COLUMNS = ['timestamp_us', 'x', 'y', 'theta', 'vx_w', 'vy_w', 'vx_b', 'vy_b', 'wz', 'w1', 'w2', 'w3', 'w4']
 
 
@@ -200,7 +213,7 @@ def main():
     for rep in range(1, a.reps + 1):
         order = list(GROUP_A)
         order_rng.shuffle(order)
-        for test_id in order:
+        for k_in_block, test_id in enumerate(order, 1):
             spec = GROUP_A[test_id]
             params = fwsim.plant_params(a, wheels_lifted=test_id in LIFTED_TESTS)
             run_spec = prep_spec(spec, a.prep_s, tail_s=0.0) if a.prep_s > 0 else spec
@@ -222,7 +235,10 @@ def main():
                 w = csv.writer(f)
                 w.writerow(PLANT_COLUMNS)
                 w.writerows(plant_rows(log))
-            runs.append(dict(run_id=run_id, platform='sim', controller=a.controller, test_id=test_id,
+            cond = condition_of(test_id)
+            runs.append(dict(run_id=run_id, block=rep, order_in_block=k_in_block, platform='sim',
+                             controller=a.controller, condition=cond, env=ENV[(a.controller, cond)],
+                             ground_model=params.ground_model, test_id=test_id,
                              speed_mps=spec.v, rep=rep, seed=rep,
                              noise_seed=(imu_r or {}).get('noise_seed', ''), v_batt_start='', v_batt_end='',
                              file=path, aborted=0, reason='ok', missing_pct=0, prep_s=a.prep_s,
@@ -254,7 +270,10 @@ part: groupA
 date: {time.strftime('%Y-%m-%d')}
 setup: sim                     # fwsim: ESP32 firmware C code (DLL) + rpi5/plant_step.py, NOT hardware
 operator: Claude (phiên CODE)
-controller: {a.controller}
+controller: {a.controller}{'               # = LADRC (adrc.c); tools/s02_compare.py CONTROLLER_ALIAS' if a.controller == 'ADRC' else ''}
+env: {json.dumps({c: ENV[(a.controller, c)] for c in ('lifted', 'floor')})}   # the car binary each condition stands for; one DLL, lifted mode at run time (fwsim_set_run, AGV RUN_WHEELS_LIFTED: bias estimation off only); runs.csv env per run
+dll_sha256: {b.get('dll_sha256')}
+blocks: "block = repetition (all 11 tests of one repetition in one shuffled order, both conditions; SIM keeps its order, S02 P2-2 'Thu tu'); runs.csv block, order_in_block, condition, env"
 gains: {json.dumps(gains)}
 pos_loop: {json.dumps(pos_loop)}     # pos_ctrl.c + standstill hold read back (on by default since 04/11); null = DLL without pos_ctrl.c
 firmware:
@@ -278,7 +297,7 @@ elapsed_s: {time.time() - t_start:.0f}
 files:
   - raw/<run_id>.csv: "ESP32 logger format (tools/agv_logger.py COLUMNS, 86), 100 Hz; IMU fusion / heading columns from the firmware (empty with --no-imu); pos_* and ws_* from the firmware (empty with a DLL without pos_ctrl.c / wheel_slip.c); raw chip columns ax..roll and gyro_n, rv_n, reset_n, and traj_age_ms empty (not in fwsim)"
   - raw/<run_id>_plant.csv: "plant state at each firmware tick, same timestamp_us as the log (PLANT_COLUMNS: x, y, theta, world and body velocity, wz, wheel speeds w1..w4 in the plant order)"
-  - runs.csv: "spec P2-6 columns + test_id, prep_s, plant_file"
+  - runs.csv: "spec P2-6 columns + block, order_in_block, condition, env, ground_model, test_id, prep_s, plant_file"
   - metrics.csv: "tools/s02_metrics.py, one line per run"{MOTOR_FILE_LINE if motor_runs else ''}
 notes: "{NOTE_NOISE if imu and imu.get('noise') == 'replay' else NOTE_NO_NOISE}"
 """)

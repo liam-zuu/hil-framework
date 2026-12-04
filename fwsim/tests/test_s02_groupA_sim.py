@@ -97,3 +97,39 @@ def test_main_writes_preparation_plant_file_and_metrics(tmp_path, monkeypatch):
         m = next(csv.DictReader(f))
     assert m['t0_us'] == '3000000' and m['edge_kind'] == 'cold_start' and m['prep_flags'] == ''
     assert m['sim_t0_err_us'] == '0'
+
+
+def test_env_and_condition_of_every_group_a_test():
+    """P2-SIM 02/12 (spec S02 P2-2, P2-6): runs.csv env/condition name the car binary each SIM run stands for,
+    as the car's runs.csv (S02/2026-11-30_run01): A-K lifted, the rest floor."""
+    assert {s02.condition_of(t) for t in s02.LIFTED_TESTS} == {'lifted'}
+    assert {s02.condition_of(t) for t in s02.GROUP_A if t not in s02.LIFTED_TESTS} == {'floor'}
+    assert s02.ENV == {('PID', 'lifted'): 'wheels_lifted', ('PID', 'floor'): 'esp32-s3-devkitc-1',
+                       ('ADRC', 'lifted'): 'ladrc_wheels_lifted', ('ADRC', 'floor'): 'ladrc'}
+
+
+@pytest.mark.skipif(not HAVE_DLL, reason='fwsim.dll not built')
+@pytest.mark.parametrize('ctrl, ground', [('ADRC', None), ('PID', 'rigid')])
+def test_main_runs_csv_block_condition_env_and_meta(tmp_path, monkeypatch, ctrl, ground):
+    """P2-SIM 02/12: through main() (one lifted test, one floor test, one repetition) runs.csv carries block,
+    order_in_block, condition, env, ground_model; meta.yaml carries env and the DLL sha256 of fwsim_build.json."""
+    import csv
+    import json
+    monkeypatch.setattr(s02, 'GROUP_A', {k: s02.GROUP_A[k] for k in ('A-S2', 'A-K1')})
+    out = tmp_path / 'run'
+    argv = ['s02_groupA_sim.py', '--controller', ctrl, '--reps', '1', '--out', str(out)]
+    monkeypatch.setattr(sys, 'argv', argv + (['--ground', ground] if ground else []))
+    s02.main()
+    with open(out / 'runs.csv', newline='') as f:
+        rows = {r['test_id']: r for r in csv.DictReader(f)}
+    assert sorted(int(r['order_in_block']) for r in rows.values()) == [1, 2]
+    assert {r['block'] for r in rows.values()} == {'1'}
+    assert rows['A-K1']['condition'] == 'lifted' and rows['A-S2']['condition'] == 'floor'
+    assert rows['A-K1']['env'] == s02.ENV[(ctrl, 'lifted')] and rows['A-S2']['env'] == s02.ENV[(ctrl, 'floor')]
+    assert {r['ground_model'] for r in rows.values()} == {ground or 'traction'}
+    meta = (out / 'meta.yaml').read_text(encoding='utf-8')
+    with open(os.path.join(fwsim.HERE, 'build', 'fwsim_build.json'), encoding='utf-8') as f:
+        dll = json.load(f)['dll_sha256']
+    assert f'dll_sha256: {dll}' in meta
+    assert f'"lifted": "{s02.ENV[(ctrl, "lifted")]}"' in meta and f'"floor": "{s02.ENV[(ctrl, "floor")]}"' in meta
+    assert f'"ground_model": "{ground or "traction"}"' in meta

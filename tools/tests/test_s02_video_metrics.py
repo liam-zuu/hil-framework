@@ -73,7 +73,7 @@ def expected(test, log, tr, t0_us):
     """e_p, e_psi (rms, max) straight from the truth on the window lines of score_run (t = 0 at t0_us)."""
     ts = log['timestamp_us']
     tm = (ts - t0_us) * 1e-6
-    win = (tm >= M.WINDOW_SKIP_S - M.WINDOW_EPS_S) & (tm <= R.t_cmd(test) + M.WINDOW_EPS_S)
+    win = (tm >= M.WINDOW_SKIP_S - M.WINDOW_EPS_S) & (tm <= M.r_t_end(test) + M.WINDOW_EPS_S)  # family R window
     tt = (ts[win] - T0) * 1e-6
     x, y, th = (np.interp(tt, tr['t'], tr[k]) for k in ('xt', 'yt', 'tht'))
     ref = R.pose_ref(test, tm[win])

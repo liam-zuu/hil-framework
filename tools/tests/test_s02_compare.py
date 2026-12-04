@@ -19,7 +19,7 @@ BASE = ['run_id', 'platform', 'controller', 'test_id', 'speed_mps', 'rep', 'stat
 
 def write(d, rows, extra=()):
     os.makedirs(d, exist_ok=True)
-    keys = BASE + [k for k in rows[0] if k not in BASE]
+    keys = BASE + [k for k in dict.fromkeys(k for r in rows for k in r) if k not in BASE]   # every row's columns
     with open(os.path.join(d, 'metrics.csv'), 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=keys)
         w.writeheader()
@@ -31,8 +31,10 @@ def write(d, rows, extra=()):
 
 
 def runs(platform, ctrl, vals, metric='e_p_rms', test='A-L2', status='ok', **extra):
+    cut = {'r_t_cat_s': repr(M.R_T_CAT_S[test])} if test in M.R_T_CAT_S else {}   # S02 v1.23 window of A-L
+    cut.update(extra)
     return [dict(run_id=f'{platform}{i}', platform=platform, controller=ctrl, test_id=test, speed_mps='0.5',
-                 rep=str(i + 1), status=status, status_reason='', **{metric: repr(v)}, **extra)
+                 rep=str(i + 1), status=status, status_reason='', **{metric: repr(v)}, **cut)
             for i, v in enumerate(vals)]
 
 
@@ -173,3 +175,21 @@ def test_one_sample_only_when_side_a_is_sim(tmp_path):
     ci = sst.ttest_1samp(b, 0.010).confidence_interval(0.95)
     assert x['method'] == 'welch' and x['df'] == pytest.approx(4)
     assert (x['ci_low'], x['ci_high']) == pytest.approx((ci.low - 0.010, ci.high - 0.010), rel=1e-9)
+
+
+@pytest.mark.parametrize('cut_b', [None, '6.0'])
+def test_a_l_family_r_needs_the_same_t_cat_window_on_both_sides(tmp_path, cut_b):
+    """SC1-3 (Sol 02/12): an A-L metrics.csv scored before the t_cat cut (no r_t_cat_s) or with another window is not
+    compared for family R (label cua_so_R_lech, no delta); family E of the same rows is compared as before."""
+    extra_b = {} if cut_b is None else {'r_t_cat_s': cut_b}
+    a = runs('sim', 'PID', [0.01, 0.02, 0.03], e_vx='0.1')
+    b = runs('hil', 'PID', [0.2, 0.3, 0.4], e_vx='0.2', **extra_b)
+    if cut_b is None:
+        for r in b:
+            del r['r_t_cat_s']
+    rows, info = C.load([write(tmp_path / 'a', a), write(tmp_path / 'b', b)])
+    out = C.compare(rows, info)
+    r = [x for x in out if x['metric'] == 'e_p_rms']
+    assert len(r) == 1 and r[0]['label'] == 'cua_so_R_lech' and 'delta' not in r[0]
+    e = [x for x in out if x['metric'] == 'e_vx']
+    assert len(e) == 1 and e[0]['label'] in ('', 'insufficient') and e[0]['label'] != 'cua_so_R_lech'
