@@ -375,7 +375,8 @@ def _make_cal(tmp_path, n_pairs=1100, profile='heavy', o_without_l=0, lat=(5.0, 
 
 def _make_run(tmp_path, delay=lambda j: 300.0 + 7 * (j % 5), quant_frac=0.5, drop_dbg=(), extra_dbg=(),
               stray_dbg=0, loop=True, gseq_hole=None, profile='t3', pf3_before=1, t3_ovf=0, delay_override=None,
-              drop_n=(), same_level_d=None, drop_tail=0, frame_us=1000, drop_marker_frame=None, drop_m=()):
+              drop_n=(), same_level_d=None, drop_tail=0, frame_us=1000, drop_marker_frame=None, drop_m=(),
+              blind_n=(), blind_dn=15.0, blind_next_off=0.0):
     sched = ts.make_schedule(1)
     write_csv(str(tmp_path / 'T3_schedule.csv'), sched)
     plant = ScheduleOmegaPlant(sched)
@@ -423,7 +424,11 @@ def _make_run(tmp_path, delay=lambda j: 300.0 + 7 * (j % 5), quant_frac=0.5, dro
         hp = min(ts.hp_ticks(r.w_from), ts.hp_ticks(r.w_to))
         hp_new = ts.hp_ticks(r.w_to)
         a, b = t3s.WHEEL_PINS[r.wheel]
-        if j not in drop_n:
+        if j in blind_n:                               # vùng mù: N (chân a) ở t_D + blind_dn không ghi; F = N + hp/2
+            t_n = t_d + blind_dn
+            ev.append((t_n + hp_new / 2, 'N', b, 0))
+            ev.append((t_n + hp_new + blind_next_off, 'N', a, 0))
+        elif j not in drop_n:
             ev.append((t_d + quant_frac * hp, 'N', a, 1))
             ev.append((t_d + quant_frac * hp + hp_new / 2, 'N', b, 0))
         for other in range(4):                         # other wheels' pins opened by D too
@@ -541,6 +546,37 @@ def test_t3_missing_encoder_edge_expired_fails_t3c5(tmp_path):
     d = _make_run(tmp_path, drop_n=(33,))
     assert _score(d) == 1
     assert _summary(d)['summary']['expired_ii'] == 1
+
+
+def _slow_steps():
+    """Chỉ số bậc có hp_mới/2 vượt cửa sổ (ii) [mốc; mốc + 2·hp_cũ + 1 ms] khi N rơi ngay sau D."""
+    rows = sorted(ts.make_schedule(1), key=lambda r: r.t0_ms)
+    return [j for j, r in enumerate(rows)
+            if 300.0 + 15.0 + ts.hp_ticks(r.w_to) / 2 > 2 * ts.hp_ticks(r.w_from) + 1000.0]
+
+
+def test_t3_blind_zone_edge_inferred_from_follower(tmp_path):
+    j = _slow_steps()[0]
+    d = _make_run(tmp_path, blind_n=(j,))
+    assert _score(d) == 0
+    s = _summary(d)['summary']
+    assert s['expired_ii'] == 0 and s['inferred_ii'] == 1
+    import csv
+    r = list(csv.DictReader(open(d / 'out' / 'T3_result.csv', encoding='utf-8')))[j]
+    assert r['verdict_ii'] == 'suy_ra' and abs(float(r['quant_us']) - 15.0) < 1.5
+
+
+def test_t3_blind_zone_without_matching_next_edge_still_expired(tmp_path):
+    j = _slow_steps()[0]
+    d = _make_run(tmp_path, blind_n=(j,), blind_next_off=500.0)      # N kế không tới N + hp_mới: không suy
+    assert _score(d) == 1
+    assert _summary(d)['summary']['expired_ii'] == 1
+
+
+def test_t3_blind_zone_too_late_still_expired(tmp_path):
+    j = _slow_steps()[0]
+    d = _make_run(tmp_path, blind_n=(j,), blind_dn=600.0)            # N 600 µs sau D: ngoài vùng mù, không suy
+    assert _score(d) == 1
 
 
 def test_t3_two_dbg_in_window_fails(tmp_path):
