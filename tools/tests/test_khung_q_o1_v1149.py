@@ -18,6 +18,7 @@ import gate_c8  # noqa: E402
 import o1_gate  # noqa: E402
 import c7_score  # noqa: E402
 import c8b_mat_na_d2 as d2  # noqa: E402
+import rq3_log  # noqa: E402
 
 THR = o1_gate.THRESHOLDS['g2']
 INF = math.inf
@@ -126,3 +127,45 @@ def test_top_defined_q_finite():
     hi = np.array([0.03, INF, INF])
     assert d2._top_defined(q, lo, hi, np.ones(3, bool)) == pytest.approx(0.09)
     assert math.isnan(d2._top_defined(q, lo, hi, np.array([False, False, True])))
+
+# ---- rq3_log (Liam 05/12 at CODE "Đổi sang (b)"): a so_do block with n_undef 0 and an unknown hi is a gate the log
+# takes (KT4 of test_c7_score: the full tools run of 57d716c refused it)
+def _blk(q_k, lo_k, hi_k):
+    out = gate_c8.aggregate_q(q_k, lo_k, hi_k, THR)
+    return rq3_log._plain({k: out[k] for k in rq3_log.DOMAIN_FIELDS})      # as the scorer writes it (NaN -> null)
+
+
+@pytest.mark.parametrize('lo_k, hi_k', [([0.0, 0.0, 0.0], [0.05, INF, 0.06]),          # one frame unbounded
+                                         ([NAN, NAN, NAN], [NAN, NAN, NAN]),          # every frame, lo unknown too
+                                         ([0.0, NAN, 0.0], [0.05, NAN, 0.06])])
+def test_rq3_log_takes_so_do_block_with_unknown_hi(lo_k, hi_k):
+    blk = _blk([0.02, 0.03, 0.04], lo_k, hi_k)
+    assert blk['n_undef'] == 0 and blk['hi'] is None
+    q, lo, hi, nu = rq3_log._domain_nums(blk, 'g2', True)
+    assert q == 0.04 and math.isnan(hi) and nu == 0
+    with pytest.raises(rq3_log.LogError, match='must all be numbers'):          # not so_do: the rule of before
+        rq3_log._domain_nums(blk, 'g2')
+
+
+def test_rq3_log_so_do_block_still_checked():
+    ok = dict(q=0.04, lo=0.01, hi=0.06, n_undef=0)
+    assert rq3_log._domain_nums(ok, 'g2', True)[:3] == (0.04, 0.01, 0.06)
+    for bad in (dict(q=None, lo=0.01, hi=None, n_undef=0),       # q unknown with a known lo
+                dict(q=0.04, lo=0.05, hi=None, n_undef=0),       # lo above q
+                dict(q=0.04, lo=None, hi=0.06, n_undef=0),       # known hi without lo
+                dict(q=0.07, lo=0.01, hi=0.06, n_undef=0)):      # q above hi
+        with pytest.raises(rq3_log.LogError, match='so_do with n_undef 0'):
+            rq3_log._domain_nums(bad, 'g2', True)
+    assert all(math.isnan(x) for x in rq3_log._domain_nums(dict(q=None, lo=None, hi=None, n_undef=0), 'g2', True)[:3])
+
+
+def test_rq3_log_common_hi_known_union_hi_unknown():
+    union = rq3_log._domain_nums(_blk([0.02, 0.03, 0.04], [0.0, 0.0, 0.0], [0.05, INF, 0.06]), 'g2', True)
+    gate = {'g2': {'chung': _blk([0.02, 0.04], [0.0, 0.0], [0.05, 0.06])}}
+    com = rq3_log._common_block(gate, 'g2', union, False, 'HW', True)
+    assert com[2] == 0.06
+    with pytest.raises(rq3_log.LogError, match='above that of the union'):
+        rq3_log._common_block(gate, 'g2', union, False, 'HW')
+    gate = {'g2': {'chung': dict(q=0.05, lo=0.0, hi=0.06, n_undef=0)}}       # q of the common above that of the union
+    with pytest.raises(rq3_log.LogError, match='q of the common domain'):
+        rq3_log._common_block(gate, 'g2', union, False, 'HW', True)

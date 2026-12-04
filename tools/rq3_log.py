@@ -943,22 +943,34 @@ def cond_state2(lo_common, lo_union, hi_union, n_undef_union, threshold: float) 
     return 'chua_ket_luan' if st == 'khong_dat' else st
 
 
-def _domain_nums(block: dict, what: str) -> tuple:
+def _domain_nums(block: dict, what: str, so_do: bool = False) -> tuple:
     q, lo, hi = (_qnum(block.get(k), f'{what} {k}') for k in ('q', 'lo', 'hi'))
     nu = _n_undef(block.get('n_undef'), f'{what} n_undef')
     # n_undef 0: every frame finite, so q, lo, hi are all finite with lo <= q <= hi (some frame), or all
     # unknown (no frame scored: inconclusive). With undefined frames each field is the maximum over its own
     # finite frames (SC3-1), so hi may be below q (the frame of q may have hi = inf). G32-1
     fin = [not math.isnan(x) for x in (q, lo, hi)]
-    if nu == 0 and any(fin) and not (all(fin) and lo <= q <= hi):
+    if nu == 0 and any(fin) and so_do:
+        # so_do (O1 v11.49 3.9 rule 2b step 1, gate_c8.aggregate_q; Liam 05/12 at CODE "Đổi sang (b)"): a frame is
+        # DEFINED when its q is finite, so q is a number; hi is unknown (NaN) when a defined frame has a bound not
+        # finite, lo then the maximum over the frames with finite bounds (unknown when none). Known hi: every
+        # defined frame bounded, lo known too and lo <= q <= hi; unknown hi: lo <= q where lo is known
+        ok = fin[0] and (lo <= q if fin[1] else True) and ((fin[1] and q <= hi) if fin[2] else True)
+        if not ok:
+            raise LogError(f'gate {what}: so_do with n_undef 0, q must be a number, lo <= q where lo is known, and a '
+                           f'known hi needs a known lo with lo <= q <= hi (or all unknown); got {lo!r}, {q!r}, {hi!r}')
+    elif nu == 0 and any(fin) and not (all(fin) and lo <= q <= hi):
         raise LogError(f'gate {what}: with n_undef 0, q, lo, hi must all be numbers with lo <= q <= hi '
                        f'(or all unknown); got {lo!r}, {q!r}, {hi!r}')
     return q, lo, hi, nu
 
 
-def _common_block(gate: dict, c: str, union: tuple, one: bool, platform: Optional[str]) -> tuple:
+def _common_block(gate: dict, c: str, union: tuple, one: bool, platform: Optional[str],
+                  so_do: bool = False) -> tuple:
     """The common domain of condition c (B81-3), checked against the union: part of it (a finite maximum of the
     common domain has a finite union maximum not below it; n_undef not above), equal when the domains are one.
+    so_do: an unknown hi of the union is a defined frame with a bound not finite (_domain_nums), so not below a
+    known hi of the common domain.
     No "chung" block (the gate of o1_gate, one domain): the union numbers, refused on the car."""
     blk = gate[c].get('chung')
     if blk is None:
@@ -970,8 +982,10 @@ def _common_block(gate: dict, c: str, union: tuple, one: bool, platform: Optiona
         return union
     if not isinstance(blk, dict) or any(k not in blk for k in DOMAIN_FIELDS):
         raise LogError(f'gate {c} chung: not an object with {DOMAIN_FIELDS}')
-    com = _domain_nums(blk, f'{c} chung')
+    com = _domain_nums(blk, f'{c} chung', so_do)
     for k, a, b in zip(('q', 'lo', 'hi'), com[:3], union[:3]):
+        if so_do and k == 'hi' and math.isnan(b):
+            continue
         if not math.isnan(a) and (math.isnan(b) or a > b):
             raise LogError(f'gate {c}: {k} of the common domain {a!r} above that of the union {b!r} (the common '
                            'domain is part of the union, O1 3.3)')
@@ -1048,8 +1062,8 @@ def _recompute(gate: dict, platform: Optional[str] = None, so_do=None) -> dict:
                        '(node scores of CAM: cat_t1, g1.t1, VIOL_BEFORE; F18 (5)) is not in the gate; the run cannot be '
                        'judged on it')
     for c, thr in o1_gate.THRESHOLDS.items():
-        union = _domain_nums(gate[c], c)
-        com = _common_block(gate, c, union, one, platform)
+        union = _domain_nums(gate[c], c, c in sd)
+        com = _common_block(gate, c, union, one, platform, c in sd)
         st = cond_state2(com[1], union[1], union[2], union[3], thr)
         if c in sd:
             # so_do (CODE 23/11, Liam): the three-branch state is kept (state_ba_nhanh, checked when the gate holds it:
