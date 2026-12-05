@@ -380,6 +380,27 @@ def _run_traj(spec, port: str, simulate: bool, shared_ref: mp.Array, uart_direct
     pub.run()
 
 
+def _traj_process(*args) -> None:
+    """Process 2 target: _run_traj, then _traj_exit once it returned (an error in it raises as before)."""
+    _run_traj(*args)
+    _traj_exit()
+
+
+def _traj_exit() -> None:
+    """S06 4f (CODE_S06 p12, Liam 05/12 'Duyệt sửa'): the publisher ended normally (run() returned, UART closed
+    in its finally). Leave at once with exit code 0, as before, without the usual multiprocessing exit of this
+    forked child: that exit slowed the plant on core 0 about twofold for ~30 ms right when the trajectory ends
+    (S06/2026-12-04_run34: t_done above 1 ms near the start of STOPPING; gone with this exit, mock and bench
+    05/12). Log handlers and the std streams are flushed first. An error in run() still raises as before."""
+    logging.shutdown()
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
+    os._exit(0)
+
+
 # ── Loopback test ─────────────────────────────────────────────────────────
 
 def _run_loopback_test(n_steps: int) -> int:
@@ -771,7 +792,7 @@ def main() -> int:
 
     if not args.no_traj:
         p2 = mp.Process(
-            target=_run_traj,
+            target=_traj_process,
             args=(traj_spec, args.uart_port, args.mock, shared_ref, args.traj_uart_direct, control),
             name='HIL-TrajPub',
             daemon=True,

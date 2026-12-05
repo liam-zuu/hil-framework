@@ -1122,3 +1122,66 @@ def test_receive_error_is_not_reported_as_closed(tmp_path, monkeypatch, capsys):
     assert al.main(['--out', str(out), '--duration', '5']) == 4
     summ = json.loads((tmp_path / 'run.csv.summary.json').read_text(encoding='utf-8'))
     assert summ['status'] == 'failed' and summ['stop_reason'] == 'error' and 'boom' in summ['recv_error']
+
+
+# ── S06 4f (CODE_S06 p12, Liam 05/12 'Duyệt sửa'): no automatic GC pass in the receive loop ──────────────
+
+def test_gc_off_in_the_receive_loop_and_back_after(tmp_path, monkeypatch):
+    """GC is off (and what lived before the loop frozen) while datagrams are handled, back as it was after."""
+    import gc
+    import threading
+    seen = []
+    real_feed = al.LoggerCore.feed_datagram
+
+    def feed(self, *a, **kw):
+        seen.append((gc.isenabled(), gc.get_freeze_count() > 0))
+        return real_feed(self, *a, **kw)
+
+    monkeypatch.setattr(al.LoggerCore, 'feed_datagram', feed)
+    monkeypatch.setattr(al.signal, 'signal', lambda *a: None)
+    port = _free_port()
+
+    def send():
+        time.sleep(0.3)
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for p in [DUT_HEADER] + [dut_line(s) for s in range(5)]:
+            tx.sendto((p + '\n').encode(), ('127.0.0.1', port))
+        tx.close()
+
+    assert gc.isenabled()
+    th = threading.Thread(target=send)
+    th.start()
+    code = al.main(['--bind', '127.0.0.1', '--port', str(port), '--out', str(tmp_path / 'run.csv'),
+                    '--duration', '1.0'])
+    th.join()
+    assert code == 0
+    assert seen and all(s == (False, True) for s in seen)
+    assert gc.isenabled() and gc.get_freeze_count() == 0
+
+
+def test_gc_back_on_after_a_receive_error(tmp_path, monkeypatch):
+    import gc
+
+    def boom(self, *a, **kw):
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr(al.socket.socket, 'recvfrom', boom)
+    monkeypatch.setattr(al.signal, 'signal', lambda *a: None)
+    code = al.main(['--bind', '127.0.0.1', '--port', str(_free_port()), '--out', str(tmp_path / 'run.csv'),
+                    '--duration', '0.5'])
+    assert code != 0
+    assert gc.isenabled() and gc.get_freeze_count() == 0
+
+
+def test_gc_on_restores_the_previous_state():
+    import gc
+    al._gc_on(None)                                   # _gc_off never ran: nothing changes
+    assert gc.isenabled()
+    gc.disable()
+    try:
+        was = al._gc_off()
+        assert was is False and not gc.isenabled()
+        al._gc_on(was)
+        assert not gc.isenabled() and gc.get_freeze_count() == 0   # was off before: stays off
+    finally:
+        gc.enable()
