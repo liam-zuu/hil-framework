@@ -75,6 +75,7 @@ import base64
 import bisect
 import csv
 import datetime
+import gc
 import hashlib
 import json
 import math
@@ -682,6 +683,28 @@ def _raw_record(data, addr, t_mono_ns):
                            len=len(data), b64=base64.b64encode(data).decode('ascii')))
 
 
+def _gc_off():
+    """S06 4f (CODE_S06 p12, Liam 05/12 'Duyệt sửa'): this logger runs on the Pi beside the 1 kHz plant loop.
+    An automatic GC pass here walks the whole heap and slowed the plant on core 0 about twofold for some
+    tens of ms, at the same point of every run (S06/2026-12-04_run34: steps near 12 530, t_done above 1 ms;
+    gone with GC off, bench 05/12). Collect and freeze once before the loop, then no automatic pass: the
+    datagrams, rows and strings of the loop are freed by reference counting. Returns the previous state."""
+    was = gc.isenabled()
+    gc.collect()
+    gc.freeze()
+    gc.disable()
+    return was
+
+
+def _gc_on(was):
+    """Undo _gc_off (was = its return value; None = it never ran)."""
+    if was is None:
+        return
+    gc.unfreeze()
+    if was:
+        gc.enable()
+
+
 def _fsync_dir(path):
     if os.name == 'nt':                       # no directory fsync on Windows
         return
@@ -811,6 +834,7 @@ def main(argv=None):
     summary_made = ready_tmp_made = ready_linked = False
     ready_id = None                            # (dev, inode) of the ready file this logger wrote
     stop = {"flag": False}
+    gc_off = None                              # set by _gc_off() right before the receive loop
 
     def _on_signal(signum, _frame):
         stop["flag"] = True
@@ -859,6 +883,7 @@ def main(argv=None):
 
         t_end = None if args.duration is None else time.monotonic() + args.duration
         last_wait = time.monotonic()
+        gc_off = _gc_off()                     # S06 4f: no GC pass while the 1 kHz plant runs beside us
         while True:
             if stop["flag"]:
                 stop_reason = "signal"
@@ -906,6 +931,7 @@ def main(argv=None):
         recv_error = f"{type(exc).__name__}: {exc}"
         stop_reason = "init_failed" if stop_reason is None else "error"
     finally:
+        _gc_on(gc_off)
         for name, f in files.items():          # each file on its own (B34)
             try:
                 f.flush()
