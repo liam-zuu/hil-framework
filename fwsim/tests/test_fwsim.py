@@ -23,6 +23,28 @@ def const(vx=0.0, vy=0.0, wz=0.0):
     return lambda t: (vx, vy, wz)
 
 
+class _PerWheelParams(fwsim.MecanumParams):
+    """L202 (Liam 06/12 khuya, plant: four wheels = mean of the per-wheel values): on the mean plant a straight line
+    has no vy error at all, so the quantization check of test_s02_metrics_robust_to_dropped_lines has nothing to see.
+    That test keeps the per-wheel motor values of S01 (the lists inside np.mean in rpi5/params.py, FL FR RL RR) as a
+    deliberate wheel mismatch, default ground, thresholds unchanged (as _PerWheelRigidParams in test_fwsim_imu.py)."""
+    def __init__(self):
+        super().__init__()
+        self.motor_K = np.array([0.30394, 0.32210, 0.30917, 0.28811])
+        self.motor_R = np.array([3.31, 3.38, 3.73, 3.95])
+        self.motor_u0 = np.array([0.05223, 0.03170, 0.03574, 0.06842])
+        self.motor_Tc = np.array([0.02298, 0.02579, 0.02141, 0.02045])
+        self.motor_Ts = np.array([0.05745, 0.06447, 0.05351, 0.05625])
+        self.motor_knee_u = np.array([0.21, 0.21, 0.21, 0.30])
+        self.motor_uz_pos = np.array([0.1510, 0.1405, 0.1155, 0.0080])
+        self.motor_uz_neg = np.array([0.1135, 0.1210, 0.1205, 0.1075])
+        self.motor_b = np.array([0.0005861, 0.0007324, 0.000644, 0.001416])
+        self.J_wheels = np.array([0.002009, 0.002216, 0.001853, 0.001963])
+        self.motor_brake_B = np.array([0.038845, 0.041574, 0.033550, 0.019861])
+        self.motor_brake_c = np.array([0.024397, 0.023626, 0.019265, 0.000000])
+        self._compute_kinematics()
+
+
 def test_motor_set_duty_seen_by_h7(fw):
     """motor_dir = -1, inverted compare and pin swap in motor.c: a positive command
     gives a negative rpwm - lpwm, which the plant (motor_polarity = -1) turns forward."""
@@ -184,7 +206,7 @@ def test_s02_metrics_robust_to_dropped_lines(fw, tmp_path):
     from trajectory_pub import GROUP_A, get_body_velocity
     spec = GROUP_A['A-L2']
     log = fwsim.simulate(fw, lambda t: get_body_velocity(t, spec) if t < spec.duration else (0, 0, 0),
-                         spec.duration + 1.0, mode='ADRC')
+                         spec.duration + 1.0, mode='ADRC', params=_PerWheelParams())
     rows = list(g.log_rows(log))
     paths = []
     for name, keep in (('full', rows), ('drop', [r for i, r in enumerate(rows) if i % 7 != 3])):

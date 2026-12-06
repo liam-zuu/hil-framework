@@ -575,7 +575,9 @@ def test_tham_so_plant_tu_params_py():
     assert num / den == pytest.approx(mh.TAU, rel=1e-12)
     G = float(p.V_batt * (p.motor_K / p.motor_R).sum() / (34.56 * den))   # 34.56 = W_MAX, kinematics.c:6
     assert G == pytest.approx(mh.G_MAC_DINH, rel=1e-12)
-    assert round(num, 6) == 0.017732 and round(den, 5) == 0.1117 and round(mh.TAU, 5) == 0.15875         and round(mh.G_MAC_DINH, 4) == 1.1016                            # f169b17, printed for the record
+    # L202 (plant 3973662, four wheels = mean of the per-wheel values): damping 0.11170 -> 0.11060, tau 0.15875 ->
+    # 0.16033 s, G 1.1016 -> 1.1047 (num unchanged)
+    assert round(num, 6) == 0.017732 and round(den, 5) == 0.1106 and round(mh.TAU, 5) == 0.16033         and round(mh.G_MAC_DINH, 4) == 1.1047                            # 3973662, printed for the record
     a = math.exp(-0.01 / TAU_V3)
     alpha = TAU_V3 * (1 - a) / 0.01
     assert round(a, 5) == 0.94321 and round(alpha, 5) == 0.97133          # V3:66
