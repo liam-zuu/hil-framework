@@ -6,8 +6,10 @@ Liam 06/12 at CODE_S07: "Làm luôn" (C4 offline part).
   duty_min = the largest dead zone of the four wheels in the current plant parameters (rpi5/params.py
              motor_uz_pos, motor_uz_neg: no torque at or below u_z, fitted from S01), in the unit of motor_set
              (per mille, PWM_MAX 1000, AGV src/motor/motor.c).
-  T_enc    = the longest standstill of one wheel while the condition holds, over the floor logs of campaign
-             A-PID (every run with a full log), plus one tick of 10 ms.
+  T_enc    = the longest standstill of one wheel while the condition holds, over the floor logs given with --set
+             (every run with a full log), plus one tick of 10 ms. Spec v4: A-PID only; Liam 06/12 at CODE_S07,
+             after the A-LADRC check found 19 false detections (S07/2026-12-06_run01_P2_nguong), chose
+             "Lấy T_enc cả hai": --set A-PID and --set A-LADRC (spec change for THESIS).
 
 Condition at log row k (one row per control tick, AGV f8bd538 src/main.c 655-699: pwm_* is the value given to
 motor_set at that tick, after every cut): the wheel is "held" at row k when the motor is on at rows k-1 and k,
@@ -20,7 +22,7 @@ control loop uses, from encoder_task); the two differ by less than one encoder_t
 Check (not used to set): the same runs on the A-LADRC floor logs; a run of length >= T_enc is a false
 detection. Output: JSON on stdout (and --out FILE).
 
-  python tools/s07_p2_nguong.py --set <A-PID luot dir> --check <A-LADRC luot dir> [--out FILE]
+  python tools/s07_p2_nguong.py --set <luot dir> [--set <luot dir>] [--check <luot dir>] [--out FILE]
 """
 import argparse
 import csv
@@ -97,12 +99,12 @@ def scan(folder, dmin):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--set', required=True, help='luot/ folder of the A-PID floor session(s)')
+    ap.add_argument('--set', action='append', required=True, help='luot/ folder of a floor session (repeatable)')
     ap.add_argument('--check', action='append', default=[], help='luot/ folder to check for false detections')
     ap.add_argument('--out')
     a = ap.parse_args(argv)
     dmin, src = duty_min_permille()
-    base = scan(a.set, dmin)
+    base = [r for folder in a.set for r in scan(folder, dmin)]
     used = [r for r in base if 'skipped' not in r]
     t_max = max(r['max_ms'] for r in used)
     t_enc = t_max + TICK_MS
