@@ -2,12 +2,14 @@
 src/tests/test_imu_trace.c, BNO08xTrace.cpp): phía bàn như bno_emu.c (một gói cho 3 report, bốn phản hồi
 product ID một gói, accuracy 3, part number giả), phía xe như chip thật (gyro + game RV một gói, accel riêng
 ở 1,6 lần tần số đặt (D4), product ID bốn gói, accuracy 1). Cặp khớp → 0; các lỗi spec nêu → 1 / 3 / 2."""
+import csv
 import json
 import math
 import os
 import shutil
 import struct
 import sys
+import types
 
 import pytest
 
@@ -117,11 +119,13 @@ class Trace:
         if self.o.get('jump') and self.o['jump'][0] == self.cur and self.o['jump'][1] == self.n_pk:
             self.cseq[3] = (self.cseq[3] + 1) % 256                     # một gói kênh input bị bỏ số
         self.n_pk += 1
-        self.chip(3, pl, delay=20000 if delayed else 0, flags=1 | (8 if delayed else 0))
+        self.chip(3, pl, delay=self.o.get('delay_us', 20000) if delayed else 0,
+                  flags=1 | (8 if delayed else 0))
 
-    def run_reports(self, dur_us, period=None, delayed_n=0):
+    def run_reports(self, dur_us, period=None, delayed_n=0, adiv=None):
         """Report trong dur_us. Bàn: 3 report một gói mỗi chu kỳ (lịch chung, chu kỳ × (1 + lệch)).
-        Xe: gyro + game RV một gói mỗi chu kỳ, accel riêng ở 1,6015 lần tần số (D4)."""
+        Xe: gyro + game RV một gói mỗi chu kỳ, accel riêng ở tỷ số tần số khai báo (D4: 1,6015 / 1,2804);
+        adiv thay tỷ số đó cho một đoạn (S6T7-10: accel xe lệch số khai báo)."""
         P = period or self.cur_period
         t_end = self.t + dur_us
         if self.side == 'ban':
@@ -136,7 +140,7 @@ class Trace:
                     self.idle(int(tt))
         else:
             ta, tg = float(self.t), float(self.t)
-            pa = P / 1.6015
+            pa = P / (adiv or (1.6015 if P == 50000 else 1.2804))         # D4: 32,03/128,04 Hz khai báo
             while min(ta, tg) < t_end:
                 if ta <= tg:
                     self.t = max(self.t, int(ta))
@@ -150,8 +154,9 @@ class Trace:
         self.t = max(self.t, int(t_end))
 
     def idle(self, t_next):
-        while self.t + 10000 < t_next:
-            self.t += 10000
+        step = self.o.get('idle_us', 10000)
+        while self.t + step < t_next:
+            self.t += step
             self.rec(1, self.t)
             self.rec(2, self.t + 30, 10, 0, 1 | 2, bytes(4))           # độ dài 0: lần đọc rỗng (cờ FAIL)
             self.t += 50
@@ -165,7 +170,7 @@ class Trace:
         self.mark(6)
         first, last = self.first, self.i - 1
         self.lines.append(f'TRACE STAT phase={ph} first={first} last={last} n={self.phase_recs} lost=0 '
-                          f'bytes_lost=0 hwm=12 drained=1')
+                          f'bytes_lost=0 hwm=12 drained=1 out_err=0')
         self.lines.append(f'TRACE END phase={ph}')
         if counts:
             self.lines.append(f'TRACE COUNTS phase={ph} valid=1 A=1 G=1 R=1')
@@ -188,8 +193,10 @@ class Trace:
         self.enable_all(self.cur_period)
 
     def enable_all(self, period):
-        for rid in RIDS:
-            fd = bytes([0xFD, rid, 0, 0, 0]) + struct.pack('<I', period) + bytes(8)
+        rids = (0x02, 0x01, 0x08) if self.o.get('swap_fd') else RIDS     # S6T7-05: thứ tự ghi có nghĩa
+        fd_us = self.o.get('fd_period', period)                        # S6T7-08: chu kỳ ra lệnh lấy từ ghi FD
+        for rid in rids:
+            fd = bytes([0xFD, rid, 0, 0, 0]) + struct.pack('<I', fd_us) + bytes(8)
             self.write(2, fd)
             fc = bytes([0xFC, rid]) + (fd[2:] if self.side == 'ban' else bytes(15))   # D11: nội dung 0xFC
             self.chip(2, fc)
@@ -211,11 +218,11 @@ def make_run(side, env, opt=None, cold=False, j=0):
     tr.mark(1, 1 if boot == 'S1' else 2)
     tr.rec(4, tr.t)
     tr.t += 200_000
-    tr.boot_sequence()
+    tr.boot_sequence(prod_req=not opt.get('no_prod'))   # S6T7-14: bỏ cặp hỏi/trả product ID
     tr.mark(2, 0)
     tr.mark(10, 700 if side == 'xe' else 160)
     L.append(f'TRACE INIT phase={boot} rc=0 init_ms={700 if side == "xe" else 160} status=0')
-    tr.run_reports(opt.get('boot_s', 61.5) * 1e6)
+    tr.run_reports(opt.get('boot_s', 61.5) * 1e6, adiv=opt.get('accel_div'))
     tr.end(boot)
     # S3
     tr.begin('S3')
@@ -225,6 +232,9 @@ def make_run(side, env, opt=None, cold=False, j=0):
     tr.mark(3, alt // 100)
     tr.cur_period = alt
     tr.enable_all(alt)
+    if opt.get('s3_gap') and alt < P:
+        tr.run_reports(1e6)
+        tr.t += P                                # một khoảng theo chu kỳ cũ sau khoảng mới đầu (S6T7-09)
     tr.run_reports(5e6)
     tr.mark(3, P // 100)
     tr.cur_period = P
@@ -235,7 +245,27 @@ def make_run(side, env, opt=None, cold=False, j=0):
     tr.begin('S4')
     tr.mark(1, 4)
     tr.run_reports(2e6)
+    if opt.get('unconf_reset'):
+        # S6T7-03 phản ví dụ: yêu cầu reset host NHƯNG không có Reset Complete sau đó → reset không
+        # xác nhận; seq về 0 ngay sau phải vẫn là vi phạm F4/F5 (không được ngoại lệ)
+        tr.mark(12)
+        tr.write(1, b'\x01')
+        tr.t += 50_000
+        tr.reset_seqs()
+        tr.run_reports(1e6)
     tr.mark(11)
+    if opt.get('ff_reset'):
+        # kéo seq mỗi loại về đúng 0 (report cuối 255) trước RST: cặp qua reset xác nhận = 255 → 0
+        # ('mo_ho', S6T7-03); kênh input kết ở seq 0 → cặp qua reset 've_0' rõ ràng
+        if side == 'xe':
+            while tr.rseq[0x01] != 0:
+                tr.input_packet((0x01,))
+        while tr.rseq[0x02] != 0:
+            tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)
+        tr.cseq[3] = 1
+    if opt.get('tmo_reset'):
+        tr.rec(5, tr.t)                          # TMO ngay trước RST: reset thư viện, không phải yêu cầu
+        tr.t += 100
     tr.rec(4, tr.t)
     tr.t += 200_000
     tr.reset_seqs()
@@ -270,21 +300,29 @@ def make_run(side, env, opt=None, cold=False, j=0):
         tr.t += 2000
         tr.mark(9, 0)
         tr.write(2, fd, need_int=False)
-        tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)        # gói chờ vẫn giao, số thứ tự liền
-        tr.chip(2, bytes([0xFC, 0x02]) + bytes(15))
+        if not opt.get('pend_drop'):
+            tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)    # gói chờ vẫn giao, số thứ tự liền
+            tr.chip(2, bytes([0xFC, 0x02]) + bytes(15))                # S6T7-02: bỏ cả hai = gói chờ mất
         tr.mark(13, 1)
         tr.run_reports(300_000)
     tr.run_reports(2e6)
     tr.end('S5')
     L.append('TRACE DONE')
-    meta = dict(board=t7.BOARD[side], cold_boot=cold, expect_env=env)
+    meta = dict(board=t7.BOARD[side], cold_boot=cold, expect_env=env, trace_format='v2',
+                ready_fw='abc123def456', firmware_bin_sha256='bin' + '0' * 60,
+                firmware_bin_matches_ready=True, reset='none')
+    if side == 'ban':
+        meta.update(h7_firmware='h7abc123', pi_mono_ns_ready=0, pi_mono_ns_done=10**15)
     return L, meta
 
 
 def write_run(d, lines, meta, frames=False):
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, 'raw.txt'), 'w', encoding='utf-8', newline='\n') as fh:
+    raw = os.path.join(d, 'raw.txt')
+    with open(raw, 'w', encoding='utf-8', newline='\n') as fh:
         fh.write('\n'.join(lines) + '\n')
+    meta = dict(meta)
+    meta['raw_sha256'] = t7.sha256_file(raw)
     with open(os.path.join(d, 'meta.yaml'), 'w', encoding='utf-8') as fh:
         for k, v in meta.items():
             fh.write(f'{k}: {json.dumps(v)}\n')
@@ -327,14 +365,16 @@ def build_dirs(tmp_path, base, change=None):
 @pytest.fixture
 def f3_ok(monkeypatch):
     """F3 phía bàn qua frames.npz thật có test riêng (test_f3_bench_*); ở đây nguồn coi như khớp."""
-    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='t4'), problems=[]))
+    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='t4'),
+                                                      problems=[], t_send_ns=[0, 10**15]))
     monkeypatch.setattr(t7, 'f3_bench', lambda A, ph, src, off: ([], dict(
         bad=0, unmatched=0, coverage_missing={}, frames_checked=0, frames_differ=0, first_differ=None)))
-    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, 0))
+    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, ''))
 
 
-def run_cli(tmp_path, dirs, capsys):
-    code = t7.main(['--xe', *dirs['xe'], '--ban', *dirs['ban'], '--out', str(tmp_path / 'out')])
+def run_cli(tmp_path, dirs, capsys, extra=None):
+    code = t7.main(['--xe', *dirs['xe'], '--ban', *dirs['ban'], '--out', str(tmp_path / 'out'),
+                    *(extra or [])])
     cap = capsys.readouterr()
     text = cap.out + cap.err
     summ = None
@@ -344,11 +384,26 @@ def run_cli(tmp_path, dirs, capsys):
     return code, text, summ
 
 
-def test_matching_pair_passes(tmp_path, base, f3_ok, capsys):
+def only_thesis_pending(s):
+    """True khi mọi hàng chưa-ok đều là hàng chờ THESIS (cho_thesis) và không có hàng không đạt nào
+    (cặp sạch chỉ còn mã 3 từ các định nghĩa mở S6T7-01/02/10)."""
+    tagged = {}
+    for r in s['cho_thesis']:
+        tagged.setdefault(r['scenario'], set()).add(
+            f"{r['side']}:{r['run']} {r['field']}: {r['detail']}")
+    for n, sc in s['scenarios'].items():
+        if sc['khong_dat']:
+            return False
+        if set(sc['chua_du']) - tagged.get(n, set()):
+            return False
+    return True
+
+
+def test_matching_pair_only_thesis_pending(tmp_path, base, f3_ok, capsys):
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base), capsys)
-    assert code == 0, text
-    assert text.strip().splitlines()[-1] == '#ket_qua,ma=0'
-    assert all(v['ma'] == 0 for v in s['scenarios'].values())
+    assert code == 3, text
+    assert text.strip().splitlines()[-1] == '#ket_qua,ma=3,ly_do=chua_ket_luan'
+    assert only_thesis_pending(s), text
     for f in ('T7_kiem.csv', 'T7_chu_ky_b.csv', 'T7_init_ms.csv', 'streams_check.csv', 'T7_kich_ban.csv'):
         assert (tmp_path / 'out' / f).read_text(encoding='utf-8').startswith('idx,')
     rows = (tmp_path / 'out' / 'T7_chu_ky_b.csv').read_text(encoding='utf-8')
@@ -357,12 +412,12 @@ def test_matching_pair_passes(tmp_path, base, f3_ok, capsys):
 
 def test_declared_differences_do_not_fail(tmp_path, base, f3_ok, capsys):
     # product ID (D1, D10: một gói ở bàn, bốn gói ở xe), accuracy (D2), TLV thêm (D8), nội dung 0xFC (D11),
-    # accel xe 1,6 lần (D4), INT rỗng 10 ms ở bàn (D3) đều có trong cặp vết mặc định
+    # accel xe theo số khai báo (D4), INT rỗng 10 ms ở bàn (D3) đều có trong cặp vết mặc định
     _, runs = base
     car, bench = runs[('xe', 'imu_trace_20', 0)][0], runs[('ban', 'imu_trace_20', 0)][0]
     assert any('F8' in l and l.startswith('B,') for l in bench) and any(',4,3,2' in l or 'F80403' in l for l in car)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base), capsys)
-    assert code == 0, text
+    assert code == 3 and only_thesis_pending(s), text
 
 
 def test_seq_jump_not_at_reset_fails(tmp_path, base, f3_ok, capsys):
@@ -372,7 +427,7 @@ def test_seq_jump_not_at_reset_fails(tmp_path, base, f3_ok, capsys):
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 1 and text.strip().endswith('#ket_qua,ma=1')
     assert s['scenarios']['S3']['ma'] == 1 and any('F4' in x for x in s['scenarios']['S3']['khong_dat'])
-    assert s['scenarios']['S1']['ma'] == 0
+    assert not s['scenarios']['S1']['khong_dat']
 
 
 def test_zero_at_reset_where_chip_does_not_fails(tmp_path, base, f3_ok, capsys):
@@ -382,7 +437,8 @@ def test_zero_at_reset_where_chip_does_not_fails(tmp_path, base, f3_ok, capsys):
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 1
     s4 = s['scenarios']['S4']
-    assert s4['ma'] == 1 and any('F4_F5_tai_reset' in x and 'bàn ve_0, xe tiep' in x for x in s4['khong_dat'])
+    assert s4['ma'] == 1 and any('F4_F5_tai_reset' in x and 've_0' in x and 'tiep' in x
+                                for x in s4['khong_dat'])
 
 
 def test_undeclared_difference_report_length_fails(tmp_path, base, f3_ok, capsys):
@@ -404,22 +460,23 @@ def test_missing_host_reset_is_not_measurable(tmp_path, base, f3_ok, capsys):
 
 
 def test_mean_period_off_0_7_percent_fails(tmp_path, base, f3_ok, capsys):
+    # 100 Hz: bất định đầu mút nhỏ (u ≈ 0,03 %) nên lệch 0,7 % chắc chắn ngoài ±0,6 %
     def ch(side, env, j):
-        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+        if side == 'ban' and env == 'imu_trace_100' and j == 0:
             return make_run(side, env, dict(period_err=0.007), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 1
-    assert any('F8_gyro' in x for x in s['scenarios']['S1']['khong_dat'])
+    assert any('F8_gyro' in x for x in s['scenarios']['S2']['khong_dat'])
     rows = (tmp_path / 'out' / 'T7_chu_ky_b.csv').read_text(encoding='utf-8')
     assert '0.7' in rows and 'khong_dat' in rows
 
 
-def test_mean_period_off_0_5_percent_passes(tmp_path, base, f3_ok, capsys):
+def test_mean_period_off_0_3_percent_passes(tmp_path, base, f3_ok, capsys):
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(period_err=0.005), cold=True, j=j)
+            return make_run(side, env, dict(period_err=0.003), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
-    assert code == 0, text
+    assert code == 3 and only_thesis_pending(s), text
 
 
 def test_cut_trace_is_lost_data(tmp_path, base, f3_ok, capsys):
@@ -472,20 +529,22 @@ def test_no_cold_boot_is_not_measurable(tmp_path, base, f3_ok, capsys):
 
 
 def test_f3_bad_on_bench_fails_scenario(tmp_path, base, monkeypatch, capsys):
-    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='t4'), problems=[]))
-    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, 0))
+    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='t4'),
+                                                      problems=[], t_send_ns=[0, 10**15]))
+    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, ''))
     monkeypatch.setattr(t7, 'f3_bench', lambda A, ph, src, off: ([], dict(
         bad=3 if ph == 'S2' else 0, unmatched=0, coverage_missing={}, frames_checked=0, frames_differ=0,
         first_differ=None)))
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base), capsys)
-    assert code == 1 and s['scenarios']['S2']['ma'] == 1 and s['scenarios']['S1']['ma'] == 0
+    assert code == 1 and s['scenarios']['S2']['ma'] == 1 and not s['scenarios']['S1']['khong_dat']
 
 
 def test_bench_without_frames_or_t4_profile_is_not_concluded(tmp_path, base, monkeypatch, capsys):
     dirs = build_dirs(tmp_path, base)
     os.remove(os.path.join(dirs['ban'][0], 'frames.npz'))
-    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='static'), problems=[]))
-    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, 0))
+    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='static'),
+                                                      problems=[], t_send_ns=[0, 10**15]))
+    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, ''))
     monkeypatch.setattr(t7, 'f3_bench', lambda A, ph, src, off: ([], dict(
         bad=0, unmatched=0, coverage_missing={}, frames_checked=0, frames_differ=0, first_differ=None)))
     code, text, s = run_cli(tmp_path, dirs, capsys)
@@ -507,7 +566,7 @@ def _bench_frames(tmp_path):
     return str(p), mosi, seqs
 
 
-def _bench_trace_from_frames(mosi, nrep, gyro_scale=1.0, swap_xy_accel=False):
+def _bench_trace_from_frames(mosi, nrep, gyro_scale=1.0, swap_xy_accel=False, rv_zero=False):
     """Một kịch bản S2 phía bàn: report thứ n của mỗi loại dựng từ frame 30 + 10 n − 3 (build()),
     mã hóa Q8/Q9/Q14 như bno_emu.c build_report (gx = gy = 0, quaternion (0, 0, sin ψ/2, cos ψ/2))."""
     from protocol import decode_imu
@@ -528,6 +587,8 @@ def _bench_trace_from_frames(mosi, nrep, gyro_scale=1.0, swap_xy_accel=False):
         acc = tuple(round(v * 256) for v in (ax, ay, az))
         gyr = (0, 0, round(gz * gyro_scale * 512))
         q = (0, 0, round(math.sin(yaw / 2) * 16384), round(math.cos(yaw / 2) * 16384))
+        if rv_zero and n == 0:
+            q = (0, 0, 0, 0)                                             # frame yaw ≈ 0: kỳ vọng (0,0,0,1)
         pl = b'\xFB' + bytes(4)
         for rid, raw in ((1, acc), (2, gyr), (8, q)):
             pl += bytes([rid, n % 256, 3, 0]) + struct.pack('<' + 'h' * len(raw), *raw)
@@ -541,20 +602,23 @@ def _bench_trace_from_frames(mosi, nrep, gyro_scale=1.0, swap_xy_accel=False):
 def _f3(tmp_path, **kw):
     path, mosi, seqs = _bench_frames(tmp_path)
     nrep = min(seqs) - 2
-    d = write_run(str(tmp_path / 'b'), _bench_trace_from_frames(mosi, nrep, **kw), dict(board='hil'))
+    meta = dict(board='hil', cold_boot=False, expect_env='imu_trace_100', trace_format='v2',
+                ready_fw='a', firmware_bin_sha256='bin' + '0' * 60, firmware_bin_matches_ready=True,
+                reset='none', h7_firmware='h7abc123', pi_mono_ns_ready=0, pi_mono_ns_done=10**15)
+    d = write_run(str(tmp_path / 'b'), _bench_trace_from_frames(mosi, nrep, **kw), meta)
     run = t7.Run(d, 'ban')
     run.phase_names = ('S2',)
     A = t7.Analysis(run)
     src = t7.h7_source(path)
-    off, nmatch = t7.epoch_offset(A, src)
+    off, note = t7.epoch_offset(A, src)
     rows, s = t7.f3_bench(A, 'S2', src, off)
-    return rows, s, nrep, nmatch, src
+    return rows, s, nrep, (off, note), src
 
 
 def test_f3_bench_matches_source_frames(tmp_path):
-    rows, s, nrep, nmatch, src = _f3(tmp_path)
+    rows, s, nrep, (off, note), src = _f3(tmp_path)
     assert not src['problems'], src['problems']
-    assert nmatch == 3 * nrep and s['unmatched'] == 0 and s['bad'] == 0, s
+    assert off == 0 and note == '' and s['unmatched'] == 0 and s['bad'] == 0, s
     assert not s['coverage_missing'] and s['frames_differ'] == 0
 
 
@@ -567,6 +631,331 @@ def test_f3_bench_gyro_scale_error_fails(tmp_path):
 def test_f3_bench_axis_swap_fails(tmp_path):
     rows, s, _, _, _ = _f3(tmp_path, swap_xy_accel=True)
     assert any(not r['ok'] and r['report'] == 'accel' for r in rows)
+
+
+# ── test mới vòng 1 (mỗi Sol ID một test; mọi test phải sai trên bản head) ──
+
+def test_s6t7_01_truc_khong_mang_cho_thesis(tmp_path, base, f3_ok, capsys):
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base), capsys)
+    rows = [r for r in s['cho_thesis'] if r['id'] == 'S6T7-01' and r['field'] == 'F3_truc_khong_mang']
+    assert rows and all(r['status'] == 'chua_ket_luan' if 'status' in r else True for r in rows)
+    assert {r['scenario'] for r in rows} == {'S1', 'S2', 'S3', 'S4', 'S5'}
+    assert 'bno_emu_port.c:111–118' in rows[0]['detail']
+    assert any('S6T7-01' in g for g in s['gioi_han'])
+
+
+def test_s6t7_02_xe_ghi_luc_ranh_khong_chung_minh(tmp_path, base, f3_ok, capsys):
+    # trên xe 'rảnh' không chứng minh được → hàng F7_trang_thai_ranh chờ THESIS, không tính thiếu kích thích
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base), capsys)
+    rows = [r for r in s['cho_thesis'] if r['id'] == 'S6T7-02']
+    assert {r['field'] for r in rows} == {'F7_trang_thai_ranh'} and len(rows) == t7.N_RUNS
+    assert all(r['side'] == 'xe' for r in rows)
+    kiem = (tmp_path / 'out' / 'T7_kiem.csv').read_text(encoding='utf-8')
+    assert 'F7_trang_thai_ranh' in kiem and 'chua_ket_luan' in kiem
+    assert not any('ghi_luc_ranh' in x for x in s['scenarios']['S5']['khong_dat'])
+
+
+def test_s6t7_03_rst_sau_tmo_khong_la_pin_reset(tmp_path, base, f3_ok, capsys):
+    # RST ngay sau TMO = reset thư viện: không tính reset_chan_RST yêu cầu → kịch bản S4 không đủ điều kiện
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(tmo_reset=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    assert any('reset_chan_RST' in x for x in s['scenarios']['S4']['chua_du'])
+
+
+def test_s6t7_04_thoi_luong_60s(tmp_path, base, f3_ok, capsys):
+    # mọi lượt bàn ngắn hơn 60 s → kích thích thoi_luong_60s không có trên bất kỳ lượt nào
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20':
+            return make_run(side, env, dict(boot_s=30.0), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    assert any('thoi_luong_60s' in x for x in s['scenarios']['S1']['chua_du'])
+
+
+def test_s6t7_05_f1_order_matters(tmp_path, base, f3_ok, capsys):
+    # đổi thứ tự hai ghi Set Feature trên bàn: chữ ký có thứ tự khác xe → không đạt
+    def ch(side, env, j):
+        if side == 'ban':
+            return make_run(side, env, dict(swap_fd=True), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('F1_chuoi_kenh_0_2' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_s6t7_06_frames_binding(tmp_path, base, monkeypatch, capsys):
+    # frames.npz không phủ lượt [ready, done] → F3_rang_buoc_luot không đạt; ngoài hẳn → lỗi đầu vào
+    dirs = build_dirs(tmp_path, base)
+    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='t4'),
+                                                      problems=[], t_send_ns=[100, 5 * 10**14]))
+    monkeypatch.setattr(t7, 'f3_bench', lambda A, ph, src, off: ([], dict(
+        bad=0, unmatched=0, coverage_missing={}, frames_checked=0, frames_differ=0, first_differ=None)))
+    monkeypatch.setattr(t7, 'epoch_offset', lambda A, src: (0, ''))
+    code, text, s = run_cli(tmp_path, dirs, capsys)
+    assert code == 1 and any('F3_rang_buoc_luot' in x for x in s['scenarios']['S1']['khong_dat'])
+    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(reports={}, manifest=dict(imu_source='t4'),
+                                                      problems=[], t_send_ns=[2 * 10**15, 3 * 10**15]))
+    code, text, _ = run_cli(tmp_path, dirs, capsys)
+    assert code == 2 and 'không thuộc lượt' in text
+
+
+def test_s6t7_07_game_rv_khong_quaternion(tmp_path):
+    rows, s, _, _, _ = _f3(tmp_path, rv_zero=True)
+    assert any(not r['ok'] and r['report'] == 'game_rv' for r in rows)
+
+
+def test_s6t7_08_set_us_from_fd_write(tmp_path, base, f3_ok, capsys):
+    # ghi FD đặt 0,995·P còn READY period_us = P: sai số đo theo interval của ghi FD, không theo READY
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(fd_period=int(t7.ENVS[env] * 0.995)), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    rows = (tmp_path / 'out' / 'T7_chu_ky_b.csv').read_text(encoding='utf-8')
+    assert '49750' in rows and '0.5' in rows
+    assert not s['scenarios']['S1']['khong_dat']
+
+
+def test_s6t7_09_s3_khoang_cu_sau_khoang_moi(tmp_path, base, f3_ok, capsys):
+    # đổi 50→10 ms có một khoảng ~chu kỳ cũ sau khoảng mới đầu → sai thứ tự S3
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_gap=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_s6t7_10_d3_int_rong_nhanh_hon_khai_bao(tmp_path, base, f3_ok, capsys):
+    # INT rỗng bàn nhanh hơn tick 10 ms khai báo → khác khai báo không khai báo → không đạt
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(idle_us=9000), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('D3_INT_rong' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_s6t7_11_stat_thieu_truong_la_mat_du_lieu(tmp_path, base, f3_ok, capsys):
+    # STAT thiếu trường out_err (bản ghi đủ): bản head không kiểm → sạch; bản mới → mất dữ liệu
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            lines, meta = base[1][(side, env, j)]
+            lines = [l.replace(' out_err=0', '') if l.startswith('TRACE STAT') else l for l in lines]
+            return lines, meta
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1 and any('mat_du_lieu' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_s6t7_12_cung_ten_khac_thu_muc(tmp_path, base, f3_ok, capsys):
+    # hai lượt xe cùng basename trial_* khác thư mục cha: mất dữ liệu của 100 Hz không sang lượt 20 Hz
+    _, runs = base
+    dirs = {'xe': [], 'ban': []}
+    for (side, env, j), (lines, meta) in runs.items():
+        sub = '20hz' if env == 'imu_trace_20' else '100hz'
+        d = write_run(str(tmp_path / side / sub / f'trial_{j}'), lines, meta, frames=side == 'ban')
+        dirs[side].append(d)
+    lines, meta = runs[('xe', 'imu_trace_100', 0)]
+    write_run(dirs['xe'][3], lines[:-1], meta)                     # bỏ TRACE DONE → mất dữ liệu
+    code, text, s = run_cli(tmp_path, dirs, capsys)
+    assert code == 1
+    assert not any('mat_du_lieu' in x for x in s['scenarios']['S1']['khong_dat'])
+    assert any('mat_du_lieu' in x for x in s['scenarios']['S2']['khong_dat'])
+
+
+def test_s6t7_13_cold_boot_can_rst_none(tmp_path, base, f3_ok, capsys):
+    # cold_boot trong meta nhưng reset=gpio27 → không tính nguội → F10 thiếu lượt nguội phía xe
+    def ch(side, env, j):
+        lines, meta = base[1][(side, env, j)]
+        if side == 'xe':
+            return lines, dict(meta, reset='gpio27')
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    assert any('nguội' in x for x in s['f10_note'])
+    assert any('khoi_tao_tu_bat_nguon' in x for x in s['scenarios']['S1']['chua_du'])
+
+
+def test_s6t7_14_xe_vi_pham_luat_la_khong_dat(tmp_path, base, f3_ok, capsys):
+    # xe nhảy số thứ tự kênh ngoài reset: chip thật vi phạm luật bắt buộc (Z13) → không đạt, không phải mã 3
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(jump=('S3', 30)), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('Z13' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_s6t7_15_trace_cost_file(tmp_path, base, f3_ok, capsys):
+    tc = tmp_path / 'cost.json'
+    tc.write_text(json.dumps({'imu_trace_20': {'with_us': 51000, 'without_us': 50000},
+                              'imu_trace_100': {'with_us': 10100, 'without_us': 10000}}),
+                  encoding='utf-8')
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base), capsys,
+                            extra=['--trace-cost', str(tc)])
+    assert s['trace_cost']['imu_trace_20']['with_us'] == 51000
+    rows = (tmp_path / 'out' / 'T7_chu_ky_b.csv').read_text(encoding='utf-8')
+    assert 'chưa có hiệu chuẩn' not in rows
+
+
+def test_s6t7_18_meta_thieu_truong_bat_buoc(tmp_path, base, f3_ok, capsys):
+    def ch(side, env, j):
+        lines, meta = base[1][(side, env, j)]
+        if side == 'ban' and j == 0:
+            meta = dict(meta)
+            meta.pop('trace_format')
+            return lines, meta
+    code, text, _ = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 2 and 'trace_format' in text
+
+
+def test_s6t7_20_doc_tre_ngan_hon_mark(tmp_path, base, f3_ok, capsys):
+    # đọc trễ chỉ 15 ms < mốc MK_HOST_DELAY 20 ms → kích thích doc_tre không đủ
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(delay_us=15000), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    assert any('doc_tre' in x for x in s['scenarios']['S5']['chua_du'])
+
+
+# ── test vòng 2 (phản ví dụ Sol trong tra_loi.md; head-fail không bắt buộc) ──
+
+def test_s6t7_06_neo_epoch_cung_khoa_khac_khung():
+    # cùng khóa (loại, n) ở epoch 4 và 5 của nguồn H7; epoch 4 nằm TRƯỚC khung lượt [pi_us], epoch 5
+    # trong khung; report vết ở epoch 1 → neo phải cho 1 → 5 (thuật toán max-match cũ sẽ chọn 4)
+    A = types.SimpleNamespace(reports=[dict(epoch=1, t=t) for t in range(0, 100, 10)])
+    reps = {}
+    for n in range(8):
+        reps[(4, 'accel', n)] = dict(epoch=4, kind='accel', n=n, t_pi_us=100 + n)
+        reps[(5, 'accel', n)] = dict(epoch=5, kind='accel', n=n, t_pi_us=5_000 + n)
+    src = dict(reports=reps, pi_us=(4_000.0, 9_000.0))
+    off, note = t7.epoch_offset(A, src)
+    assert off == -4 and note == ''
+    assert src['reports'][(1 - off, 'accel', 3)] is reps[(5, 'accel', 3)]
+
+
+def test_s6t7_14_xe_khac_chu_ky_va_ban_khac_het(tmp_path, base, f3_ok, capsys):
+    # ba lượt xe ba chữ ký F1 khác nhau và bàn khác cả ba → không đạt (không phải mã 3)
+    def ch(side, env, j):
+        if side == 'xe':
+            return make_run(side, env, {0: dict(swap_fd=True), 1: dict(no_prod=True)}.get(j, {}),
+                            cold=cold_of(env, j), j=j)
+        return make_run(side, env, dict(swap_fd=True, no_prod=True), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('F1_chuoi_kenh_0_2' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_s6t7_03_255_ve_0_qua_reset_la_mo_ho(tmp_path, base, f3_ok, capsys):
+    # cặp 255→0 qua reset xác nhận không phân biệt được 'về 0' với 'đi tiếp' → không đủ điều kiện
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(ff_reset=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    rows = [x for x in s['scenarios']['S4']['chua_du'] if 'F4_F5_tai_reset' in x]
+    assert any('không phân biệt' in x for x in rows), s['scenarios']['S4']
+
+
+def test_s6t7_03_reset_khong_xac_nhan_van_vi_pham(tmp_path, base, f3_ok, capsys):
+    # reset host KHÔNG xác nhận đứng trước reset pin xác nhận: seq về 0 ngay sau lệnh reset không
+    # được ngoại lệ → F4/F5 không đạt; hành vi qua reset pin vẫn phải gán đúng sự kiện 'pin' (không
+    # nhầm sang sự kiện host chưa xác nhận đứng trước nó — lỗi chỉ số reset cũ)
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(unconf_reset=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    kd = s['scenarios']['S4']['khong_dat']
+    assert any(' F4:' in x or ' F5:' in x for x in kd), kd
+    kiem = list(csv.DictReader(open(tmp_path / 'out' / 'T7_kiem.csv', encoding='utf-8')))
+    pin = [r for r in kiem if r['field'].startswith("F4_F5_tai_reset ('pin', 0")]
+    assert pin and all(r['status'] == 'dat' for r in pin), pin
+
+
+def test_s6t7_11_bo_ghi_dau_va_stat_cut_la_mat_du_lieu(tmp_path, base, f3_ok, capsys):
+    # bỏ bản ghi R,0 của S1 và cắt dòng STAT S1 ngay sau 'first=… last=…' → mất dữ liệu (phản ví dụ)
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            lines, meta = base[1][(side, env, j)]
+            lines = [l for l in lines if not l.startswith('R,0,')]
+            lines = [l.split(' n=')[0] if l.startswith('TRACE STAT phase=S1 ') else l for l in lines]
+            return lines, meta
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1 and any('mat_du_lieu' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_s6t7_15_chi_phi_ghi_vet_cong_vao_bat_dinh(tmp_path, base, f3_ok, capsys):
+    # cost 2 % cho imu_trace_20: u_pct của F8 S1 phải cộng thêm ~2 → hàng F8 không còn 'dat';
+    # file thiếu một env → lỗi đầu vào (cả hai env bắt buộc khi có file)
+    tc = tmp_path / 'cost.json'
+    tc.write_text(json.dumps({'imu_trace_20': {'with_us': 51000, 'without_us': 50000},
+                              'imu_trace_100': {'with_us': 10000, 'without_us': 10000}}),
+                  encoding='utf-8')
+    dirs = build_dirs(tmp_path, base)
+    code, text, s = run_cli(tmp_path, dirs, capsys, extra=['--trace-cost', str(tc)])
+    assert code == 3
+    rows = list(csv.DictReader(open(tmp_path / 'out' / 'T7_chu_ky_b.csv', encoding='utf-8')))
+    s1 = [r for r in rows if r['side'] == 'ban' and r['scenario'] == 'S1']
+    assert s1 and all(r['verdict'] != 'dat' and float(r['u_pct']) >= 2.0 for r in s1), s1
+    tc.write_text(json.dumps({'imu_trace_20': {'with_us': 51000, 'without_us': 50000}}), encoding='utf-8')
+    code, text, _ = run_cli(tmp_path, dirs, capsys, extra=['--trace-cost', str(tc)])
+    assert code == 2
+
+
+class _StubA:
+    """Analysis tối thiểu cho period_b: trans / reports / writes / marks."""
+
+    def __init__(self, trans, reports, writes, marks):
+        self.trans, self.reports, self.writes = trans, reports, writes
+        self._marks = marks
+
+    def phase_marks(self, ph, code=None):
+        return [m for m in self._marks if code is None or m['a'] == code]
+
+
+def test_s6t7_15_can_bat_dinh_tu_end_doc_truoc():
+    # u = (w0 + w1)/span với w = t(report) − END(lần đọc chan-3 có dữ liệu trước): kiểm công thức cận
+    # đầu đo từ END (t + a) của lần đọc trước, không phải từ CS hay INT
+    fd = bytes([0xFD, 0x01, 0, 0, 0]) + struct.pack('<I', 50000) + bytes(8)
+    wr = dict(k=1, t=10, phase='S1', chan=2, payload=fd, flags=1, fail=False)
+    tr = [dict(k=5, type=2, phase='S1', t=100, a=60, b=40, d=[0, 0, 3, 0], flags=1),
+          dict(k=10, type=2, phase='S1', t=1000, a=60, b=40, d=[0, 0, 3, 0], flags=1),
+          dict(k=20, type=2, phase='S1', t=60_001_000, a=80, b=40, d=[0, 0, 3, 0], flags=1)]
+    reps = [dict(k=10, t=1000, phase='S1', kind='accel'),
+            dict(k=20, t=60_001_000, phase='S1', kind='accel')]
+    A = _StubA(tr, reps, [wr], [dict(k=0, a=t7.MK_INIT_DONE)])
+    # w0 = 1000 − (100 + 60) = 840; w1 = 60 001 000 − (1000 + 60) = 59 999 940; span = 60 000 000
+    row = next(r for r in t7.period_b(None, A, 'S1') if r['report'] == 'accel')
+    assert row['u_pct'] == pytest.approx((840 + 59_999_940) / 60_000_000 * 100, abs=1e-3)
+    row = next(r for r in t7.period_b(None, A, 'S1', cost=0.02) if r['report'] == 'accel')
+    assert row['u_pct'] == pytest.approx((840 + 59_999_940) / 60_000_000 * 100 + 2.0, abs=1e-3)
+
+
+def test_s6t7_02_goi_cho_khong_bao_gio_duoc_giao(tmp_path, base, f3_ok, capsys):
+    # phản ví dụ Sol: gói chờ được báo bằng INT trước lần ghi PEND nhưng không bao giờ được giao
+    # (bỏ cả gói input lẫn phản hồi 0xFC sau lần ghi) → F7 không được đạt
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(pend_drop=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('F7_tra_loi' in x for x in s['scenarios']['S5']['khong_dat']), s['scenarios']['S5']
+
+
+def test_s6t7_10_accel_xe_64hz_cho_thesis_va_d9(tmp_path, base, f3_ok, capsys):
+    # accel xe ~64 Hz khi đặt 20 Hz (pa = 50 000/3,2 = 15 625 µs) → D4_accel_xe chua_ket_luan chờ
+    # THESIS (S6T7-10); lượt bàn mặc định có hàng D9_gom_goi chờ THESIS (gói input gom nhiều report)
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(accel_div=3.2), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    d4 = [r for r in s['cho_thesis'] if r['field'] == 'D4_accel_xe' and r['id'] == 'S6T7-10']
+    assert d4 and '64' in d4[0]['detail'], d4
+    assert any(r['field'] == 'D9_gom_goi' and r['id'] == 'S6T7-10' and r['side'] == 'ban'
+               for r in s['cho_thesis'])
 
 
 def test_parse_marks_bad_lines_and_v1():
