@@ -262,6 +262,13 @@ def test_score_session_validates_fault_and_pre_run_gain(p4, sample, tmp_path, mo
     dest = tmp_path/'score'
     argv = ['score', '--plan', str(out/'p4_plan.csv'), '--manifest', str(out/'p4_manifest.json'),
             '--session', str(folder), '--out', str(dest)]
+    # S7C2-11: without raw H7 ibusoff lines (bench_summary only) the official run is not valid
+    assert p4.main(argv) == 3
+    with (dest/'p4_runs.csv').open(encoding='utf-8') as f:
+        first = next(csv.DictReader(f))
+    assert first['valid'] == 'False' and 'ibusoff' in first['reason']
+    real = p4.h7_evidence
+    monkeypatch.setattr(p4, 'h7_evidence', lambda *a: (real(*a)[0], '1.000 Frame: ... ibusoff=1'))
     assert p4.main(argv) == 3
     def result():
         with (dest/'p4_runs.csv').open(encoding='utf-8') as f:
@@ -272,3 +279,73 @@ def test_score_session_validates_fault_and_pre_run_gain(p4, sample, tmp_path, mo
     events.write_text(head + gain.replace('applied_n=1', 'applied_n=0'))
     assert p4.main(argv) == 3
     assert result()['valid'] == 'False' and '#gain' in result()['reason']
+
+
+# ---- CODE_S07 06/12: fixes after Sol round 1 (S7C2-1..4) ----
+
+def test_lost_replies_before_t1_bracket_the_switch(p4, sample):
+    # S7C2-1: the duty may have reached 0 at +60 ms; only repeated (refused) replies until +150 ms
+    sample['miso'][START+60:START+150] = sample['miso'][START+59]
+    for k in range(START+150, END):
+        sample['miso'][k] = reply(k, [0]*4)
+    r = p4.measure(**sample)
+    assert r['L_ms'] == 150 and r['L_lo_ms'] == 59
+    assert r['valid'] and r['verdict'] == 'chưa kết luận'
+
+
+def test_late_switch_with_close_observation_is_over(p4, sample):
+    sample['miso'][START+199] = reply(START+199, [1]*4)
+    r = p4.measure(**sample)
+    assert r['L_lo_ms'] == 199 and r['verdict'] == 'vượt cận ước'
+
+
+def test_initial_window_needs_observation(p4, sample):
+    # S7C2-2: one valid reply 100 ms before the bit is not an observed window
+    for k in range(START-100, START):
+        sample['miso'][k] = sample['miso'][START-101]
+    sample['miso'][START-1] = reply(START-1, [1]*4)
+    r = p4.measure(**sample)
+    assert not r['initial_duty_ok'] and not r['valid']
+
+
+def test_motor_off_inside_rs4_band_before_bit(p4, sample):
+    # S7C2-2: motor_on = 0 on a row within u after the nominal start of the 100 ms window is still refused
+    esp = sample['esp']
+    t = sample['edge']['edge_timestamp_us'] + (START - sample['edge']['edge_step']) * 1000
+    sample['edge']['u_t_s'] = 0.013
+    i = int(np.searchsorted(esp['timestamp_us'], t + 5000))
+    esp['motor_on'] = esp['motor_on'].copy()
+    esp['motor_on'][i] = 0
+    r = p4.measure(**sample)
+    assert not r['initial_motor_ok'] and not r['valid']
+
+
+def test_wide_bracket_refit_keeps_other_checks(p4, monkeypatch):
+    # S7C2-3: refused for width only -> refit with the cap lifted; the cap is restored afterwards
+    cap = p4.hil_edge_map.BRACKET_MAX_STEPS
+    seen = []
+
+    def fake(frames, esp, first_active_period=False):
+        seen.append(p4.hil_edge_map.BRACKET_MAX_STEPS)
+        if p4.hil_edge_map.BRACKET_MAX_STEPS == cap:
+            return dict(ok=False, reason='bracket 26.54 steps > 25.0', edge_step=1.0)
+        return dict(ok=pwm_ok, reason='' if pwm_ok else 'PWM cross-check failed: x', edge_step=1.0)
+    monkeypatch.setattr(p4.hil_edge_map, 'map_run', fake)
+    pwm_ok = True
+    e = p4.map_s07('f', 'e', False)
+    assert p4.rs4_usable(e) and e['s07_over_cap'] and not e['ok'] and seen == [cap, float('inf')]
+    assert p4.hil_edge_map.BRACKET_MAX_STEPS == cap
+    pwm_ok = False
+    e = p4.map_s07('f', 'e', False)
+    assert not p4.rs4_usable(e) and 'PWM cross-check' in e['reason']
+    assert p4.hil_edge_map.BRACKET_MAX_STEPS == cap
+
+
+def test_plan_refuses_other_esp32_binary(p4, tmp_path, monkeypatch):
+    # S7C2-4: luật chung 3
+    import argparse
+    a = argparse.Namespace(freeze=tmp_path / 'x.csv', esp32_sha='5bde4c5', h7_sha='5ccbd4a', pi_sha='2ded4ed',
+                           env_pid='esp32-s3-devkitc-1', env_ladrc='ladrc', out=tmp_path / 'o')
+    monkeypatch.setattr(p4, 'frozen_sets', lambda path: {})
+    with pytest.raises(ValueError, match='f8bd538'):
+        p4.plan(a)
