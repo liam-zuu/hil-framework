@@ -314,6 +314,19 @@ def test_fws_gain_readback_and_wrong_directory(p1, tmp_path):
             '--manifest', str(tmp_path / 'p1_manifest.json'), '--out', str(out)]
     assert p1.main(args) == 3
     assert p1.read_csv(out / 'p1_runs.csv')[0]['valid'] == 'True'
+    # S7C1-R2-2: a missing side CSV neither hides a short log.csv nor
+    # makes a covered log valid.
+    full = (folder / 'log.csv').read_text()
+    (folder / 'faults_tick.csv').unlink()
+    p1.main(args)
+    row = p1.read_csv(out / 'p1_runs.csv')[0]
+    assert row['valid'] not in ('True', 'False') and 'faults_tick.csv' in row['reason']
+    (folder / 'log.csv').write_text('\n'.join(full.splitlines()[:551]) + '\n')   # t < 5,5 s
+    p1.main(args)
+    row = p1.read_csv(out / 'p1_runs.csv')[0]
+    assert row['valid'] == 'False' and 'log không phủ' in row['reason'] and 'faults_tick.csv' in row['reason']
+    (folder / 'log.csv').write_text(full)
+    (folder / 'faults_tick.csv').write_text('t,mask\n0.01,0\n')
     gain['readback']['kp_xy'] = 999
     (folder / 'meta.yaml').write_text(text + json.dumps(gain))
     assert p1.main(args) == 3
@@ -430,6 +443,20 @@ def test_counter_rise_inside_log_gap(p1):
             assert row[mech + '_n_on'] == 1
     hole = (d['us'] < 2000000) | (d['us'] >= 6000000)
     assert evaluate(p1, {k: v[hole] for k, v in d.items()})['covered']
+
+
+def test_flag_edge_inside_log_hole_is_unknown(p1):
+    # S7C1-R2-1: both counterexamples of Sol round 2.
+    d = log()
+    d['ws_res'][300:330] = d['ws_res'][390:420] = 3
+    d['ws_flag'][320:350] = d['ws_flag'][410:440] = 1
+    d['ws_on_count'] = (d['tick'] >= 320).astype(int) + (d['tick'] >= 410)
+    assert evaluate(p1, d)['ws_rule'] == p1.MATCH
+    for lo, hi in ((309, 400), (309, 329)):
+        keep = (d['tick'] <= lo) | (d['tick'] >= hi)
+        row = evaluate(p1, {k: v[keep] for k, v in d.items()})
+        assert row['ws_rule'] == p1.UNKNOWN, (lo, hi)
+        assert not row['ws_missing_ticks'] and not row['ws_unexpected_ticks']
 
 
 def test_unreadable_attempt_with_and_without_l50(p1, tmp_path, monkeypatch):

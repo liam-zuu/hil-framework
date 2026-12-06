@@ -455,6 +455,7 @@ def evaluate(d, origin_us, pre=None, uncertainty_ms=0, window=WINDOW, tick_perio
         elif wanted.keys() <= d.keys():
             out['initial_state'] = 'đúng dự kiến'
     gaps = np.diff(ticks, prepend=ticks[0]) > 1
+    holes = np.diff(ticks, prepend=ticks[0]) > 2
     lost = gaps.copy()
     if 'motor_on' in d:
         lost &= (d['motor_on'] == 1) & (np.r_[0, d['motor_on'][:-1]] == 1)
@@ -488,6 +489,20 @@ def evaluate(d, origin_us, pre=None, uncertainty_ms=0, window=WINDOW, tick_perio
             if all(k in d for k in needs):
                 fws = tick_period_us is not None
                 pred, starts, unknown = source_replay(d, pre, fws) if mech == 'src' else flag_replay(d, mech, pre, fws)
+                # S7C1-R2-1: an edge right after a hole of two or more missing
+                # rows may have happened inside it. A flag replay carries its
+                # hold timers and flag across the hole by guess, so every flag
+                # edge from the first hole on is unknown. The source rule reads
+                # the logged gyro age of each row. One missing row stays the
+                # one-tick displacement case of paired_edges.
+                first_hole = us[holes][0] if holes.any() and mech != 'src' else None
+
+                def in_hole(i):
+                    return bool(holes[i]) or (first_hole is not None and us[i] >= first_hole)
+                for i in [i for i in pred if in_hole(i)]:
+                    del pred[i]
+                    unknown.add(i)
+                unknown.update(i for i in rises if in_hole(i))
                 scored = [i for i in rises if i not in unknown and (mech != 'src' or i in starts)]
                 matched, missing, extra = paired_edges(pred, scored, ticks, lost)
                 res.update(missing_ticks=[int(ticks[i]) for i in missing], unexpected_ticks=[int(ticks[i]) for i in extra],
@@ -725,16 +740,23 @@ def fws_run(folder, r, manifest, problems, notes):
         if manifest and meta and meta.get('faults') != faults:
             problems.append('faults.json khác meta.yaml')
     d = c7.read_log(folder / 'log.csv')
-    reports = c7.read_log(folder / 'faults_imu.csv')
-    counts = c7.read_log(folder / 'faults_tick.csv')
     d['us'] = np.rint(d['t'] * 1e6).astype('int64')
     d['tick'] = np.rint(d['us'] / 10000).astype('int64')
-    rt = np.rint(reports['t'] * 1e6).astype('int64')
-    if np.any(np.diff(rt) <= 0):
-        raise ValueError(f'{folder}/faults_imu.csv: thời gian report không tăng')
-    d['gyro_n'] = np.searchsorted(rt[(reports['mask'].astype(int) & c7.M_LOSS) == 0], d['us'], side='right')
+    # S7C1-R2-2: a broken side CSV must not hide the coverage evidence of
+    # log.csv. Its reason is noted and only what needs it is left out.
+    reports = counts = None
+    with read_evidence(notes):
+        reports = c7.read_log(folder / 'faults_imu.csv')
+        rt = np.rint(reports['t'] * 1e6).astype('int64')
+        if np.any(np.diff(rt) <= 0):
+            raise ValueError(f'{folder}/faults_imu.csv: thời gian report không tăng')
+        d['gyro_n'] = np.searchsorted(rt[(reports['mask'].astype(int) & c7.M_LOSS) == 0], d['us'], side='right')
+    if 'gyro_n' not in d:
+        reports = None
+    with read_evidence(notes):
+        counts = c7.read_log(folder / 'faults_tick.csv')
     if manifest:
-        require_campaign_columns(d)
+        require_campaign_columns(set(d) | ({'gyro_n'} if reports is None else set()))
     first = 0
     if 'run_active' in d:
         active = np.flatnonzero(d['run_active'] == 1)
@@ -749,7 +771,9 @@ def fws_run(folder, r, manifest, problems, notes):
         result.update(c7_edges(d, d['t']))
     return dict(result, dll_esp32_sha=meta.get('esp32', {}).get('commit'),
                 dll_hil_framework_sha=meta.get('hil_framework', {}).get('commit'),
-                arrival=fws_arrival(r['case'], d, reports, counts),
+                arrival=AMBIGUOUS if (counts is None and r['case'] == 'enc_FL') or (
+                    reports is None and r['case'] not in ('base', 'enc_FL', 'imu_loss'))
+                else fws_arrival(r['case'], d, reports, counts),
                 motor_disabled_inside=len(transitions(d['en'] == 0, False)))
 
 
