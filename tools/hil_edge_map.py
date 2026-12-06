@@ -877,13 +877,18 @@ def load_frames(frame_log: str) -> dict:
         return {k: (np.array(z[k]) if k in z.files else None) for k in ('t_send_ns', 't_pulse0_ns', 'mosi', 'miso')}
 
 
-def map_run(frame_log: str, esp_log: str) -> dict:
-    """map_edge on the files (frame log of run_hil.py, ESP32 CSV of agv_logger.py)."""
+def map_run(frame_log: str, esp_log: str, *, first_active_period=False) -> dict:
+    """Map the run_active edge. For an iBUS interruption, fit only the initial active period."""
     import hil_o1_score as H
     manifest, mosi, miso = H.load(frame_log)
     state, ref, flags, duty = H.decode_frames(mosi, miso)
     k_run, src = H.command_start(manifest, ref, flags)
-    out = map_edge(duty, k_run, read_esp_log(esp_log), float(manifest.get('period_us', 1000)) * 1e-6,
+    esp = read_esp_log(esp_log)
+    if first_active_period:
+        edges = rising_edges(esp['run_active'])
+        if len(edges) > 1:
+            esp = {k: v[:edges[1]] if isinstance(v, np.ndarray) else v for k, v in esp.items()}
+    out = map_edge(duty, k_run, esp, float(manifest.get('period_us', 1000)) * 1e-6,
                    load_frames(frame_log))
     out.update(k_run_src=src, frame_log=os.path.basename(frame_log), esp_log=os.path.basename(esp_log))
     return out
