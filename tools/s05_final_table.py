@@ -68,7 +68,9 @@ Comparison table (4.7 (2)): from m7_tuning_log.csv rows of stage 'final' (car, p
 'final_hil' (HIL); gain set from the prefix of gain_set_id (RQ2-INIT-<ctrl> = khoi_dau, A-<ctrl> = A,
 B-<ctrl> = B); condition from 'trajectory' (O1-F02, O1-F05, O1-F08, O1-K1, O1-K2); valid = run_outcome
 dat / khong_dat / chua_ket_luan (hong_he_do out). Per run, from <results_dir>/<--score-name> (the JSON of
-hil_o1_score.py, or of the camera scorer with the same keys) and the run's logged ESP32 CSV (older rows: <results_dir>/<--esp32-name>):
+hil_o1_score.py, or of the camera scorer with the same keys; a floor final run, whose primary number comes from the
+fast path or the full chain (S05 v3.67), from the file under its results_dir with the row's gate_json_sha256,
+rq3_log.h0_file) and the run's logged ESP32 CSV (older rows: <results_dir>/<--esp32-name>):
   e_perp_max                         e_perp_max
   e_theta_lane_max_deg               figure 8 only (K1, K2 compare the command heading only, O1 3.7)
   e_theta_cmd_max_deg                figure 8: e_theta_cmd_max_deg; K1, K2: e_theta_start_max_deg
@@ -469,21 +471,26 @@ def read_run_score(row, dataset, score_name):
     # is the one under its results_dir whose SHA-256 is gate_json_sha256 of the row (rq3_log.h0_file, C9D-1).
     if (row.get('platform') == 'HW' and row.get('stage') == 'final'
             and not rl._same_file(p, row.get('gate_json_sha256'))):
-        p = rl.h0_file(row, dataset)
+        try:
+            p = rl.h0_file(row, dataset)
+        except rl.LogError as exc:
+            raise ValueError(f'{uid}: {p} SHA-256 differs from gate_json_sha256 and the search by SHA failed: {exc}')
     score, sha = rl.read_json_sha(p, f'{uid}: score')
     if sha != row.get('gate_json_sha256'):
         raise ValueError(f'{uid}: {p} SHA-256 differs from gate_json_sha256')
     if not isinstance(score, dict):
         raise ValueError(f'{uid}: score file must contain a JSON object')
     if row.get('platform') == 'HW' and 'trang_thai_luot' in score:
-        if score['trang_thai_luot'] == rl.KHONG_NUT:
+        if score['trang_thai_luot'] in (rl.KHONG_NUT, 'hong_he_do'):   # BK1-5: no node scored, no values
             return {}
         node = (score.get('gate_v3', {}).get('luoi') or {}).get('nut_tam')
         ref = next((s for s in score.get('nguon_nut', []) if s.get('nut') == node), None)
         if ref is None or not ref.get('duong_dan'):
             raise ValueError(f'{uid}: luoi score lacks the bound camera score for nut_tam')
         np = ref['duong_dan']
-        if not os.path.isabs(np) or not os.path.isfile(np):
+        if not os.path.isabs(np):                    # BK1-4: a relative path is relative to the grid file
+            np = os.path.join(os.path.dirname(p), np)
+        elif not os.path.isfile(np):                 # an absolute path of another machine: the file beside the grid
             np = os.path.join(os.path.dirname(p), os.path.basename(np))
         if not rl._inside(np, d):
             raise ValueError(f'{uid}: camera score of nut_tam must be under results_dir')

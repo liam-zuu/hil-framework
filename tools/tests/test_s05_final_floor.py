@@ -1221,9 +1221,31 @@ def test_table_reads_each_floor_final_score_by_sha(tmp_path):
                                 str(tmp_path), fast_name)['src'] == 'fast'
     assert table.read_run_score(dict(row, run_uid='S:2', results_dir=str(d_full), gate_json_sha256=sha_full),
                                 str(tmp_path), fast_name)['src'] == 'full'
-    with pytest.raises((R.LogError, ValueError)):     # no file with that SHA under the run folder
+    with pytest.raises(ValueError, match='SHA-256 differs'):     # no file with that SHA under the run folder
         table.read_run_score(dict(row, run_uid='S:3', results_dir=str(d_full), gate_json_sha256='0' * 64),
                              str(tmp_path), fast_name)
+    # BK1-1: a copy of the scorer file with the same SHA in the run folder is refused by name, never taken silently
+    (d_full / 'backup.json').write_bytes((d_full / 'score.json').read_bytes())
+    with pytest.raises(ValueError, match='backup.json'):
+        table.read_run_score(dict(row, run_uid='S:2', results_dir=str(d_full), gate_json_sha256=sha_full),
+                             str(tmp_path), fast_name)
+    with pytest.raises(R.LogError, match='keep only the scorer output'):
+        R.h0_file(dict(row, run_uid='S:2', results_dir=str(d_full), gate_json_sha256=sha_full), str(tmp_path))
+    # BK1-4: a grid whose node path is relative with a sub-folder; BK1-5: a lost grid (no node scored) gives no values
+    d_grid = tmp_path / 'grid'
+    (d_grid / 'day_du' / 'nodes').mkdir(parents=True)
+    node = d_grid / 'day_du' / 'nodes' / 'nut_001.json'
+    node.write_text(json.dumps(dict(src='node', t_end_union=7.0, t0_log_us=3)))
+    grid = dict(trang_thai_luot='cham', gate_v3=dict(luoi=dict(nut_tam=1)),
+                nguon_nut=[dict(nut=1, duong_dan='nodes/nut_001.json', sha256=R.sha256_file(str(node)))])
+    (d_grid / 'day_du' / 'luoi.json').write_text(json.dumps(grid))
+    sha_grid = R.sha256_file(str(d_grid / 'day_du' / 'luoi.json'))
+    assert table.read_run_score(dict(row, run_uid='S:5', results_dir=str(d_grid), gate_json_sha256=sha_grid),
+                                str(tmp_path), fast_name)['src'] == 'node'
+    (d_grid / 'day_du' / 'luoi.json').write_text(json.dumps(dict(trang_thai_luot='hong_he_do', gate_v3=None)))
+    sha_lost = R.sha256_file(str(d_grid / 'day_du' / 'luoi.json'))
+    assert table.read_run_score(dict(row, run_uid='S:6', results_dir=str(d_grid), gate_json_sha256=sha_lost,
+                                     run_outcome='hong_he_do'), str(tmp_path), fast_name) == {}
     with pytest.raises(ValueError, match='SHA-256 differs'):     # a tune row: unchanged
         table.read_run_score(dict(row, stage='confirm', run_uid='S:4', results_dir=str(d_fast),
                                   gate_json_sha256=sha_full), str(tmp_path), fast_name)

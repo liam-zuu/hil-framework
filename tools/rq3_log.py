@@ -1720,12 +1720,15 @@ def h0_file(r: dict, ds: str) -> str:
     """C9D-1 (Codex C9 demo round 1, P1): the H0 scorer file of a logged car run, the file under its results_dir
     whose sha256 is the gate_json_sha256 of its row (the file given to 'end' with --gate-json, any name: C9D2-6).
     Files above H0_MAX_BYTES are not hashed (clips; a scorer file is a few kB). The file must resolve inside the
-    folder, links resolved (C9D2-5)."""
+    folder, links resolved (C9D2-5). BK1-1 (Sol 07/12, table fix): two files with that sha256 in the folder (a copy
+    of the scorer file) are refused by name, so the routes check, so-h and the final table never take a copy in
+    place of the scorer output (none in the 53 scored car runs of the real log, checked 07/12)."""
     uid, sha = r.get('run_uid'), r.get('gate_json_sha256', '')
     d = _results_dir(r, ds)
     if d is None or not sha:
         raise LogError(f'run {uid}: no results_dir folder ({r.get("results_dir")!r}) or no gate_json_sha256 in the '
                        'log: the clip H comparison cannot be tied to the H0 scoring of this run (C9D-1)')
+    hits = []
     for root, _, names in os.walk(d):
         for n in sorted(names):
             p = os.path.join(root, n)
@@ -1737,7 +1740,12 @@ def h0_file(r: dict, ds: str) -> str:
                 if not _inside(p, d):
                     raise LogError(f'run {uid}: the H0 scorer file {p} resolves outside the results_dir {d} '
                                    '(a link; C9D-1, C9D2-5)')
-                return p
+                hits.append(p)
+    if len(hits) > 1:
+        raise LogError(f'run {uid}: {len(hits)} files under {d} have the gate_json_sha256 of the log '
+                       f'({", ".join(os.path.relpath(h, d) for h in hits)}): keep only the scorer output (BK1-1)')
+    if hits:
+        return hits[0]
     raise LogError(f'run {uid}: no file under {d} with the gate_json_sha256 of the log (the H0 scorer file, C9D-1)')
 
 
