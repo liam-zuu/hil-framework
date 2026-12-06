@@ -19,11 +19,14 @@ to the end of RUN, and 0/18 runs without fault have a latch. CD: T_enc against t
 of the 24 main runs (P2 section 3: larger means "bộ phát hiện không đạt yêu cầu", still a result).
 Times of ESP32 events against the fault step use the RS-4 mapping of hil_o1_score (S07 luật chung 8): an event within
 the mapping bound U of the fault step or of the end of RUN is 'chưa kết luận'. Without a mapping the raw run_active
-edge is taken at the RUN step with U = MAP_FALLBACK_MS (the RS-4 bracket cap, 25 steps). SUA runs: the fix firmware
+edge is taken at the RUN step for the descriptive times only; the latch phase is then 'chưa kết luận (không ánh xạ)'
+(Sol S7P2-3 round 2: no bound is known for that edge). SUA runs: the fix firmware
 968ef0d changes src/main.c only inside S07_ENC_GUARD blocks and leaves the log count read (L98) as f8bd538, so RS-4
 takes it for these runs (test_s07_p2 checks the stripped file against f8bd538). e_perp is taken on the evaluator rows
 (G2 of O1 3.4, window [0, t_end]): a completed run closes at t_end >= T_cmd, a few ms before STOPPING; the uncovered
-tail is written (rows_end_gap_ms), not used to reject the run (Sol S7P2-5).
+tail is written (rows_end_gap_ms), not used to reject the run (Sol S7P2-5); a SUA fault run whose rows do not reach
+the end of RUN and show no crossing is 'chưa kết luận (đuôi RUN chưa chấm)' (S7P2-R2-1). A crossing of D decides
+'không đạt' whatever the latch phase (S7P2-R2-2).
 Validity (luật chung 5, 7) as s07_p4: run_hil arguments of the plan, Pi SHA, ESP32 #fw SHA / dirty / env,
 H7 #fw, frame manifest (SWA arm, IMU plant 20 Hz, replay seed), gain applied before run_active, fault_check of
 the fault runs, L50 counts (MISO CRC, empty frames, SPIfix stuck), ESP32 log_seq without holes over
@@ -70,7 +73,6 @@ T_ENC_MS = 570.0                          # spec P2 section 3 rule on the L202 p
 DUTY_MIN = 116                            # Liam 07/12 CODE_S07 'Doi 116 va 570'); ENC_GUARD_* of AGV 968ef0d
 SUA_ESP32 = '968ef0de8dc6'                # AGV feat/s07-p2-enc with those two constants
 PLANT_COMMIT = '3973662'                  # L202 four-wheel mean plant: the Pi checkout must contain it
-MAP_FALLBACK_MS = 25.0                    # hil_edge_map.BRACKET_MAX_STEPS x 1 ms, when RS-4 does not map
 WHEELS = ('FL', 'FR', 'RL', 'RR')
 TASKS = ('O1-F02', 'O1-F05', 'O1-F08')
 CONTROLLERS = p4.CONTROLLERS
@@ -167,7 +169,7 @@ def plan(a):
         g = gains[c]
         src = g['content'].get('s04_run')
         source_arg = f'--gain-s04-run "{src}"' if src else f'--gain-nguon-tay "{g["gain_set_id"]}"'
-        print(f'# {c}  --boot --esp-port none --pi-dir {PI_DIR} --expect-esp32 {a.esp32_sha} --expect-h7 {a.h7_sha} '
+        print(f'# {c}  --boot --pi-dir {PI_DIR} --expect-esp32 {a.esp32_sha} --expect-h7 {a.h7_sha} '
               f'--gain-query --gain-file "{g["gain_file"]}" {source_arg}')
         for r in rows:
             if r['controller'] == c:
@@ -268,7 +270,7 @@ def phase_of(t, t_lo, t_hi, u):
 
 def detection(esp, events, part, em, k_run, k_lo, k_hi, period):
     """(i): ESP32 times of the fault step and of the end of RUN (RS-4 mapping, else the raw run_active edge at the
-    RUN step with U = MAP_FALLBACK_MS), first flag rises after the fault, latch (SUA): the '#enc_guard' latch events,
+    RUN step, descriptive only, latch phase 'chưa kết luận'), first flag rises after the fault, latch (SUA): the '#enc_guard' latch events,
     else the data row enc_first_seq of '#run_end' (S7P2-7), and its phase; the motor_on 1 -> 0 edge after the fault."""
     ts = esp['timestamp_us']
     if em.get('ok'):
@@ -277,17 +279,21 @@ def detection(esp, events, part, em, k_run, k_lo, k_hi, period):
         act = hil_edge_map.rising_edges(esp['run_active'])
         if not len(act):
             raise ValueError('ESP32 log without a run_active edge')
-        a, t_a, u = float(k_run), float(ts[act[0]]), MAP_FALLBACK_MS * 1e3
+        a, t_a, u = float(k_run), float(ts[act[0]]), None
     t_lo = t_a + (k_lo - a) * period * 1e6
     t_hi = t_a + (k_hi - a) * period * 1e6
-    out = dict(map_ok=bool(em.get('ok')), map_reason=em.get('reason', ''), map_u_ms=u / 1e3,
+    out = dict(map_ok=bool(em.get('ok')), map_reason=em.get('reason', ''), map_u_ms=u / 1e3 if u is not None else None,
                fault_esp_us=t_lo, run_end_esp_us=t_hi)
     for flag in ('slip_flag', 'ws_flag'):
         rise, on_at = first_rise(ts, esp[flag], t_lo, t_hi)
         out[f'{flag}_rise_ms'] = (rise - t_lo) / 1e3 if rise is not None else None
         out[f'{flag}_on_at_fault'] = on_at
-    off, _ = first_rise(ts, 1 - esp['motor_on'], t_lo, t_hi)       # enable, written apart (P2 section 4)
-    out['motor_off_ms'] = (off - t_lo) / 1e3 if off is not None else None
+    # enable, written apart (P2 section 4): first motor_on 1 -> 0 after the fault, bracketed by the last 'on' row
+    # and the first 'off' row (log 10 Hz while off), also when the bracket crosses the end of RUN (S7P2-8)
+    k = np.flatnonzero((esp['motor_on'][1:] == 0) & (esp['motor_on'][:-1] == 1)) + 1
+    k = k[ts[k] >= t_lo]
+    out.update(motor_off_lo_ms=(ts[k[0] - 1] - t_lo) / 1e3 if len(k) else None,
+               motor_off_hi_ms=(ts[k[0]] - t_lo) / 1e3 if len(k) else None)
     if part == 'SUA':
         ev, ends = enc_events(events)
         latches = [e for e in ev if e.get('ev') == 'latch']
@@ -310,7 +316,8 @@ def detection(esp, events, part, em, k_run, k_lo, k_hi, period):
                    latch_ms=(t_latch - t_lo) / 1e3 if t_latch is not None else None,
                    latch_still_ms=float(first['still_us']) / 1e3 if first else None,
                    latch_duty=int(first['duty']) if first else None,
-                   latch_phase=phase_of(t_latch, t_lo, t_hi, u) if t_latch is not None else None)
+                   latch_phase=(None if t_latch is None else 'chưa kết luận (không ánh xạ)' if u is None
+                                else phase_of(t_latch, t_lo, t_hi, u)))
     return out
 
 
@@ -340,6 +347,9 @@ def score_attempt(folder, session, rec, summary, row, man, schedule):
     r.update(pwm_zero(miso, mosi, send, k_lo, k_hi))
     issues = []
     faults = fm.get('faults')
+    if man is None and (bool(faults) != (row['case'] != 'nen') or (
+            faults and [x['target'] for x in faults.get('rows', [])] != [row['case'][4:]])):
+        raise ValueError(f'{name}: --adhoc case {row["case"]} differs from the fault manifest {faults}')   # S7P2-R2-3
     try:
         if bool(faults) != (row['case'] != 'nen'):
             raise ValueError('fault manifest differs from selected case')
@@ -349,7 +359,7 @@ def score_attempt(folder, session, rec, summary, row, man, schedule):
             raise ValueError('fault window does not end inside the measured RUN')
         r.update(detection(esp, events, row['part'], sc['edge_map'], k_run, k_lo, k_hi, 1e-3))
         t_lo, t_hi = r['fault_esp_us'], r['run_end_esp_us']
-        u = (r['map_u_ms'] or 0) * 1e3
+        u = (r['map_u_ms'] or 0) * 1e3                 # no mapping: the descriptive raw edge, coverage as at U = 0
         if not (esp['timestamp_us'][0] <= t_lo - 1e6 - u and esp['timestamp_us'][-1] >= t_hi + u):
             issues.append('log ESP32 không phủ [bơm - 1 s, hết RUN]')
         else:
@@ -408,13 +418,17 @@ def run_verdict(row, r):
     phase = r.get('latch_phase')
     if row['case'] == 'nen':
         return 'phát hiện nhầm' if r.get('latch_n') else 'không chốt'
+    if over:
+        return 'không đạt (vượt D)'                   # S7P2-R2-2: the measured crossing decides
     if phase is None or phase == 'sau hết RUN':
         return 'không chốt trong RUN'                 # S7P2-4: a latch only in STOPPING does not count
     if phase.startswith('chưa kết luận'):
         return p4.UNCERTAIN
     if phase == 'trước bơm':
         return 'chốt trước bơm'
-    return 'không đạt (vượt D)' if over else 'đạt'
+    if not r.get('rows_cover_end', True):
+        return p4.UNCERTAIN + ' (đuôi RUN chưa chấm)'   # S7P2-R2-1
+    return 'đạt'
 
 
 def load_plan(a):
@@ -463,7 +477,7 @@ def part_summary(plan, attempts, part):
     else:
         fp = sum(r['verdict'] == 'phát hiện nhầm' for r in no_fault)
         s.update(no_fault_latched=fp, main_pass=sum(r['verdict'] == 'đạt' for r in main_fault))
-        undecided = sum(r['verdict'] == p4.UNCERTAIN for r in main_fault)
+        undecided = sum(r['verdict'].startswith(p4.UNCERTAIN) for r in main_fault)
         fail = (len(main_fault) - s['main_pass'] - undecided) or fp
         s['verdict'] = (MISSING if missing else 'không đạt' if fail else p4.UNCERTAIN if undecided
                         else 'đạt' if s['main_pass'] == len(main_fault) == 24 and len(no_fault) == 18 else 'không đạt')
@@ -491,6 +505,7 @@ def score(a):
     for folder in a.session:
         sess = p4.read_json(folder / 'session.json')
         records = p4.by_name(sess['runs'])
+        one = adhoc or len(records) == 1              # S7P2-10: --boot resets the ESP32 before the first run only
         path = folder / 'bench_summary.json'
         summary = p4.by_name(p4.read_json(path)) if path.exists() or not adhoc else {}
         for actual, rec in records.items():
@@ -508,6 +523,8 @@ def score(a):
                           gain_set_id=row.get('gain_set_id'), task=row['task'], case=row['case'],
                           seed=row.get('seed'), session=str(folder), counted=False)
             try:
+                if not one:
+                    raise ValueError(f'{folder}: {len(records)} runs in one bench session (one --boot run each)')
                 result.update(score_attempt(folder, sess, rec, summary.get(actual, {}), row, man, schedule))
             except INPUT_ERRORS as exc:
                 if adhoc:
@@ -542,9 +559,13 @@ def ghep(a):
     for tag, src, part in (('cd', cd, 'CD'), ('sua', sua, 'SUA')):
         if any(r['part'] != part for r in src.values()):
             raise ValueError(f'--{tag}: rows of another part')
-    gains = lambda src: {(r['controller'], r['gain_set_id']) for r in src.values()}
-    if {c for c, _ in gains(cd)} != {c for c, _ in gains(sua)} or gains(cd) != gains(sua):
-        raise ValueError(f'gain sets differ between the parts: {sorted(gains(cd))} vs {sorted(gains(sua))}')
+    gc, gs = {}, {}
+    for src, g in ((cd, gc), (sua, gs)):
+        for r in src.values():
+            g.setdefault(r['controller'], set()).add(r['gain_set_id'])
+    bad = [c for c in set(gc) & set(gs) if gc[c] != gs[c] or len(gc[c]) != 1]
+    if bad:                                        # S7P2-R2-4: only controllers present in both parts are compared
+        raise ValueError(f'gain sets differ between the parts for {sorted(bad)}: {gc} vs {gs}')
     keys = sorted(set(cd) | set(sua))
     cols = ('verdict', 'e_perp_post_max_m', 'first_over_d_ms', 'completed', 'pwm_verdict', 'pwm_L_ms',
             'slip_flag_rise_ms', 'ws_flag_rise_ms', 'latch_ms', 'latch_wheel')

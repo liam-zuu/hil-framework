@@ -107,6 +107,9 @@ def test_phase_and_verdict(p2):
     v = lambda phase, crossing='không vượt', n=1: p2.run_verdict(row, dict(latch_phase=phase, crossing=crossing,
                                                                             latch_n=n))
     assert v('trong RUN') == 'đạt' and v('trong RUN', 'vượt') == 'không đạt (vượt D)'
+    assert v('chưa kết luận (quanh hết RUN)', 'vượt') == 'không đạt (vượt D)'     # S7P2-R2-2
+    tail = p2.run_verdict(row, dict(latch_phase='trong RUN', crossing='không vượt', latch_n=1, rows_cover_end=False))
+    assert tail == 'chưa kết luận (đuôi RUN chưa chấm)'                          # S7P2-R2-1
     assert v('sau hết RUN') == 'không chốt trong RUN'                           # S7P2-4: latch in STOPPING
     assert v(None, n=0) == 'không chốt trong RUN' and v('trước bơm') == 'chốt trước bơm'
     assert v('chưa kết luận (quanh mốc bơm)') == 'chưa kết luận'
