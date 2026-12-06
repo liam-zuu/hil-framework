@@ -65,7 +65,7 @@ def test_mock_lists_only_the_demos_run_hil_mock_accepts(monkeypatch, tmp_path):
     mock_names = [name for name, _ in hd.panel_tests(mock=True)]
     assert [n for n in mock_names if n.startswith('DEMO-')] == list(hd.DEMO_MOCK) == ['DEMO-ENC']
     assert [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')] == [
-        n for n in hd.DEMO_NAMES if n not in hd.DEMO_NEEDS_IBUS_H7]
+        n for n in hd.DEMO_NAMES if fault_schedule.IBUS_LOSS_H7 or n not in hd.DEMO_NEEDS_IBUS_H7]
     args = dict(hd.panel_tests(mock=True))['DEMO-ENC']
     monkeypatch.setattr(sys, 'argv', ['run_hil.py', *args, '--finite-run', '--mock', '--frame-log', 'frames.npz',
                                      '--step-log', 'steps.csv'])
@@ -628,7 +628,7 @@ def test_banner_fits_for_every_fault():
 
 
 def test_ibus_demo_listed_only_with_the_h7_part(monkeypatch):
-    assert fault_schedule.IBUS_LOSS_H7 is False
+    monkeypatch.setattr(fault_schedule, 'IBUS_LOSS_H7', False)
     assert 'DEMO-IBUS' not in dict(hd.panel_tests())
     monkeypatch.setattr(fault_schedule, 'IBUS_LOSS_H7', True)
     args = dict(hd.panel_tests())['DEMO-IBUS']

@@ -57,8 +57,10 @@ def test_panel_profiles_keep_group_a_and_o1_indices_then_demos_and_reset():
     names = [n for n, _ in tests]
     normal = list(GROUP_A) + list(O1_PANEL)
     # DEMO-IBUS only once the H7 part of the iBUS loss is merged (fault_schedule.IBUS_LOSS_H7)
-    assert names == normal + ['DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO', 'DEMO-JAM', 'DEMO-SLIP',
-                              'DEMO-SLIP-ZONE', 'DEMO-BATT', 'DEMO-DRAG', 'DEMO-LOAD', 'RESET DUT']
+    import fault_schedule
+    ibus = ['DEMO-IBUS'] if fault_schedule.IBUS_LOSS_H7 else []
+    assert names == normal + ['DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO'] + ibus + [
+        'DEMO-JAM', 'DEMO-SLIP', 'DEMO-SLIP-ZONE', 'DEMO-BATT', 'DEMO-DRAG', 'DEMO-LOAD', 'RESET DUT']
     assert not any('K1' in n and n.startswith('O1') or n == 'O1-K2' for n in names)
     assert all(len(n) <= pp.NAME_LEN and n.isascii() for n in names)
     assert all(a[0] in ('--test', '--o1') and a[1] == n for n, a in tests[:len(normal)])
