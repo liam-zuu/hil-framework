@@ -249,7 +249,10 @@ def match_reports(J, I):
     return delivered, unmatched, repeat, i_to_j
 
 
-def check_run(run_dir, logger_first=False):
+def check_run(run_dir, logger_first=False, imu_loss=False):
+    """imu_loss (S6T8-15, lượt S06 T8 mất IMU): thông lượng IMU liên tục (cửa sổ 1 s của từng loại report,
+    hở gyro) ghi category "info" — báo giá trị như cũ nhưng không chấm (cửa sổ 1 s không report là đúng
+    hành vi cần đo của T8; trước/sau bơm chấm ở tools/s06_t8_check.py imu_loss)."""
     ev = parse_events(read_raw(os.path.join(run_dir, "esp32_events.txt")))
     data, logger_text, data_bad, header_seen = parse_data(read_raw(os.path.join(run_dir, "esp32_data.txt")))
     res = {"run_dir": run_dir, "items": [], "notes": []}
@@ -391,14 +394,15 @@ def check_run(run_dir, logger_first=False):
         res["imu_t0_us"] = t_imu0
     imu = imu_counts(ev, t_imu0, t1, period_us, start_edge=not logger_first)
     res["imu"] = imu
+    info = "info" if imu_loss else "check"          # S6T8-15: lượt T8 chỉ báo, không chấm
     for r in imu["kinds"]:
         item(f"imu_{r['report_type']}_windows", f"{r['windows_bad']}/{r['windows']} cửa sổ ngoài khoảng "
              f"(min {r['min_win']}, max {r['max_win']})", f"0 (∈ [f − {WIN_TOL}; f + {WIN_TOL}], T4 (2))",
-             r["windows"] > 0 and r["windows_bad"] == 0)
+             r["windows"] > 0 and r["windows_bad"] == 0, info)
     g = next((r for r in imu["kinds"] if r["report_type"] == "gyro"), None)
     if g:
         item("imu_gyro_gap_max_us", g["gap_max_us"], f"≤ T_age {g['t_age_us']} (gồm khoảng qua hai biên lượt, S27)",
-             g["gap_max_us"] is not None and g["t_age_us"] is not None and g["gap_max_us"] <= g["t_age_us"])
+             g["gap_max_us"] is not None and g["t_age_us"] is not None and g["gap_max_us"] <= g["t_age_us"], info)
         if not g["gap_edges_known"]:
             res["notes"].append("không có report gyro ngay trước #run_start hoặc ngay sau #run_end: khoảng hở qua "
                                 "biên lượt không kiểm được, không khẳng định hở gyro 'suốt lượt'")
@@ -425,7 +429,7 @@ def check_run(run_dir, logger_first=False):
                             "bug_class DUT (luật 'đếm ở cổng SPI'); không làm phần HIL không đạt")
     # Hở gyro do firmware tính ở callback: chỉ báo kèm, thông tin DUT (spec T4 (2), Liam duyệt 29/10)
     res["dut_fw_gyro_gap_max_us"] = re_["kv"].get("gyro_gap_max_us")
-    failed = [i for i in res["items"] if not i["ok"]]
+    failed = [i for i in res["items"] if not i["ok"] and i["category"] != "info"]   # S6T8-15: mục "info" không chấm
     # S26 (Z19 order): lost data and product faults already seen stay a FAILURE; "not valid (measure
     # again)" only when the condition items are the only ones failed
     if any(i["category"] not in ("valid", "evidence") for i in failed):
@@ -564,12 +568,15 @@ def main(argv=None):
     p.add_argument("--logger-first", action="store_true",
                    help="lượt mở logger trước (T3b, T5; session.json s06.logger_first): IMU chấm từ report đầu, "
                         "tối đa 10 s sau #run_start (S6K-08, như Z8)")
+    p.add_argument("--imu-loss", action="store_true",
+                   help="lượt S06 T8 mất IMU (S6T8-15): thông lượng IMU liên tục (cửa sổ 1 s, hở gyro) chỉ báo, "
+                        "không chấm; T8 chấm trước/sau bơm ở tools/s06_t8_check.py imu_loss")
     a = p.parse_args(argv)
     if a.out and len(a.run_dirs) > 1:
         p.error("--out chỉ dùng với một lượt")
     status, reasons = [], []
     for d in a.run_dirs:
-        res, ev, imu = check_run(d, a.logger_first)
+        res, ev, imu = check_run(d, a.logger_first, a.imu_loss)
         write_outputs(a.out or os.path.join(d, "check"), res, ev, imu)
         print_report(res)
         status.append(res["status"])

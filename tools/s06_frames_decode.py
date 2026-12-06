@@ -463,12 +463,13 @@ def enc_calls(recs, from_boot=True):
     return calls, gaps, before
 
 
-def esp32_lines(path):
+def esp32_lines(path, run=None):
     """Dòng J (cổng SPI), I (callback), R (reset hoàn tất) và #run_start/#run_end của esp32_events.txt;
     `t_rx` = giờ Pi lúc logger nhận (monotonic, cùng đồng hồ với t_send_ns), `t_us` = giờ ESP32.
     S70 (vòng 4): mốc lấy qua `s06_stream.run_marks`, cùng bộ chọn với các công cụ khác: START và END ghép
-    theo số lượt. T1, T4 chấm một lượt mỗi file (S58, X18): không xác định được một lượt thì `RunProblem`."""
-    marks = stm.run_marks(path)
+    theo số lượt. `run` (S6T8-18): lượt `run=` do lớp trên chọn (ví dụ --run của công cụ gọi); không truyền
+    thì như cũ. T1, T4 chấm một lượt mỗi file (S58, X18): không xác định được một lượt thì `RunProblem`."""
+    marks = stm.run_marks(path, run)
     stm.require_run(marks)
     text ={k: marks[k] for k in ('run_start', 'run_end') if k in marks}
     J, I, R = [], [], []
@@ -637,7 +638,7 @@ def pad_check(window, t_send_us, J, I, logger_first=False, j_time='t_rx'):
     return '; '.join(out)
 
 
-def seq_shifts(h7, J, off):
+def seq_shifts(h7, J, off, t_key='t_rx'):
     """T4 (4) (CODE_S06 15/11; Liam 15/11, CODE_S06 local_da965ab4 'Do lech x256 theo gio'): n is unwrapped on
     each side from that side's own first report, so for the same report n_J − n_H7 is a multiple of 256 that
     depends on where each stream starts (T4 of the bench run 15/11: every pair 2.56 s early). Per
@@ -646,10 +647,13 @@ def seq_shifts(h7, J, off):
     |t_rx − t_pi_us| over the pairs it makes (tie: smaller |shift|). At or above SEQ_CUT_PERIODS J report
     periods or ESP_UDP_DELAY_MAX_US: no shift (that group is not matched, noted). Assumes the UDP delay stays below
     half the x256 spacing (T3T-2, ESP_UDP_DELAY_MAX_US comment): a longer one aliases and is not detectable here. Needs `seq_keys(J)` run first (J['n']).
+    t_key (S6T8-16): trường giờ của dòng J để so với t_pi_us thay t_rx — 't_pi_map' (giờ Pi qua clock_affine,
+    decode đặt) khi log ESP32 → Pi trễ hơn cận UDP mà bản đồ đồng hồ vẫn khớp; thiếu trường thì về t_rx.
     Returns ({(epoch, kind): shift or None}, {'epoch/kind': info})."""
     shifts, info = {}, {}
     if off is None:
         return shifts, info
+    jt = lambda j: j.get(t_key, j['t_rx'])                    # giờ Pi của dòng J theo trường chọn  # noqa: E731
     jg = _group(J, lambda j: (j['epoch'], j['kind']))
     for (ep, kd), hs in _group(h7, lambda r: (r['epoch'], r['kind'])).items():
         js = jg.get((ep + off, kd), [])
@@ -658,21 +662,21 @@ def seq_shifts(h7, J, off):
         for j in js:
             by_seq[j['seq']].append(j)
         for lst in by_seq.values():
-            lst.sort(key=lambda j: j['t_rx'])
+            lst.sort(key=jt)
         per = seq_chain(sorted(js, key=lambda x: x['t_us']), lambda r: r['seq'], lambda r: r['t_us'])[1] if js else None
         timed = [r for r in hs if r.get('t_pi_us') is not None]
         cands = set()
         for r in timed:
             lst = by_seq.get(r['rpt_seq'] % 256, [])
             if lst:
-                t = [j['t_rx'] for j in lst]
+                t = [jt(j) for j in lst]
                 i = bisect.bisect_left(t, r['t_pi_us'])
                 near = min((lst[x] for x in (i - 1, i) if 0 <= x < len(lst)),
-                           key=lambda j: abs(j['t_rx'] - r['t_pi_us']))
+                           key=lambda j: abs(jt(j) - r['t_pi_us']))
                 cands.add(near['n'] - r['n'])
         best = None
         for s in cands:
-            dts = [by_n[r['n'] + s]['t_rx'] - r['t_pi_us'] for r in timed if r['n'] + s in by_n]
+            dts = [jt(by_n[r['n'] + s]) - r['t_pi_us'] for r in timed if r['n'] + s in by_n]
             med = float(np.median(np.abs(dts))) if dts else None
             if med is not None and (best is None or (med, abs(s)) < (best[1], abs(best[0]))):
                 best = (s, med, len(dts), float(np.median(dts)))
@@ -683,7 +687,7 @@ def seq_shifts(h7, J, off):
         elif best[1] >= min(SEQ_CUT_PERIODS * per, ESP_UDP_DELAY_MAX_US):
             shifts[(ep, kd)] = None
             info[name] = dict(shift=None, dt_abs_median_us=best[1], period_us=per,
-                              note=f'trung vị |t_rx − t_pi| {best[1] / 1e3:.1f} ms ≥ min({SEQ_CUT_PERIODS} chu kỳ report, '
+                              note=f'trung vị |{t_key} − t_pi| {best[1] / 1e3:.1f} ms ≥ min({SEQ_CUT_PERIODS} chu kỳ report, '
                                    f'{ESP_UDP_DELAY_MAX_US / 1e3:.0f} ms): không ghép')
         else:
             shifts[(ep, kd)] = best[0]
@@ -692,9 +696,10 @@ def seq_shifts(h7, J, off):
     return shifts, info
 
 
-def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
+def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx', shift_time='t_rx'):
     """Match H7 reports with the ESP32 SPI port (J) and callbacks (I) on (epoch, kind, n + shift), the shift a
-    multiple of 256 chosen by time per (epoch, kind) (`seq_shifts`). Only reports
+    multiple of 256 chosen by time per (epoch, kind) (`seq_shifts`, theo trường giờ `shift_time` của J —
+    S6T8-16: 't_pi_map' khi có clock_affine). Only reports
     inside `window` (Pi clock: H7 build time t_pi_us; J receive time t_rx) are scored (S32); the rest
     is counted apart. Without a window every report is scored (as before) and that is reported.
     Epochs are anchored on the J received during the Pi frames (`span`, Pi clock)."""
@@ -702,7 +707,7 @@ def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
     map_callbacks(I, J)
     # S6K5-02: the epochs are anchored on the J of the frame span on the same clock as the window
     off, note = epoch_offset(h7, [j for j in J if span is None or span[0] <= j.get(j_time, j['t_rx']) <= span[1]])
-    shifts, shift_info = seq_shifts(h7, J, off)
+    shifts, shift_info = seq_shifts(h7, J, off, t_key=shift_time)
     cb_by_j = defaultdict(list)
     for i in I:
         if i['j'] is not None:
@@ -783,12 +788,16 @@ def clock_reference(t_send_ns, cal):
 
 
 def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optional[dict] = None,
-           logger_first: bool = False, clock_affine=None) -> dict:
+           logger_first: bool = False, clock_affine=None, run: Optional[int] = None,
+           shift_on_clock: bool = False) -> dict:
     """clock_affine (OFFSET_US, RATE) of tools/s06_clock_sync.py (t_pi = OFFSET + RATE * t_esp, marker pin):
     S6K-21 (Sol vòng 4 S06; spec X17 [C2-1]; Liam 02/12 ở CODE theo khuyến nghị): the run window #run_start..#run_end
     goes onto the Pi clock through the marker edges (the ESP32 timestamp_us of the two marks), and the ESP32 port
     lines J are placed by their own t_us through the same map; without it the window is the UDP receive time
-    (S55 widening) and T1, T4 are indicators only (X17)."""
+    (S55 widening) and T1, T4 are indicators only (X17).
+    run (S6T8-18): lượt `run=` chọn trong file nhiều lượt (s06_stream.run_marks), None như cũ.
+    shift_on_clock (S6T8-16): chọn shift x256 theo cùng đồng hồ với cửa sổ ('t_pi_map' khi có clock_affine)
+    thay t_rx — log ESP32 tới Pi trễ hơn cận UDP vẫn ghép được khi bản đồ đồng hồ khớp."""
     mosi = np.asarray(mosi, dtype=np.uint8)
     miso = np.asarray(miso, dtype=np.uint8)
     rows, st = decode_frames(t_send_ns, mosi, miso)
@@ -896,7 +905,7 @@ def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optio
                enc_calls=dict(per_wheel={w: dict(Counter(c[0] for c in v)) for w, v in calls.items()},
                               count_gaps=call_gaps, log_from_boot=from_boot, calls_before_log=calls_before))
     if esp32_events:
-        J, I, R, text = esp32_lines(esp32_events)
+        J, I, R, text = esp32_lines(esp32_events, run)        # S6T8-18: lượt `run=` do lớp trên chọn
         span = (float(t_send_us[0]), float(t_send_us[-1]))
         esp_span = esp_run_span(text)
         if clock_affine is not None and esp_span is not None:
@@ -907,7 +916,8 @@ def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optio
         else:
             win, udp_note = udp_widen(common_window(t_send_us, text), text, J, I)
             j_time = 't_rx'
-        res['esp32_match'] = match_esp32(reps, J, I, win, span, j_time)
+        res['esp32_match'] = match_esp32(reps, J, I, win, span, j_time,
+                                       j_time if shift_on_clock else 't_rx')   # S6T8-16
         res['esp32_match']['window_source'] = 'marker' if j_time == 't_pi_map' else 'udp'
         res['esp32_match']['pad_note'] = pad_check(win, t_send_us, J, I, logger_first, j_time)
         res['esp32_match']['logger_first'] = bool(logger_first)
