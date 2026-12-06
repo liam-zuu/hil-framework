@@ -935,6 +935,8 @@ def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optio
     res['_frames_rows'] = rows
     res['_calls'] = calls
     res['_reports'] = reps
+    res['_fmap'] = fmap          # nf -> {i: frame Pi được trả lời, cyc: CYCCNT callback SPI1, carrier} (T8)
+    res['_carrier_nf'] = carrier_nf   # carrier_j -> nf của frame mang bản ghi (mọi hàng, không chỉ fmap)
     return res
 
 

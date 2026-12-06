@@ -221,16 +221,15 @@ def stimulus_check(t_send_us, mosi, window, src_frames, period_us=1000.0):
 X17 = 'X17 [C2-1]: không có --clock-affine (chân đánh dấu, s06_clock_sync): cửa sổ lượt theo giờ nhận UDP, mã 0 chỉ là chỉ báo, không dùng làm số chính'
 
 
-def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest=None, clock_affine=None):
-    """Score every callback line I that has a report identity (S33: also applied = 0, whose value was
-    read before the mutex), S38: every callback inside #run_start..#run_end on the ESP32 clock (the same
-    clock the I lines carry; no edge left out)."""
-    res = dec.decode(t_send_ns, mosi, miso, events_path, cal, clock_affine=clock_affine)
-    period_us = float(manifest['period_us']) if manifest and manifest.get('period_us') else 1000.0   # S73
+def score_callbacks(res, mosi, esp, stim=None):
+    """Ghép mọi callback I trong khoảng #run_start..#run_end (giờ ESP32, `esp`) với frame nguồn bằng khóa
+    report (epoch, loại, n phía ESP32 — số thứ tự mở vòng của dòng J + shift của match_esp32, T4 (4)) rồi so
+    giá trị callback với IMU của MOSI **gửi** tại frame nguồn (dung sai TOL, yaw quấn, TS-9). `stim`
+    (kind, src_frame) -> điểm kích thích hay None: độ phủ S18 chỉ của T4; công cụ khác để None.
+    Trả (rows, stats, covered): mỗi hàng của rows ứng một dòng I trong lượt, thêm `t_pi_us` (khi decode có
+    clock_affine) và `src` (bản ghi report H7 ghép được) để công cụ khác dùng."""
     m = res['esp32_match']
     off = m['epoch_offset_esp32_minus_h7']
-    win = m['window_pi_us']
-    esp = res.get('esp32_run_esp_us')
     # T4 (4) (CODE_S06 15/11, Liam 'Do lech x256 theo gio'): key on the ESP32-side n of each report (n + the
     # shift match_esp32 chose by time), not on the H7-side n: the two are unwrapped from different first reports
     h7 = {} if off is None else {(r['epoch'] + off, r['kind'], r['n_esp32']): r for r in res['_reports']
@@ -244,6 +243,8 @@ def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest
         s['applied0'] += 0 if r['applied'] else 1
         row = dict(t_us=r['t_us'], kind=r['kind'], epoch=r['epoch'], seq=r['seq'], n=r['n'], applied=r['applied'],
                    v1=r['v'][0], v2=r['v'][1], v3=r['v'][2])
+        if r.get('t_pi_map') is not None:
+            row['t_pi_us'] = r['t_pi_map']
         src = h7.get((r['epoch'], r['kind'], r['n'])) if r['n'] is not None else None
         if src is None or src['src_frame'] is None or r['kind'] not in TOL:
             s['no_source'] += 1
@@ -263,13 +264,30 @@ def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest
         s['fail'] += 0 if ok else 1
         if finite:
             s['max_ratio'] = max(s['max_ratio'], worst / tol)
-        if ok:
-            p = stimulus_point(r['kind'], src['src_frame'], period_us)
+        if ok and stim is not None:
+            p = stim(r['kind'], src['src_frame'])
             if p:
                 covered[r['kind']].add(p)
         row.update(src_frame=src['src_frame'], src_nf=src['src_nf'], exp1=exp[0], exp2=exp[1], exp3=exp[2],
-                   err1=err[0], err2=err[1], err3=err[2], tol=tol, ok=ok, note='' if finite else 'NaN/Inf')
+                   err1=err[0], err2=err[1], err3=err[2], tol=tol, ok=ok, note='' if finite else 'NaN/Inf',
+                   src=src)
         rows.append(row)
+    return rows, stats, covered
+
+
+def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest=None, clock_affine=None):
+    """Score every callback line I that has a report identity (S33: also applied = 0, whose value was
+    read before the mutex), S38: every callback inside #run_start..#run_end on the ESP32 clock (the same
+    clock the I lines carry; no edge left out)."""
+    res = dec.decode(t_send_ns, mosi, miso, events_path, cal, clock_affine=clock_affine)
+    period_us = float(manifest['period_us']) if manifest and manifest.get('period_us') else 1000.0   # S73
+    m = res['esp32_match']
+    off = m['epoch_offset_esp32_minus_h7']
+    win = m['window_pi_us']
+    esp = res.get('esp32_run_esp_us')
+    rows, stats, covered = score_callbacks(res, mosi, esp,
+                                           stim=lambda k, s: stimulus_point(k, s, period_us))
+    cb = [i for i in res['_esp32_I'] if esp is None or esp[0] <= i['t_us'] <= esp[1]]
     missing = {k: sorted(required_points(k) - covered[k]) for k in TOL if required_points(k) - covered[k]}
     srcs = [r['src_frame'] for r in rows if r.get('src_frame') is not None]
     n_chk, n_diff, k_diff = stimulus_check(np.asarray(t_send_ns, dtype=np.int64) / 1e3, mosi, win, srcs, period_us)
