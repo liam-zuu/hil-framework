@@ -43,9 +43,13 @@ next and check read those rows (live rows, after the clip H comparison and the s
 so the operator writes each run once. A logged run belongs to the cell (owner of gain_set_id, trajectory); its plan
 item is the earliest item of that cell not yet filled by a valid run (dat, khong_dat, chua_ket_luan). Rows marked
 rq3_log.RETRO_FLAG are left out (as in rq3_log._final_stops).
-  next   on the floor the first attempts of each controller sub-block run continuously. At its end, wait for
-         outstanding scores, then replace its losses before changing controller. A loss first found at the closing
-         clip H comparison takes priority at the start of the following session. HIL replaces a known loss at once.
+  next   on the floor the first attempts of each controller sub-block run continuously. At its end, replace its
+         losses before changing controller. S05 4.6 v3.59: a run waiting for its primary score counts by its fast
+         screening (rq3_log sang-loc: khong_hong as done, hong as lost; N = 3 in the session by the fast route); only
+         a run neither scored nor screened holds the controller change. A loss first found at the closing clip H
+         comparison, or by the primary score of a run the fast route did not lose, takes priority at the start of the
+         following session. In each item the sample is the first run, in run order, the primary score does not
+         confirm lost; later runs are history (rq3_log.mark_floor_history). HIL replaces a known loss at once.
          An open run is reported before any proposal.
   check  every final row of the platform maps to a planned cell; first attempts follow the plan order; a run that
          starts a new session (session_id) after a session that left a pending replacement must be a pending
@@ -62,7 +66,8 @@ K28; Liam 01/12 ~19:3x at CODE "Dong y": fixed after the lock, on a branch from 
          So a replacement that opens a session and turns lost only at the comparison at the end of that same session
          is replaced first in the following session, and the runs after it in its own session are in order. A loss
          known at once is replaced at the end of the floor sub-block, or immediately on HIL. A pending H0
-         counts as attempted; its result first becomes known at the grading time recorded with the primary route.
+         counts as attempted; its result first becomes known at the grading time recorded with the primary route,
+         or at its fast screening when that was recorded before the begin of the run (sang_loc_at_start).
   KS3-3  replaces_run_uid must name the last lost run of its item (the run the replacement replaces), not an
          earlier lost run of the same item.
   KS3-6  the IMU noise seed of a HIL run (S05 6.3 "Seed nhieu": set beforehand by (condition, repetition), the same
@@ -291,13 +296,17 @@ def final_rows(ds, info):
     tun = R.apply_after(live, ds)
     if info['platform'] == 'real':
         routes = {x['run_uid']: x for x in R.read_rows(os.path.join(ds, R.FINAL_ROUTE))}
+        screens = R.screens(ds)
         rows = [dict(r, **{k: routes.get(r['run_uid'], {}).get(k, '') for k in
-                           ('cham_luc', 'attempt_no', 'waiting_at_start')}) for r in tun
+                           ('cham_luc', 'attempt_no', 'waiting_at_start', 'sang_loc_at_start')}) for r in tun
                 if R.floor_final(r) and not r.get(R.RETRO_FLAG)]
         graded = {r['run_uid'] for r in rows}
         rows.extend(dict(p['row'], run_outcome='cho_cham', attempt_no=p.get('attempt_no', ''),
-                         waiting_at_start=json.dumps(p.get('waiting_at_start', []))) for p in R.pending_runs(ds)
+                         waiting_at_start=json.dumps(p.get('waiting_at_start', [])),
+                         sang_loc_at_start=json.dumps(p.get('screened_at_start', []))) for p in R.pending_runs(ds)
                     if p['row']['run_uid'] not in graded)
+        for r in rows:                  # S05 4.6 v3.59: the in-session fast screening (rq3_log sang-loc)
+            r['sang_loc'] = screens.get(r['run_uid'], {}).get('sang_loc', '')
         # The CSV is appended in grading order. Plan choices are made in acquisition order.
         rows.sort(key=lambda r: int(r.get('attempt_no') or 0))  # stable for earlier, synchronously logged runs
         return tun, rows, logged
@@ -331,7 +340,7 @@ class _Book:
 
     def apply(self, item, uid, outcome):
         cell = item['cell']
-        if outcome in VALID:
+        if outcome in VALID or outcome == R.SCREEN_OK:      # khong_hong: screened, waiting for its primary score
             self.state[item['order']] = 'done'
             self.streak[cell] = 0
         elif outcome == 'cho_cham':
@@ -453,19 +462,30 @@ def floor_choices(plan, book, urgent):
 
 
 def floor_book(plan, history, logged, choosing=None):
+    """The floor book as known when `choosing` began (None: now). S05 4.6 v3.59: a run waiting for its primary score
+    counts by its fast screening (sang_loc: khong_hong as done, hong as lost), recorded before that begin
+    (sang_loc_at_start); unscreened it is unknown (cho_cham). In the session the screening, else the logged outcome,
+    decides; a loss known only later (clip H comparison, or the primary score of a run the fast route did not lose)
+    is replaced first in a later session (urgent). A run after the sample of its item is history: not applied."""
     book = _Book(plan)
     urgent = set()
     waiting = json.loads(choosing['waiting_at_start']) if choosing and choosing.get('waiting_at_start') else None
+    screened = set(json.loads(choosing.get('sang_loc_at_start') or '[]')) if choosing else set()
     for item, r in history:
         uid, result = r['run_uid'], r['run_outcome']
-        provisional = logged.get(uid, result)
+        screen = LOST if r.get('sang_loc') == R.SCREEN_LOST else r.get('sang_loc') or None
+        provisional = screen or logged.get(uid, result)
         if (waiting is not None and uid in waiting) or (waiting is None and choosing and r.get('cham_luc')
                                                        and r['cham_luc'] > choosing.get('wall_start', '')):
-            result = 'cho_cham'
+            result = screen if screen and uid in screened else 'cho_cham'
         elif choosing and choosing['session_id'] == r['session_id']:
             result = provisional
+        elif result == 'cho_cham':
+            result = screen or result
         elif result == LOST and provisional != LOST:
             urgent.add(uid)
+        if r.get('replaces_run_uid') and book.state[item['order']] == 'done':
+            continue
         book.apply(item, uid, result)
     return book, urgent
 
@@ -519,6 +539,8 @@ def replay_checked(plan, rows, tun, info, logged=None):
     if info['platform'] == 'real':
         book, _, problems, item_of = replay_floor(plan, rows, logged or {})
         state, lost_uid, stopped = book.state, book.lost_uid, book.stopped
+        if any(r['run_outcome'] == 'cho_cham' for r in rows):
+            return state, problems, lost_uid, stopped, item_of   # rq3_log counts graded runs only; cho cham reported
     else:
         state, problems, lost_uid, stopped, item_of = replay(plan, rows, logged)
     try:
@@ -531,7 +553,72 @@ def replay_checked(plan, rows, tun, info, logged=None):
     return state, problems, lost_uid, stopped, item_of
 
 
-def route_problems(plan, rows, item_of, ds):
+def k_control(plan, rows, item_of, routes, stopped=(), before=None):
+    """S05 4.3 (2), (3): the K control of block 1 on the samples of its 12 items (S05 4.6 v3.59: the first run of the
+    item, in run order, the primary score does not confirm lost). Returns 'dat', 'truot' or None (not decided yet).
+    A sample counts once graded (before: only routes with cham_luc not later); an item whose earlier run still waits
+    has no sample yet; an item of a stopped cell has none. A compared sample (file_so) gives a pair; a sample lost on
+    the fast route (mat_dau, or screened hong: no fast verdict) gives none. One failing pair decides 'truot'; with every
+    item settled, 'dat' when there is a pair and every pair passes, else 'truot'."""
+    order_of = lambda r: int(routes.get(r['run_uid'], {}).get('attempt_no') or r.get('attempt_no') or 0)
+    runs = {}
+    for r in sorted(rows, key=order_of):
+        runs.setdefault(item_of.get(r['run_uid']), []).append(r)
+    pairs, settled = [], True
+    for p in plan:
+        if int(p['rep']) != 1 or not p['trajectory'].startswith('O1-K'):
+            continue
+        sample, waiting = None, False
+        for r in runs.get(p['order'], []):
+            e = routes.get(r['run_uid'])
+            if r['run_outcome'] == 'cho_cham' or not e or (before is not None and e['cham_luc'] > before):
+                waiting = True
+                break
+            if r['run_outcome'] != LOST:
+                sample = e
+                break
+        if sample is None:
+            settled = settled and not waiting and p['cell'] in stopped
+        elif sample['file_so']:
+            pairs.append(sample['so_dat'] == 'true')
+    if not all(pairs):
+        return 'truot'
+    return None if not settled else 'dat' if pairs else 'truot'
+
+
+def k_grading_problem(run_dir, ds, run, ly_do, outcome, file_so):
+    """S2 (reviewer 06/12): cham of a floor K run. Block 1: day_du (doi_chung_K or mat_dau), a judged doi_chung_K run
+    with its c7_nhanh so file unless the fast route screened it lost. Blocks 2-5: refused while the K control is not
+    decided (k_control); then luat_lui after 'truot', not luat_lui after 'dat'. '' when the run may be written."""
+    info, plan = load_plan(run_dir)
+    if info['platform'] != 'real':
+        return f'--plan-dir {run_dir}: not the floor plan'
+    _, rows, logged = final_rows(ds, info)
+    uid = run['run_uid']
+    if uid not in {r['run_uid'] for r in rows}:
+        rows = sorted(rows + [dict(run, sang_loc='')], key=lambda r: int(r.get('attempt_no') or 0))
+    book, _, _, item_of = replay_floor(plan, rows, logged)
+    item = next((p for p in plan if p['order'] == item_of.get(uid)), None)
+    if item is None:
+        return f'{uid}: no item of {run_dir}/{PLAN_CSV} for this run'
+    me = next(r for r in rows if r['run_uid'] == uid)
+    if int(item['rep']) == 1:
+        if ly_do not in ('doi_chung_K', 'mat_dau'):
+            return f'{uid}: K khoi 1 (order {item["order"]}): so chinh tu chuoi day du (day_du, doi_chung_K / mat_dau)'
+        if ly_do == 'doi_chung_K' and outcome in VALID and not file_so and me.get('sang_loc') != R.SCREEN_LOST:
+            return f'{uid}: K khoi 1 da phan: --file-so (c7_nhanh so, K2 + K3a), tru khi duong nhanh mat dau'
+        return ''
+    routes = {e['run_uid']: e for e in R.read_rows(os.path.join(ds, R.FINAL_ROUTE))}
+    decided = k_control(plan, rows, item_of, routes, book.stopped)
+    if decided is None:
+        return (f'{uid}: K khoi {item["rep"]}: doi chung K khoi 1 chua quyet; cho du 12 muc K khoi 1 co so chinh '
+                '(va file so) roi moi cham (S05 4.3 (2), (3))')
+    if (decided == 'truot') != (ly_do == 'luat_lui'):
+        return f'{uid}: doi chung K khoi 1 {decided}: ly do {ly_do} sai (truot -> luat_lui; dat -> K_dat, sat_nguong, mat_dau)'
+    return ''
+
+
+def route_problems(plan, rows, item_of, ds, stopped=()):
     """Verify H0 files and use the plan repetition (also for replacements) to judge K eligibility."""
     import s05_final_scoring as scoring
 
@@ -542,7 +629,7 @@ def route_problems(plan, rows, item_of, ds):
     problems = []
     if len(entries) != len(routes):
         problems.append(f'{R.FINAL_ROUTE}: duplicate run_uid')
-    controls, later = [], []
+    later = []
     gates = {}
     for r in rows:
         uid = r['run_uid']
@@ -572,19 +659,19 @@ def route_problems(plan, rows, item_of, ds):
             if (e['duong_cham'] != 'day_du' or not r.get('gate_json_sha256')
                     or e['ly_do'] not in ('doi_chung_K', 'mat_dau')):
                 problems.append(f'{uid}: K block 1 needs the full H0 score (day_du)')
-            else:
-                controls.append((item['order'], e))
+            elif (e['ly_do'] == 'doi_chung_K' and r['run_outcome'] in VALID and not e['file_so']
+                  and r.get('sang_loc') != R.SCREEN_LOST):
+                problems.append(f'{uid}: K block 1 judged without its c7_nhanh so file (S05 4.3 (2))')
         else:
             later.append((uid, e))
     for uid, e in later:
         # Comparisons finished later cannot retroactively license a fast primary.
-        known = [(o, x) for o, x in controls if x['cham_luc'] <= e['cham_luc']]
-        paired = [x['so_dat'] for _, x in known if x['file_so']]
-        eligible = (len(known) == len(controls) and {o for o, _ in known} == control_orders
-                    and bool(paired) and all(v == 'true' for v in paired))
-        if not eligible and e['ly_do'] != 'luat_lui':
+        decided = k_control(plan, rows, item_of, routes, stopped, before=e['cham_luc'])
+        if decided is None:
+            problems.append(f'{uid}: K block 2-5 graded before the K control of block 1 was decided')
+        elif decided == 'truot' and e['ly_do'] != 'luat_lui':
             problems.append(f'{uid}: K block 2-5 needs day_du (luat_lui); K block 1 not passed')
-        elif eligible and e['ly_do'] not in ('K_dat', 'sat_nguong', 'mat_dau'):
+        elif decided == 'dat' and e['ly_do'] not in ('K_dat', 'sat_nguong', 'mat_dau'):
             problems.append(f'{uid}: K block 1 passed; check primary route')
     return problems
 
@@ -645,10 +732,12 @@ def cmd_next(run_dir, ds):
         item = next(iter(choices), None)
         lost_uid, stopped = book.lost_uid, book.stopped
         repl = item is not None and book.state[item['order']] == 'lost'
-        if 'cho_cham' in book.state.values():
-            waiting = [r['run_uid'] for r in rows if r['run_outcome'] == 'cho_cham']
+        waiting = [r['run_uid'] + (f" (sang loc {r['sang_loc']})" if r.get('sang_loc') else '')
+                   for r in rows if r['run_outcome'] == 'cho_cham']
+        if waiting:
             print('cho cham:', ', '.join(waiting))
-            if not item:
+            if not item and 'cho_cham' in book.state.values():
+                print('khoi con cho cham chua sang loc: rq3_log.py sang-loc hay cham truoc khi doi controller')
                 return 1
     else:
         state, problems, lost_uid, stopped, _ = replay_checked(plan, rows, tun, info, logged)
@@ -677,18 +766,20 @@ def cmd_check(run_dir, ds):
     tun, rows, logged = final_rows(ds, info)
     problems = []
     try:
-        R.check_finals(tun)
+        R.check_finals(tun, R.floor_pending(ds))
     except R.LogError as exc:
         problems.append(f'rq3_log: {exc}')
     state, more, _, stopped, item_of = replay_checked(plan, rows, tun, info, logged)
     problems += more
     problems += seed_problems(plan, rows, item_of, ds)
     if info['platform'] == 'real':
-        problems += route_problems(plan, rows, item_of, ds)
+        problems += route_problems(plan, rows, item_of, ds, stopped)
         routes = {e['run_uid']: e for e in R.read_rows(os.path.join(ds, R.FINAL_ROUTE))}
         control = {p['order'] for p in plan if int(p['rep']) == 1 and p['trajectory'].startswith('O1-K')}
         lost = [u for u, order in item_of.items() if order in control and routes.get(u, {}).get('ly_do') == 'mat_dau']
         print(f'K khoi 1 mat dau: {len(lost)}', ', '.join(lost))
+        history = [r['run_uid'] for r in tun if R.floor_final(r) and r.get(R.FLOOR_HISTORY)]
+        print(f'lich su (S05 4.6 v3.59, sau mau cua muc): {len(history)}', ', '.join(history))
 
     done = sum(1 for v in state.values() if v == 'done')
     skipped = [p for p in plan if state[p['order']] != 'done' and p['cell'] in stopped]

@@ -25,6 +25,11 @@ Commands (the operator types them while working; every time stamp is the PC cloc
                                          append the complete tuning row and its m7_duong_cham.csv record
                                          --diem-nhanh is the fast H0 score used to select sat_nguong
                                          give the same route options to end when grading a floor final immediately
+                                         a K run needs --plan-dir (its block); K of blocks 2-5 waits until the K
+                                         control of block 1 is decided (S05 4.3 (2), (3))
+  sang-loc --run-uid S:N --gate-json FAST_H0 [--hong-he-do --fail-cause X]
+                                         S05 4.6 v3.59: the in-session fast screening of a run waiting for cham
+                                         (m7_sang_loc.csv); s05_kiem_cuoi_plan next counts it until the primary score
   end    --outcome dat|khong_dat|chua_ket_luan|hong_he_do [--e-perp-max M] [--completed 0|1]
          [--fail-cause X] [--results-dir D] [--esp32-log CSV] [--gain-ack ACK] [--gate-json F] [--gate-file C]
                                          close the run and append its row. CSV defaults to D/esp32.csv.
@@ -560,7 +565,14 @@ PENDING_DIR = 'rq3_cho_cham'
 FINAL_ROUTE = 'm7_duong_cham.csv'
 ROUTE_COLS = ['run_uid', 'duong_cham', 'ly_do', 'gate_json_sha256', 'diem_nhanh', 'nhanh_sha256',
               'file_so', 'so_sha256', 'so_dat', 'so_nguong', 'gate_file', 'cham_luc', 'attempt_no',
-              'waiting_at_start']
+              'waiting_at_start', 'sang_loc_at_start']
+# S05 4.6 v3.59: the in-session fast screening of a floor final still waiting for its primary score (append only)
+FINAL_SCREEN = 'm7_sang_loc.csv'
+SCREEN_COLS = ['run_uid', 'sang_loc', 'fail_cause', 'file_nhanh', 'file_nhanh_sha256', 'ghi_luc']
+SCREEN_LOST, SCREEN_OK = 'hong', 'khong_hong'
+FLOOR_ATTEMPT = '_attempt_no'           # in-memory marks of floor final rows (never log columns): run order,
+FLOOR_SCREEN = '_sang_loc'              # the screening of the run,
+FLOOR_HISTORY = '_lich_su'              # a run after the sample of its item (S05 4.6 v3.59)
 
 
 def floor_final(row):
@@ -616,6 +628,51 @@ def finish_pending(ds, run, path):
             raise LogError(f'{name}: conflicting row for {row["run_uid"]}')
     path.unlink()
     return run['result']
+
+
+def screens(ds):
+    out = {}
+    for x in read_rows(os.path.join(ds, FINAL_SCREEN)):
+        if x['run_uid'] in out:
+            raise LogError(f'{FINAL_SCREEN}: two rows for {x["run_uid"]}')
+        out[x['run_uid']] = x
+    return out
+
+
+def floor_pending(ds):
+    """The floor finals waiting for their primary score, as rows (run_outcome cho_cham) with run order and screening."""
+    scr = screens(ds)
+    return {p['row']['run_uid']: dict(p['row'], run_outcome='cho_cham', **{
+        FLOOR_ATTEMPT: str(p.get('attempt_no', '')),
+        FLOOR_SCREEN: scr.get(p['row']['run_uid'], {}).get('sang_loc', '')}) for p in pending_runs(ds)}
+
+
+def sang_loc(ds, run_uid, fast_file, hong=False, fail_cause=''):
+    """S05 4.6 v3.59: a floor final waiting for its primary score (full chain) is screened in the session with its fast
+    H0 file: hong (a run lost to the measurement on the fast route, replaced at the end of the sub-block) or
+    khong_hong. One row per run in FINAL_SCREEN; no tuning row (cham writes it with the primary score)."""
+    p = pending_path(ds, run_uid)
+    if not p.is_file():
+        raise LogError(f'{run_uid}: no run waiting for scoring (end --cho-cham)')
+    run = json.loads(p.read_text(encoding='utf-8'))
+    if 'result' in run:
+        raise LogError(f'{run_uid}: already scored; run cham again to finish writing it')
+    if run_uid in screens(ds):
+        raise LogError(f'{FINAL_SCREEN}: {run_uid} already screened (one row per run)')
+    if hong != bool(fail_cause):
+        raise LogError('--hong-he-do and --fail-cause go together')
+    if fail_cause == FAIL_SO_H:
+        raise LogError(f'--fail-cause {FAIL_SO_H} is given by the clip H comparison (so-h) only')
+    rd = run['capture'].get('results_dir', '')
+    if not rd or not os.path.isfile(fast_file) or not _inside(fast_file, rd):
+        raise LogError(f'--gate-json {fast_file!r}: the fast H0 file of {run_uid}, under its results_dir ({rd!r})')
+    data, sha = read_json_sha(fast_file, '--gate-json')
+    if not isinstance(data, dict) or data.get('task', run['row']['trajectory']) != run['row']['trajectory']:
+        raise LogError(f'--gate-json {fast_file!r}: not a fast H0 file of {run["row"]["trajectory"]}')
+    row = dict(run_uid=run_uid, sang_loc=SCREEN_LOST if hong else SCREEN_OK, fail_cause=fail_cause,
+               file_nhanh=os.path.abspath(fast_file), file_nhanh_sha256=sha, ghi_luc=_iso(now()))
+    append_row(os.path.join(ds, FINAL_SCREEN), SCREEN_COLS, row)
+    return row
 
 
 def next_iter_no(ds: str, session: str) -> int:
@@ -686,7 +743,8 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
         pending = pending_runs(ds)
         attempted = {r['run_uid'] for r in history if floor_final(r)}
         waiting = {p['row']['run_uid'] for p in pending}
-        run.update(attempt_no=len(attempted | waiting) + 1, waiting_at_start=sorted(waiting))
+        run.update(attempt_no=len(attempted | waiting) + 1, waiting_at_start=sorted(waiting),
+                   screened_at_start=sorted(waiting & set(screens(ds))))
     _save_open(ds, run)
     return run
 
@@ -3565,9 +3623,55 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
     return out
 
 
+def mark_floor_history(tun: List[dict]) -> List[dict]:
+    """S05 4.6 v3.59: in the chain of a floor final run and its replacements (replaces_run_uid), the sample is the
+    first run, in run order, that the primary score does not confirm lost (hong_he_do); every later run of the chain
+    is history (FLOOR_HISTORY): out of the denominator, the valid-run count, the N = 3 streak and the final table. A
+    replacement exists only after a loss on the fast route (screening) or the primary score. Rows are copies where
+    the mark changes."""
+    by_uid = {r.get('run_uid'): r for r in tun if floor_final(r) and not r.get(RETRO_FLAG)}
+    child = {}
+    for uid, r in by_uid.items():
+        child.setdefault(r.get('replaces_run_uid'), uid)
+    hist = set()
+    for uid, r in by_uid.items():
+        if r.get('replaces_run_uid') in by_uid:
+            continue                    # not the first known run of its chain
+        found = False
+        while uid in by_uid:
+            if found:
+                hist.add(uid)
+            found = found or by_uid[uid].get('run_outcome') != 'hong_he_do'
+            uid = child.get(uid)
+    out = []
+    for r in tun:
+        want = r.get('run_uid') in hist
+        if bool(r.get(FLOOR_HISTORY)) != want:
+            r = {k: v for k, v in r.items() if k != FLOOR_HISTORY}
+            if want:
+                r[FLOOR_HISTORY] = '1'
+        out.append(r)
+    return out
+
+
+def floor_marks(tun: List[dict], ds: str) -> List[dict]:
+    """Run order (attempt_no of FINAL_ROUTE) and screening (FINAL_SCREEN) of the floor final rows, then their history."""
+    routes = {e['run_uid']: e for e in read_rows(os.path.join(ds, FINAL_ROUTE))}
+    scr = screens(ds)
+    out = []
+    for r in tun:
+        uid = r.get('run_uid')
+        if floor_final(r) and (uid in routes or uid in scr) and FLOOR_ATTEMPT not in r:
+            r = dict(r, **{FLOOR_ATTEMPT: routes.get(uid, {}).get('attempt_no', ''),
+                           FLOOR_SCREEN: scr.get(uid, {}).get('sang_loc', '')})
+        out.append(r)
+    return mark_floor_history(out)
+
+
 def apply_after(tun: List[dict], ds: str) -> List[dict]:
-    """Apply the clip H comparison and session premise to logged runs before checking final limits or reporting."""
-    return apply_moc(apply_so_h(tun, ds), ds)
+    """Apply the clip H comparison and session premise to logged runs before checking final limits or reporting;
+    floor finals also get their run order, screening and history (floor_marks)."""
+    return floor_marks(apply_moc(apply_so_h(tun, ds), ds), ds)
 
 
 def moc_times(ds: str, uids: Iterable[str], sessions: Iterable[str]) -> List[dt.datetime]:
@@ -3659,7 +3763,7 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         query_problem: Optional[str] = None, queries: Optional[tuple] = None, gate_file=None,
         c8b_gio: Optional[str] = None, gate_khong_nut: bool = False, gate_path: str = '', gain_file: str = '',
         esp32_log: str = '', gain_ack: str = '', *, run_uid='', duong_cham='', ly_do='', diem_nhanh='',
-        file_so='') -> dict:
+        file_so='', plan_dir='') -> dict:
     """gate_khong_nut (F11): the scorer file (gate_sha256) is a c8b_luoi file of a run where no node could be scored
     (read_luoi_khong_nut): only chua_ket_luan on the floor, logged with fail cause KHONG_NUT. GC6-12: end reads that
     file itself (gate_path, its sha256 = gate_sha256) and needs the time file c8b_gio (under results_dir, c8b_gio_v1 of
@@ -3695,6 +3799,20 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         raise LogError('duong cham chi cho final/HW')
     if outcome not in OUTCOMES:
         raise LogError(f'--outcome one of {OUTCOMES}')
+    if (pending or duong_cham) and run['row'].get('trajectory', '').startswith('O1-K'):
+        # S05 4.3 (1)-(3): the block of a floor K run comes from the plan, also for a replacement
+        if not plan_dir:
+            raise LogError('a floor final K run needs --plan-dir (ke_hoach.csv of the floor session: its block)')
+        import s05_kiem_cuoi_plan as kc
+        me = dict(run['row'], run_outcome='cho_cham', attempt_no=str(run.get('attempt_no', '')),
+                  waiting_at_start=json.dumps(run.get('waiting_at_start', [])),
+                  sang_loc_at_start=json.dumps(run.get('screened_at_start', [])))
+        try:
+            why = kc.k_grading_problem(plan_dir, ds, me, ly_do, outcome, file_so)
+        except (kc.R.LogError, LogError, ValueError, OSError, KeyError) as exc:
+            raise LogError(f'--plan-dir {plan_dir!r}: {exc}') from exc
+        if why:
+            raise LogError(why)
     if fail_cause == FAIL_SO_H:                                                    # C9D2-4
         raise LogError(f'--fail-cause {FAIL_SO_H} is given by the clip H comparison (so-h) only')
     plat, stage = run['row'].get('platform'), run['row'].get('stage')
@@ -3848,7 +3966,11 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         # A stop established by the recorded evidence also applies to the run currently being closed.
         checked = apply_after(after[:-1], ds) + [row]
         if pending or duong_cham:
-            check_finals(checked)
+            # S05 4.6 v3.59: run order, screening and history of the floor finals, this run included; a replacement
+            # may name a run still waiting for its primary score that the fast route screened lost
+            mark = {FLOOR_ATTEMPT: str(run.get('attempt_no', '')),
+                    FLOOR_SCREEN: screens(ds).get(row['run_uid'], {}).get('sang_loc', '')}
+            check_finals(mark_floor_history(checked[:-1] + [dict(row, **mark)]), floor_pending(ds))
         else:
             check_final_limits(checked)
         check_final_ack_files(after, ds)
@@ -3863,12 +3985,17 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
             raise LogError(f'the run is not logged (the log changed since begin?): {exc}')
     if pending or duong_cham:
         import s05_final_scoring as scoring
+        scr = screens(ds).get(row['run_uid'])
+        if scr and duong_cham == 'nhanh' and (scr['sang_loc'] == SCREEN_LOST) != (outcome == 'hong_he_do'):
+            raise LogError(f"{row['run_uid']}: screened {scr['sang_loc']} on the fast route, so the fast primary is "
+                           f"{'hong_he_do' if scr['sang_loc'] == SCREEN_LOST else 'not hong_he_do'}")
         try:
             route = scoring.make_route(row, duong_cham, ly_do, gate_path, gate_file, diem_nhanh, file_so, ds)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise LogError(str(exc)) from exc
         route.update(cham_luc=_iso(now()), attempt_no=str(run.get('attempt_no', '')),
-                     waiting_at_start=json.dumps(run.get('waiting_at_start', [])))
+                     waiting_at_start=json.dumps(run.get('waiting_at_start', [])),
+                     sang_loc_at_start=json.dumps(run.get('screened_at_start', [])))
         run.update(result=row, route=route)
         if pending is None:
             pending = pending_path(ds, row['run_uid'])
@@ -4473,10 +4600,14 @@ def _effort_span(r: dict):
     return t0, t1
 
 
-def _check_replacements(tun: List[dict]) -> None:
+def _check_replacements(tun: List[dict], pending: Optional[dict] = None) -> None:
     """S05 §4.3, §4.6, §4.7 (EA-8): a replacement points to a lost run (hong_he_do) of the same
     campaign, platform, stage, task, speed and gain set, earlier than itself in the log (row order, as
-    _final_stops; Codex S315-R3-2: not by wall_start, which can go back); a run is replaced once."""
+    _final_stops; Codex S315-R3-2: not by wall_start, which can go back); a run is replaced once.
+    S05 4.6 v3.59, floor finals with a run order (FLOOR_ATTEMPT): the log is in grading order, so earlier means an
+    earlier attempt; the replaced run may be one the fast route screened lost (FLOOR_SCREEN), also while it waits for
+    its primary score (`pending`, floor_pending)."""
+    pending = pending or {}
     by_uid, pos = {}, {}
     for i, r in enumerate(tun):                    # Codex S315-R4-1: a run_uid names one row
         uid = r.get('run_uid')
@@ -4491,14 +4622,17 @@ def _check_replacements(tun: List[dict]) -> None:
             continue
         if not r.get('run_uid'):
             raise LogError(f'row {i + 1} of the live log replaces {ref} but has no run_uid')
-        old = by_uid.get(ref)
-        if not old or old.get('run_outcome') != 'hong_he_do':
+        old = by_uid.get(ref) or pending.get(ref)
+        floor = (old is not None and floor_final(r) and floor_final(old) and bool(r.get(FLOOR_ATTEMPT))
+                 and bool(old.get(FLOOR_ATTEMPT)))
+        if not old or not (old.get('run_outcome') == 'hong_he_do' or (floor and old.get(FLOOR_SCREEN) == SCREEN_LOST)):
             raise LogError(f"{r.get('run_uid')}: replaces_run_uid {ref} is not a hong_he_do run (§4.7)")
         diff = [k for k, a, b in zip(_SAME_CONDITION, final_key(old), final_key(r)) if a != b]
         if diff:
             raise LogError(f"{r.get('run_uid')}: replaces {ref} with another {', '.join(diff)} (a replacement "
                            f"runs the same condition, §4.3, §4.6)")
-        if ref == r.get('run_uid') or pos[ref] > i:
+        later = (int(old[FLOOR_ATTEMPT]) > int(r[FLOOR_ATTEMPT])) if floor else (ref not in pos or pos[ref] > i)
+        if ref == r.get('run_uid') or later:
             raise LogError(f"{r.get('run_uid')}: replaces {ref}, which is not an earlier run")
         if ref in seen:
             raise LogError(f"{ref} is replaced twice ({seen[ref]}, {r.get('run_uid')})")
@@ -4516,9 +4650,11 @@ def _final_stops(tun: List[dict]) -> set:
     stopped = set()
     for key, runs in groups.items():
         # S315-R2-3: the order of the log rows (as map_refusals, S315-4, and final_lost_streak), not wall_start
+        if all(floor_final(r) and r.get(FLOOR_ATTEMPT) for r in runs):
+            runs = sorted(runs, key=lambda r: int(r[FLOOR_ATTEMPT]))   # S05 4.6 v3.59: floor log in grading order
         lost = 0
         for i, r in enumerate(runs):
-            if r.get(RETRO_FLAG):                      # S05 v3.38 4.3: kept, out of the streak and the counts
+            if r.get(RETRO_FLAG) or r.get(FLOOR_HISTORY):     # S05 v3.38 4.3, v3.59: out of the streak and counts
                 continue
             if key in stopped:
                 raise LogError(f"{r.get('run_uid')}: {key[4]}@{key[5]} of {key[2] or key[1]} stopped after "
@@ -4535,7 +4671,8 @@ def check_final_limits(tun):
     for r in tun:
         if r.get('stage') == 'final_hil' and r.get('campaign') != 'RQ2':
             raise LogError(f"{r.get('run_uid')}: a final_hil run is account RQ2 (§4.6)")
-        if r.get('stage') in ('final', 'final_hil') and not r.get(RETRO_FLAG) and r.get('run_outcome') in VALID:
+        if (r.get('stage') in ('final', 'final_hil') and not r.get(RETRO_FLAG) and not r.get(FLOOR_HISTORY)
+                and r.get('run_outcome') in VALID):
             key = final_key(r)
             valid[key] += 1
             if valid[key] > FINAL_N:
@@ -4543,8 +4680,8 @@ def check_final_limits(tun):
     return stopped
 
 
-def check_finals(tun):
-    _check_replacements(tun)
+def check_finals(tun, pending=None):
+    _check_replacements(tun, pending)
     return check_final_limits(tun)
 
 
@@ -4741,7 +4878,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
                     times[tgt].append(t)
         if stage in ('final', 'final_hil') and r.get(RETRO_FLAG):     # S05 v3.38 4.3: time, N_HW above only
             finals[c][f'{RETRO_FLAG}_n'] += 1
-        elif stage in ('final', 'final_hil'):
+        elif stage in ('final', 'final_hil') and not r.get(FLOOR_HISTORY):     # S05 4.6 v3.59: history, time only
             _, _, key, _, task, sp = final_key(r)
             o = r.get('run_outcome', '')
             if stage == 'final':
@@ -5364,6 +5501,11 @@ def main(argv=None) -> int:
     c = sub.add_parser('cham', help='score a closed final/HW run')
     c.add_argument('--run-uid', required=True)
     c.add_argument('--outcome', required=True, choices=OUTCOMES)
+    sl = sub.add_parser('sang-loc', help='fast-route screening of a final/HW run waiting for cham (S05 4.6 v3.59)')
+    sl.add_argument('--run-uid', required=True)
+    sl.add_argument('--gate-json', required=True, help='fast H0 file of the run (c7_nhanh cham), under its results_dir')
+    sl.add_argument('--hong-he-do', action='store_true', help='the fast route shows a run lost to the measurement')
+    sl.add_argument('--fail-cause', default='')
     for p in (e, c):
         p.add_argument('--completed', type=int, choices=(0, 1))
         p.add_argument('--e-perp-max', type=float)
@@ -5380,6 +5522,8 @@ def main(argv=None) -> int:
         p.add_argument('--ly-do', choices=('F', 'doi_chung_K', 'K_dat', 'luat_lui', 'mat_dau', 'sat_nguong'), default='')
         p.add_argument('--diem-nhanh', default='', help='fast H0 node/grid score for the near-threshold decision')
         p.add_argument('--file-so', default='', help='c7_nhanh so result (K2 and K3a)')
+        p.add_argument('--plan-dir', default='', help='folder of ke_hoach.csv (s05_kiem_cuoi_plan): needed for a '
+                       'floor final K run (its block, S05 4.3 (1)-(3))')
     m = sub.add_parser('machine')
     for name in ('campaign', 'controller', 'script-run-id', 'results-dir', 'wall-start', 'wall-end'):
         m.add_argument('--' + name, required=True)
@@ -5469,8 +5613,10 @@ def main(argv=None) -> int:
             print('cancelled', run['row']['run_uid'], '(no run row)',
                   f"effort row {eff['gio']} h" if eff else 'no time logged')
         elif a.cmd == 'status':
+            scr = screens(ds)
             for pending in pending_runs(ds):
-                print('cho cham', pending['row']['run_uid'])
+                uid = pending['row']['run_uid']
+                print('cho cham', uid, ('sang loc ' + scr[uid]['sang_loc']) if uid in scr else 'chua sang loc')
             run = _load_open(ds)
             if not run:
                 print('no open run')
@@ -5480,10 +5626,13 @@ def main(argv=None) -> int:
                       json.dumps(segment_totals(segs)))
         elif a.cmd == 'end' and a.cho_cham:
             if any((a.gate_json, a.gate_file, a.duong_cham, a.ly_do, a.c8b_gio, a.fail_cause, a.file_so,
-                    a.diem_nhanh, a.completed is not None, a.e_perp_max is not None, a.gain_file)):
+                    a.diem_nhanh, a.completed is not None, a.e_perp_max is not None, a.gain_file, a.plan_dir)):
                 raise LogError('--cho-cham: give scoring options to cham')
             row = defer_end(ds, a.results_dir, a.esp32_log, a.gain_ack, a.query_before, a.query_after, a.notes)
             print('cho cham', row['run_uid'])
+        elif a.cmd == 'sang-loc':
+            r = sang_loc(ds, a.run_uid, a.gate_json, a.hong_he_do, a.fail_cause)
+            print('sang loc', r['run_uid'], r['sang_loc'], r['fail_cause'] or '-')
         elif a.cmd in ('end', 'cham'):
             boots = {}
             open_run = _require_open(ds) if a.cmd == 'end' else None
@@ -5516,7 +5665,7 @@ def main(argv=None) -> int:
                       gate_file=read_gate_file(a.gate_file, a.gate_file_fake) if a.gate_file else None, c8b_gio=a.c8b_gio or None,
                       gain_file=a.gain_file, esp32_log=getattr(a, 'esp32_log', ''), gain_ack=getattr(a, 'gain_ack', ''),
                       run_uid=getattr(a, 'run_uid', ''), duong_cham=a.duong_cham, ly_do=a.ly_do,
-                      diem_nhanh=a.diem_nhanh, file_so=a.file_so, **boots)
+                      diem_nhanh=a.diem_nhanh, file_so=a.file_so, plan_dir=a.plan_dir, **boots)
             print('row', row['run_uid'], {k: row[f't_{k}_s'] for k in STEPS}, 'wait', row['t_operator_wait_s'])
             note = refusal_note(ds, row)
             if note:

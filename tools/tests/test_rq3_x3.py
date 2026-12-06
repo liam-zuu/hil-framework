@@ -1012,7 +1012,8 @@ def test_x3v4_2_round5_session_paths(tmp_path, layout, name, task):
                 for o in kc.OWNERS}
         seed = next(n for n in range(1000) if kc.order_cells(n, 'khoi_con')[0][2:] == (owner, task))
         kc.write_plan(ds, 'real', sets, seed, {}, 'khoi_con', True)
-        args += ['--duong-cham', 'day_du', '--ly-do', 'doi_chung_K' if task == 'O1-K1' else 'mat_dau']
+        # A K run of block 1 judged doi_chung_K needs its c7_nhanh so file; mat_dau takes the full chain alone.
+        args += ['--duong-cham', 'day_du', '--ly-do', 'mat_dau', '--plan-dir', ds]
     assert rl.main(args) == 2
     assert rl.main(args + ['--gain-ack', ack_name]) == 0
     saved, = rl.read_rows(str(tmp_path / rl.TUNING))

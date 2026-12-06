@@ -546,8 +546,8 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
             if info['platform'] != 'real':
                 raise ValueError('--plan-dir needs the floor plan')
             tun, attempts, logged = kc.final_rows(dataset, info)
-            _, errors, _, _, item_of = kc.replay_checked(plan, attempts, tun, info, logged)
-            errors += kc.route_problems(plan, attempts, item_of, dataset)
+            _, errors, _, stopped_k, item_of = kc.replay_checked(plan, attempts, tun, info, logged)
+            errors += kc.route_problems(plan, attempts, item_of, dataset, stopped_k)
             if errors:
                 raise ValueError('\n'.join(errors))
         elif (os.path.exists(os.path.join(dataset, rl.FINAL_ROUTE))
@@ -567,6 +567,9 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
         if r.get(rl.RETRO_FLAG):                             # S05 v3.38 4.3 (B8S2-2): not in the final table
             problems.append(f"run {r.get('run_uid')}: thu sau diem dung N = 3 lo ra khi so clip H "
                             f'({rl.RETRO_FLAG}), khong vao bang (S05 v3.38 4.3)')
+            continue
+        if r.get(rl.FLOOR_HISTORY):                          # S05 4.6 v3.59: after the sample of its item
+            problems.append(f"run {r.get('run_uid')}: lich su (sau luot mau cua muc, S05 4.6 v3.59), khong vao bang")
             continue
         ctrl = r.get('controller', '')
         _, _, gain_key, _, task, speed = rl.final_key(r)
