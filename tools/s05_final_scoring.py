@@ -25,7 +25,7 @@ def near_gate(gate, thresholds):
             values = [b['q_so_do'][key] for key in ('q', 'q_chung')]
         else:
             values = [b['q'], b['chung']['q']]
-        threshold = Decimal(str(thresholds['g5' if c == 'g5' else 'g2']))
+        threshold = Decimal(str(thresholds['g5'] if c == 'g5' else thresholds.get(c, thresholds['g2'])))
         margin = Decimal('0.16' if c == 'g5' else '0.0021')
         for q in values:
             if q is not None and math.isfinite(q) and abs(Decimal(str(q)) - threshold) <= margin:
@@ -56,6 +56,14 @@ def fast_facts(score, path, gate_file):
     return lost_track, near_gate(gate, gate_file.data['dieu_2b']['thresholds'])
 
 
+SPEC_K2 = {'xy_max_mm': 0.5, 'psi_max_deg': 0.05, 'goc_max_px': 0.1, 'hop_le_mot_ben_pct': 1.0, 'lien_tiep': 6}
+SPEC_K3 = {'m': 0.0021, 'deg': 0.16}
+
+
+def _short(v):
+    return f'{v:.10f}' if isinstance(v, float) else str(v)
+
+
 def comparison(path):
     data, sha = read_score(path)
     k2, k3 = data.get('K2'), data.get('K3')
@@ -63,8 +71,39 @@ def comparison(path):
         raise ValueError(f'{path}: need both K2 and K3a of c7_nhanh so')
     if data.get('dat') is not (k2['dat'] and k3['dat']):
         raise ValueError(f'{path}: dat disagrees with K2 and K3a')
-    # S05 uses the emitted pair verdict. c7_nhanh's 5%-of-U thresholds are reported separately.
-    return sha, str(data['dat']).lower()
+    # S05 4.3 (2): the pair counts only on the spec thresholds; c7_nhanh's 5%-of-U thresholds differ on the
+    # locked C8 constants and go to so_nguong. nguong None (a lost reference node) is skipped; none at all is
+    # a mismatch too.
+    bad = []
+    for key, spec in SPEC_K2.items():
+        got = (k2.get(key) or {}).get('nguong')
+        if isinstance(got, bool) or not isinstance(got, (int, float)) or not math.isclose(got, spec, rel_tol=1e-9):
+            bad.append(f'K2 {key} {_short(got)} (spec {spec})')
+    k3_bad, checked = {'m': set(), 'deg': set()}, 0
+    for key, cell in k3.items():
+        if not isinstance(cell, dict):
+            continue
+        if any(key.startswith(g + '_') for g in ('g2', 'g3', 'g4')) and key.endswith(('_q_m', '_lo_m', '_hi_m')):
+            group = 'm'
+        elif key.startswith('g5_') and key.endswith(('_q_deg', '_lo_deg', '_hi_deg')):
+            group = 'deg'
+        else:
+            continue
+        got = cell.get('nguong')
+        if got is None:
+            continue
+        checked += 1
+        if (isinstance(got, bool) or not isinstance(got, (int, float))
+                or not math.isclose(got, SPEC_K3[group], rel_tol=1e-9)):
+            k3_bad[group].add(_short(got))
+    for v in sorted(k3_bad['m']):
+        bad.append(f'K3 g2-g4 {v} m (spec {SPEC_K3["m"]})')
+    for v in sorted(k3_bad['deg']):
+        bad.append(f'K3 g5 {v} deg (spec {SPEC_K3["deg"]})')
+    if not checked:
+        bad.append('K3 khong co nguong de so')
+    ok = not bad
+    return sha, str(data['dat'] and ok).lower(), '' if ok else 'lech spec: ' + '; '.join(bad)
 
 
 def make_route(row, route, reason, primary, gate_file, fast, compare, ds):
@@ -114,14 +153,14 @@ def make_route(row, route, reason, primary, gate_file, fast, compare, ds):
             raise ValueError(f'{uid}: day_du required ({"mat_dau" if lost else "sat_nguong"})')
         if reason == 'sat_nguong' and not near:
             raise ValueError(f'{uid}: fast H0 is outside sat_nguong')
-    so_sha = so_dat = ''
+    so_sha = so_dat = so_nguong = ''
     if compare:
         if reason != 'doi_chung_K':
             raise ValueError(f'{uid}: only comparable K block 1 runs take --file-so')
         # The comparison may be in the common plan directory (S05 6.3).
         compare = str(Path(compare).resolve())
-        so_sha, so_dat = comparison(compare)
+        so_sha, so_dat, so_nguong = comparison(compare)
     return dict(run_uid=uid, duong_cham=route, ly_do=reason, gate_json_sha256=main_sha, diem_nhanh=fast,
-                nhanh_sha256=fast_sha, file_so=compare, so_sha256=so_sha, so_dat=so_dat,
+                nhanh_sha256=fast_sha, file_so=compare, so_sha256=so_sha, so_dat=so_dat, so_nguong=so_nguong,
                 gate_file=str(Path(gate_file.path).resolve()) if gate_file and gate_file.path else '')
 

@@ -449,9 +449,7 @@ def floor_choices(plan, book, urgent):
     fresh = [p for p in sub if book.state[p['order']] == 'never']
     if fresh:
         return fresh[:1]
-    if any(book.state[p['order']] == 'cho_cham' for p in sub):
-        return []
-    return sub
+    return [p for p in sub if book.state[p['order']] == 'lost']
 
 
 def floor_book(plan, history, logged, choosing=None):
@@ -581,7 +579,7 @@ def route_problems(plan, rows, item_of, ds):
     for uid, e in later:
         # Comparisons finished later cannot retroactively license a fast primary.
         known = [(o, x) for o, x in controls if x['cham_luc'] <= e['cham_luc']]
-        paired = [x['so_dat'] for _, x in known if x['ly_do'] != 'mat_dau']
+        paired = [x['so_dat'] for _, x in known if x['file_so']]
         eligible = (len(known) == len(controls) and {o for o, _ in known} == control_orders
                     and bool(paired) and all(v == 'true' for v in paired))
         if not eligible and e['ly_do'] != 'luat_lui':
@@ -647,10 +645,11 @@ def cmd_next(run_dir, ds):
         item = next(iter(choices), None)
         lost_uid, stopped = book.lost_uid, book.stopped
         repl = item is not None and book.state[item['order']] == 'lost'
-        if not item and 'cho_cham' in book.state.values():
+        if 'cho_cham' in book.state.values():
             waiting = [r['run_uid'] for r in rows if r['run_outcome'] == 'cho_cham']
             print('cho cham:', ', '.join(waiting))
-            return 1
+            if not item:
+                return 1
     else:
         state, problems, lost_uid, stopped, _ = replay_checked(plan, rows, tun, info, logged)
         item, repl = next_item(plan, state, stopped)

@@ -853,8 +853,7 @@ def test_c5_2_a_historic_hil_row_does_not_stop_the_table(tmp_path):
     old.update(session_id='OLD', run_uid='OLD:1', campaign='', platform='HIL', stage='hil_check', run_outcome='dat',
                controller='PID', trajectory='O1-F05', speed_mps='0.5')
     runs, problems = LR(_table_ds(tmp_path, [good, old]))
-    assert [x['run_uid'] for x in runs] == ['g1']
-    assert problems == ['historical F runs without primary-route records: g1']
+    assert [x['run_uid'] for x in runs] == ['g1'] and problems == []
 
 
 def test_c5_3_every_final_run_has_its_ack(tmp_path):

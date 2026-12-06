@@ -66,6 +66,15 @@ def floor(tmp_path, monkeypatch):
     return Floor(tmp_path, monkeypatch)
 
 
+def so_file(path, dat=True, m=0.0021, deg=0.16):
+    """A c7_nhanh so output on the spec thresholds (S05 4.3 (2)): K2's five metrics, K3's g2-g4 / g5 gates."""
+    k2 = {k: dict(gia_tri=0.0, nguong=v, dat=dat) for k, v in
+          dict(xy_max_mm=0.5, psi_max_deg=0.05, goc_max_px=0.1, hop_le_mot_ben_pct=1.0, lien_tiep=6).items()}
+    k3 = {f'{g}_{s}_m': dict(gia_tri=0.0, nguong=m, dat=dat) for g in ('g2', 'g3', 'g4') for s in ('q', 'lo', 'hi')}
+    k3.update({f'g5_{s}_deg': dict(gia_tri=0.0, nguong=deg, dat=dat) for s in ('q', 'lo', 'hi')})
+    Path(path).write_text(json.dumps(dict(K2=dict(k2, dat=dat), K3=dict(k3, dat=dat), dat=dat)))
+
+
 def test_pending_time_ids_checks_and_retry(floor, monkeypatch):
     f = floor
     i = next(p for p in f.items if p['trajectory'] in R.FIG8)
@@ -123,8 +132,9 @@ def test_cham_keeps_final_checks(floor, bad):
     elif bad == 'ack':
         (d / 'gain_ack.txt').unlink()
     elif bad == 'gain':
-        p = d / 'esp32.csv'
-        p.write_bytes(b'\n'.join(x for x in p.read_bytes().splitlines() if not x.startswith(b'#gain,')))
+        p = d / 'esp32.csv.events.txt'
+        p.write_bytes(b'\n'.join(x for x in p.read_bytes().splitlines()
+                                 if not x.split(b' ', 1)[-1].startswith(b'#gain,')))
     elif bad == 'gate':
         p = d / 'score.json'
         data = json.loads(p.read_text())
@@ -139,14 +149,15 @@ def test_cham_keeps_final_checks(floor, bad):
     assert not R.read_rows(f.root / R.TUNING)
 
 
-@pytest.mark.parametrize('c,q,common,expected', [
-    ('g2', .1021, .01, True), ('g3', .2, .0979, True), ('g4', .10210001, .09789999, False),
-    ('g5', 7.66, 0, True), ('g5', 8., 7.34, True), ('g5', 7.66001, 7.33999, False)])
-def test_middle_q_only(c, q, common, expected):
+@pytest.mark.parametrize('c,q,common,expected,thr', [
+    ('g2', .1021, .01, True, {}), ('g3', .2, .0979, True, {}), ('g4', .10210001, .09789999, False, {}),
+    ('g5', 7.66, 0, True, {}), ('g5', 8., 7.34, True, {}), ('g5', 7.66001, 7.33999, False, {}),
+    ('g3', .301, .01, True, {'g3': .3})])
+def test_middle_q_only(c, q, common, expected, thr):
     from s05_final_scoring import near_gate
     g = {g: dict(q=0, lo=.1, hi=7.5, chung=dict(q=0)) for g in ('g2', 'g3', 'g4', 'g5')}
     g[c]['q_so_do'] = dict(q=q, q_chung=common, nut=2)
-    assert near_gate(g, {'g2': .1, 'g5': 7.5}) is expected
+    assert near_gate(g, dict({'g2': .1, 'g5': 7.5}, **thr)) is expected
 
 
 def test_k_grid_uses_middle_node(tmp_path):
@@ -170,7 +181,7 @@ def test_k_evidence_and_fallback(floor):
     pair = a[1] / 'so.json'
     pair.write_text(json.dumps(dict(K2=dict(dat=True), K3=None, dat=True)))
     assert f.grade(a, 'doi_chung_K', '--file-so', pair) == 2
-    pair.write_text(json.dumps(dict(K2=dict(dat=True), K3=dict(dat=True), dat=True)))
+    so_file(pair)
     assert f.grade(a, 'doi_chung_K', '--file-so', pair) == 0
     b = f.close(k)
     assert f.grade(b, 'K_dat') == 0
@@ -182,7 +193,7 @@ def test_k_evidence_and_fallback(floor):
     assert plan.route_problems([first, later], rows, {**mapping, b[0]: first['order']}, f.root)
     routes = R.read_rows(f.root / R.FINAL_ROUTE)
     for passed, why, expected in ((False, 'K_dat', False), (False, 'luat_lui', True), (True, 'luat_lui', False)):
-        pair.write_text(json.dumps(dict(K2=dict(dat=passed), K3=dict(dat=True), dat=passed)))
+        so_file(pair, dat=passed)
         routes[0].update(so_dat=str(passed).lower(), so_sha256=R.sha256_file(pair))
         if why == 'luat_lui':
             routes[1].update(duong_cham='day_du', ly_do=why, diem_nhanh='', nhanh_sha256='')
@@ -194,6 +205,44 @@ def test_k_evidence_and_fallback(floor):
     routes[0]['gate_json_sha256'] = ''
     R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
     assert check()
+    routes[0]['gate_json_sha256'] = R.sha256_file(a[1] / 'score.json')
+    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
+    # A control K run graded day_du/doi_chung_K without --file-so is "not compared", not a failed pair:
+    # with the one compared pair passing, the later K_dat stays eligible.
+    d = f.close(k)
+    assert f.grade(d, 'doi_chung_K') == 0
+    routes = R.read_rows(f.root / R.FINAL_ROUTE)
+    by_uid = {x['run_uid']: x for x in routes}
+    by_uid[a[0]].update(duong_cham='day_du', ly_do='doi_chung_K',
+                        gate_json_sha256=R.sha256_file(a[1] / 'score.json'), file_so=str(pair.resolve()),
+                        so_sha256=R.sha256_file(pair), so_dat='true', so_nguong='')
+    by_uid[b[0]].update(duong_cham='nhanh', ly_do='K_dat',
+                        diem_nhanh=str((b[1] / 'score.json').resolve()),
+                        nhanh_sha256=R.sha256_file(b[1] / 'score.json'))
+    by_uid[d[0]]['cham_luc'] = by_uid[a[0]]['cham_luc']
+    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
+    rows = R.read_rows(f.root / R.TUNING)
+    third = dict(k, order=61)
+    assert not plan.route_problems([first, third, later], rows,
+                                   {a[0]: first['order'], d[0]: third['order'], b[0]: later['order']}, f.root)
+    # S05 4.3 (2): a pair on c7_nhanh's 5%-of-U thresholds is accepted by cham but recorded so_dat 'false'
+    # (so_nguong says why); the later K_dat is flagged, luat_lui passes.
+    c = f.close(k)
+    so_file(c[1] / 'so.json', m=0.0021218831251085617, deg=0.15988747040821782)
+    assert f.grade(c, 'doi_chung_K', '--file-so', c[1] / 'so.json') == 0
+    routes = R.read_rows(f.root / R.FINAL_ROUTE)
+    rec = next(x for x in routes if x['run_uid'] == c[0])
+    assert rec['so_dat'] == 'false' and rec['so_nguong']
+    rec['cham_luc'] = by_uid[a[0]]['cham_luc']       # known to the later K
+    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
+    rows = R.read_rows(f.root / R.TUNING)
+    fourth = dict(k, order=81)
+    mapping = {a[0]: first['order'], c[0]: fourth['order'], d[0]: third['order'], b[0]: later['order']}
+    assert plan.route_problems([first, third, fourth, later], rows, mapping, f.root)
+    next(x for x in routes if x['run_uid'] == b[0]).update(duong_cham='day_du', ly_do='luat_lui',
+                                                          diem_nhanh='', nhanh_sha256='')
+    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
+    assert not plan.route_problems([first, third, fourth, later], rows, mapping, f.root)
 
 
 def test_floor_block_pid_then_ladrc(floor, capsys):
@@ -230,12 +279,18 @@ def test_floor_block_pid_then_ladrc(floor, capsys):
         else:
             assert f.grade(run) == 0
         if i == 14:
-            expect_next(near_run[0], 1)
-            assert f.grade(near_run, 'sat_nguong', '--diem-nhanh', near_run[1] / 'fast.json') == 0
             item0, lost = missing
-            expect_next('replaces_run_uid ' + lost[0])
+            capsys.readouterr()
+            assert plan.cmd_next(f.root, f.root) == 0
+            out = capsys.readouterr().out
+            assert 'replaces_run_uid ' + lost[0] in out and 'cho cham' in out and near_run[0] in out
             replacement = f.close(item0, lost[0])
             assert f.grade(replacement) == 0
+            capsys.readouterr()
+            assert plan.cmd_next(f.root, f.root) == 1
+            out = capsys.readouterr().out
+            assert 'cho cham' in out and near_run[0] in out and 'order 16' not in out
+            assert f.grade(near_run, 'sat_nguong', '--diem-nhanh', near_run[1] / 'fast.json') == 0
     assert plan.cmd_check(f.root, f.root) == 0
     assert len(R.read_rows(f.root / R.TUNING)) == 31
     # A missing H1 still demotes a fast primary. A full primary retains its session and U requirements.
@@ -333,6 +388,9 @@ def test_floor_replay_wait_barrier_and_last_loss(tmp_path):
     assert errors([lost, r2])
     assert errors(rows + [attempt(15, 16, 'dat')])
     assert errors(rows + [r2, dict(r3, replaces_run_uid='S:1')])
-    # A late H0 becomes known after the next controller was started: check replays that choice.
+    # A replacement of a known lost item may run while another item of the sub-block still waits for its H0
+    # (graded after the replacement started); a run of the next sub-block still waits for it.
     rows[-1]['cham_luc'] = '2026-12-06T08:00:27'
-    assert any('cho cham' in p for p in errors(rows + [r2]))
+    assert not errors(rows + [r2])
+    r2_ok = attempt(0, 16, 'dat', 'S:1')
+    assert errors(rows + [r2_ok, attempt(15, 17, 'dat')])

@@ -559,7 +559,8 @@ def _parse_gains(text: str) -> dict:
 PENDING_DIR = 'rq3_cho_cham'
 FINAL_ROUTE = 'm7_duong_cham.csv'
 ROUTE_COLS = ['run_uid', 'duong_cham', 'ly_do', 'gate_json_sha256', 'diem_nhanh', 'nhanh_sha256',
-              'file_so', 'so_sha256', 'so_dat', 'gate_file', 'cham_luc', 'attempt_no', 'waiting_at_start']
+              'file_so', 'so_sha256', 'so_dat', 'so_nguong', 'gate_file', 'cham_luc', 'attempt_no',
+              'waiting_at_start']
 
 
 def floor_final(row):
@@ -2860,7 +2861,17 @@ def _moc_run(r: dict) -> bool:
 
 
 def _moc_mien(r: dict) -> bool:
-    """S05 4.3 exempts floor tuning and finals whose primary H0 came from the fast path."""
+    """A car tune run (stage screen / confirm, A and B, the confirmation block included) scored by the fast path
+    (S05 v3.53 4.3 'Cham nhanh'): exempt from the U file and the session premise of apply_moc (Liam 01/12 ~20:0x at
+    CODE local_fe7756a8, nguyen van: "Tôi chọn (1) Bỏ hai điều kiện này cho lượt tune (mình khuyên): kiểm cuối vẫn chấm
+    đầy đủ, có U và tiền đề."). The fast-path track has no converged schedule (c7_nhanh: cham_lai 1, lich_file null),
+    which c7_u_moc khung and c7_kiem_cheo tung_khung require. The clip H comparison (so-h, apply_so_h and its
+    h1_khac_doan_buoi) is kept for every run. A tune run whose H0 was rescored by the full chain after a fast-path loss
+    (S05 4.3, K20) is exempt too: same stage, same rule for every tune run (CODE recommendation). Final runs keep
+    every condition, except a floor final whose primary H0 came from the fast path (m7_duong_cham.csv duong_cham
+    nhanh; S05 v3.60/v3.67 4.3 'Ngoai le cho kiem cuoi'); explore and hil_check keep every condition. U / premise
+    rows typed for a tune run are still checked as files (integrity) but do not change its outcome and its U columns
+    stay empty."""
     return _moc_run(r) and (r.get('stage') in TUNE_STAGES or
                             floor_final(r) and r.get('duong_cham') == 'nhanh')
 

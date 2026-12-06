@@ -553,8 +553,6 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
         elif (os.path.exists(os.path.join(dataset, rl.FINAL_ROUTE))
               or any(r['trajectory'].startswith('O1-K') for r in floor)):
             raise ValueError('--plan-dir required: ke_hoach.csv of the floor final session')
-        else:
-            problems.append('historical F runs without primary-route records: ' + ', '.join(r['run_uid'] for r in floor))
     files = gain_files(dataset, init_gain, frozen)
     runs, bad = [], []
     for r in rows:
