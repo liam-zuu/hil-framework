@@ -80,6 +80,7 @@ FWSIM_API void fwsim_last(int32_t counts[4], uint32_t out[9]) {
 
 FWSIM_API int  fwsim_ctrl_mode(void) { return vel_ctrl_mode(); }
 FWSIM_API void fwsim_set_ctrl_mode(int mode) { vel_ctrl_set_mode(mode); }
+FWSIM_API float fwsim_get_k_psi(void) { return heading_params()->k_psi; }
 
 /* Boot: what app_main + control_task do before the first control tick. */
 FWSIM_API void fwsim_reset(int pcnt_mode) {
