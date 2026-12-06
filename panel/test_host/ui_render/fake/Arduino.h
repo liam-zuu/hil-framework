@@ -5,5 +5,6 @@
 #include <string.h>
 #define OUTPUT 1
 #define HIGH 1
+#define LOW 0
 static inline void pinMode(int, int) {}
 static inline void digitalWrite(int, int) {}

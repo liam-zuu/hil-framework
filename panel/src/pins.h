@@ -17,8 +17,11 @@
 #define PIN_TFT_CS     10
 #define PIN_TFT_DC      9
 #define PIN_TFT_RST     8
-#define PIN_TFT_BL      7      /* driven HIGH; the wiring guide ties the module's LED pin to
-                                  3V3 instead (backlight current not taken from a GPIO) */
+/* GPIO7: NOT WIRED. The display's BL (backlight) pin goes to 3V3, never to GPIO7 (wiring guide
+ * section 2). The firmware holds GPIO7 LOW (Liam 29/11 at CODE_PANEL: "cho chân GPIO7 về mức
+ * thấp, tao vừa tháo chân đó ra rồi"; it was named PIN_TFT_BL and driven HIGH before, which read
+ * like "BL goes to GPIO7"). */
+#define PIN_GPIO7_UNUSED  7
 
 /* buttons: to GND when pressed, internal pull-up (+ 10-100 nF to GND per button) */
 #define PIN_BTN_NAV     4
@@ -34,6 +37,12 @@
 #define PIN_LED_START  16
 #define PIN_LED_STOP   17
 #define PIN_LED_LINK   13
+
+/* on-board WS2812 RGB LED (GPIO48, the "48 (WS2812 RGB LED)" avoided above; Liam 29/11:
+ * "sáng ... cắm vào dễ biết board nhận code chưa, và hoạt động ổn hay không"): a slow dim
+ * rainbow driven from the link task (src/main.cpp rgb_alive) - colours moving = panel firmware
+ * running; frozen or dark = no firmware yet, or the link task stuck. Not wired by Liam. */
+#define PIN_LED_RGB    48
 
 /* passive buzzer on a low-level-trigger module (Liam 05/11): I/O LOW = module on; the pin
  * carries a square wave while a note plays and stays HIGH when silent (src/buzzer.cpp) */

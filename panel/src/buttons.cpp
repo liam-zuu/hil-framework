@@ -13,7 +13,7 @@ struct Btn {
     uint32_t t_raw;         /* when raw last changed */
     uint32_t t_press;       /* when stable became pressed */
     uint32_t t_repeat;      /* next NAV_BACK repeat */
-    bool     long_done;     /* NAV: the hold already gave NAV_BACK */
+    bool     long_done;     /* NAV: the hold already gave NAV_BACK; SELECT: gave SELECT_HOLD */
 };
 
 Btn g_btn[4] = {
@@ -62,6 +62,10 @@ uint8_t buttons_poll(uint32_t now)
                 b.t_repeat = now + NAV_REPEAT_MS;
                 ev |= BTN_EV_NAV_BACK;
             }
+        }
+        if (i == 1 && b.stable && !b.long_done && (uint32_t)(now - b.t_press) >= SELECT_HOLD_MS) {
+            b.long_done = true;
+            ev |= BTN_EV_SELECT_HOLD;
         }
     }
     return ev;

@@ -1,0 +1,6 @@
+# hil-fault-schedule v1
+# Panel demo (CODE_PANEL 30/11). Level v1=7.44 V (12.4 x 0.6), ramp_ms=7000 as FAULT_C7/2026-11-16_run02 sag_744_r7000
+# (design 2026-11-15 section 3, from MATLAB s13 [converted]); start 4 s, ramp to 11 s, held to 13 s.
+# fwsim 30/11 (AGV 1882010, O1-F05, seed 0, max off the baseline path): PID 23 mm (heading 17 deg), LADRC 7 mm; the controller holds the path, the duty rises.
+id,fault,target,start_ms,end_ms,params
+DEMO-BATT,batt_sag,batt,4000,13000,v1=7.44;ramp_ms=7000

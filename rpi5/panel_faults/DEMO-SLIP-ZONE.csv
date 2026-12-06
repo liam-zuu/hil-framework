@@ -1,0 +1,6 @@
+# hil-fault-schedule v1
+# Panel demo (CODE_PANEL 30/11). mu=0.0545 as FAULT_C7/2026-11-16_run03 mu_zone_00545 (zone on A-L1, x 1-2 m).
+# Zone here on the top-left turn of O1-F05 (fwsim baseline at 8-9.7 s); a zone on the straight centre crossing
+# changed nothing (fwsim 30/11: 2 mm), a turn needs side grip. fwsim 30/11 (AGV 1882010): PID 77 mm, LADRC 79 mm off.
+id,fault,target,start_ms,end_ms,params
+DEMO-SLIP-ZONE,mu_zone,all,4000,12000,x0=-0.7;x1=0;y0=0.55;y1=1.1;mu=0.0545
