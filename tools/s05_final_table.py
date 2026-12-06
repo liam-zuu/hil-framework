@@ -498,7 +498,12 @@ def score_window(score, platform):
 
 
 def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', init_gain=None, gate_file=None,
-              gate_file_fake=False, query_before_name=None, query_after_name=None):
+              gate_file_fake=False, query_before_name=None, query_after_name=None, plan_dir=None):
+    import rq3_log as rl
+    try:
+        rl.require_scored(dataset)
+    except rl.LogError as exc:
+        raise ValueError(str(exc)) from exc
     path = os.path.join(dataset, 'm7_tuning_log.csv')
     with open(path, newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
@@ -506,7 +511,6 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
     # recomputed, the camera gate of a judged car run, both boots of a judged car / final_hil run, the HIL
     # mapping rules); any error stops the table. A final row outside the campaigns is not tabled (reported).
     # R134C5-2: rows outside the campaigns (historic) are set apart first, so they cannot stop the table.
-    import rq3_log as rl
     live = rl.live_rows(rows)
     rows = [r for r in live if r.get('campaign') in rl.CAMPAIGNS]
     problems = [f"run {r.get('run_uid')}: campaign {r.get('campaign')!r} ngoai cac chien dich, khong vao bang "
@@ -532,6 +536,25 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
                 rl.check_task(r.get('trajectory', ''), r.get('speed_mps', ''))
     except rl.LogError as e:
         raise ValueError(f'm7_tuning_log.csv: {e}')
+    floor = [r for r in rows if rl.floor_final(r)]
+    if floor:
+        import s05_kiem_cuoi_plan as kc
+        if plan_dir is None and os.path.isfile(os.path.join(dataset, kc.PLAN_CSV)):
+            plan_dir = dataset
+        if plan_dir:
+            info, plan = kc.load_plan(plan_dir)
+            if info['platform'] != 'real':
+                raise ValueError('--plan-dir needs the floor plan')
+            tun, attempts, logged = kc.final_rows(dataset, info)
+            _, errors, _, _, item_of = kc.replay_checked(plan, attempts, tun, info, logged)
+            errors += kc.route_problems(plan, attempts, item_of, dataset)
+            if errors:
+                raise ValueError('\n'.join(errors))
+        elif (os.path.exists(os.path.join(dataset, rl.FINAL_ROUTE))
+              or any(r['trajectory'].startswith('O1-K') for r in floor)):
+            raise ValueError('--plan-dir required: ke_hoach.csv of the floor final session')
+        else:
+            problems.append('historical F runs without primary-route records: ' + ', '.join(r['run_uid'] for r in floor))
     files = gain_files(dataset, init_gain, frozen)
     runs, bad = [], []
     for r in rows:
@@ -918,6 +941,7 @@ def main(argv=None):
     a2 = sub.add_parser('table')
     a2.add_argument('--dataset', default=DEFAULT_DATASET)
     a2.add_argument('--out', required=True)
+    a2.add_argument('--plan-dir', help='folder containing ke_hoach.csv of the floor final session')
     a2.add_argument('--score-name', default='score.json')
     a2.add_argument('--esp32-name', default='esp32.csv')
     for when in ('before', 'after'):
@@ -945,7 +969,7 @@ def main(argv=None):
                     raise ValueError(f'--init-gain {x!r}: write CTRL=FILE, once per controller')
                 init[c] = f
             runs, problems = load_runs(a.dataset, a.score_name, a.esp32_name, a.gain_ack_name, init, a.gate_file or None,
-                                       a.gate_file_fake, a.query_before_name, a.query_after_name)
+                                       a.gate_file_fake, a.query_before_name, a.query_after_name, a.plan_dir)
             for p in problems:
                 print('CANH BAO:', p)
             write_table(runs, a.out)

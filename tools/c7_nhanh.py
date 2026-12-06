@@ -504,9 +504,15 @@ def cham(a):
     sd = cfg.get('so_do')
     so_do = ['--so-do', ','.join(sd['dieu']), '--so-do-sha', sd['sha256']] if sd else []
 
+    clock_args = [part for path in a.u_tu_luot_F for part in ('--u-tu-luot-F', str(Path(path).resolve()))]
+    if cfg['task'] in ('O1-K1', 'O1-K2'):
+        sc.append('--allow-final-set')
+
     clock_commands = {}
 
     def step(name, script, *args):
+        if script == 'c8b_gio':
+            args = (*args, *clock_args)
         cmd = [sys.executable, '-X', 'utf8', '-I', '-B', f'tools/{script}.py', *map(str, args)]
         if script == 'c8b_gio':
             # C15: record the exact argv passed to subprocess, including paths with spaces.
@@ -769,6 +775,8 @@ def build_parser():
     for key in ('cau-hinh', 'frames', 'out'):
         p.add_argument('--' + key, required=True)
     p.add_argument('--luoi', action='store_true')
+    p.add_argument('--u-tu-luot-F', action='append', default=[], help='K clock bound: F clock file from the same '
+                   'controller and camera segment, repeat as for c8b_gio')
     p.add_argument('--nut', type=int)
     p.add_argument('--dets')
     p = sub.add_parser('so')

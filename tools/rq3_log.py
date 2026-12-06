@@ -18,6 +18,13 @@ Commands (the operator types them while working; every time stamp is the PC cloc
   step   flash|setup|run|log|analysis [--wait]   end the current time segment, start this one
                                          (--wait: waiting for the machine, also in t_operator_wait_s)
   pause / resume                         other work in between: not counted (S05 §3.1)
+  end    --cho-cham --results-dir D [--esp32-log CSV --gain-ack ACK --query-before Q0 --query-after Q1]
+                                         close final/HW and keep the capture in rq3_cho_cham until graded
+  cham   --run-uid S:N --outcome ... --duong-cham nhanh|day_du --ly-do F|doi_chung_K|K_dat|luat_lui|mat_dau|sat_nguong
+         [--gate-json H0 --gate-file C --diem-nhanh FAST_H0 --file-so K2_K3a.json]
+                                         append the complete tuning row and its m7_duong_cham.csv record
+                                         --diem-nhanh is the fast H0 score used to select sat_nguong
+                                         give the same route options to end when grading a floor final immediately
   end    --outcome dat|khong_dat|chua_ket_luan|hong_he_do [--e-perp-max M] [--completed 0|1]
          [--fail-cause X] [--results-dir D] [--esp32-log CSV] [--gain-ack ACK] [--gate-json F] [--gate-file C]
                                          close the run and append its row. CSV defaults to D/esp32.csv.
@@ -549,6 +556,67 @@ def _parse_gains(text: str) -> dict:
     return out
 
 
+PENDING_DIR = 'rq3_cho_cham'
+FINAL_ROUTE = 'm7_duong_cham.csv'
+ROUTE_COLS = ['run_uid', 'duong_cham', 'ly_do', 'gate_json_sha256', 'diem_nhanh', 'nhanh_sha256',
+              'file_so', 'so_sha256', 'so_dat', 'gate_file', 'cham_luc', 'attempt_no', 'waiting_at_start']
+
+
+def floor_final(row):
+    return row.get('stage') == 'final' and row.get('platform') == 'HW'
+
+
+def pending_path(ds, uid):
+    # A run_uid contains a colon on Windows.
+    return Path(ds, PENDING_DIR, hashlib.sha256(uid.encode()).hexdigest() + '.json')
+
+
+def pending_runs(ds):
+    return [json.loads(p.read_text(encoding='utf-8')) for p in Path(ds, PENDING_DIR).glob('*.json')]
+
+
+def require_scored(ds):
+    waiting = [r['row']['run_uid'] for r in pending_runs(ds)]
+    if waiting:
+        raise LogError('cho cham: ' + ', '.join(sorted(waiting)))
+
+
+def defer_end(ds, results_dir='', esp32_log='', gain_ack='', query_before='', query_after='', notes=''):
+    run = _require_open(ds)
+    if not floor_final(run['row']):
+        raise LogError('--cho-cham chi cho final/HW')
+    if run.get('paused_from') is not None:
+        raise LogError('paused: "resume" first')
+    if 'closed_at' not in run:
+        t = now()
+        _close_segment(run, t)
+        run['closed_at'] = _iso(t)
+        folder = _results_dir(dict(results_dir=results_dir), ds, existing=False)
+        run['capture'] = dict(results_dir=os.path.abspath(folder) if folder else '',
+                              esp32_log=esp32_log, gain_ack=gain_ack, notes=notes)
+        run['query_files'] = []
+        for p in (query_before, query_after):
+            run['query_files'].append([os.path.abspath(p), sha256_file(p)] if p and os.path.isfile(p) else None)
+        _save_open(ds, run)
+    dest = pending_path(ds, run['row']['run_uid'])
+    dest.parent.mkdir(exist_ok=True)
+    os.replace(_open_path(ds), dest)
+    return run['row']
+
+
+def finish_pending(ds, run, path):
+    # Both CSVs are append-only. The prepared pair survives interruption between appends.
+    for name, cols, key in ((TUNING, TUNING_COLS, 'result'), (FINAL_ROUTE, ROUTE_COLS, 'route')):
+        row = run[key]
+        prior = [x for x in read_rows(os.path.join(ds, name)) if x['run_uid'] == row['run_uid']]
+        if not prior:
+            append_row(os.path.join(ds, name), cols, row)
+        elif len(prior) != 1 or any(prior[0][c] != str(row.get(c, '')) for c in cols):
+            raise LogError(f'{name}: conflicting row for {row["run_uid"]}')
+    path.unlink()
+    return run['result']
+
+
 def next_iter_no(ds: str, session: str) -> int:
     """Next iter_no of `session`: past the logged rows AND the open run of the same session (S05 v3.15
     Codex round 5 P3: begin(session='MACHINE') then machine gave two MACHINE:1; Liam 14/11 CODE_R134
@@ -556,6 +624,7 @@ def next_iter_no(ds: str, session: str) -> int:
     command), as the S05 workflow runs it; two processes writing the same dataset at once could both take the
     same number, and summary then refuses the log (a run_uid on two rows, S315-R4-1)."""
     nums = [int(_f(r.get('iter_no'))) for r in read_rows(os.path.join(ds, TUNING)) if r.get('session_id') == session]
+    nums.extend(int(p['row']['iter_no']) for p in pending_runs(ds) if p['row']['session_id'] == session)
     run = _load_open(ds)
     if run and run.get('row', {}).get('session_id') == session:
         nums.append(int(_f(run['row'].get('iter_no'))))
@@ -611,6 +680,12 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
     if stage in ('final', 'final_hil'):
         check_final_freeze(row, ds=ds)
     run = {'row': row, 'segments': [], 'current': None, 'paused_from': None}
+    if floor_final(row):
+        # Record the actual choice, including when two PC clock readings coincide.
+        pending = pending_runs(ds)
+        attempted = {r['run_uid'] for r in history if floor_final(r)}
+        waiting = {p['row']['run_uid'] for p in pending}
+        run.update(attempt_no=len(attempted | waiting) + 1, waiting_at_start=sorted(waiting))
     _save_open(ds, run)
     return run
 
@@ -2785,16 +2860,9 @@ def _moc_run(r: dict) -> bool:
 
 
 def _moc_mien(r: dict) -> bool:
-    """A car tune run (stage screen / confirm, A and B, the confirmation block included) scored by the fast path
-    (S05 v3.53 4.3 'Cham nhanh'): exempt from the U file and the session premise of apply_moc (Liam 01/12 ~20:0x at
-    CODE local_fe7756a8, nguyen van: "Tôi chọn (1) Bỏ hai điều kiện này cho lượt tune (mình khuyên): kiểm cuối vẫn chấm
-    đầy đủ, có U và tiền đề."). The fast-path track has no converged schedule (c7_nhanh: cham_lai 1, lich_file null),
-    which c7_u_moc khung and c7_kiem_cheo tung_khung require. The clip H comparison (so-h, apply_so_h and its
-    h1_khac_doan_buoi) is kept for every run. A tune run whose H0 was rescored by the full chain after a fast-path loss
-    (S05 4.3, K20) is exempt too: same stage, same rule for every tune run (CODE recommendation). Final runs (and
-    explore, hil_check) keep every condition. U / premise rows typed for a tune run are still checked as files
-    (integrity) but do not change its outcome and its U columns stay empty."""
-    return _moc_run(r) and r.get('stage') in TUNE_STAGES
+    """S05 4.3 exempts floor tuning and finals whose primary H0 came from the fast path."""
+    return _moc_run(r) and (r.get('stage') in TUNE_STAGES or
+                            floor_final(r) and r.get('duong_cham') == 'nhanh')
 
 
 def _nonneg(x, what: str) -> float:
@@ -3315,6 +3383,20 @@ def apply_moc(tun: List[dict], ds: str) -> List[dict]:
     """Design section 5 on the rows after apply_so_h: every U_MOC / TIEN_DE row checked again as at its command (file,
     gate file and every source unchanged, run / session in the log, lock numbers as written); then a dat / khong_dat
     car run of a campaign becomes chua_ket_luan with 'moc_flags' when any condition holds. Rows are copies."""
+    routes = {}
+    for entry in read_rows(os.path.join(ds, FINAL_ROUTE)):
+        uid = entry['run_uid']
+        if uid in routes:
+            raise LogError(f'{FINAL_ROUTE}: two rows for {uid}')
+        routes[uid] = entry
+    if routes:
+        tun = list(tun)
+        for i, r in enumerate(tun):
+            entry = routes.get(r.get('run_uid'))
+            if entry:
+                if not floor_final(r) or entry['gate_json_sha256'] != (r.get('gate_json_sha256') or ''):
+                    raise LogError(f'{FINAL_ROUTE}: primary score differs for {r.get("run_uid")}')
+                tun[i] = dict(r, duong_cham=entry['duong_cham'], ly_do=entry['ly_do'])
     by_uid = {r.get('run_uid'): r for r in tun}
     urows, trows = read_rows(os.path.join(ds, U_MOC)), read_rows(os.path.join(ds, TIEN_DE))
     gates, uinfo = {}, {}
@@ -3565,7 +3647,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         gate_sha256: str = '', boot_before: Optional[str] = None, boot_after: Optional[str] = None,
         query_problem: Optional[str] = None, queries: Optional[tuple] = None, gate_file=None,
         c8b_gio: Optional[str] = None, gate_khong_nut: bool = False, gate_path: str = '', gain_file: str = '',
-        esp32_log: str = '', gain_ack: str = '') -> dict:
+        esp32_log: str = '', gain_ack: str = '', *, run_uid='', duong_cham='', ly_do='', diem_nhanh='',
+        file_so='') -> dict:
     """gate_khong_nut (F11): the scorer file (gate_sha256) is a c8b_luoi file of a run where no node could be scored
     (read_luoi_khong_nut): only chua_ket_luan on the floor, logged with fail cause KHONG_NUT. GC6-12: end reads that
     file itself (gate_path, its sha256 = gate_sha256) and needs the time file c8b_gio (under results_dir, c8b_gio_v1 of
@@ -3578,7 +3661,27 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
     A judged car / final_hil run needs them: two boot strings alone do not show two questions.
     gate_file (O1 v11.33): the C8 gate file (gate_c8.GateC8, CLI --gate-file); the run's so_do set is taken from it
     (row_so_do), and a gate scored with a gate file needs it (gate_file_problem)."""
-    run = _require_open(ds)
+    pending = pending_path(ds, run_uid) if run_uid else None
+    if pending is None:
+        run = _require_open(ds)
+    else:
+        if not pending.is_file():
+            raise LogError(f'{run_uid}: no run waiting for scoring')
+        run = json.loads(pending.read_text(encoding='utf-8'))
+        if 'result' in run:
+            return finish_pending(ds, run, pending)
+        capture = run['capture']
+        results_dir, esp32_log, gain_ack = (capture[k] for k in ('results_dir', 'esp32_log', 'gain_ack'))
+        notes = ' '.join(filter(None, (capture['notes'], notes)))
+        import gain_line_check as glc
+        files = run['query_files']
+        for ref in filter(None, files):
+            if not _same_file(*ref):
+                raise LogError(f'query changed since end --cho-cham: {ref[0]}')
+        if any(files):
+            queries = tuple(glc.read_query(ref[0]) if ref else None for ref in files)
+    if (duong_cham or run_uid or ly_do or diem_nhanh or file_so) and not floor_final(run['row']):
+        raise LogError('duong cham chi cho final/HW')
     if outcome not in OUTCOMES:
         raise LogError(f'--outcome one of {OUTCOMES}')
     if fail_cause == FAIL_SO_H:                                                    # C9D2-4
@@ -3687,7 +3790,7 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
         raise LogError(viol_before_problem(outcome, fail_cause, None))
     if run.get('paused_from') is not None:
         raise LogError('paused: "resume" first (or the pause is lost time of the next segment)')
-    t = now()
+    t = _parse_t(run['closed_at']) if pending else now()
     _close_segment(run, t)
     row = evidence_row
     row.update({k: _fmt(v, 0) for k, v in segment_totals(run['segments']).items()})
@@ -3732,7 +3835,11 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
     after = live_rows(read_rows(os.path.join(ds, TUNING))) + [row]
     if stage in ('final', 'final_hil'):
         # A stop established by the recorded evidence also applies to the run currently being closed.
-        check_final_limits(apply_after(after[:-1], ds) + [row])
+        checked = apply_after(after[:-1], ds) + [row]
+        if pending or duong_cham:
+            check_finals(checked)
+        else:
+            check_final_limits(checked)
         check_final_ack_files(after, ds)
     check_map_rows([row])
     check_c8b_rows(after, ds)                              # GT1-8: the time file of no other run
@@ -3743,6 +3850,25 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
             map_refusals(after)
         except LogError as exc:
             raise LogError(f'the run is not logged (the log changed since begin?): {exc}')
+    if pending or duong_cham:
+        import s05_final_scoring as scoring
+        try:
+            route = scoring.make_route(row, duong_cham, ly_do, gate_path, gate_file, diem_nhanh, file_so, ds)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise LogError(str(exc)) from exc
+        route.update(cham_luc=_iso(now()), attempt_no=str(run.get('attempt_no', '')),
+                     waiting_at_start=json.dumps(run.get('waiting_at_start', [])))
+        run.update(result=row, route=route)
+        if pending is None:
+            pending = pending_path(ds, row['run_uid'])
+            pending.parent.mkdir(exist_ok=True)
+            _save_open(ds, run)
+            os.replace(_open_path(ds), pending)
+        else:
+            tmp = pending.with_suffix('.tmp')
+            tmp.write_text(json.dumps(run, ensure_ascii=False), encoding='utf-8')
+            os.replace(tmp, pending)
+        return finish_pending(ds, run, pending)
     append_row(os.path.join(ds, TUNING), TUNING_COLS, row)
     os.remove(_open_path(ds))
     return row
@@ -4131,6 +4257,7 @@ def freeze(ds: str, campaign: str, stop_reason: str, gain_set: str, gain_file: s
     lam"): khoi_xac_nhan_dat needs gate_file (read_gate_file, the locked C8 gate), checked
     by its SHA against the logged runs of the campaign, so the 2 x |G| valid runs per gate level (S05 4.3 Q1) are
     checked before the row is written."""
+    require_scored(ds)
     if campaign not in TUNED:
         raise LogError(f'--campaign one of {TUNED}')
     if stop_reason not in STOP_REASONS:
@@ -4455,6 +4582,7 @@ def summary(ds: str, gate: Optional[Iterable[str]] = None, gate_sha256: str = ''
         locked gate file by read_gate); empty without `gate` or without any final run.
       * O1 v11.33: gate_file (gate_c8.GateC8): the levels and the SHA come from it (gate, gate_sha256 must then be
         None / '' or the same), and every gate row is checked against it (check_gate_rows)."""
+    require_scored(ds)
     if gate_file is not None:
         if (gate is not None and list(gate) != list(gate_file.levels)) or (gate_sha256 and gate_sha256 != gate_file.sha256):
             raise LogError('summary: gate / gate_sha256 given with another gate file')
@@ -5214,22 +5342,33 @@ def main(argv=None) -> int:
     sub.add_parser('cancel')
     sub.add_parser('status')
     e = sub.add_parser('end')
-    e.add_argument('--outcome', required=True, choices=OUTCOMES)
-    e.add_argument('--completed', type=int, choices=(0, 1))
-    e.add_argument('--e-perp-max', type=float)
-    e.add_argument('--gate-json', default='', help='scorer output with a gate_v3 block (hil_o1_score.py --out)')
-    e.add_argument('--c8b-gio', default='', help=f'C8b time file of the run ({C8B_GIO_FORMAT}) with '
-                   f'--fail-cause {C8B_GIO_FAIL}, or clock evidence on a {BOOT_FAIL} floor run (M2)')
-    e.add_argument('--gate-file-fake', action='store_true', help='accept a FAKE gate file (tests, demo only; GC6-14)')
-    e.add_argument('--gate-file', default='', help='the locked C8 gate file (gate_c8_v2): so_do conditions of '
-                   'the level (O1 v11.33); needed when the scorer used it')
+    ending = e.add_mutually_exclusive_group(required=True)
+    ending.add_argument('--outcome', choices=OUTCOMES)
+    ending.add_argument('--cho-cham', action='store_true')
     e.add_argument('--query-before', default='', help='gain_send.py --query output just before the run (R134 (b))')
     e.add_argument('--query-after', default='', help='gain_send.py --query output just after the run (R134 (b))')
     e.add_argument('--esp32-log', default='', help='ESP32 CSV, absolute or relative to --results-dir (default esp32.csv)')
     e.add_argument('--gain-ack', default='', help='saved gain_send.py setting output under --results-dir (default gain_ack.txt)')
-    e.add_argument('--gain-file', default='', help='trial gain file of this tune run (S05 §6.3 L90)')
-    for name in ('fail-cause', 'results-dir', 'notes'):
-        e.add_argument('--' + name, default='')
+    e.add_argument('--results-dir', default='')
+    c = sub.add_parser('cham', help='score a closed final/HW run')
+    c.add_argument('--run-uid', required=True)
+    c.add_argument('--outcome', required=True, choices=OUTCOMES)
+    for p in (e, c):
+        p.add_argument('--completed', type=int, choices=(0, 1))
+        p.add_argument('--e-perp-max', type=float)
+        p.add_argument('--gate-json', default='', help='scorer output with a gate_v3 block (hil_o1_score.py --out)')
+        p.add_argument('--c8b-gio', default='', help=f'C8b time file of the run ({C8B_GIO_FORMAT}) with '
+                       f'--fail-cause {C8B_GIO_FAIL}, or clock evidence on a {BOOT_FAIL} floor run (M2)')
+        p.add_argument('--gate-file-fake', action='store_true', help='accept a FAKE gate file (tests, demo only; GC6-14)')
+        p.add_argument('--gate-file', default='', help='the locked C8 gate file (gate_c8_v2): so_do conditions of '
+                       'the level (O1 v11.33); needed when the scorer used it')
+        p.add_argument('--gain-file', default='', help='trial gain file of this tune run (S05 §6.3 L90)')
+        p.add_argument('--fail-cause', default='')
+        p.add_argument('--notes', default='')
+        p.add_argument('--duong-cham', choices=('nhanh', 'day_du'), default='')
+        p.add_argument('--ly-do', choices=('F', 'doi_chung_K', 'K_dat', 'luat_lui', 'mat_dau', 'sat_nguong'), default='')
+        p.add_argument('--diem-nhanh', default='', help='fast H0 node/grid score for the near-threshold decision')
+        p.add_argument('--file-so', default='', help='c7_nhanh so result (K2 and K3a)')
     m = sub.add_parser('machine')
     for name in ('campaign', 'controller', 'script-run-id', 'results-dir', 'wall-start', 'wall-end'):
         m.add_argument('--' + name, required=True)
@@ -5319,6 +5458,8 @@ def main(argv=None) -> int:
             print('cancelled', run['row']['run_uid'], '(no run row)',
                   f"effort row {eff['gio']} h" if eff else 'no time logged')
         elif a.cmd == 'status':
+            for pending in pending_runs(ds):
+                print('cho cham', pending['row']['run_uid'])
             run = _load_open(ds)
             if not run:
                 print('no open run')
@@ -5326,15 +5467,22 @@ def main(argv=None) -> int:
                 segs = run['segments'] + ([dict(run['current'], end=_iso(now()))] if run.get('current') else [])
                 print(run['row']['run_uid'], 'paused' if run.get('paused_from') is not None else 'running',
                       json.dumps(segment_totals(segs)))
-        elif a.cmd == 'end':
-            import s05_final_table as s5
+        elif a.cmd == 'end' and a.cho_cham:
+            if any((a.gate_json, a.gate_file, a.duong_cham, a.ly_do, a.c8b_gio, a.fail_cause, a.file_so,
+                    a.diem_nhanh, a.completed is not None, a.e_perp_max is not None, a.gain_file)):
+                raise LogError('--cho-cham: give scoring options to cham')
+            row = defer_end(ds, a.results_dir, a.esp32_log, a.gain_ack, a.query_before, a.query_after, a.notes)
+            print('cho cham', row['run_uid'])
+        elif a.cmd in ('end', 'cham'):
             boots = {}
-            open_run = _load_open(ds)
+            open_run = _require_open(ds) if a.cmd == 'end' else None
+            if (a.cmd == 'cham' or floor_final(open_run['row'])) and not (a.duong_cham and a.ly_do):
+                raise LogError('final/HW needs --duong-cham and --ly-do')
             if open_run and query_files_needed(open_run['row'], a.outcome) and not (a.query_before and a.query_after):
                 raise LogError(f"a {open_run['row'].get('platform')} run at stage {open_run['row'].get('stage')} "
                                f'judged {a.outcome} needs --query-before and --query-after (gain_send.py --query '
                                'outputs around the run; S05 4.7 (iv), R3V-9, O1 R4)')
-            if a.query_before or a.query_after:
+            if open_run and (a.query_before or a.query_after):
                 import gain_line_check as glc            # R134C3-3: the checks of the two answers, as the scorers do
                 boots = dict(queries=(glc.read_query(a.query_before), glc.read_query(a.query_after)))   # R134C4-1
             if a.gate_json and is_score_final(a.gate_json):                       # B8S2-1 (S05 v3.37 4.3)
@@ -5349,13 +5497,15 @@ def main(argv=None) -> int:
             kn = lu is not None and lu['trang_thai_luot'] == KHONG_NUT
             if kn and not a.c8b_gio:
                 raise LogError('a c8b_luoi file without a scored node needs --c8b-gio (the time file of the run)')
-            row = end(ds, a.outcome, a.completed, a.e_perp_max, a.fail_cause, a.results_dir, a.notes,
+            row = end(ds, a.outcome, a.completed, a.e_perp_max, a.fail_cause, getattr(a, 'results_dir', ''), a.notes,
                       gate=(None if kn else gate_of(gj, a.gate_json, allow_null=a.outcome == 'hong_he_do'))
                       if a.gate_json else None, gate_khong_nut=kn,
                       gate_sha256=gj_sha,
-                      gate_path=a.gate_json if kn else '',
+                      gate_path=a.gate_json,
                       gate_file=read_gate_file(a.gate_file, a.gate_file_fake) if a.gate_file else None, c8b_gio=a.c8b_gio or None,
-                      gain_file=a.gain_file, esp32_log=a.esp32_log, gain_ack=a.gain_ack, **boots)
+                      gain_file=a.gain_file, esp32_log=getattr(a, 'esp32_log', ''), gain_ack=getattr(a, 'gain_ack', ''),
+                      run_uid=getattr(a, 'run_uid', ''), duong_cham=a.duong_cham, ly_do=a.ly_do,
+                      diem_nhanh=a.diem_nhanh, file_so=a.file_so, **boots)
             print('row', row['run_uid'], {k: row[f't_{k}_s'] for k in STEPS}, 'wait', row['t_operator_wait_s'])
             note = refusal_note(ds, row)
             if note:
