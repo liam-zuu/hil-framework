@@ -349,3 +349,15 @@ def test_plan_refuses_other_esp32_binary(p4, tmp_path, monkeypatch):
     monkeypatch.setattr(p4, 'frozen_sets', lambda path: {})
     with pytest.raises(ValueError, match='f8bd538'):
         p4.plan(a)
+
+
+def test_count_only_needs_the_one_window_reason_and_time_order(p4):
+    """Liam 07/12 'Dùng phía số đếm': only the missing PWM window is waived; the one window left must agree in time."""
+    base = dict(ok=False, reason=p4.ONE_WINDOW, edge_step=3010.0, early_step=3000.0, late_step=3020.0,
+                pwm_side=dict(fits={'1.0': dict(a=3014.0, a_lo=3013.9, a_hi=3014.1)}))
+    assert p4.count_only(base, True)
+    assert not p4.count_only(base, False)                                      # not an iBUS-loss run
+    assert not p4.count_only(dict(base, reason='PWM cross-check failed: other'), True)
+    assert not p4.count_only(dict(base, early_step=3015.0), True)              # duty before its write
+    assert not p4.count_only(dict(base, pwm_side=dict(fits={'1.0': dict(a=3040.0, a_lo=3040.0, a_hi=3040.1)})), True)
+    assert not p4.count_only(dict(base, pwm_side=dict(fits={})), True)
