@@ -2,7 +2,9 @@
 import csv
 import hashlib
 import json
+import shlex
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
@@ -131,8 +133,8 @@ def test_coverage_and_missing_columns(p1):
     assert row['ws_rule'] == row['slip_rule'] == 'không kiểm được'
     assert not evaluate(p1, {k: v[:570] for k, v in d.items()})['covered']
     assert evaluate(p1, {k: v[:600] for k, v in d.items()}, tick_period_us=10000)['covered']
-    missing_window = (d['us'] < 2000000) | (d['us'] >= 6000000)
-    assert not evaluate(p1, {k: v[missing_window] for k, v in d.items()})['covered']
+    before_window = d['us'] < 2000000
+    assert not evaluate(p1, {k: v[before_window] for k, v in d.items()})['covered']
 
 
 def test_mapping_uncertainty_at_window_and_latency_bound(p1):
@@ -163,15 +165,18 @@ def plan_files(p1, root, platform='FWS', campaigns=('A',)):
                 gain = root / (label + '.json')
                 gain.write_bytes(raw)
                 w.writerow([label, label + '/G02', gain, hashlib.sha256(raw).hexdigest()])
-    for name, body in SCHEDULES.items():
+    schedule_ids = ('ENC-FL', 'IMU-LOSS', 'IMU-DLY100', 'GYRO-S005', 'GYRO-S03')
+    for (name, body), row_id in zip(SCHEDULES.items(), schedule_ids):
         (root / (name + '.csv')).write_bytes(('# hil-fault-schedule v1\r\nid,fault,target,start_ms,end_ms,params\r\n'
-                                              + 'X,' + body + '\r\n').encode())
-    args = ['plan', '--platform', platform, '--freeze', str(freeze), '--schedules', str(root), '--out', str(root),
+                                              + row_id + ',' + body + '\r\n').encode())
+    assert p1.main(plan_args(root, platform)) == 0
+    return p1.read_csv(root / 'p1_plan.csv')
+
+
+def plan_args(root, platform='FWS'):
+    return ['plan', '--platform', platform, '--freeze', str(root / 'S05_freeze.csv'), '--schedules', str(root), '--out', str(root),
             '--esp32-sha', 'f8bd538', '--h7-sha', 'abcdef1', '--pi-sha', '5ccbd4a',
             '--env-pid', 'esp32-s3-devkitc-1', '--env-ladrc', 'ladrc']
-    assert p1.main(args) == 0
-    with (root / 'p1_plan.csv').open(encoding='utf-8-sig') as f:
-        return list(csv.DictReader(f))
 
 
 def test_plan_order_seed_sha(p1, tmp_path, capsys):
@@ -185,7 +190,8 @@ def test_plan_order_seed_sha(p1, tmp_path, capsys):
             raw = Path(r['schedule_file']).read_bytes().replace(b'\r\n', b'\n')
             assert hashlib.sha256(raw).hexdigest() == r['schedule_sha256']
     out = capsys.readouterr().out
-    assert out.count('--run ') == 60 and '--swa arm' in out and '--mu 0.436' in out
+    assert sum(line.startswith('--') for line in out.splitlines()) == 60
+    assert '--swa arm' in out and '--mu 0.436' in out
 
 
 def test_retry_replaces_only_invalid_and_missing_cell(p1, tmp_path):
@@ -204,7 +210,7 @@ def test_retry_replaces_only_invalid_and_missing_cell(p1, tmp_path):
     assert records[0]['valid'] is False and len(records) == 6
 
 
-def test_hil_session_retry_l50_motor_and_gain(p1, tmp_path, monkeypatch):
+def hil_session(p1, tmp_path, monkeypatch):
     rows = plan_files(p1, tmp_path, 'HIL')
     r = rows[0]
     session = tmp_path / 'session'
@@ -215,11 +221,12 @@ def test_hil_session_retry_l50_motor_and_gain(p1, tmp_path, monkeypatch):
     for j, suffix in enumerate(('', '_r2')):
         name = r['id'] + suffix
         args = '--test A-W1 --seed 0 --imu-noise 20 --ground traction --mu 0.436 --swa arm'
-        attempts.append(dict(name=name, args=args, esp32_fw=[fw], h7_fw=[dict(sha='abcdef123456')]))
+        attempts.append(dict(name=name, args=args, esp32_fw=[fw], h7_fw=[dict(sha='abcdef123456', dirty=0)]))
         summaries.append(dict(name=name, clean=False, frames=dict(miso_crc_bad=0, empty_in_run=0),
                               h7=dict(stuck_rise=1-j), esp32=dict(motor_disabled_inside=1)))
         d = log()
         n = len(d['us'])
+        d.update({k: np.zeros(n, int) for k in ('slip_on_count', 'ws_on_count', 'src_switch_count')})
         d.update(timestamp_us=1000000 + d.pop('us'), log_seq=10 + np.arange(n),
                  motor_on=np.ones(n, int), run_active=np.ones(n, int))
         d['motor_on'][[0, -1]] = 0
@@ -258,6 +265,12 @@ def test_hil_session_retry_l50_motor_and_gain(p1, tmp_path, monkeypatch):
     out = tmp_path / 'results'
     args = ['score', '--session', str(session), '--plan', str(tmp_path / 'p1_plan.csv'),
             '--manifest', str(tmp_path / 'p1_manifest.json'), '--out', str(out)]
+    return session, args, out, r['id']
+
+
+def test_hil_session_retry_l50_motor_and_gain(p1, tmp_path, monkeypatch):
+    session, args, out, first_name = hil_session(p1, tmp_path, monkeypatch)
+    name = first_name + '_r2'
     assert p1.main(args) == 3
     first, second = p1.read_csv(out / 'p1_runs.csv')
     assert 'stuck_rise' in first['reason'] and first['valid'] == 'False'
@@ -276,8 +289,8 @@ def test_fws_gain_readback_and_wrong_directory(p1, tmp_path):
     folder = root / r['id']
     folder.mkdir(parents=True)
     raw = json.loads(Path(r['gain_file']).read_text())
-    gain = dict(sha256=r['gain_sha256'], ctrl='PID', id=raw['id'], readback=raw['gains'])
-    cfg = dict(task='A-W1', mode='PID', seed=0, imu_noise_seed=0, enc_ripple_seed=0,
+    gain = dict(path=r['gain_file'], sha256=r['gain_sha256'], ctrl='PID', id=raw['id'], readback=raw['gains'])
+    cfg = dict(task='A-W1', mode='PID', seed=0, seed_chung=0, imu_noise_seed=0, enc_ripple_seed=0,
                ground='traction', mu=.436, imu_rate=20, imu_noise='replay', baseline=True)
     faults = dict(rows=[], sha256='', complete=True)
     text = ('firmware:\n  esp32: {"commit":"f8bd538","dirty":false}\n'
@@ -287,6 +300,7 @@ def test_fws_gain_readback_and_wrong_directory(p1, tmp_path):
     (folder / 'meta.yaml').write_text(text + json.dumps(gain))
     (folder / 'faults.json').write_text(json.dumps(faults))
     d = log()
+    d.update({k: np.zeros(len(d['us']), int) for k in ('slip_on_count', 'ws_on_count', 'src_switch_count')})
     d['t'] = d.pop('us') / 1e6
     d['en'] = np.ones(len(d['t']))
     with (folder / 'log.csv').open('w', newline='') as f:
@@ -305,4 +319,261 @@ def test_fws_gain_readback_and_wrong_directory(p1, tmp_path):
     assert p1.main(args) == 3
     assert 'gain.readback' in p1.read_csv(out / 'p1_runs.csv')[0]['reason']
     folder.rename(root / 'P1-wrong')
+    assert p1.main(args) == 2
+
+
+def test_hil_plan_passes_session_validators(p1, tmp_path, capsys):
+    import hil_bench_session as bench
+    rows = plan_files(p1, tmp_path, 'HIL')
+    lines = capsys.readouterr().out.splitlines()
+    commands = [shlex.split(s)[2:] for s in lines if s.startswith('python tools/hil_bench_session.py ')]
+    assert len(commands) == 2
+    for argv, controller in zip(commands, p1.CONTROLLERS):
+        group = [r for r in rows if r['controller'] == controller]
+        def values(opt):
+            return [argv[i+1] for i, token in enumerate(argv) if token == opt]
+        runs = bench.plan_runs(values('--run'))
+        assert [name for name, _, _ in runs] == [r['id'] for r in group]
+        assert '--boot' in argv and '--gain-query' in argv and values('--esp-port') == ['none']
+        assert values('--expect-esp32') == ['f8bd538'] and values('--expect-h7') == ['abcdef1']
+        assert values('--esp32-ip') and values('--out')
+        gains = bench.plan_run_gains(values('--gain-per-run'), runs, True)
+        a = Namespace(gain_file=next(iter(values('--gain-file')), None),
+                      gain_nguon_tay=next(iter(values('--gain-nguon-tay')), None),
+                      gain_nguon_per_run=values('--gain-nguon-per-run'))
+        sources = bench.plan_gain_sources(a, runs, gains)
+        for r in group:
+            assert Path(gains.get(r['id']) or a.gain_file) == Path(r['gain_file'])
+            kind, label = sources[r['id']]
+            assert kind == 'tay' and all(s in label for s in ('S05_freeze.csv', r['gain_set_id'], r['gain_sha256']))
+
+
+def test_fws_real_gain_record_and_three_seeds(p1, tmp_path):
+    # Shape and float32 readback copied from aw1_imu/meta.yaml (7f76327).
+    gain = {"path": "gain_A-LADRC_G10.json", "ctrl": "ADRC", "id": 10,
+            "readback": {"pos_kp": 5.5, "pos_ki": 2.0, "k_psi": 0.800000011920929,
+                         "omega_c_xy": 12.0, "omega_o_xy": 28.0, "omega_c_wz": 70.0, "omega_o_wz": 16.0}}
+    path = tmp_path / gain['path']
+    path.write_text(json.dumps(dict(id=10, ctrl='ADRC', gains=dict(gain['readback'], k_psi=0.8))))
+    gain.update(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    r = dict(controller='LADRC', seed=1, case='imu_loss', gain_file=str(path), gain_sha256=gain['sha256'])
+    m = dict(mu=.436, esp32={'LADRC': dict(sha='f8bd538')})
+    cfg = dict(task='A-W1', mode='ADRC', seed_chung=1, seed=1, imu_noise_seed=1, enc_ripple_seed=1,
+               ground='traction', mu=.436, imu_rate=20, imu_noise='replay', baseline=False)
+    meta = dict(config=cfg, esp32=dict(commit='f8bd538', dirty=False),
+                plant=dict(mu_hd=[.436]*4, ground_model='traction', enc_ripple=dict(seed=1)))
+    def problems():
+        (tmp_path / 'meta.yaml').write_text('  ctrl_mode: ADRC\ngain: ' + json.dumps(gain))
+        result = []
+        p1.fws_manifest(tmp_path, r, m, meta, result)
+        return result
+    assert not problems()
+    for key in ('enc_ripple_seed', 'seed', 'imu_noise_seed'):
+        del cfg[key]
+        assert problems(), key
+        cfg[key] = 1
+    gain['path'] += '.old'
+    assert problems()
+
+
+def test_campaign_sha_and_controller_env(p1, tmp_path):
+    plan_files(p1, tmp_path)
+    for opt, value in (('--esp32-sha', '5bde4c5'), ('--env-pid', 'ladrc'), ('--env-ladrc', 'ladrc_debug')):
+        args = plan_args(tmp_path)
+        args[args.index(opt) + 1] = value
+        assert p1.main(args) == 2
+
+
+def test_cls_none_retains_lower_hold(p1):
+    d = log()
+    d['r'][300:330] = d['r'][355:] = 1
+    d['slip_eval'][330:349] = 0
+    d['slip_flag'][320:350] = d['slip_flag'][375:] = 1
+    row = evaluate(p1, d)
+    assert row['slip_rule'] == p1.MATCH
+    assert [e['tick'] for e in row['slip_predicted']] == [320, 375]
+
+
+def test_rounded_thresholds_and_dependent_rises(p1):
+    d = log()
+    d['g_valid'][320] = d['wz_src'][320] = 0
+    d['age_g_ms'][320] = 125
+    d['r'] = d['r'].astype(float)
+    d['r'][300:330] = p1.R_TH
+    d['slip_flag'][320:350] = 1
+    d['ws_res'][300:330] = d['ws_th'][300:330] = 10
+    d['ws_flag'][320:350] = 1
+    row = evaluate(p1, d)
+    for mech in p1.MECHANISMS:
+        assert row[mech + '_rule'] == p1.UNKNOWN
+        assert 320 in row[mech + '_unknown_ticks']
+    d['r'][300:330] = d['r'][355:] = 1
+    d['r'][330:355] = p1.R_TH / 2
+    d['slip_flag'][375:] = 1
+    row = evaluate(p1, d)
+    assert 375 in row['slip_unknown_ticks'] and 320 not in row['slip_unknown_ticks']
+    d['slip_flag'][280:290] = 1
+    assert evaluate(p1, d)['slip_unexpected_ticks'] == [280]
+
+
+def test_counter_rise_inside_log_gap(p1):
+    for first, last, expected in ((309, 498, p1.YES), (299, 498, p1.INCONCLUSIVE)):
+        d = log()
+        for key, changes in (('ws_on_count', 1), ('src_switch_count', 2), ('slip_on_count', 1)):
+            d[key] = np.where(d['tick'] >= last, changes, 0)
+        keep = (d['tick'] <= first) | (d['tick'] >= last)
+        row = evaluate(p1, {k: v[keep] for k, v in d.items()})
+        assert row['covered']
+        for mech in p1.MECHANISMS:
+            assert row[mech + '_rule'] == p1.UNKNOWN and row[mech + '_detection'] == expected
+            assert row[mech + '_events'][0]['event_range_ms'] == [10 * first, 10 * last]
+            assert row[mech + '_n_on'] == 1
+    hole = (d['us'] < 2000000) | (d['us'] >= 6000000)
+    assert evaluate(p1, {k: v[hole] for k, v in d.items()})['covered']
+
+
+def test_unreadable_attempt_with_and_without_l50(p1, tmp_path, monkeypatch):
+    session, args, out, name = hil_session(p1, tmp_path, monkeypatch)
+    log_path = session / 'pi' / (name + '.csv')
+    log_path.write_text('\n'.join(log_path.read_text().splitlines()[:3]) + '\n')
+    assert p1.main(args) == 3
+    rows = p1.read_csv(out / 'p1_runs.csv')
+    assert rows[0]['valid'] == 'False' and 'stuck_rise' in rows[0]['reason']
+    assert rows[1]['valid'] == rows[1]['eligible'] == 'True'
+    path = session / 'bench_summary.json'
+    summaries = p1.read_json(path)
+    summaries[0]['h7']['stuck_rise'] = 0
+    p1.write_json(path, summaries)
+    log_path.unlink()
+    assert p1.main(args) == 3
+    rows = p1.read_csv(out / 'p1_runs.csv')
+    assert rows[0]['validity'] == p1.UNKNOWN and str(log_path) in rows[0]['reason']
+    assert rows[1]['eligible'] == 'False'
+
+
+def test_wide_bracket_rechecks_pwm_and_restores_cap(p1, monkeypatch):
+    cap = p1.hil_edge_map.BRACKET_MAX_STEPS
+    calls = []
+    def map_run(*_):
+        limit = p1.hil_edge_map.BRACKET_MAX_STEPS
+        calls.append(limit)
+        reason = f'bracket 30.00 steps > {cap}' if limit == cap else 'PWM cross-check failed: no fit'
+        return dict(ok=False, reason=reason, early_step=1000, late_step=1030)
+    monkeypatch.setattr(p1.hil_edge_map, 'map_run', map_run)
+    mapping = p1.s07_map_run('frame', 'esp')
+    assert not mapping['ok'] and mapping['reason'].startswith('PWM')
+    assert mapping['rs4_over_cap'] and mapping['rs4_bracket_steps'] == 30
+    assert calls == [cap, float('inf')] and p1.hil_edge_map.BRACKET_MAX_STEPS == cap
+    def broken(*args):
+        if p1.hil_edge_map.BRACKET_MAX_STEPS != cap:
+            raise ValueError('corrupt log')
+        return map_run(*args)
+    monkeypatch.setattr(p1.hil_edge_map, 'map_run', broken)
+    with pytest.raises(ValueError, match='corrupt log'):
+        p1.s07_map_run('frame', 'esp')
+    assert p1.hil_edge_map.BRACKET_MAX_STEPS == cap
+
+
+def test_coverage_band_does_not_authorize_retry(p1, tmp_path, monkeypatch):
+    session, args, out, name = hil_session(p1, tmp_path, monkeypatch)
+    path = session / 'bench_summary.json'
+    summaries = p1.read_json(path)
+    summaries[0]['h7']['stuck_rise'] = 0
+    p1.write_json(path, summaries)
+    log_path = session / 'pi' / (name + '.csv')
+    log_path.write_text('\n'.join(log_path.read_text().splitlines()[:604]) + '\n')
+    monkeypatch.setattr(p1, 'hil_clock', lambda *_: (1015000, 14, p1.WINDOW))
+    assert p1.main(args) == 3
+    rows = p1.read_csv(out / 'p1_runs.csv')
+    assert rows[0]['validity'] == p1.UNKNOWN and rows[1]['eligible'] == 'False'
+    d = log()
+    for last, covered in ((5980, False), (6010, None), (6020, True)):
+        assert evaluate(p1, {k: v[d['us'] <= last * 1000] for k, v in d.items()}, uncertainty_ms=14)['covered'] is covered
+
+
+def test_initial_detection_recovery_ranges(p1):
+    d = log()
+    d['us'] -= 5000
+    d['ws_flag'][300:601] = 1
+    row = evaluate(p1, d, uncertainty_ms=14)
+    assert row['initial_state'] == row['ws_detection'] == p1.INCONCLUSIVE
+    assert row['ws_events'][0]['event_range_ms'] == [2981, 3009]
+    assert row['ws_recovery_ms'] == []
+    assert row['ws_recovery'][0]['status'] == p1.INCONCLUSIVE
+    assert row['ws_recovery'][0]['event_range_ms'] == [5991, 6019]
+    d['ws_flag'][:] = 0
+    d['ws_res'][500:] = 5
+    d['ws_flag'][520:] = 1
+    e = evaluate(p1, d, uncertainty_ms=14)['ws_events'][0]
+    assert e['detection'] == p1.INCONCLUSIVE and e['tc_range_ms'] == [4981, 5009]
+
+
+def test_h7_sample_can_precede_esp_callback(p1):
+    def frame(gz):
+        return np.frombuffer(p1.c7.P.encode_state([0.] * 10, imu=(gz, 0, 0, 0, 0)), np.uint8)
+    sent = np.tile(frame(2), (6000, 1))
+    true = sent.copy()
+    sent[3998:4000] = frame(1)
+    true[4000:] = frame(1)
+    d = dict(us=np.array([4001000]), age_g_ms=np.array([0.]), gyro_n=np.array([1]), gz=np.array([1.]))
+    arrival = p1.hil_arrival('gyro_s03', d, {'gyro_n': 0}, sent, true,
+                             np.arange(len(sent))*1000000, 0, (0., 0., p1.WINDOW))
+    assert arrival == p1.AMBIGUOUS
+    # Enough ordered, distinct observations to exclude pre-capture values;
+    # the old sent frame is still possible at the later callback.
+    times = np.r_[np.arange(50, 2500, 50), 4001, 4011]
+    n = len(times)
+    observed = np.arange(n, dtype=float) / 64
+    for t, v in zip(times[:-2], observed[:-2]):
+        sent[t-1] = true[t-1] = frame(v)
+    observed[-2:] = 1
+    d = dict(us=times*1000, age_g_ms=np.zeros(n), gyro_n=np.r_[np.arange(1,n), n-1], gz=observed)
+    def arrival():
+        return p1.hil_arrival('gyro_s03', d, {'gyro_n': 0}, sent, true,
+                              np.arange(len(sent))*1000000, 0, (0., 2., p1.WINDOW))
+    assert arrival() == p1.AMBIGUOUS
+    true[4000:] = frame(2)
+    assert arrival() == p1.ARRIVED
+    true[3998:4000], sent[3998:4000] = frame(1), frame(2)
+    assert arrival() == p1.ABSENT
+
+
+def test_schedule_matches_c7_filename_and_digest(p1, tmp_path):
+    plan_files(p1, tmp_path)
+    path = tmp_path / 'enc_FL.csv'
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b'ENC-FL,', b'OTHER-ID,'))
+    assert p1.main(plan_args(tmp_path)) == 2
+    other = tmp_path / 'copy.csv'
+    other.write_bytes(raw)
+    with pytest.raises(ValueError):
+        p1.schedule_info(other, 'enc_FL')
+
+
+def test_sparse_motor_off_before_upper_hold(p1):
+    d = log()
+    d['ws_res'][:60] = 3
+    d['ws_flag'][12:80] = 1
+    pre = dict(timestamp_us=-100000, tick=-10, motor_on=0, ws_eval=0, ws_th=1, ws_res=0, ws_flag=0)
+    row = evaluate(p1, d, pre=pre)
+    assert row['ws_rule'] == p1.UNKNOWN and row['ws_unknown_ticks'] == [12]
+    pre.update(timestamp_us=-10000, tick=-1)
+    assert evaluate(p1, d, pre=pre)['ws_rule'] == p1.MISMATCH
+
+
+def test_clean_h7_and_esp32_required(p1, tmp_path, monkeypatch):
+    session, args, out, _ = hil_session(p1, tmp_path, monkeypatch)
+    path = session / 'session.json'
+    data = p1.read_json(path)
+    for target in ('h7_fw', 'esp32_fw'):
+        fw = data['runs'][1][target][0]
+        fw['dirty'] = 1
+        p1.write_json(path, data)
+        assert p1.main(args) == 3
+        assert p1.read_csv(out / 'p1_runs.csv')[1]['valid'] == 'False', target
+        fw['dirty'] = 0
+    manifest = p1.read_json(tmp_path / 'p1_manifest.json')
+    assert manifest['h7_dirty'] == 0
+    manifest['h7_dirty'] = 1
+    p1.write_json(tmp_path / 'p1_manifest.json', manifest)
     assert p1.main(args) == 2
