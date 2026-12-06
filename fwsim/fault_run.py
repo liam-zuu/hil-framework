@@ -5,12 +5,12 @@ fault_run.py: fault injection batch 1 in fwsim (L82, Q1 = F2), without changing 
 The same schedule file and the same integer operations as the Pi (rpi5/fault_schedule.py), applied around
 fwsim.simulate while it runs:
   1. the module global fwsim.plant_step is wrapped: it keeps the plant state of every 1 ms step (IMU delay)
-     and integrates the wheel angle "sent" to the firmware, adding 0 for a wheel in an enc_loss window;
+     and integrates wheel angle. The legacy enc_loss path omits each affected wheel's motion during its window.
   2. imu['noise'] becomes an object with .apply(sample, t_us) (simulate only calls that): the IMU sample of
      step k - d with its noise row at (k - d) ms (delay), then gz * (1 - s) on the int16 of the frame
      (gyro scale); simulate then passes it through imu_model.firmware_view as on the HIL;
   3. imu['hook'] (fwsim extension point) drops the three reports in an imu_loss window;
-  4. the fw object is proxied: fw.tick gets the counts of the "sent" wheel angle;
+  4. the fw proxy passes the resulting counts to fw.tick. With S07 replay, it holds the affected count after ripple.
   5. batch 2 plant faults (rpi5/fault_plant.py, design 2026-11-15 section 6): the wrapped plant_step of step k
      gets the parameters of fault_plant.PlantVariant (the same function the Pi uses) instead of the nominal
      ones while a plant row is on; every such step is recorded (fault_plant, faults_plant.csv). A step with an s14
@@ -35,10 +35,15 @@ the count goes on from where it stood (the H7 restarts its pulse train with a ne
   python fwsim/fault_run.py --task A-W1 --mode PID --faults <CSV> --out <05_DATA/results/FAULT_C7/...>
   python fwsim/fault_run.py --task A-W1 --mode PID --baseline --out <...>
 
-S07: --gain-file reads back the frozen set before step 0 (requires a DLL with fwsim_get_k_psi).
---seed-chung j selects all three RNG seeds. With an S07 option, encoder loss suppresses pulses
-after encoder ripple replay. For --o1, fault windows and P2 end with the command (RUN on the
-bench); the simulation keeps running to the O1 completion deadline for G1-G5.
+S07: build the selected AGV checkout (here .s07/firmware) into its own directory, then select that DLL:
+  python fwsim/build_fwsim.py --fw .s07/firmware --out .s07/build
+  python fwsim/fault_run.py --dll .s07/build/fwsim.dll --o1 O1-F05 --mode PID --gain-file <JSON> --seed-chung 0 --baseline --out <new-folder>
+--gain-file verifies the supplied gains and fixed axis parameters before plant step 0.
+--o1 and --gain-file require --seed-chung j for the plant, IMU and encoder replay.
+On this path encoder loss suppresses pulses after ripple replay. Fault windows end within RUN.
+The O1 baseline splits its P2 measurements at 5000 ms, the first injection in standard P2/P3
+schedules. Simulation continues to the O1 completion deadline for G1-G5. A mid-run pose reset
+writes run_bad and exits with code 3.
 """
 from __future__ import annotations
 
@@ -325,21 +330,24 @@ def write_faults(out, log):
 
 def load_gain(path, mode):
     import gain_send
+    import gain_table
 
     try:
-        raw = Path(path).read_bytes()
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError('expected a JSON object with ctrl, id and gains')
-        ctrl = data.get('ctrl')
+        path = Path(path).resolve()
+        contents = path.read_bytes()
+        ctrl, gain_id, raw = gain_send.load_file(path)
+        if path.read_bytes() != contents:
+            raise ValueError('gain file changed during load')
         if ('ADRC' if ctrl == 'LADRC' else ctrl) != mode:
             raise ValueError(f'file ctrl {ctrl!r} does not match --mode {mode}')
-        gain_id = gain_send.check_id(data.get('id'), path)
-        gains = gain_send.normalize(mode, data.get('gains'))
+        gain_send.check_id(gain_id, path)
+        gains = gain_send.normalize(mode, raw)
+        violations, _ = gain_table.check(mode, gains)
+        if violations:
+            raise ValueError('; '.join(violations))
     except (OSError, ValueError, gain_send.UsageError) as exc:
         raise SystemExit(f'--gain-file {path}: {exc}') from exc
-    return gains, dict(path=str(Path(path).resolve()), sha256=hashlib.sha256(raw).hexdigest(),
-                       ctrl=ctrl, id=gain_id)
+    return gains, dict(path=str(path), sha256=hashlib.sha256(contents).hexdigest(), ctrl=ctrl, id=gain_id)
 
 
 def verified_setpoint(sp, fw, mode, gains, manifest):
@@ -347,9 +355,24 @@ def verified_setpoint(sp, fw, mode, gains, manifest):
     try:
         heading_gain = fw.lib.fwsim_get_k_psi
     except AttributeError as exc:
-        raise SystemExit('--gain-file needs fwsim_get_k_psi: rebuild the DLL with build_fwsim.py') from exc
+        raise SystemExit('--gain-file needs fwsim_get_k_psi. Build with --out .s07/build '
+                         'and run with --dll .s07/build/fwsim.dll') from exc
     heading_gain.argtypes = []
     heading_gain.restype = ctypes.c_float
+    get_axis = fw.get_pid if mode == 'PID' else fw.get_adrc
+    tuned = ('kp', 'ki') if mode == 'PID' else ('omega_c', 'omega_o')
+    fixed = ('kd', 'int_limit', 'out_limit') if mode == 'PID' else ('b0', 'out_limit')
+    axes = ('vx', 'vy', 'wz')
+    # sim_kwargs has reset the firmware and selected the mode. simulate applies the setters later.
+    defaults = {}
+    for i, axis in enumerate(axes):
+        params = get_axis(i)
+        defaults[axis] = {key: params[key] for key in fixed}
+
+    def checked(key, value, expected):
+        if struct.pack('<f', value) != struct.pack('<f', expected):
+            raise ValueError(f'gain readback {key}: {value} != {expected}')
+        return value
 
     def command(t):
         if 'readback' not in manifest:
@@ -358,23 +381,18 @@ def verified_setpoint(sp, fw, mode, gains, manifest):
             pos = fwsim.pos_meta(fw, raw=True)
             if pos is None:
                 raise ValueError('--gain-file needs a DLL with the position loop')
-            read = {}
-
-            def record(key, value):
-                if struct.pack('<f', value) != struct.pack('<f', gains[key]):
-                    raise ValueError(f'gain readback {key}: {value} != {gains[key]}')
-                read[key] = value
-
-            record('pos_kp', pos['kp'])
-            record('pos_ki', pos['ki'])
-            record('k_psi', heading_gain())
-            get_axis = fw.get_pid if mode == 'PID' else fw.get_adrc
-            names = ('kp', 'ki') if mode == 'PID' else ('omega_c', 'omega_o')
-            for axis, suffix in enumerate(('xy', 'xy', 'wz')):
-                axis_gains = get_axis(axis)
-                for name in names:
-                    record(f'{name}_{suffix}', axis_gains[name])
-            manifest['readback'] = read
+            read = {key: checked(key, value, gains[key]) for key, value in
+                    [('pos_kp', pos['kp']), ('pos_ki', pos['ki']), ('k_psi', heading_gain())]}
+            fixed_readback = {}
+            for i, axis in enumerate(axes):
+                axis_gains = get_axis(i)
+                suffix = 'wz' if axis == 'wz' else 'xy'
+                for name in tuned:
+                    key = f'{name}_{suffix}'
+                    read[key] = checked(key, axis_gains[name], gains[key])
+                fixed_readback[axis] = {key: checked(f'{axis}.{key}', axis_gains[key], defaults[axis][key])
+                                        for key in fixed}
+            manifest.update(readback=read, fixed_defaults=defaults, fixed_readback=fixed_readback)
         return sp(t)
 
     return command
@@ -395,12 +413,19 @@ def perp_summary(frames, start_ms, run_end_s):
                 crossing='vượt' if over.size else ('không vượt' if after.any() else 'không có frame'))
 
 
-def score_o1(log, sch, params, sched):
+def score_o1(log, sch, params, sched, validity=None):
     import o1_feasibility as o1
     import o1_gate as G
     import o1_gate_eval as E
     import s03_doe
 
+    if validity is None:
+        validity = fwsim.run_validity(log)
+    if validity['run_bad'] == 1:
+        empty = dict.fromkeys((*G.DECIDE_ALL, 'outcome', 'outcome_decide', 'complete', 'completed',
+                               'any_certain_fail', 'decide', 'conditions', 'max_ratio', 'track_err',
+                               't_end_s', 'e_perp', 'fault_phase'))
+        return dict(empty, status='run_bad')
     path = o1.Path8()
     for key in ('pose', 'v_true', 'duty', 'pwm'):
         if not np.all(np.isfinite(log[key])):
@@ -448,6 +473,7 @@ def main():
     task.add_argument('--task', help='A-W1 or a group A test on the ground')
     task.add_argument('--o1', choices=FIG8)
     ap.add_argument('--mode', choices=['PID', 'ADRC'], required=True)
+    ap.add_argument('--dll', metavar='PATH', help='firmware DLL (S07 build example: .s07/build/fwsim.dll)')
     ap.add_argument('--gain-file', metavar='JSON', help='frozen PID or LADRC gain set')
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument('--faults', metavar='CSV', help='fault schedule (rpi5/fault_schedule.py), t0 = 0')
@@ -460,11 +486,15 @@ def main():
     a = ap.parse_args()
     if a.no_imu:
         raise SystemExit('--no-imu: QD 23, every firmware has the IMU')
+    needs_shared_seed = a.o1 is not None or a.gain_file is not None
+    s07 = needs_shared_seed or a.seed_chung is not None
+    if needs_shared_seed and a.seed_chung is None:
+        raise SystemExit('--o1 / --gain-file requires --seed-chung N for plant, IMU and encoder')
     if a.seed_chung is not None:
         for key in ('seed', 'imu_noise_seed', 'enc_ripple_seed'):
             separate = getattr(a, key)
-            if separate is not None and separate != a.seed_chung:
-                raise SystemExit(f'--seed-chung {a.seed_chung} conflicts with --{key.replace("_", "-")} {separate}')
+            if separate is not None and (needs_shared_seed or separate != a.seed_chung):
+                raise SystemExit(f'use --seed-chung {a.seed_chung} alone. Remove --{key.replace("_", "-")} {separate}')
             setattr(a, key, a.seed_chung)
     else:
         a.seed = 0 if a.seed is None else a.seed
@@ -473,11 +503,12 @@ def main():
         import o1_feasibility as o1
         sch = o1.Schedule(FIG8[a.o1])
         sp, duration = sch.setpoint, sch.Tcmd + o1.T_LATE
-        window_ms = int(sch.Tcmd * 1000)  # whole milliseconds within RUN (run_hil's run_s)
+        run_s = sch.Tcmd
     else:
         sp, dur = task_setpoint(a.task)
         duration = dur + TAIL_S
-        window_ms = int(round(duration * 1000))
+        run_s = dur if s07 else duration
+    window_ms = int(round(run_s * 1000))  # run_hil rounds its nominal duration to the nearest ms
     imu = fwsim.imu_config(a)
     params = fwsim.plant_params(a)
     if a.faults:
@@ -492,38 +523,48 @@ def main():
         sched = Schedule((), '', '')
     if a.gain_file is not None:
         gains, manifest = load_gain(a.gain_file, a.mode)
-    fw = fwsim.FirmwareSim()
+    dll_path = Path(a.dll).resolve() if a.dll is not None else Path(fwsim.HERE) / 'build' / 'fwsim.dll'
+    if (s07 or a.dll is not None) and not dll_path.is_file():
+        raise SystemExit(f'{dll_path} not found. Select the S07 build with --dll .s07/build/fwsim.dll')
+    fw = fwsim.FirmwareSim(dll=str(dll_path))
+    fields = {}
+    if s07 or a.dll is not None:
+        loaded = Path(fw.lib._name).resolve()
+        fields['dll'] = dict(path=str(loaded), sha256=hashlib.sha256(loaded.read_bytes()).hexdigest(),
+                             build_info=fw.build_info)
     kwargs = {}
     if a.gain_file is not None:
         from s03_doe import sim_kwargs
         kwargs = sim_kwargs(fw, a.mode, gains)
         sp = verified_setpoint(sp, fw, a.mode, gains, manifest)
-    s07 = bool(a.o1 or a.gain_file or a.seed_chung is not None)
     log = FwsimFaults(sched).run(fw, sp, duration, params, imu=imu, seed=a.seed, mode=a.mode,
                                  replay_encoder_loss=s07, **kwargs)
     met = fwsim.metrics(log)
     config = dict(vars(a), duration=duration)
-    for key in ('o1', 'gain_file', 'seed_chung'):
+    for key in ('o1', 'gain_file', 'seed_chung', 'dll'):
         if config[key] is None:
             del config[key]
-    gate = score_o1(log, sch, params, sched) if a.o1 else None
-    fwsim.write_run(a.out, log, met, fw, config, params)
-    write_faults(a.out, log)
+    gate = None
     if s07:
         valid = fwsim.run_validity(log)
         validity = {k: None if isinstance(v, float) and np.isnan(v) else v for k, v in valid.items()}
-        fields = dict(run_validity=validity)
+        fields['run_validity'] = validity
         if a.gain_file is not None:
             fields['gain'] = manifest
-        if gate is not None:
+        if a.o1:
+            gate = score_o1(log, sch, params, sched, validity)
+            gate.update(validity=validity, run_bad=validity['run_bad'], run_bad_reason=validity['run_bad_reason'])
             fields['o1_gate_file'] = 'o1_gate.json'
-            gate['validity'] = validity
+    fwsim.write_run(a.out, log, met, fw, config, params)
+    write_faults(a.out, log)
+    if fields:
         write_s07_meta(a.out, fields)
-        if validity['run_bad']:
-            print(validity['run_bad_reason'], file=sys.stderr)
     if gate is not None:
         with open(os.path.join(a.out, 'o1_gate.json'), 'w', encoding='utf-8') as f:
             json.dump(gate, f, indent=2, ensure_ascii=False, allow_nan=False)
+    if s07 and validity['run_bad'] == 1:
+        print(f"{a.out}: {validity['run_bad_reason']}", file=sys.stderr)
+        raise SystemExit(3)
     print(f'{a.o1 or a.task} {a.mode} {"baseline" if a.baseline else a.faults}: complete={log["faults"]["complete"]} '
           f'-> {a.out}')
 
