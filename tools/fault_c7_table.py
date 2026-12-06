@@ -774,12 +774,8 @@ def bare_name(name, f):
     return f
 
 
-def load_bench_run(run_dir, srun, clean):
-    name = srun['name']
-    if not clean.get(name):
-        raise TableError(f'{name}: not clean in bench_summary.json')
-    npz = os.path.join(run_dir, 'frames', f'{name}_frames.npz')
-    z = np.load(npz)
+def bench_frames(name, z):
+    """Read the manifest, lifecycle boundaries and checked MOSI arrays of an open frame log."""
     man = json.loads(str(z['manifest']))
     trans = (man.get('lifecycle') or {}).get('transitions') or []
     steps = {}
@@ -799,6 +795,17 @@ def load_bench_run(run_dir, srun, clean):
     else:
         true = mosi
     check_frames(name, man, mosi, true)
+    return man, steps, mosi, true
+
+
+def load_bench_run(run_dir, srun, clean):
+    name = srun['name']
+    if not clean.get(name):
+        raise TableError(f'{name}: not clean in bench_summary.json')
+    npz = os.path.join(run_dir, 'frames', f'{name}_frames.npz')
+    with np.load(npz) as z:
+        man, steps, mosi, true = bench_frames(name, z)
+    faults, t0 = man.get('faults'), steps['RUN']
     S = np.array([P.decode_state(bytes(fr)) for fr in true])
     R = np.array([P.decode_traj_ref(bytes(fr))[:3] for fr in mosi])
     k = int(man['step_first']) + np.arange(len(S)) - t0                # ms since t0
@@ -910,6 +917,13 @@ def _first_change(t, cols, after=0.0):
     return float(t[sel[d[0]]]) if len(d) else None
 
 
+def motor_stop_rows(on, seq):
+    """Yield (last on, following row, next on or None), including stops visible only in the footer."""
+    for k in np.flatnonzero(on[:-1] & (~on[1:] | (np.diff(seq) == 4))):
+        back = np.flatnonzero(on[k + 1:])
+        yield k, k + 1, (k + 1 + back[0] if len(back) else None)
+
+
 def motor_off(te, e, start, close=None, dur=None):
     """Codex FH1-4: (t_motor_off, t_motor_on) of ESP32 rows (docstring): the motors go off after a row with
     motor_on 1 followed by a row with motor_on 0 or by a log_seq jump of 4 (the '#run_end' footer of a short
@@ -924,16 +938,14 @@ def motor_off(te, e, start, close=None, dur=None):
         te = np.r_[te, close['te']]
         on, seq = np.r_[on, close['motor_on'] >= 0.5], np.r_[seq, close['log_seq']]
     end = np.inf if dur is None else dur - 1e-9
-    for k in range(len(on) - 1):
-        if on[k] and (not on[k + 1] or seq[k + 1] - seq[k] == 4):
-            j = np.nonzero(on[k + 1:])[0]
-            t_on = float(te[k + 1 + j[0]]) if len(j) else None
-            if t_on is not None and t_on <= start + 1e-9:
-                continue
-            t_off = round(max(float(te[k]) + TICK_S, start), 6)
-            if t_off >= end:
-                return None, None
-            return t_off, (t_on if t_on is not None and t_on < end else None)
+    for k, _, back in motor_stop_rows(on, seq):
+        t_on = float(te[back]) if back is not None else None
+        if t_on is not None and t_on <= start + 1e-9:
+            continue
+        t_off = round(max(float(te[k]) + TICK_S, start), 6)
+        if t_off >= end:
+            return None, None
+        return t_off, (t_on if t_on is not None and t_on < end else None)
     return None, None
 
 
