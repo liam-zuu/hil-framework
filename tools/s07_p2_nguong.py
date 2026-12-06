@@ -13,10 +13,11 @@ Liam 06/12 at CODE_S07: "Làm luôn" (C4 offline part).
 
 Condition at log row k (one row per control tick, AGV f8bd538 src/main.c 655-699: pwm_* is the value given to
 motor_set at that tick, after every cut): the wheel is "held" at row k when the motor is on at rows k-1 and k,
-|pwm[k-1]| > duty_min, pwm[k-1] has the sign of the first row of the run, and count[k] == count[k-1]. The
-standstill length at row k is t[k] - t[s], s = the row before the first held row of the run. A run ends at a
-row that is not held, at a lost line (log_seq step != 1) or a time step > GAP_MS (a log cut, spec: such parts
-do not count). Note: the logged counts are read at t_now (main.c 247, L98), not g_enc_count (the copy the
+|pwm[k-1]| > duty_min and count[k] == count[k-1]. A run keeps one sign of pwm[k-1]; a held row with the other
+sign ends it and starts the next run there (S7C4-4, as AGV feat/s07-p2-enc enc_guard.c; on the 56 A-PID +
+A-LADRC floor logs the longest run is 424.045 ms with either rule, checked 06/12). The standstill length at
+row k is t[k] - t[s], s = the row before the first held row of the run. A run ends at a row that is not held,
+at a lost line (log_seq step != 1) or a time step > GAP_MS (a log cut, spec: such parts do not count). Note: the logged counts are read at t_now (main.c 247, L98), not g_enc_count (the copy the
 control loop uses, from encoder_task); the two differ by less than one encoder_task period.
 
 Check (not used to set): the same runs on the A-LADRC floor logs; a run of length >= T_enc is a false
@@ -67,8 +68,13 @@ def still_runs(d, w, dmin):
     for k in range(1, len(t)):
         ok_line = seq[k] - seq[k - 1] == 1 and t[k] - t[k - 1] <= GAP_MS
         drive = on[k] and on[k - 1] and abs(p[k - 1]) > dmin
-        held = ok_line and drive and c[k] == c[k - 1] and (s is None or np.sign(p[k - 1]) == sign)
+        held = ok_line and drive and c[k] == c[k - 1]
         if held:
+            if s is not None and np.sign(p[k - 1]) != sign:
+                # S7C4-4 (Sol C4 round 2): a held row with the other sign ends the run and starts the
+                # next one at once, from the row where the new sign was written (as AGV enc_guard.c)
+                out.append((float(t[s]), float(t[k - 1] - t[s]), int(p[s])))
+                s = None
             if s is None:
                 s, sign = k - 1, np.sign(p[k - 1])
             continue
