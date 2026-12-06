@@ -49,24 +49,26 @@ function params = params_mecanum()
     % [measured: PLANT_CHIEU/2026-12-03_run03_C/u0_xint variant CJ, matlab/identification/s01_fit_dir.py].
     % Before: J 0.00209 0.00236 0.00204 0.00249, b 0.00062 0.00081 0.00074 0.00180,
     % Tc 0.02394 0.02738 0.02347 0.02595, Ts 0.05985 0.06845 0.05868 0.07135.
+    % L202 (Liam 06/12): the four wheels use the MEAN of the per-wheel values (FL FR RL RR, inside mean(),
+    % each with its own source) for the 12 motor arrays, as rpi5/params.py. [calculated: mean of four wheels]
     params.motor_model  = 'dc';
-    params.motor.K      = [0.30394; 0.32210; 0.30917; 0.28811];   % [V.s/rad] [measured]
-    params.motor.R      = [3.31; 3.38; 3.73; 3.95];               % [ohm] [measured]
-    params.motor.u0     = [0.05223; 0.03170; 0.03574; 0.06842];   % duty offset [measured]
-    params.motor.Tc     = [0.02298; 0.02579; 0.02141; 0.02045];   % Coulomb [N.m] [measured]
+    params.motor.K      = mean([0.30394; 0.32210; 0.30917; 0.28811]) * ones(4, 1);   % [V.s/rad] [measured]
+    params.motor.R      = mean([3.31; 3.38; 3.73; 3.95]) * ones(4, 1);               % [ohm] [measured]
+    params.motor.u0     = mean([0.05223; 0.03170; 0.03574; 0.06842]) * ones(4, 1);   % duty offset [measured]
+    params.motor.Tc     = mean([0.02298; 0.02579; 0.02141; 0.02045]) * ones(4, 1);   % Coulomb [N.m] [measured]
     % Ts = 2.5 x Tc since 03/12, with the low-duty knee below [measured: S01 run01 steps
     % PWM 50-200, fit 05_DATA/results/PLANT_CHIEU/2026-12-03_run01,
     % matlab/identification/s01_fit_knee.py]; was 0.11878 0.14760 0.10489 0.08129 (u_start rule)
-    params.motor.Ts     = [0.05745; 0.06447; 0.05351; 0.05625];   % static breakaway [N.m] [measured]
+    params.motor.Ts     = mean([0.05745; 0.06447; 0.05351; 0.05625]) * ones(4, 1);   % static breakaway [N.m] [measured]
     % Low-duty knee and dead zone by direction (Liam 03/12, plant part 2), as rpi5/params.py:
     % a = |u| >= knee_u: u_eff = a - u0 (unchanged); below, straight line from (u_z, 0) to
     % (knee_u, knee_u - u0); u_z by the sign of the command before motor_polarity
     % (uz_pos = PWM > 0 = S01 'pos'). [measured: same fit as Ts]
-    params.motor.knee_u = [0.21; 0.21; 0.21; 0.30];   % RR 0.30 (run02 fit)
-    params.motor.uz_pos = [0.1510; 0.1405; 0.1155; 0.0080];
-    params.motor.uz_neg = [0.1135; 0.1210; 0.1205; 0.1075];
-    params.motor.b     = [0.0005861; 0.0007324; 0.000644; 0.001416];   % viscous [N.m.s/rad] [measured]
-    params.J_wheels     = [0.002009; 0.002216; 0.001853; 0.001963];   % [kg.m^2] [measured]
+    params.motor.knee_u = mean([0.21; 0.21; 0.21; 0.30]) * ones(4, 1);   % RR 0.30 (run02 fit)
+    params.motor.uz_pos = mean([0.1510; 0.1405; 0.1155; 0.0080]) * ones(4, 1);
+    params.motor.uz_neg = mean([0.1135; 0.1210; 0.1205; 0.1075]) * ones(4, 1);
+    params.motor.b     = mean([0.0005861; 0.0007324; 0.000644; 0.001416]) * ones(4, 1);   % viscous [N.m.s/rad] [measured]
+    params.J_wheels     = mean([0.002009; 0.002216; 0.001853; 0.001963]) * ones(4, 1);   % [kg.m^2] [measured]
     params.V_batt       = 12.4;    % [V] S01 run01 mean 12.435 V [measured]
     params.motor_enable = 1;       % 1 = driver enabled, 0 = EN low (free coast)
     % Static brake (duty 0, EN 1): tau = -brake_B*omega/(1 + brake_c*|omega|) in place of -K^2/R*omega.
@@ -74,8 +76,8 @@ function params = params_mecanum()
     % FL FR RL S01 run01, RR S01 2026-12-03_run02 (L188); 05_DATA/results/PLANT_REFIT/2026-12-03_run02/
     % fit_ham2_rr_run02.csv, scripts/fit_ham2.py. Before (old J): B 0.043527 0.047457 0.038246 0.029456,
     % c 0.031023 0.030161 0.022767 0.011389]
-    params.motor.brake_B = [0.038845; 0.041574; 0.033550; 0.019861];   % [N.m.s/rad] [measured]
-    params.motor.brake_c = [0.024397; 0.023626; 0.019265; 0.000000];   % [s/rad] [measured]
+    params.motor.brake_B = mean([0.038845; 0.041574; 0.033550; 0.019861]) * ones(4, 1);   % [N.m.s/rad] [measured]
+    params.motor.brake_c = mean([0.024397; 0.023626; 0.019265; 0.000000]) * ones(4, 1);   % [s/rad] [measured]
     params.wheels_lifted = false;  % true = wheels off the ground (S01 bench)
     params.pwm_res   = 1024;  % PWM resolution (10-bit)
     params.deadband  = 0.02;  % PWM deadband fraction [ASSUMPTION]
