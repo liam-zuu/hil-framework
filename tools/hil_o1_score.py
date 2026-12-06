@@ -270,7 +270,7 @@ def perp_window(frames, a, period, k_lo, k_hi):
     """S07 v5 P2 section 2 (iii): e_perp of the evaluator frames split at plant step k_lo (the first fault step) and
     taken up to plant step k_hi (exclusive, the end of RUN). Frame time t is (k - a) x period (score), so the frame's
     plant step is a + t / period. Times are in ms from step k_lo. rows_cover_end: the evaluator rows reach step
-    k_hi - 1 (it may stop earlier, e.g. at its deadline)."""
+    k_hi - 1; a completed run closes at its t_end (>= T_cmd), rows_end_gap_ms is the part of [k_lo, k_hi) after it."""
     k = a + np.asarray(frames['t'], dtype=float) / period
     e = np.asarray(frames['e_perp'], dtype=float)
     eps = 1e-6
@@ -281,7 +281,8 @@ def perp_window(frames, a, period, k_lo, k_hi):
                 post_max_m=float(e[after].max()) if after.any() else None,
                 first_over_d_ms=float((k[over[0]] - k_lo) * period * 1e3) if len(over) else None,
                 crossing='vượt' if len(over) else ('không vượt' if after.any() else 'không có frame'),
-                n_after=int(after.sum()), rows_cover_end=bool(len(k) and k[-1] >= k_hi - 1 - eps))
+                n_after=int(after.sum()), rows_cover_end=bool(len(k) and k[-1] >= k_hi - 1 - eps),
+                rows_end_gap_ms=float(max(0.0, (k_hi - 1 - k[-1]) * period * 1e3)) if len(k) else None)
 
 
 def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=False, gate_file=None, stage='',

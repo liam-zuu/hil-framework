@@ -1,5 +1,6 @@
 """S07 P2 tool (tools/s07_p2.py): plan rows, schedules, the e_perp window and the PWM zero run."""
 import binascii
+import os
 import struct
 import sys
 from pathlib import Path
@@ -77,3 +78,75 @@ def test_pwm_zero(p2):
     assert r['pwm_zero_step'] == 600 and r['pwm_L_ms'] == pytest.approx(100.0) and r['pwm_verdict'] == 'về 0'
     r = p2.pwm_zero(miso, mosi, send, 100, 500)
     assert r['pwm_zero_step'] is None and r['pwm_verdict'] == 'không về 0 trong cửa sổ'
+
+
+def test_pwm_zero_without_valid_reply(p2):
+    n = 300
+    mosi = np.stack([np.frombuffer(P.encode_state([0] * 10, run_id=7, seq=k), np.uint8) for k in range(n)])
+    send = np.arange(n, dtype=np.int64) * 1_000_000
+    miso = np.stack([reply(k, [1] * 4, rid=8) if k >= 2 else np.zeros(P.FRAME_SIZE, np.uint8) for k in range(n)])
+    r = p2.pwm_zero(miso, mosi, send, 100, 200)          # every reply of another run id: none accepted (S7P2-8)
+    assert r['pwm_replies'] == 0 and r['pwm_verdict'] == 'không đủ quan sát' and r['pwm_L_ms'] is None
+
+
+def test_first_rise_ignores_flag_on_at_fault(p2):
+    ts = np.arange(0, 100, 10, dtype=float)
+    flag = np.array([0, 1, 1, 1, 0, 0, 1, 1, 1, 1])
+    rise, on_at = p2.first_rise(ts, flag, 25, 95)        # on before 25, off at 40, on again at 60 (S7P2-6)
+    assert rise == 60 and on_at is True
+    assert p2.first_rise(ts, flag, 65, 95) == (None, True)
+
+
+def test_phase_and_verdict(p2):
+    u = 6.0
+    assert p2.phase_of(1004, 1000, 2000, u).startswith('chưa kết luận')       # S7P2-3: inside the clock bound
+    assert p2.phase_of(990, 1000, 2000, u) == 'trước bơm'
+    assert p2.phase_of(1500, 1000, 2000, u) == 'trong RUN'
+    assert p2.phase_of(2501, 1000, 2000, u) == 'sau hết RUN'
+    row = dict(part='SUA', case='enc_FL')
+    v = lambda phase, crossing='không vượt', n=1: p2.run_verdict(row, dict(latch_phase=phase, crossing=crossing,
+                                                                            latch_n=n))
+    assert v('trong RUN') == 'đạt' and v('trong RUN', 'vượt') == 'không đạt (vượt D)'
+    assert v('sau hết RUN') == 'không chốt trong RUN'                           # S7P2-4: latch in STOPPING
+    assert v(None, n=0) == 'không chốt trong RUN' and v('trước bơm') == 'chốt trước bơm'
+    assert v('chưa kết luận (quanh mốc bơm)') == 'chưa kết luận'
+    nen = dict(part='SUA', case='nen')
+    assert p2.run_verdict(nen, dict(crossing='không vượt', latch_n=1)) == 'phát hiện nhầm'
+    assert p2.run_verdict(nen, dict(crossing='vượt', latch_n=0)) == 'không chốt'
+
+
+AGV = Path(os.environ.get('AGV_REPO', r'D:\CLAUDE_THESIS\03_CODE\AGV_FIRMWARE'))
+
+
+def strip_guard(text):
+    """src/main.c as compiled without S07_ENC_GUARD: drop '#ifdef S07_ENC_GUARD' blocks, keep their '#else' part."""
+    out, mode = [], None
+    for line in text.splitlines():
+        t = line.strip()
+        if t == '#ifdef S07_ENC_GUARD' and mode is None:
+            mode = 'if'
+            continue
+        if mode and t == '#else':
+            mode = 'else'
+            continue
+        if mode and t == '#endif':
+            mode = None
+            continue
+        if mode != 'if':
+            out.append(line)
+    return '\n'.join(out)
+
+
+def test_fix_firmware_keeps_the_log_count_read(p2):
+    """The RS-4 exception of SUA runs (module docstring): AGV SUA_ESP32 src/main.c without its S07_ENC_GUARD blocks is
+    f8bd538's (blank lines aside), and src/encoder is the same tree."""
+    import subprocess
+    if not AGV.exists():
+        pytest.skip(f'no AGV checkout at {AGV}')
+    git = lambda *a: subprocess.run(['git', '-C', str(AGV), *a], capture_output=True, text=True, encoding='utf-8', check=True).stdout
+    fix, base = git('show', f'{p2.SUA_ESP32}:src/main.c'), git('show', 'f8bd538:src/main.c')
+    norm = lambda t: [l for l in t.splitlines() if l.strip()]
+    assert norm(strip_guard(fix)) == norm(base)
+    assert git('rev-parse', f'{p2.SUA_ESP32}:src/encoder') == git('rev-parse', 'f8bd538:src/encoder')
+    h = git('show', f'{p2.SUA_ESP32}:src/motor/enc_guard.h')
+    assert f'ENC_GUARD_DUTY_MIN  {p2.DUTY_MIN} ' in h and f'ENC_GUARD_T_US      {int(p2.T_ENC_MS)}000LL' in h
