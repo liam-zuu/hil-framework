@@ -664,7 +664,7 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
                        f"phần mất iBUS thì là None)")
     elif h7 and h7.get('offon_rise'):
         why.append(f"H7 offon tăng {h7['offon_rise']} khi lịch không có mất iBUS")
-    if i8 and man.get('swa_mode') == 'phase' and man.get('swa_tail_complete') is not True:
+    if i8 and man.get('swa_mode') in ('phase', 'arm') and man.get('swa_tail_complete') is not True:
         why.append(f"đuôi END chưa xong (swa_tail_sent {man.get('swa_tail_sent')}, "
                    f"swa_tail_complete {man.get('swa_tail_complete')})")
     if h7 and h7.get('stuck_rise'):

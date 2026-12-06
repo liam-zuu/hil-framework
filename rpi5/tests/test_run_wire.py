@@ -572,3 +572,63 @@ def test_swa_phase_without_lifecycle_refused():
 ])
 def test_resolve_swa(swa, finite, n_modes, traj, no_traj, want):
     assert resolve_swa(swa, finite, n_modes, traj, no_traj) == want
+
+
+# ── --swa arm (CODE_SWA 06/12, Liam "Duyet", probe): SWA from ARM, no zero setpoints in ARM ──
+
+def test_swa_arm_on_from_arm_and_first_packet_at_run(tmp_path):
+    fk = []
+    node, sent, _, _ = run_node(tmp_path, event=done_after(0.08), swa_mode='arm', fake_out=fk, arm_zero=False)
+    assert phases(node) == [ARM, RUN, STOPPING, END]
+    for ph, _, m in sent:
+        assert _swa(m) == (0 if ph == END else 1), ph
+    arm = [m for ph, _, m in sent if ph == ARM]
+    assert arm and all(m[OFS_TRAJ_FLAGS] == 0 for m in arm)    # nothing for the H7 to relay in ARM
+    run = [m for ph, _, m in sent if ph == RUN]
+    assert run[0][OFS_TRAJ_FLAGS] == BOTH                       # first command packet = first RUN frame
+    assert decode_traj_ref(run[0])[:3] == pytest.approx((0.4, 0.0, 0.1), abs=1e-3)
+    stop = [m for ph, _, m in sent if ph == STOPPING]
+    assert stop[0][OFS_TRAJ_FLAGS] == BOTH                      # STOPPING zeros unchanged
+    ev = node.swa_events()
+    end_first = next(i for i, (ph, _, _) in enumerate(sent) if ph == END)
+    assert ev == [[0, 1], [end_first, 0]]
+    assert node.swa_tail()['swa_tail_complete'] is True
+    import json
+    m = json.loads(str(np.load(tmp_path / 'f.npz')['manifest']))
+    assert m['swa_mode'] == 'arm' and m['swa_events'] == ev
+    assert fk[0].swa == 0 and fk[0].swa_changes == 2
+
+
+def test_swa_arm_stop_in_arm_turns_off():
+    t0 = []
+
+    def ev(phase, box):                                         # STOP well inside ARM (on from the first frame)
+        if phase == ARM:
+            t0.append(time.monotonic())
+            if t0[-1] - t0[0] > 0.05:
+                box.request_stop()
+    node, sent, _, _ = run_node(event=ev, arm_h7_fresh_s=0.3, arm_timeout_s=1.0, swa_mode='arm', arm_zero=False)
+    assert RUN not in phases(node) and STOPPING in phases(node)
+    assert all(_swa(m) == 1 for ph, _, m in sent if ph == ARM)
+    assert all(_swa(m) == 0 for ph, _, m in sent if ph in (STOPPING, END))
+    assert [v for _, v in node.swa_events()] == [1, 0]
+
+
+def test_swa_arm_needs_lifecycle_without_arm_zero():
+    with pytest.raises(ValueError):
+        HILNode(MockPlant(), HILConfig(simulate_hw=True, swa_mode='arm'))
+    with pytest.raises(ValueError):                             # ARM zeros would make the DUT run_active in ARM
+        HILNode(MockPlant(), HILConfig(simulate_hw=True, swa_mode='arm', lifecycle=LifecycleConfig(run_s=1.0)),
+                control=ControlBox())
+
+
+def test_finite_run_swa_arm_config():
+    import run_hil
+    lc, _ = _finite_run_config(_args(swa='arm'), TrajectorySpec('line', duration=3.0))
+    assert lc.arm_zero is False and lc.arm_min_s == run_hil.SWA_ARM_LEAD_S == 3.0
+    for a in (_args(), _args(swa='auto'), _args(swa='phase')):
+        lc, _ = _finite_run_config(a, TrajectorySpec('line', duration=3.0))
+        assert lc.arm_zero is True and lc.arm_min_s == 0.0
+    assert resolve_swa('arm', True, 0, 'line', False) == 'arm'
+    with pytest.raises(SystemExit):
+        resolve_swa('arm', False, 0, 'line', False)

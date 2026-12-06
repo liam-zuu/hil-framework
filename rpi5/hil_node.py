@@ -51,11 +51,13 @@ from params import PARAMS
 from rt_monitor import RTMonitor
 from s06_load_schedule import HeavyBlock
 from step_log import StepLog
-from run_lifecycle import ControlBox, LifecycleConfig, RunLifecycle, StepIn, END, RUN, STOPPING
+from run_lifecycle import ControlBox, LifecycleConfig, RunLifecycle, StepIn, END, RUN, STOPPING, ARM
 
 # I8 (Liam 09/11, "Duyet ca 5"): who holds the RC switch SWA of the iBUS frames the H7 sends.
 # 'phase' = on in RUN and STOPPING of --finite-run (needs cfg.lifecycle), 'on' / 'off' = fixed.
-SWA_MODES = ('off', 'on', 'phase')
+# 'arm' (CODE_SWA 06/12, Liam "Duyet", probe only) = on from ARM as on the car; needs a lifecycle without ARM
+# zero setpoints (arm_zero False), so the first RUN command packet, not the SWA bit, starts run_active.
+SWA_MODES = ('off', 'on', 'phase', 'arm')
 SWA_PHASES_ON = (RUN, STOPPING)   # STOPPING only after the run reached RUN (I8-1)
 # I8-5: frames sent after the lifecycle reached END (SWA off, setpoint 0, no publisher), so the H7
 # surely gets the off command and the frame log shows the H7 status follow it (filter 3 frames +
@@ -242,6 +244,8 @@ class HILNode:
             raise ValueError(f'swa_mode {self.cfg.swa_mode!r} not in {SWA_MODES}')
         if self.cfg.swa_mode == 'phase' and self._lc is None:
             raise ValueError("swa_mode 'phase' needs cfg.lifecycle (--finite-run)")
+        if self.cfg.swa_mode == 'arm' and (self._lc is None or self.cfg.lifecycle.arm_zero):
+            raise ValueError("swa_mode 'arm' needs cfg.lifecycle with arm_zero False (--finite-run --swa arm)")
         self._faults = None
         if self.cfg.faults is not None:
             if not self.cfg.frame_log:
@@ -591,9 +595,9 @@ class HILNode:
         m = self.cfg.swa_mode
         if m == 'on':
             return 1
-        if m == 'phase':
+        if m in ('phase', 'arm'):
             ph = self._lc.phase
-            if ph == RUN:
+            if ph == RUN or (m == 'arm' and ph == ARM):
                 return 1
             # I8-1: STOP or an error in ARM goes straight to STOPPING; the motors stay off then
             return 1 if (ph == STOPPING and self._run_seen) else 0

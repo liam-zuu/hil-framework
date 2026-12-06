@@ -145,6 +145,10 @@ def test_i8_r2_3_unfinished_end_tail_is_not_clean():
                 {k: v for k, v in done.items() if k != 'swa_tail_complete'}):   # key missing: not clean either
         ok, why = hb.judge([], None, e, sw, i8=True, man=man)
         assert not ok and 'đuôi END' in why[0]
+    # --swa arm (CODE_SWA 06/12) has the same END tail as 'phase'
+    ok, why = hb.judge([], None, e, sw, i8=True, man=dict(swa_mode='arm', swa_tail_sent=7, swa_tail_complete=False))
+    assert not ok and 'đuôi END' in why[0]
+    assert hb.judge([], None, e, sw, i8=True, man=dict(done, swa_mode='arm')) == (True, [])
     # 'on' / 'off' have no tail rule (no lifecycle tail), and neither has a run from before I8
     assert hb.judge([], None, e, sw, i8=True, man=dict(swa_mode='on', swa_tail_complete=None)) == (True, [])
     assert hb.judge([], None, e, sw, i8=False, man={}) == (True, [])

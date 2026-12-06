@@ -335,6 +335,11 @@ class _PhaseReporter:
             log.info('#phase,%s,t_ns=%d', ph, time.monotonic_ns())
 
 
+# --swa arm: ARM length with the DUT motors on before RUN. 3 s > the DUT standstill times at f8bd538 (vel_ctrl
+# STILL t_still 0.5 s, imu_fusion t_still 2 s); on the car the motors are on 17-32 s before the first packet
+SWA_ARM_LEAD_S = 3.0
+
+
 def _finite_run_config(args, spec):
     """--finite-run: (LifecycleConfig, ceiling in steps), or SystemExit on a bad combination."""
     from run_lifecycle import LifecycleConfig
@@ -353,6 +358,10 @@ def _finite_run_config(args, spec):
         lc = LifecycleConfig(run_s=spec.duration, stop_s=max(LifecycleConfig.stop_s, o1_tasks.O1_TAIL_S))
     else:
         lc = LifecycleConfig(run_s=spec.duration)
+    if getattr(args, 'swa', None) == 'arm':
+        # --swa arm (CODE_SWA 06/12, probe): SWA on from ARM, no ARM zero setpoints, ARM >= SWA_ARM_LEAD_S
+        import dataclasses
+        lc = dataclasses.replace(lc, arm_zero=False, arm_min_s=SWA_ARM_LEAD_S)
     # Ceiling only, the phases end first: it sizes the frame log, and a bug here cannot run forever
     return lc, int((lc.arm_timeout_s + lc.run_s + lc.run_grace_s + lc.stop_s + 2.0) * 1000)
 
@@ -549,10 +558,13 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument('--no-rt-tune',    action='store_true',
                    help='Without mlockall, GC off and touching the frame log, to compare timing '
                         '(the frame log manifest says which run was which)')
-    p.add_argument('--swa',           choices=('auto', 'on', 'off'), default='auto',
+    p.add_argument('--swa',           choices=('auto', 'on', 'off', 'arm'), default='auto',
                    help='I8: RC switch SWA in the iBUS frames of the H7 (DUT motors). auto: with '
                         '--finite-run on in RUN and STOPPING only; without it on when a trajectory '
-                        'runs and no omega mode is set, off otherwise (diagnostics). on / off: fixed')
+                        'runs and no omega mode is set, off otherwise (diagnostics). on / off: fixed. '
+                        'arm (--finite-run only, probe CODE_SWA 06/12): on from ARM as on the car, no zero '
+                        f'setpoints in ARM, ARM at least {SWA_ARM_LEAD_S} s, so the first RUN command packet '
+                        'starts run_active of the DUT')
     p.add_argument('--marker',        choices=('t3', '10hz'), default=None,
                    help='S06 T3 marker pin (GPIO17, to the ESP32 GPIO38 under s06_load): rise right before the '
                         'transfer of a marked frame, fall after it, no sync pulse on the other frames. t3: '
@@ -613,6 +625,10 @@ def resolve_swa(swa: str, finite_run: bool, n_omega_modes: int, traj_kind: str, 
     """I8 (Liam 09/11, "Duyet ca 5", bang 2.4 of the proposal): --swa -> HILConfig.swa_mode."""
     if swa in ('on', 'off'):
         return swa
+    if swa == 'arm':
+        if not finite_run:
+            raise SystemExit('--swa arm needs --finite-run (SWA from the ARM phase)')
+        return 'arm'
     if swa != 'auto':
         raise ValueError(f'--swa {swa!r}')
     if finite_run:
