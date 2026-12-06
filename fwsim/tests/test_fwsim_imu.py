@@ -57,6 +57,28 @@ def _ideal_rigid():
     return p
 
 
+class _PerWheelRigidParams(_RigidParams):
+    """L202 (Liam 06/12 khuya, plant: four wheels = mean of the per-wheel values): the plant no longer turns on a
+    straight command, so the heading-loop test has no drift to remove, and the chip-reset bound 0.1 rad was set on the
+    per-wheel plant. These two firmware-logic tests keep the per-wheel motor values of S01 (the lists inside np.mean in
+    rpi5/params.py, FL FR RL RR) as a deliberate wheel mismatch, rigid ground, thresholds unchanged."""
+    def __init__(self):
+        super().__init__()
+        self.motor_K = np.array([0.30394, 0.32210, 0.30917, 0.28811])
+        self.motor_R = np.array([3.31, 3.38, 3.73, 3.95])
+        self.motor_u0 = np.array([0.05223, 0.03170, 0.03574, 0.06842])
+        self.motor_Tc = np.array([0.02298, 0.02579, 0.02141, 0.02045])
+        self.motor_Ts = np.array([0.05745, 0.06447, 0.05351, 0.05625])
+        self.motor_knee_u = np.array([0.21, 0.21, 0.21, 0.30])
+        self.motor_uz_pos = np.array([0.1510, 0.1405, 0.1155, 0.0080])
+        self.motor_uz_neg = np.array([0.1135, 0.1210, 0.1205, 0.1075])
+        self.motor_b = np.array([0.0005861, 0.0007324, 0.000644, 0.001416])
+        self.J_wheels = np.array([0.002009, 0.002216, 0.001853, 0.001963])
+        self.motor_brake_B = np.array([0.038845, 0.041574, 0.033550, 0.019861])
+        self.motor_brake_c = np.array([0.024397, 0.023626, 0.019265, 0.000000])
+        self._compute_kinematics()
+
+
 @pytest.fixture(autouse=True)
 def rigid_plant(monkeypatch):
     monkeypatch.setattr(fwsim, 'MecanumParams', _RigidParams)
@@ -111,11 +133,11 @@ def test_20hz_sample_held_between_ticks(fw):
 
 
 def test_heading_loop_reduces_drift_on_straight_line(fw):
-    """The plant's per-wheel parameters (S01) make the vehicle turn on a straight command;
+    """The per-wheel parameters of S01 (_PerWheelRigidParams, L202) make the vehicle turn on a straight command;
     the heading loop holds the start heading. Both runs take wz from the IMU, only k_psi
     differs, so the gain comes from the heading loop alone (Codex ctrl-imu N1)."""
-    a = fwsim.simulate(fw, const(vx=0.3), 6.0, imu={}, fw_params=dict(k_psi=0.0))
-    b = fwsim.simulate(fw, const(vx=0.3), 6.0, imu={})
+    a = fwsim.simulate(fw, const(vx=0.3), 6.0, params=_PerWheelRigidParams(), imu={}, fw_params=dict(k_psi=0.0))
+    b = fwsim.simulate(fw, const(vx=0.3), 6.0, params=_PerWheelRigidParams(), imu={})
     assert col(a, 'wz_src')[a['t'] > 0.5].all() and col(b, 'wz_src')[b['t'] > 0.5].all()
     assert abs(b['pose'][-1, 2]) < 0.5 * abs(a['pose'][-1, 2])
 
@@ -242,8 +264,8 @@ def test_yaw_loss_turns_heading_off_gyro_stays(fw):
 
 
 def test_chip_reset_mid_run(fw):
-    log = fwsim.simulate(fw, const(vx=0.2, wz=0.5), 5.0, imu=dict(resets=[2.0]))
-    ref = fwsim.simulate(fw, const(vx=0.2, wz=0.5), 5.0, imu={})
+    log = fwsim.simulate(fw, const(vx=0.2, wz=0.5), 5.0, params=_PerWheelRigidParams(), imu=dict(resets=[2.0]))
+    ref = fwsim.simulate(fw, const(vx=0.2, wz=0.5), 5.0, params=_PerWheelRigidParams(), imu={})
     t = log['t']
     assert col(log, 'psi_reset_count')[-1] == 1
     settle = (t >= 2.0) & (t < 2.0 + T_SETTLE - 1e-9)
