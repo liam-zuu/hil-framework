@@ -1231,6 +1231,9 @@ def test_table_reads_each_floor_final_score_by_sha(tmp_path):
                              str(tmp_path), fast_name)
     with pytest.raises(R.LogError, match='keep only the scorer output'):
         R.h0_file(dict(row, run_uid='S:2', results_dir=str(d_full), gate_json_sha256=sha_full), str(tmp_path))
+    # BK2-1: a HIL row keeps the first file with that SHA (two hil_o1_score runs on one input write the same bytes)
+    assert R.h0_file(dict(row, platform='HIL', run_uid='H:1', results_dir=str(d_full), gate_json_sha256=sha_full),
+                     str(tmp_path)) in (str(d_full / 'backup.json'), str(d_full / 'score.json'))
     # BK1-4: a grid whose node path is relative with a sub-folder; BK1-5: a lost grid (no node scored) gives no values
     d_grid = tmp_path / 'grid'
     (d_grid / 'day_du' / 'nodes').mkdir(parents=True)

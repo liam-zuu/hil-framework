@@ -1741,7 +1741,9 @@ def h0_file(r: dict, ds: str) -> str:
                     raise LogError(f'run {uid}: the H0 scorer file {p} resolves outside the results_dir {d} '
                                    '(a link; C9D-1, C9D2-5)')
                 hits.append(p)
-    if len(hits) > 1:
+    # BK2-1 (Sol round 2): only a car row refuses a copy; a HIL score JSON is read by content (two runs of
+    # hil_o1_score on the same input write the same bytes), so a HIL row keeps the first file, as before BK1-1.
+    if len(hits) > 1 and r.get('platform') == 'HW':
         raise LogError(f'run {uid}: {len(hits)} files under {d} have the gate_json_sha256 of the log '
                        f'({", ".join(os.path.relpath(h, d) for h in hits)}): keep only the scorer output (BK1-1)')
     if hits:
