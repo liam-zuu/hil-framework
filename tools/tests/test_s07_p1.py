@@ -282,7 +282,7 @@ def test_hil_session_retry_l50_motor_and_gain(p1, tmp_path, monkeypatch):
     assert p1.read_csv(out / 'p1_runs.csv')[1]['valid'] == 'False'
 
 
-def test_fws_gain_readback_and_wrong_directory(p1, tmp_path):
+def test_fws_gain_readback_and_wrong_directory(p1, tmp_path, monkeypatch):
     rows = plan_files(p1, tmp_path)
     r = rows[0]
     root = tmp_path / 'runs'
@@ -325,8 +325,18 @@ def test_fws_gain_readback_and_wrong_directory(p1, tmp_path):
     p1.main(args)
     row = p1.read_csv(out / 'p1_runs.csv')[0]
     assert row['valid'] == 'False' and 'log không phủ' in row['reason'] and 'faults_tick.csv' in row['reason']
-    (folder / 'log.csv').write_text(full)
+    # S7C1-R3-1: a side CSV that reads but breaks the arrival check (wrong grid,
+    # missing column) does not drop the coverage result either.
     (folder / 'faults_tick.csv').write_text('t,mask\n0.01,0\n')
+
+    def broken(*args):
+        raise ValueError('faults_tick.csv và log.csv khác lưới thời gian')
+    with monkeypatch.context() as m:
+        m.setattr(p1, 'fws_arrival', broken)
+        p1.main(args)
+    row = p1.read_csv(out / 'p1_runs.csv')[0]
+    assert row['valid'] == 'False' and 'log không phủ' in row['reason'] and 'khác lưới' in row['reason']
+    (folder / 'log.csv').write_text(full)
     gain['readback']['kp_xy'] = 999
     (folder / 'meta.yaml').write_text(text + json.dumps(gain))
     assert p1.main(args) == 3
@@ -457,6 +467,25 @@ def test_flag_edge_inside_log_hole_is_unknown(p1):
         row = evaluate(p1, {k: v[keep] for k, v in d.items()})
         assert row['ws_rule'] == p1.UNKNOWN, (lo, hi)
         assert not row['ws_missing_ticks'] and not row['ws_unexpected_ticks']
+
+
+def test_edge_after_log_hole_has_no_start(p1):
+    # S7C1-R3-3 (Sol round 3): above at 4980, below at 4990, above again from
+    # 5000, flag at 5200. Rows 4990 and 5000 lost: no t_c, no latency, and the
+    # edge is not counted as a detection inside the window.
+    d = log()
+    d['ws_res'][498] = 3
+    d['ws_res'][500:530] = 3
+    d['ws_flag'][520:550] = 1
+    d['ws_on_count'] = (d['tick'] >= 520).astype(int)
+    row = evaluate(p1, d)
+    assert row['ws_rule'] == p1.MATCH and row['ws_tc_ms'] == 5000 and row['ws_L_ms'] == 200
+    assert row['ws_detection'] == p1.AFTER
+    keep = (d['tick'] != 499) & (d['tick'] != 500)
+    row = evaluate(p1, {k: v[keep] for k, v in d.items()})
+    assert row['ws_rule'] == p1.UNKNOWN
+    assert row['ws_tc_ms'] is None and row['ws_L_ms'] is None
+    assert row['ws_detection'] == p1.INCONCLUSIVE
 
 
 def test_unreadable_attempt_with_and_without_l50(p1, tmp_path, monkeypatch):

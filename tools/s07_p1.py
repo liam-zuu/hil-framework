@@ -485,7 +485,7 @@ def evaluate(d, origin_us, pre=None, uncertainty_ms=0, window=WINDOW, tick_perio
                         res['recovery_ms'].append(float(ms[i]))
             needs = {'src': ('age_g_ms', 'g_valid'), 'slip': ('r', 'gyro_n', 'slip_eval'),
                      'ws': ('ws_res', 'ws_th', 'ws_eval')}[mech]
-            starts, matched, unknown = {}, {}, set()
+            starts, matched, unknown, guessed = {}, {}, set(), set()
             if all(k in d for k in needs):
                 fws = tick_period_us is not None
                 pred, starts, unknown = source_replay(d, pre, fws) if mech == 'src' else flag_replay(d, mech, pre, fws)
@@ -502,7 +502,10 @@ def evaluate(d, origin_us, pre=None, uncertainty_ms=0, window=WINDOW, tick_perio
                 for i in [i for i in pred if in_hole(i)]:
                     del pred[i]
                     unknown.add(i)
-                unknown.update(i for i in rises if in_hole(i))
+                # S7C1-R3-3: such an edge has no start t_c either (it was
+                # replayed across the hole): no latency, no detection by t_c.
+                guessed = {i for i in rises if in_hole(i)}
+                unknown.update(guessed)
                 scored = [i for i in rises if i not in unknown and (mech != 'src' or i in starts)]
                 matched, missing, extra = paired_edges(pred, scored, ticks, lost)
                 res.update(missing_ticks=[int(ticks[i]) for i in missing], unexpected_ticks=[int(ticks[i]) for i in extra],
@@ -511,7 +514,7 @@ def evaluate(d, origin_us, pre=None, uncertainty_ms=0, window=WINDOW, tick_perio
                 res['rule'] = MISMATCH if missing or extra else UNKNOWN if unknown or hidden else MATCH
                 res['predicted'] = [dict(tick=int(ticks[i]), timestamp_us=int(us[i]), tc_us=tc) for i, tc in pred.items()]
             for i in rises:
-                tc = starts.get(matched.get(i, i))
+                tc = None if i in guessed else starts.get(matched.get(i, i))
                 latency = (float(us[i]) - tc) / 1000 if tc is not None else None
                 start = (tc - origin_us) / 1000 if tc is not None and origin_us is not None else None
                 t = float(ms[i]) if origin_us is not None else None
@@ -767,14 +770,21 @@ def fws_run(folder, r, manifest, problems, notes):
     if not first and d['us'][0] <= 10000:
         pre.update(wz_src=0, gyro_n=0, slip_flag=0, ws_flag=0, boot_reset=True)
     result = evaluate({k: v[first:] for k, v in d.items()}, 0, pre, tick_period_us=10000)
-    if not manifest:
-        result.update(c7_edges(d, d['t']))
-    return dict(result, dll_esp32_sha=meta.get('esp32', {}).get('commit'),
-                dll_hil_framework_sha=meta.get('hil_framework', {}).get('commit'),
-                arrival=AMBIGUOUS if (counts is None and r['case'] == 'enc_FL') or (
-                    reports is None and r['case'] not in ('base', 'enc_FL', 'imu_loss'))
-                else fws_arrival(r['case'], d, reports, counts),
-                motor_disabled_inside=len(transitions(d['en'] == 0, False)))
+    result.update(dll_esp32_sha=meta.get('esp32', {}).get('commit'),
+                  dll_hil_framework_sha=meta.get('hil_framework', {}).get('commit'),
+                  arrival=AMBIGUOUS, motor_disabled_inside=None)
+    # S7C1-R3-1: what is read after evaluate (side CSV contents, en column)
+    # is a note on its own and never drops the coverage result above.
+    with read_evidence(notes):
+        if not manifest:
+            result.update(c7_edges(d, d['t']))
+    with read_evidence(notes):
+        if not ((counts is None and r['case'] == 'enc_FL') or (
+                reports is None and r['case'] not in ('base', 'enc_FL', 'imu_loss'))):
+            result['arrival'] = fws_arrival(r['case'], d, reports, counts)
+    with read_evidence(notes):
+        result['motor_disabled_inside'] = len(transitions(d['en'] == 0, False))
+    return result
 
 
 @contextmanager
