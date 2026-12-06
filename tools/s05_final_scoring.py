@@ -217,6 +217,10 @@ def make_route(row, route, reason, primary, gate_file, fast, compare, ds):
             raise ValueError(f'{uid}: primary and fast H0 score do not match the selected route')
         if f['kind'] == 'nut':
             lost, near = fast_facts(f['data'], fast, gate_file)
+            # KC1-6: a fast node that lost the car is mat_dau, never doi_chung_K — its pair is no K comparison.
+            if reason == 'doi_chung_K' and lost:
+                raise ValueError(f'{uid}: duong nhanh mat dau: --ly-do mat_dau (day_du), khong phai doi_chung_K; '
+                                 'cap nay khong vao doi chung K (S05 4.3 (2))')
             if route == 'nhanh' and (lost or near):
                 raise ValueError(f'{uid}: day_du required ({"mat_dau" if lost else "sat_nguong"})')
             if reason == 'sat_nguong' and not near:

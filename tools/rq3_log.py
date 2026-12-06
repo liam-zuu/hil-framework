@@ -627,6 +627,11 @@ def defer_end(ds, results_dir='', esp32_log='', gain_ack='', query_before='', qu
         if missing:
             raise LogError(f"end --cho-cham: {', '.join(missing)} not found (the run stays open; the capture of a "
                            'run waiting for scoring is all cham and sang-loc have)')
+        # KC1-10: two questions — before and after the run; one file (the path or its bytes) is one question.
+        if (os.path.realpath(query_before) == os.path.realpath(query_after)
+                or sha256_file(query_before) == sha256_file(query_after)):
+            raise LogError('end --cho-cham: --query-before va --query-after la cung mot file (duong dan hay '
+                           'SHA-256): hai lan hoi truoc va sau luot (the run stays open)')
         t = now()
         _close_segment(run, t)
         run['closed_at'] = _iso(t)
@@ -774,9 +779,17 @@ def begin(ds: str, session: str, campaign: str, platform: str, controller: str, 
     if _c8b_counted(row) and c8b_refusals(tun + [row], ds).get(map_key(row), 0) > C8B_RERUNS_MAX:
         raise LogError(f'{task}@{speed} of {gain_set}: stopped after {C8B_RERUNS_MAX} reruns for the C8b time check '
                        '(O1 3.5 v11.37): the level is chua_ket_luan, no further run')
-    if stage in ('final', 'final_hil') and final_key(row) in _final_stops(tun, floor_pending(ds)):
-        raise LogError(f'{task}@{speed} of {gain_set or campaign}: stopped after {FINAL_LOST_N} lost runs in a row '
-                       '(S05 4.6), no further run')
+    if stage in ('final', 'final_hil'):
+        if floor_final(row):
+            # KC2-2: the N = 3 rule as the session about to run knows it (next --session); final_hil keeps
+            # the confirmed log (_final_stops).
+            import s05_kiem_cuoi_plan as kc
+            stopped_now = kc.cell_id(kc.owner_of_row(row), task) in kc.floor_stopped(ds, session)
+        else:
+            stopped_now = final_key(row) in _final_stops(tun, floor_pending(ds))
+        if stopped_now:
+            raise LogError(f'{task}@{speed} of {gain_set or campaign}: stopped after {FINAL_LOST_N} lost runs '
+                           'in a row (S05 4.6), no further run')
     if stage in ('final', 'final_hil'):
         check_final_freeze(row, ds=ds)
     run = {'row': row, 'segments': [], 'current': None, 'paused_from': None}
@@ -4083,7 +4096,10 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
             # may name a run still waiting for its primary score that the fast route screened lost
             mark = {FLOOR_ATTEMPT: str(run.get('attempt_no', '')),
                     FLOOR_SCREEN: screens(ds).get(row['run_uid'], {}).get('sang_loc', '')}
-            check_finals(mark_floor_history(checked[:-1] + [dict(row, **mark)]), floor_pending(ds))
+            # KC2-1: the log as it will be, this run included, in run order with the pending runs in place —
+            # a run after a stop this row completes is retro, not an error (mark_retro_stops).
+            projected = mark_retro_stops(checked[:-1] + [dict(row, **mark)], floor_pending(ds))
+            check_finals(mark_floor_history(projected), floor_pending(ds))
         else:
             check_final_limits(checked, floor_pending(ds))
         check_final_ack_files(after, ds)

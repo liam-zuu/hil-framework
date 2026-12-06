@@ -939,7 +939,7 @@ def test_kc1_10_cho_cham_needs_the_saved_capture(floor):
     d.mkdir()
     files = [d / n for n in ('qb.txt', 'qa.txt', 'gain_ack.txt', 'esp32.csv', 'esp32.csv.events.txt')]
     for p in files:
-        p.write_text('x')
+        p.write_text(p.name)            # KC1-10: distinct content — the two query files are two questions
     args = ['--results-dir', str(d), '--query-before', str(d / 'qb.txt'), '--query-after', str(d / 'qa.txt'),
             '--esp32-log', 'esp32.csv', '--gain-ack', 'gain_ack.txt']
     assert f.cli('end', '--cho-cham', *args[2:]) == 2                       # no run folder named
@@ -982,3 +982,221 @@ def test_kc1_12_negative_cases(floor, capsys):
     capsys.readouterr()
     assert plan.cmd_check(f.root, f.root) == 1
     assert 'not waiting for a replacement' in capsys.readouterr().out
+
+
+# ── Sol review round 2 (07/12): KC1-6 / KC1-10 follow-ups and the KC2-* cases ─────────────────────────────────
+
+def _small_floor(tmp_path, monkeypatch, items):
+    """A Floor whose plan is `items` (the order_cells output) instead of the 150-run plan."""
+    monkeypatch.setattr(plan, 'order_cells', lambda seed, xep, reps=5: list(items))
+    return Floor(tmp_path, monkeypatch)
+
+
+def _close_screened(f, p, late=False):
+    """Close a plan item and screen it: late=True overwrites the fast node with one that lost tracking but
+    keeps verdict dat (sang-loc khong_hong — the loss shows only at the primary score, S05 4.6 v3.59)."""
+    run = f.close(p)
+    nut = fast_nut(run[1], p['trajectory'], dict(t1_kind='khoang_trong')) if late else None
+    assert f.screen(run) == 0
+    return run, nut
+
+
+def _grade_late_loss(f, run, nut):
+    """Grade a _close_screened(late=True) run hong_he_do on the full route (mat_dau: the fast node that lost
+    the car), as the primary score would."""
+    return f.cli('cham', '--run-uid', run[0], '--outcome', 'hong_he_do', '--fail-cause', 'camera',
+                 '--gate-file', f.gp, '--gate-file-fake', '--gate-json', run[1] / 'score.json',
+                 '--duong-cham', 'day_du', '--ly-do', 'mat_dau', '--diem-nhanh', nut, '--plan-dir', f.root)
+
+
+def test_l4_kc1_6_tracking_loss_refuses_doi_chung_k_with_file_so(floor, capsys):
+    """KC1-6: a K block-1 run whose fast node lost the car (tracking loss) is mat_dau — never doi_chung_K,
+    --file-so or not; such a pair never enters the K control (S05 4.3 (2))."""
+    from s05_final_scoring import comparison
+    f = floor
+    item = next(p for p in f.items if p['trajectory'].startswith('O1-K') and p['rep'] == 1)
+    uid, d = f.close(item)
+    nut = fast_nut(d, item['trajectory'], dict(outcome='hong_he_do', t1_kind='khoang_trong'))
+    so = d / 'so.json'
+    so_file(so, k2_dat=False, dau_vao=so_inputs(d))
+
+    def grade(reason, *extra):
+        return f.cli('cham', '--run-uid', uid, '--outcome', 'dat', '--gate-file', f.gp, '--gate-file-fake',
+                     '--gate-json', d / 'score.json', '--duong-cham', 'day_du', '--ly-do', reason,
+                     '--diem-nhanh', nut, '--plan-dir', f.root, *extra)
+
+    assert grade('doi_chung_K', '--file-so', so) == 2                        # a lost node is no pair
+    assert [p['row']['run_uid'] for p in R.pending_runs(f.root)] == [uid]
+    assert grade('mat_dau') == 0
+    # A record hand-edited to doi_chung_K + file_so is caught the same way (route_problems re-runs make_route).
+    sha, dat, note = comparison(so)
+    routes = R.read_rows(f.root / R.FINAL_ROUTE)
+    routes[0].update(ly_do='doi_chung_K', file_so=str(so.resolve()), so_sha256=sha, so_dat=dat, so_nguong=note)
+    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
+    capsys.readouterr()
+    assert plan.cmd_check(f.root, f.root) == 1
+    assert uid in capsys.readouterr().out
+
+
+def test_l4_kc1_6_k_control_skips_a_lost_pair(tmp_path):
+    """KC1-6: the --file-so of a run whose recorded fast node lost the car is no K pair — it cannot decide
+    'truot' (S05 4.3 (2))."""
+    sets = {o: dict(gain_set_id=o + '/G01', gain_file='', gain_sha256='') for o in plan.OWNERS}
+    items = plan.plan_rows('real', sets, 407, 'khoi_con')
+    control = [p for p in items if p['rep'] == 1 and p['trajectory'].startswith('O1-K')]
+    d = tmp_path / 'runx'
+    d.mkdir()
+    (d / 'score.json').write_text('{}')
+    nut = fast_nut(d, control[0]['trajectory'], dict(t1_kind='khoang_trong'))
+
+    def book(entries):
+        rows, routes, item_of = [], {}, {}
+        for j, (p, outcome, fast) in enumerate(entries, 1):
+            uid = f'S:{j}'
+            rows.append(dict(run_uid=uid, run_outcome=outcome, attempt_no=str(j)))
+            routes[uid] = dict(run_uid=uid, ly_do='doi_chung_K', file_so='so.json',
+                               so_dat='false' if fast else 'true', cham_luc=f'2026-12-06T09:{j:02d}',
+                               attempt_no=str(j), diem_nhanh=str(fast or ''),
+                               nhanh_sha256=R.sha256_file(fast) if fast else '')
+            item_of[uid] = p['order']
+        return rows, item_of, routes
+
+    ok = [(p, 'dat', None) for p in control]
+    assert plan.k_control(items, *book(ok)) == 'dat'
+    # 11 passing pairs plus a failing pair whose fast node lost the car: skipped, still 'dat' (base: 'truot').
+    assert plan.k_control(items, *book([(control[0], 'dat', nut)] + ok[1:])) == 'dat'
+
+
+def test_l4_kc1_10_cho_cham_refuses_one_query_file(floor):
+    """KC1-10: --query-before and --query-after are two questions, before and after the run — the same file
+    (same path or same bytes) is refused and the run stays open."""
+    f = floor
+    item = next(p for p in f.items if p['trajectory'] in R.FIG8)
+    R.begin(str(f.root), 'S', item['owner'], 'HW', item['controller'], item['trajectory'],
+            item['speed_mps'], 'final', item['gain_set_id'])
+    R.step(str(f.root), 'run')
+    d = f.root / 'cap'
+    d.mkdir()
+    for n in ('qb.txt', 'qa.txt', 'gain_ack.txt', 'esp32.csv', 'esp32.csv.events.txt'):
+        (d / n).write_text(n)
+    (d / 'qb2.txt').write_bytes((d / 'qb.txt').read_bytes())                 # other name, same bytes
+    args = ['--results-dir', str(d), '--esp32-log', 'esp32.csv', '--gain-ack', 'gain_ack.txt']
+    for qa in ('qb.txt', 'qb2.txt'):
+        assert f.cli('end', '--cho-cham', *args, '--query-before', str(d / 'qb.txt'),
+                     '--query-after', str(d / qa)) == 2
+        assert R._load_open(str(f.root)) is not None and not R.pending_runs(str(f.root))
+    assert f.cli('end', '--cho-cham', *args, '--query-before', str(d / 'qb.txt'),
+                 '--query-after', str(d / 'qa.txt')) == 0
+    assert len(R.pending_runs(str(f.root))) == 1
+
+
+def test_l4_kc2_1_both_grading_orders(tmp_path, monkeypatch):
+    """KC2-1: the run order decides the stop, not the grading order — the dat run taken after the three losses
+    is retro-flagged (S05 4.6 v3.59, B8S2-2) whichever order the four primary scores arrive in."""
+    items = [(i, 1, 'A-PID', 'O1-F02') for i in range(1, 5)]
+    monkeypatch.setattr(plan, 'order_cells', lambda seed, xep, reps=5: list(items))
+    seen = {}
+    for name, order in (('a', (0, 1, 2, 3)), ('b', (3, 0, 1, 2))):
+        ds = tmp_path / name
+        ds.mkdir()
+        f = Floor(ds, monkeypatch)
+        runs, nuts = [], {}
+        for i, p in enumerate(f.items):
+            run, nut = _close_screened(f, p, i < 3)
+            runs.append(run)
+            nuts[i] = nut
+        for i in order:
+            if i < 3:
+                assert _grade_late_loss(f, runs[i], nuts[i]) == 0
+            else:
+                assert f.grade(runs[i], 'F') == 0
+        tun = R.apply_after(R.live_rows(R.read_rows(ds / R.TUNING)), str(ds))
+        seen[name] = {r['run_uid']: (r['run_outcome'], r.get(R.RETRO_FLAG, '')) for r in tun}
+        stopped = R.check_finals(tun, R.floor_pending(str(ds)))
+        assert R.final_key(next(r for r in tun if r['run_uid'] == 'S:1')) in stopped
+    assert seen['a'] == seen['b']
+    # Logged 'dat'; the concluded outcome is chua_ket_luan because the session premise is still open
+    # (cho_tien_de) — the retro mark stands either way.
+    assert seen['a']['S:4'] == ('chua_ket_luan', '1')
+    live = {r['run_uid']: r['run_outcome'] for r in R.live_rows(R.read_rows(tmp_path / 'a' / R.TUNING))}
+    assert live['S:4'] == 'dat'
+
+
+def test_l4_kc2_2_begin_follows_next_in_session(tmp_path, monkeypatch, capsys):
+    """KC2-2: begin refuses a run of a stopped cell by the same N = 3 knowledge next --session uses — three
+    losses the primary scores confirmed stop the cell for a LATER session, not for the session that took them
+    (S05 4.6 v3.59)."""
+    f = _small_floor(tmp_path, monkeypatch, [(i, 1, 'A-PID', 'O1-F02') for i in range(1, 6)])
+    for p in f.items[:3]:
+        run, nut = _close_screened(f, p, True)
+        assert _grade_late_loss(f, run, nut) == 0
+    item4 = f.items[3]
+    capsys.readouterr()
+    assert plan.cmd_next(f.root, f.root, 'S2') == 0
+    out = capsys.readouterr().out
+    assert 'stopped cells' in out and 'luot moi' not in out and 'LUOT THAY' not in out
+    with pytest.raises(R.LogError, match='stopped after'):
+        R.begin(str(f.root), 'S2', item4['owner'], 'HW', item4['controller'], item4['trajectory'],
+                item4['speed_mps'], 'final', item4['gain_set_id'])
+    # In the session that took the losses they were khong_hong screenings: order 4 is in order there.
+    capsys.readouterr()
+    assert plan.cmd_next(f.root, f.root, 'S') == 0
+    out = capsys.readouterr().out
+    assert f"luot moi: order {item4['order']}," in out
+    f.close(item4)
+
+
+def test_l4_kc2_2_begin_follows_next_for_a_replacement(tmp_path, monkeypatch, capsys):
+    """KC2-2 for a replacement: the first loss came from the primary score after a khong_hong screening, the
+    next two from the fast route in the session — the session knows a streak of two, so the replacement of the
+    last lost run may begin there (the confirmed log's three would refuse it)."""
+    f = _small_floor(tmp_path, monkeypatch, [(i, 1, 'A-PID', 'O1-F02') for i in range(1, 6)])
+
+    def fast_loss(run):
+        assert f.screen(run, '--hong-he-do', '--fail-cause', 'he_do',
+                        node=dict(outcome='hong_he_do', fail_cause='he_do')) == 0
+        assert f.grade(run, 'F', '--outcome', 'hong_he_do', '--fail-cause', 'he_do') == 0
+
+    a = f.close(f.items[0])
+    nut_a = fast_nut(a[1], 'O1-F02', dict(t1_kind='khoang_trong'))
+    assert f.screen(a) == 0
+    assert _grade_late_loss(f, a, nut_a) == 0
+    b = f.close(f.items[1])
+    fast_loss(b)
+    c = f.close(f.items[1], b[0])
+    fast_loss(c)
+    capsys.readouterr()
+    assert plan.cmd_next(f.root, f.root, 'S') == 0
+    out = capsys.readouterr().out
+    assert 'LUOT THAY' in out and f'replaces_run_uid {c[0]}' in out
+    f.close(f.items[1], c[0])
+
+
+def test_l4_kc2_3_retro_run_keeps_its_place(tmp_path, monkeypatch, capsys):
+    """KC2-3: a retro-flagged run stays in the acquisition history for the order checks — out of the final
+    book, the counts and the table only; dropped before rebuilding the order, the next run looks out of order."""
+    f = _small_floor(tmp_path, monkeypatch,
+                     [(1, 1, 'A-PID', 'O1-F02'), (2, 1, 'A-PID', 'O1-F02'), (3, 1, 'A-PID', 'O1-F02'),
+                      (4, 1, 'A-PID', 'O1-F02'), (4, 1, 'A-PID', 'O1-F05')])
+    runs = []
+    for i, p in enumerate(f.items):
+        run, nut = _close_screened(f, p, i < 3)
+        runs.append((run, nut))
+    with monkeypatch.context() as m:
+        # KC2-3 apart from KC2-1: on the base the grading itself would refuse the run after the stop.
+        m.setattr(R, 'check_finals', lambda *a, **k: set())
+        for run, nut in runs[:3]:
+            assert _grade_late_loss(f, run, nut) == 0
+        assert f.grade(runs[3][0], 'F') == 0
+        assert f.grade(runs[4][0], 'F') == 0
+    capsys.readouterr()
+    assert plan.cmd_check(f.root, f.root) == 0
+    out = capsys.readouterr().out
+    assert 'expected order' not in out and f"khong thu du luot: {f.items[0]['cell']}" in out
+    info, plan_rows = plan.load_plan(str(f.root))
+    tun, rows, logged = plan.final_rows(str(f.root), info)
+    assert next(r for r in rows if r['run_uid'] == 'S:4').get(R.RETRO_FLAG) == '1'
+    state, errors, _, stopped, item_of = plan.replay_checked(plan_rows, rows, tun, info, logged)
+    errors += plan.route_problems(plan_rows, rows, item_of, str(f.root), stopped)
+    assert errors == []
+    assert state['4'] != 'done'
