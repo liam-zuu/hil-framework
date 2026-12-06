@@ -1589,3 +1589,65 @@ def test_rs3_1_split_and_joined_rows_agree_within_the_quantum(tmp_path):
     assert abs(sum(split) - 4 / 60) * 3600 <= 0.18 * 4 + 1e-9
     assert abs(joined - 4 / 60) * 3600 <= 0.18 + 1e-9
     assert abs(sum(split) - joined) * 3600 <= 0.18 * 5 + 1e-9
+
+
+# ── Sol review round 1 (06/12): KC1-1, a fast-route H0 node identifies its run ─────────────────────────────────
+
+def fast_h0(rd, task, node_over=None, report_over=None, session_sha=''):
+    """A fast-route H0 (c7_nhanh cham, FAKE): the node file under nhanh/cham/mot_nut — khung_tuong_doi_v1 without
+    a luot block, nguon a dict — and the ket_luan_nhanh.json naming it (sha256.{esp32,frames,clip,session,mot_nut},
+    luot.{luot_id,task,session_video_sha256})."""
+    node = dict(task=task, outcome='dat', nhanh=True, t0_log_us=1310000.0,
+                esp32_sha256=rl.fake_run_inputs()['esp32_sha256'], frames_sha256='f' * 64,
+                khung_tuong_doi_v1=dict(nguon=dict(FAKE=1)))
+    node.update(node_over or {})
+    nut = wj(os.path.join(rd, 'nhanh', 'cham', 'mot_nut', 'nut.json'), node)
+    report = dict(nhan='duong_nhanh_v1',
+                  sha256=dict(esp32=node['esp32_sha256'], frames=node['frames_sha256'],
+                              clip=rl.fake_run_inputs()['video_sha256'], session=session_sha,
+                              mot_nut=sha(nut)),
+                  luot=dict(luot_id='FAKE', task=task, session_video_sha256='a' * 64))
+    report.update(report_over or {})
+    return nut, wj(os.path.join(rd, 'nhanh', 'cham', 'ket_luan_nhanh.json'), report)
+
+
+@pytest.mark.parametrize('fault', [None, 'h_mo', 't0', 'no_session_video', 's0'])
+def test_kc1_1_fast_h0_node_identifies_the_run(w, fault):
+    """KC1-1: the H0 of a fast-route run (its ket_luan names the node; khung_tuong_doi_v1 carries no luot) still
+    identifies the run at the clip H comparison: task, t0, esp32 and clip come from the node and its ket_luan,
+    the session from sha256.session, the opening clip from luot.session_video_sha256."""
+    uid = w.run(1, so_h=False)
+    run = w.runs[uid]
+    rd = run['rd']
+    gf = rl.read_gate_file(w.gate, allow_fake=True)
+    gate = rl.floor_gate(rl.fake_gate(gate_file=gf, stage='screen'))
+    nut, _ = fast_h0(rd, 'O1-F05', node_over=dict(gate_v3=gate), session_sha=sha(w.ses))
+    w.rows[0].update(rl.gate_columns(gate, sha(nut)))
+    w.save()
+    frames = wt(rd / 'h1' / 'frames.csv', 'H1 frames')
+    block = rl.fake_moc_block(rd, frames, w.sources('H1'), 'H1')
+    if fault == 'h_mo':
+        block['luot']['doan_buoi']['h_mo_sha256'] = 'c' * 64
+    if fault == 't0':
+        block['luot']['t0_log_us'] = 9090000
+    if fault in ('h_mo', 't0'):
+        block['lan_cham_id'] = rl._scoring_id(block)
+    h1 = dict(scoring_inputs(block), outcome='dat', gate_v3=gate, khung_tuong_doi_v1=block)
+    final = rl.fake_score_final(rd, 3, h1, h0_name='nhanh/cham/mot_nut/nut.json')
+    data = json.load(open(final))
+    data['calib_drift']['s0_session_sha256'] = sha(w.ses1) if fault == 's0' else sha(w.ses)
+    wj(final, data)
+    kl = os.path.join(rd, 'nhanh', 'cham', 'ket_luan_nhanh.json')
+    if fault == 'no_session_video':
+        rep = json.load(open(kl))
+        del rep['luot']['session_video_sha256']
+        wj(kl, rep)
+    if fault in ('h_mo', 't0', 's0'):
+        with pytest.raises(rl.LogError):
+            rl.so_h(w.ds, uid, final)
+    elif fault == 'no_session_video':
+        row = rl.so_h(w.ds, uid, final)
+        assert row['outcome_sau'] == 'chua_ket_luan' and 'h1_khac_doan_buoi' in row['flags']
+    else:
+        row = rl.so_h(w.ds, uid, final)
+        assert row['outcome_sau'] == 'dat' and 'h1_khac_doan_buoi' not in row['flags']

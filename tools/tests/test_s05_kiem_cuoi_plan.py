@@ -207,8 +207,8 @@ def test_never_over_an_existing_plan(tmp_path, ds, capsys):
 
 
 # ── next, check ─────────────────────────────────────────────────────────────────────────────────────────────────
-def run_next(run, ds, capsys):
-    code = kc.main(['next', run, '--dataset', ds])
+def run_next(run, ds, capsys, session=''):
+    code = kc.main(['next', run, '--dataset', ds] + (['--session', session] if session else []))
     out = capsys.readouterr().out
     return code, out
 
@@ -233,6 +233,8 @@ def test_loss_seen_at_clip_H_runs_first_next_session(tmp_path, ds, capsys):
     LATE.add(log_row(ds, plan[0], 'dat', session='B1'))   # became hong_he_do at the end-of-session clip H comparison
     log_row(ds, plan[1], 'dat', session='B1')
     code, out = run_next(run, ds, capsys)
+    assert code == 2 and '--session' in out               # KC1-2: the answer depends on the session
+    code, out = run_next(run, ds, capsys, 'B2')
     assert 'LUOT THAY: order 1,' in out
     assert kc.main(['check', run, '--dataset', ds]) == 0
     capsys.readouterr()
@@ -376,10 +378,10 @@ def test_ks2_2_late_loss_keeps_its_item_and_rep2_keeps_its_own(tmp_path, ds, cap
     rep2 = next(p for p in plan[1:] if p['cell'] == cell)
     uids = [log_row(ds, p, 'dat') for p in plan[:int(rep2['order'])]]
     LATE.add(uids[0])                                     # lost only at the clip H comparison
-    code, out = run_next(run, ds, capsys)
+    code, out = run_next(run, ds, capsys, 'B2')           # a late loss: next judges the begin of the session to run
     assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {uids[0]}' in out
     log_row(ds, plan[0], 'dat', session='B2', replaces=uids[0])
-    code, out = run_next(run, ds, capsys)
+    code, out = run_next(run, ds, capsys, 'B2')
     assert f"luot moi: order {int(rep2['order']) + 1}," in out
     assert kc.main(['check', run, '--dataset', ds]) == 0
     capsys.readouterr()
@@ -432,7 +434,7 @@ def test_ks3_1_replacement_opening_a_session_lost_at_its_own_clip_H(tmp_path, ds
     LATE.add(u2)                                          # comparison closing B2
     assert kc.main(['check', run, '--dataset', ds]) == 0
     assert 'PROBLEM' not in capsys.readouterr().out
-    code, out = run_next(run, ds, capsys)
+    code, out = run_next(run, ds, capsys, 'B3')
     assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {u2}' in out
     log_row(ds, plan[4], 'dat', session='B3')             # wrong: the replacement of u2 opens B3
     assert kc.main(['check', run, '--dataset', ds]) == 1

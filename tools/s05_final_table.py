@@ -529,7 +529,7 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
                               + ', '.join(r.get('run_uid', '') for r in miss) + ' (C9D-2)')
         rl.check_final_ack_files(rows, dataset, gain_ack_name)
         rows = rl.apply_after(rows, dataset)    # S05 v3.37 4.3 clip H comparison, then C8b v3 §5 (rq3_log.apply_moc)
-        stopped = rl.check_finals(rows)
+        stopped = rl.check_finals(rows, rl.floor_pending(dataset))
         frozen = rl.freeze_rows(dataset, defer_gain_errors=True)
         for r in rows:
             if r.get('stage') in ('final', 'final_hil'):

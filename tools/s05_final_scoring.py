@@ -18,6 +18,52 @@ def read_score(path, digest=''):
     return data, sha
 
 
+def fast_source(path):
+    """A c7_nhanh cham output recognized from the tool's own record (the ket_luan_nhanh.json of the run, nhan
+    duong_nhanh_v1), never from the file name. Returns None for anything else, else a dict:
+      kind      'nut': the node file its ket_luan names by sha256.mot_nut (the fast H0 score of the run);
+                'loi': the ket_luan of a fast route stopped before a node (loi set, no sha256.mot_nut)
+      data, sha the file read and its sha256;
+      report, report_path, report_sha   the ket_luan (the file itself for kind loi)."""
+    try:
+        data, sha = read_score(path)
+    except (OSError, ValueError):
+        return None
+    if data.get('nhan') == 'duong_nhanh_v1':
+        if 'loi' in data and not (data.get('sha256') or {}).get('mot_nut'):
+            return dict(kind='loi', data=data, sha=sha, report=data,
+                        report_path=str(Path(path).resolve()), report_sha=sha)
+        return None
+    report_path = Path(path).resolve().parent.parent / 'ket_luan_nhanh.json'
+    try:
+        report, report_sha = read_score(report_path)
+    except (OSError, ValueError):
+        return None
+    if report.get('nhan') != 'duong_nhanh_v1' or (report.get('sha256') or {}).get('mot_nut') != sha:
+        return None
+    return dict(kind='nut', data=data, sha=sha, report=report, report_path=str(report_path),
+                report_sha=report_sha)
+
+
+def fast_verdict(fast):
+    """The run outcome a fast output shows: the node's; a route stopped before a node is hong_he_do."""
+    return 'hong_he_do' if fast['kind'] == 'loi' else fast['data'].get('outcome')
+
+
+def fast_task(fast):
+    """The run task of a fast output: task of the node, luot.task of a stopped route's ket_luan. A ket_luan
+    naming another task than its node refuses."""
+    task = fast['data'].get('task')
+    recorded = (fast['report'].get('luot') or {}).get('task')
+    if fast['kind'] == 'loi':
+        task = recorded
+    elif recorded is not None and recorded != task:
+        raise ValueError(f'{fast["report_path"]}: luot.task differs from its node')
+    if not task:
+        raise ValueError(f'{fast["report_path"]}: the fast output names no run task')
+    return task
+
+
 def near_gate(gate, thresholds):
     for c in ('g2', 'g3', 'g4', 'g5'):
         b = gate[c]
@@ -34,9 +80,12 @@ def near_gate(gate, thresholds):
 
 
 def lost_track(score):
-    """The fast H0 lost the car (G-6): a tracking error or a long gap (c7_score t1_kind), or no valid frame at all."""
+    """The fast H0 lost the car (G-6): a tracking error or a long gap (c7_score t1_kind), or no valid frame at all.
+    The early return of c7_score when the time uncertainty only reaches before t1 keeps no t1_kind; its reason
+    string carries the same signal."""
+    reasons = score.get('outcome_reasons') or []
     return (score.get('t1_kind') in ('loi_theo_doi', 'khoang_trong') or score.get('fail_cause') == 'mat_dau'
-            or any('no valid camera frame' in v for v in score.get('outcome_reasons', [])))
+            or any('no valid camera frame' in v or 'no certain violation before t1 = ' in v for v in reasons))
 
 
 def fast_facts(score, path, gate_file):
@@ -136,41 +185,70 @@ def make_route(row, route, reason, primary, gate_file, fast, compare, ds):
         return str(p)
 
     main_sha = row.get('gate_json_sha256', '')
+    primary_obj = None
     if primary:
-        obj, _ = read_score(run_file(primary), main_sha)
-        verdict = Path(primary).resolve().parent.parent / 'ket_luan_nhanh.json'
-        if Path(primary).parent.name == 'mot_nut' and verdict.is_file():
-            fast_report, _ = read_score(verdict)
-            if fast_report.get('sha256', {}).get('mot_nut') != main_sha or route != 'nhanh':
-                raise ValueError(f'{uid}: primary file is the fast H0 node, check duong_cham')
-        if obj.get('task', row['trajectory']) != row['trajectory']:
+        primary_obj, _ = read_score(run_file(primary), main_sha)
+        node = fast_source(primary)
+        if route == 'nhanh':
+            if node is None or node['kind'] != 'nut':
+                raise ValueError(f'{uid}: duong nhanh takes the fast H0 node of the run (the nut.json its '
+                                 'ket_luan_nhanh.json names)')
+        elif node is not None:
+            raise ValueError(f'{uid}: primary file is a fast route output, check duong_cham')
+        if primary_obj.get('task', row['trajectory']) != row['trajectory']:
             raise ValueError(f'{uid}: primary score of a different task')
     elif reason in ('doi_chung_K', 'sat_nguong', 'mat_dau'):
         raise ValueError(f'{uid}: missing full H0 score (--gate-json)')
     if route == 'nhanh':
         fast = fast or primary
-    if reason == 'sat_nguong' and not fast:
-        raise ValueError(f'{uid}: --diem-nhanh required for sat_nguong')
-    fast_sha = ''
+    if reason in ('sat_nguong', 'mat_dau') and not fast:
+        raise ValueError(f'{uid}: --diem-nhanh required for {reason} (the fast H0 evidence of the run)')
+    fast_sha, f = '', None
     if fast:
         fast = run_file(fast)
-        obj, fast_sha = read_score(fast)
-        if obj.get('task', row['trajectory']) != row['trajectory']:
+        f = fast_source(fast)
+        if f is None or (f['kind'] != 'nut' and not (k_task and reason == 'doi_chung_K')):
+            raise ValueError(f'{uid}: --diem-nhanh {fast}: the fast H0 node of the run (a stopped route, '
+                             'ket_luan with loi, is only the no-pair evidence of a K block 1 doi_chung_K run)')
+        fast_sha = f['sha']
+        if fast_task(f) != row['trajectory']:
             raise ValueError(f'{uid}: fast score of a different task')
         if (route == 'nhanh') != (fast_sha == main_sha):
             raise ValueError(f'{uid}: primary and fast H0 score do not match the selected route')
-        lost, near = fast_facts(obj, fast, gate_file)
-        if route == 'nhanh' and (lost or near):
-            raise ValueError(f'{uid}: day_du required ({"mat_dau" if lost else "sat_nguong"})')
-        if reason == 'sat_nguong' and not near:
-            raise ValueError(f'{uid}: fast H0 is outside sat_nguong')
+        if f['kind'] == 'nut':
+            lost, near = fast_facts(f['data'], fast, gate_file)
+            if route == 'nhanh' and (lost or near):
+                raise ValueError(f'{uid}: day_du required ({"mat_dau" if lost else "sat_nguong"})')
+            if reason == 'sat_nguong' and not near:
+                raise ValueError(f'{uid}: fast H0 is outside sat_nguong')
+            if reason == 'mat_dau' and not lost:
+                raise ValueError(f'{uid}: mat_dau needs a fast H0 that lost the car (tracking loss)')
     so_sha = so_dat = so_nguong = ''
     if compare:
         if reason != 'doi_chung_K':
             raise ValueError(f'{uid}: only comparable K block 1 runs take --file-so')
+        if f is None or f['kind'] != 'nut':
+            raise ValueError(f'{uid}: --file-so needs --diem-nhanh, the fast node this run was compared from')
         # The comparison may be in the common plan directory (S05 6.3).
         compare = str(Path(compare).resolve())
         so_sha, so_dat, so_nguong = comparison(compare)
+        dv = read_score(compare)[0].get('dau_vao')
+        if not isinstance(dv, dict):
+            raise ValueError(f'{compare}: a c7_nhanh so output without dau_vao (the inputs it compared)')
+        if dv.get('cham_nhanh_sha256') != f['report_sha']:
+            raise ValueError(f'{uid}: --file-so compared another fast run (cham_nhanh_sha256)')
+        if dv.get('nhanh_frames_sha256') != (f['report'].get('sha256') or {}).get('frames'):
+            raise ValueError(f'{uid}: --file-so compared other fast frames (nhanh_frames_sha256)')
+        day_sha = dv.get('cham_day_sha256')
+        day_node = primary_obj
+        if day_sha != main_sha:
+            ref = next((n for n in (primary_obj.get('nguon_nut') or []) if n.get('sha256') == day_sha), None)
+            if ref is None or not isinstance(ref.get('duong_dan'), str):
+                raise ValueError(f'{uid}: --file-so compared a node outside the full H0 of the run '
+                                 '(cham_day_sha256)')
+            day_node, _ = read_score(Path(primary).resolve().parent / ref['duong_dan'], ref['sha256'])
+        if dv.get('day_frames_sha256') != day_node.get('frames_sha256'):
+            raise ValueError(f'{uid}: --file-so compared other full-chain frames (day_frames_sha256)')
     return dict(run_uid=uid, duong_cham=route, ly_do=reason, gate_json_sha256=main_sha, diem_nhanh=fast,
                 nhanh_sha256=fast_sha, file_so=compare, so_sha256=so_sha, so_dat=so_dat, so_nguong=so_nguong,
                 gate_file=str(Path(gate_file.path).resolve()) if gate_file and gate_file.path else '')

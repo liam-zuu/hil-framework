@@ -8,6 +8,9 @@ python tools/c7_nhanh.py cham --cau-hinh C.json --frames DIR/frames.csv --out DI
 python tools/c7_nhanh.py so --nhanh DIR --day frames.csv --dets dets.npz --out so.json
     [--cham-nhanh ket_luan_nhanh.json --cham-day nut.json [--rows-day rows.csv]]
     (--day: frames.csv beside its track.json; --rows-day: the node's rows.csv, needed when the node has a t_done)
+
+cham writes the run identity into ket_luan_nhanh.json (luot: luot_id, task, session_video_sha256); so writes
+the sha256 of its inputs into the output (dau_vao), so a so file can be tied back to its run.
 """
 import argparse
 from bisect import bisect_left
@@ -470,12 +473,19 @@ def cham(a):
         p = Path(cfg['esp32'] + '.' + suffix)
         if p.is_file():
             inputs[suffix] = p
-    result = dict(nhan='duong_nhanh_v1', sha256={}, buoc={})
+    result = dict(nhan='duong_nhanh_v1', sha256={}, buoc={},
+                  luot=dict(luot_id=cfg['luot_id'], task=cfg['task']))
 
     def track_matches():
         # CNV3-1 (Codex 27/11): hashing runs inside the try too, so a missing frames, dets or track.json still leaves
         # ket_luan_nhanh.json with its error
         result['sha256'].update({k: cm.sha256(p) for k, p in inputs.items()})
+        # The video the session JSON names is the opening clip of the run's session segment (the h_mo side of
+        # the clip H comparison); kept for the H0/H1 identity check of rq3_log.
+        try:
+            result['luot']['session_video_sha256'] = read_json(cfg['session']).get('video_sha256')
+        except (OSError, ValueError, AttributeError):
+            result['luot']['session_video_sha256'] = None
         # CN-4 (Codex 27/11): the clip, session, frames and detections of the config must be those of the track
         # (track.json of either chain records all four); a wrong clip in the config would otherwise score silently.
         # Inside the try below (CNV2-1): a broken track.json still leaves ket_luan_nhanh.json with its error.
@@ -729,13 +739,16 @@ def so(a):
     info = read_json(folder / 'track.json')
     if not isinstance(info, dict):
         raise ValueError(f'{folder / "track.json"}: expected a JSON object')
+    dau_vao = {}
     for name, field in (('frames.csv', 'frames_sha256'), ('dets_nhanh.npz', 'dets_sha256')):   # CN-6 (Codex 27/11)
-        if info.get(field) != cm.sha256(folder / name):
+        dau_vao['nhanh_' + field] = cm.sha256(folder / name)
+        if info.get(field) != dau_vao['nhanh_' + field]:
             raise ValueError(f'{folder / name}: sha256 differs from track.json {field}')
     # CN-6 (Codex 27/11, round 2): the full-chain frames and detections are those its track.json records
     day_info = read_json(Path(a.day).with_name('track.json'))
     for path, field in ((a.day, 'frames_sha256'), (a.dets, 'dets_sha256')):
-        if not isinstance(day_info, dict) or day_info.get(field) != cm.sha256(path):
+        dau_vao['day_' + field] = cm.sha256(path)
+        if not isinstance(day_info, dict) or day_info.get(field) != dau_vao['day_' + field]:
             raise ValueError(f'{path}: sha256 differs from {Path(a.day).with_name("track.json")} {field}')
     fast = cm.read_frames(folder / 'frames.csv')
     ref = cm.read_frames(a.day)
@@ -749,7 +762,9 @@ def so(a):
     k3 = None
     if a.cham_day:
         k3 = compare_verdict(read_json(a.cham_nhanh), read_json(a.cham_day), a.rows_day)
-    write_json(a.out, dict(K2=k2, K3=k3, dat=k2['dat'] and (k3 is None or k3['dat'])))
+    dau_vao.update(cham_nhanh_sha256=cm.sha256(a.cham_nhanh) if a.cham_nhanh else None,
+                   cham_day_sha256=cm.sha256(a.cham_day) if a.cham_day else None)
+    write_json(a.out, dict(K2=k2, K3=k3, dat=k2['dat'] and (k3 is None or k3['dat']), dau_vao=dau_vao))
 
 
 class Parser(argparse.ArgumentParser):

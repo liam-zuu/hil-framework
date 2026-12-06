@@ -1002,32 +1002,55 @@ def test_x3v4_2_round5_session_paths(tmp_path, layout, name, task):
     (d / 'gain_ack.txt').rename(d / ack_name)
     write_gain_file(tmp_path / 'gain_init_PID.json')
     _begin_final(ds, row)
+    gf, gate_kw = None, {}
     args = ['--dataset', ds, 'end', '--outcome', 'dat', '--gate-json', str(d / 'score.json'),
             '--results-dir', str(d), '--esp32-log', csv_name, '--query-before', row['query_before_file'],
             '--query-after', row['query_after_file']]
     if plat == 'HW':
         import s05_kiem_cuoi_plan as kc
+        import gate_c8
+        from test_s05_final_floor import fast_nut, so_file, so_inputs
         owner = row['campaign']
         sets = {o: dict(gain_set_id=o + '/G1', gain_file='gain_init_PID.json', gain_sha256='')
                 for o in kc.OWNERS}
         seed = next(n for n in range(1000) if kc.order_cells(n, 'khoi_con')[0][2:] == (owner, task))
         kc.write_plan(ds, 'real', sets, seed, {}, 'khoi_con', True)
-        # A K run of block 1 judged doi_chung_K needs its c7_nhanh so file; mat_dau takes the full chain alone.
-        args += ['--duong-cham', 'day_du', '--ly-do', 'mat_dau', '--plan-dir', ds]
+        # The route record is checked against real-like files (KC1-6/7/9): a campaign run scored with the C8
+        # gate file, and a fast route output (the node its ket_luan names) under the run's results_dir.
+        gp = str(d / 'gate_c8.json')
+        gate_c8.write_gate(gp, gate_c8.fake_gate(tuple(rl.FIG8)))
+        gf = rl.read_gate_file(gp, allow_fake=True)
+        gate_kw = dict(gate_file=gp, gate_file_fake=True)
+        score = d / 'score.json'
+        score.write_text(json.dumps(dict(json.loads(score.read_text()),
+                                         gate_v3=rl.floor_gate(rl.fake_gate(gate_file=gf, level=task)))))
+        nut = fast_nut(d, task)
+        args += ['--gate-file', gp, '--gate-file-fake', '--plan-dir', ds]
+        if layout == 'floor':
+            args += ['--duong-cham', 'nhanh', '--ly-do', 'F']
+            args[args.index('--gate-json') + 1] = str(nut)
+        else:
+            # A K run of block 1 judged doi_chung_K: the full chain, its fast node and the comparison file.
+            pair = d / 'so.json'
+            so_file(pair, dau_vao=so_inputs(d))
+            args += ['--duong-cham', 'day_du', '--ly-do', 'doi_chung_K', '--file-so', str(pair),
+                     '--diem-nhanh', str(nut)]
     assert rl.main(args) == 2
     assert rl.main(args + ['--gain-ack', ack_name]) == 0
     saved, = rl.read_rows(str(tmp_path / rl.TUNING))
     assert (saved['esp32_log'], saved['gain_ack_file']) == (csv_name, ack_name)
     if plat == 'HW':
-        rl.so_h(ds, saved['run_uid'], rl.fake_score_final(str(d), .5))
-    assert rl.summary(ds)
-    assert LR(ds)[0][0]['values']['tv_duty'] is not None
+        rl.so_h(ds, saved['run_uid'], rl.fake_score_final(str(d), .5, h0_name=(
+            'nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json')))
+    assert rl.summary(ds, gate_file=gf)
+    assert LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json',
+              **gate_kw)[0][0]['values']['tv_duty'] is not None
     # The successful default copy cannot replace the missing ACK actually logged for the run.
     (d / ack_name).rename(d / 'gain_ack.txt')
     with pytest.raises(rl.LogError, match=name + '_gain_ack'):
-        rl.summary(ds)
+        rl.summary(ds, gate_file=gf)
     with pytest.raises(ValueError, match=name + '_gain_ack'):
-        LR(ds)
+        LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json', **gate_kw)
 
 
 def test_x3v4_2_round5_legacy_names(tmp_path):

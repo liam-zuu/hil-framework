@@ -717,3 +717,53 @@ def test_frame_step_refuses_times_that_do_not_cover_t_done(times, t):
     """CN-8 (Codex 27/11): finite, strictly increasing frame times that cover the reference t_done."""
     with pytest.raises(ValueError):
         fast.frame_step(times, t)
+
+
+def test_kc1_1_cham_writes_luot(tmp_path, monkeypatch):
+    """KC1-1 (Sol 06/12): ket_luan_nhanh.json records the run — luot_id, task, and the video sha of the session
+    JSON (the opening clip of the run's segment, for the clip H comparison); unreadable session -> None."""
+    cfg = config(tmp_path)
+    conf, frames = tmp_path / 'config.json', tmp_path / 'frames.csv'
+    fast.write_json(conf, cfg)
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)
+
+    def run(cmd, cwd, stdin, stdout, stderr):
+        if str(cmd[-1]).endswith('gio_so_bo.json'):
+            fast.write_json(cmd[-1], dict(nodes_s=[-1, 0, 1, 2]))
+        if '--nut' in cmd:
+            fast.write_json(cmd[cmd.index('--out') + 1], NODE)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(tmp_path / 'o1')]) == 0
+    luot = fast.read_json(tmp_path / 'o1' / 'ket_luan_nhanh.json')['luot']
+    assert (luot['luot_id'], luot['task']) == ('test 1', 'O1-F08')
+    assert luot['session_video_sha256'] is None                     # this config's session file is not JSON
+    (tmp_path / 'session').write_text(json.dumps(dict(video_sha256='7' * 64)))
+    (tmp_path / 'track.json').unlink()
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)   # the session sha changed
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(tmp_path / 'o2')]) == 0
+    luot = fast.read_json(tmp_path / 'o2' / 'ket_luan_nhanh.json')['luot']
+    assert luot['session_video_sha256'] == '7' * 64
+
+
+def test_kc1_1_so_records_dau_vao(tmp_path):
+    """KC1-1/KC1-7 (Sol 06/12): c7_nhanh so records in dau_vao the sha256 of every input it compared."""
+    rows, ds = so_inputs(tmp_path)
+    args = write_so(tmp_path / 'track', rows, rows, ds, ds)
+    node = dict(outcome='hong_he_do', gate_v3=None, gio_c8b=dict(nut=2))
+    fast.write_json(tmp_path / 'lost.json', node)
+    fast.write_json(tmp_path / 'cham.json', verdict_of(node))
+    assert fast.main(args + ['--cham-day', str(tmp_path / 'lost.json'),
+                             '--cham-nhanh', str(tmp_path / 'cham.json'), '--out', str(tmp_path / 's1.json')]) == 0
+    folder = tmp_path / 'track'
+    assert fast.read_json(tmp_path / 's1.json')['dau_vao'] == dict(
+        nhanh_frames_sha256=cm.sha256(folder / 'frames.csv'),
+        nhanh_dets_sha256=cm.sha256(folder / 'dets_nhanh.npz'),
+        day_frames_sha256=cm.sha256(folder / 'day' / 'frames.csv'),
+        day_dets_sha256=cm.sha256(folder / 'day' / 'dets.npz'),
+        cham_nhanh_sha256=cm.sha256(tmp_path / 'cham.json'),
+        cham_day_sha256=cm.sha256(tmp_path / 'lost.json'))
+    assert fast.main(args + ['--out', str(tmp_path / 's2.json')]) == 0
+    dv = fast.read_json(tmp_path / 's2.json')['dau_vao']
+    assert dv['cham_nhanh_sha256'] is None and dv['cham_day_sha256'] is None
