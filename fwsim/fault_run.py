@@ -532,6 +532,12 @@ def main():
         loaded = Path(fw.lib._name).resolve()
         fields['dll'] = dict(path=str(loaded), sha256=hashlib.sha256(loaded.read_bytes()).hexdigest(),
                              build_info=fw.build_info)
+        recorded = (fw.build_info or {}).get('dll_sha256')
+        if recorded != fields['dll']['sha256']:
+            # S7C5-2 (Sol round 2): the build record next to the DLL must name this very DLL, else the
+            # firmware commit written to meta.yaml would come from another build (CODE_S07 06/12)
+            raise SystemExit(f'{loaded}: SHA-256 {fields["dll"]["sha256"]} is not the dll_sha256 {recorded!r} of '
+                             'its fwsim_build.json (DLL copied from another build?)')
     kwargs = {}
     if a.gain_file is not None:
         from s03_doe import sim_kwargs

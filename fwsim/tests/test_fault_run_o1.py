@@ -199,10 +199,14 @@ def test_real_ladrc_and_loaded_dll_hash(tmp_path, monkeypatch, dll):
     path, out = gain_file(tmp_path, 'LADRC', 10, G10), tmp_path / 'out'
     sched = tmp_path / 'imu.csv'
     sched.write_text(HEAD + 'L,imu_loss,imu,3000,8000,\n')
-    cli(monkeypatch, out, '--task', 'A-W1', '--mode', 'ADRC', '--faults', sched, '--gain-file', path,
-        '--seed-chung', 1, '--dll', selected)
+    args = ('--task', 'A-W1', '--mode', 'ADRC', '--faults', sched, '--gain-file', path, '--seed-chung', 1,
+            '--dll', selected)
+    with pytest.raises(SystemExit, match='dll_sha256'):      # S7C5-2 round 2: stale build record refused
+        cli(monkeypatch, out, *args)
+    shutil.copyfile(Path(dll).with_name('fwsim_build.json'), selected.with_name('fwsim_build.json'))
+    cli(monkeypatch, out, *args)
     meta = check_manifest(out, selected, path, 'ADRC', G10, 1)
-    assert meta['dll']['sha256'] != meta['dll']['build_info']['dll_sha256']
+    assert meta['dll']['sha256'] == meta['dll']['build_info']['dll_sha256']
     assert meta['firmware']['ctrl_mode'] == 'ADRC'
     assert meta['faults']['complete'] and meta['faults']['events'] == [[3000, 'L', 1, 'on'], [8000, 'L', 0, 'off']]
 
