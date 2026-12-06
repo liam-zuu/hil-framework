@@ -79,6 +79,7 @@ CONTROLLERS = p4.CONTROLLERS
 PARTS = {'CD': dict(env=('esp32-s3-devkitc-1', 'ladrc'), sha='f8bd538'),
          'SUA': dict(env=('s07_p2_pid', 's07_p2_ladrc'), sha=SUA_ESP32[:7])}
 PI_DIR = '~/s07_p2'
+ESP32_IP = '192.168.1.181'                # ESP32 rời of the bench (WiFi log; reset by Pi GPIO27, as run06_C3_HIL)
 REPEAT_CELL = ('PID', 'O1-F05', 'enc_FL')
 INVALID, MISSING = p4.INVALID, p4.MISSING
 INPUT_ERRORS = p4.INPUT_ERRORS
@@ -169,7 +170,7 @@ def plan(a):
         g = gains[c]
         src = g['content'].get('s04_run')
         source_arg = f'--gain-s04-run "{src}"' if src else f'--gain-nguon-tay "{g["gain_set_id"]}"'
-        print(f'# {c}  --boot --pi-dir {PI_DIR} --expect-esp32 {a.esp32_sha} --expect-h7 {a.h7_sha} '
+        print(f'# {c}  --boot --esp-port none --esp32-ip {ESP32_IP} --pi-dir {PI_DIR} --expect-esp32 {a.esp32_sha} --expect-h7 {a.h7_sha} '
               f'--gain-query --gain-file "{g["gain_file"]}" {source_arg}')
         for r in rows:
             if r['controller'] == c:
@@ -291,7 +292,7 @@ def detection(esp, events, part, em, k_run, k_lo, k_hi, period):
     # enable, written apart (P2 section 4): first motor_on 1 -> 0 after the fault, bracketed by the last 'on' row
     # and the first 'off' row (log 10 Hz while off), also when the bracket crosses the end of RUN (S7P2-8)
     k = np.flatnonzero((esp['motor_on'][1:] == 0) & (esp['motor_on'][:-1] == 1)) + 1
-    k = k[ts[k] >= t_lo]
+    k = k[(ts[k] >= t_lo) & (ts[k - 1] < t_hi)]          # S7P2-R3-2: the last 'on' row inside RUN
     out.update(motor_off_lo_ms=(ts[k[0] - 1] - t_lo) / 1e3 if len(k) else None,
                motor_off_hi_ms=(ts[k[0]] - t_lo) / 1e3 if len(k) else None)
     if part == 'SUA':
@@ -359,7 +360,8 @@ def score_attempt(folder, session, rec, summary, row, man, schedule):
             raise ValueError('fault window does not end inside the measured RUN')
         r.update(detection(esp, events, row['part'], sc['edge_map'], k_run, k_lo, k_hi, 1e-3))
         t_lo, t_hi = r['fault_esp_us'], r['run_end_esp_us']
-        u = (r['map_u_ms'] or 0) * 1e3                 # no mapping: the descriptive raw edge, coverage as at U = 0
+        # no mapping: the raw edge, coverage checked with the RS-4 bracket cap as margin (S7P2-R3-1)
+        u = (r['map_u_ms'] if r['map_u_ms'] is not None else hil_edge_map.BRACKET_MAX_STEPS) * 1e3
         if not (esp['timestamp_us'][0] <= t_lo - 1e6 - u and esp['timestamp_us'][-1] >= t_hi + u):
             issues.append('log ESP32 không phủ [bơm - 1 s, hết RUN]')
         else:
@@ -414,7 +416,8 @@ def score_o1(frames, task, esp_path, perp_steps, part):
 def run_verdict(row, r):
     over = r['crossing'] == 'vượt'
     if row['part'] == 'CD':
-        return 'vượt D' if over else 'không vượt D'
+        return 'vượt D' if over else ('không vượt D' if r.get('rows_cover_end', True)
+                                      else 'không vượt D (đuôi RUN chưa chấm)')
     phase = r.get('latch_phase')
     if row['case'] == 'nen':
         return 'phát hiện nhầm' if r.get('latch_n') else 'không chốt'
@@ -505,7 +508,9 @@ def score(a):
     for folder in a.session:
         sess = p4.read_json(folder / 'session.json')
         records = p4.by_name(sess['runs'])
-        one = adhoc or len(records) == 1              # S7P2-10: --boot resets the ESP32 before the first run only
+        # S7P2-10: --boot resets the ESP32 before the first run only: one run per session, with the boot record
+        one = adhoc or (len(records) == 1 and '--boot' in (sess.get('argv') or [])
+                        and (sess.get('boot') or {}).get('pi_exit') == 0)
         path = folder / 'bench_summary.json'
         summary = p4.by_name(p4.read_json(path)) if path.exists() or not adhoc else {}
         for actual, rec in records.items():
@@ -524,7 +529,8 @@ def score(a):
                           seed=row.get('seed'), session=str(folder), counted=False)
             try:
                 if not one:
-                    raise ValueError(f'{folder}: {len(records)} runs in one bench session (one --boot run each)')
+                    raise ValueError(f'{folder}: {len(records)} runs or no --boot record in the bench session '
+                                     '(one --boot run each)')
                 result.update(score_attempt(folder, sess, rec, summary.get(actual, {}), row, man, schedule))
             except INPUT_ERRORS as exc:
                 if adhoc:
