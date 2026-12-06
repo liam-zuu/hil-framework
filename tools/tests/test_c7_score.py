@@ -1671,8 +1671,11 @@ def test_code_23_11_so_do_condition_violates_before_t1_by_q(tmp_path):
     q['g5'][2], hi['g5'][2] = 7.6, 7.7                     # q above 7.5 deg, lo not: a so_do G5 violates
     assert cs.certain_violations(lo, mask, frozenset({'g3'}), q, hi) == ['g3']
     assert cs.certain_violations(lo, mask, frozenset({'g3', 'g5'}), q, hi) == ['g3', 'g5']
-    hi['g5'][2] = np.inf                                   # SD1-1: an undefined frame keeps q as a diagnostic only
+    hi['g5'][2] = np.inf                                   # O1 v11.49 2b step 1: q finite, so the frame is defined
+    assert cs.certain_violations(lo, mask, frozenset({'g3', 'g5'}), q, hi) == ['g3', 'g5']
+    q['g5'][2] = np.nan                                    # q not finite: undefined, never violates by q
     assert cs.certain_violations(lo, mask, frozenset({'g3', 'g5'}), q, hi) == ['g3']
+    q['g5'][2] = 7.6
     with pytest.raises(ValueError, match='per-frame q'):
         cs.certain_violations(lo, mask, frozenset({'g5'}))
     q['g4'][3], hi['g4'][3] = 0.11, 0.12                   # L197: a so_do G4 violates by q as G2, G3, G5
@@ -2138,12 +2141,15 @@ def test_score_json_has_car_pose_version():
 
 
 def test_code_23_11_q_so_do_of_defined_frames_only():
-    """SD1-1 (Codex 24/11): q_so_do is the largest q on the defined frames (q, lo, hi finite) of each domain; an
-    undefined frame keeps its q as a diagnostic only."""
+    """SD1-1 (Codex 24/11), O1 v11.49 rule 2b step 1: q_so_do is the largest q on the defined frames (q finite;
+    lo, hi not finite reported only) of each domain; a frame with q not finite is undefined."""
     q = np.array([7.0, 8.0, 6.0])
-    lo, hi = np.array([6.0, 7.0, 5.0]), np.array([7.5, np.inf, 6.5])          # frame 1 undefined (hi not finite)
+    lo, hi = np.array([6.0, 7.0, 5.0]), np.array([7.5, np.inf, 6.5])          # frame 1 defined (q finite)
     per = {'g5': (q, lo, hi)}
     out = cs.q_so_do_of(per, np.array([True, True, False]), np.ones(3, bool), ['g5'])
-    assert out == {'g5': dict(nut=None, q=7.0, q_chung=7.0)}
+    assert out == {'g5': dict(nut=None, q=8.0, q_chung=8.0)}
     out = cs.q_so_do_of(per, np.array([False, True, False]), np.array([False, True, False]), ['g5'])
+    assert out == {'g5': dict(nut=None, q=8.0, q_chung=8.0)}
+    q2 = np.array([7.0, np.nan, 6.0])                                         # frame 1 undefined (q not finite)
+    out = cs.q_so_do_of({'g5': (q2, lo, hi)}, np.array([False, True, False]), np.array([False, True, False]), ['g5'])
     assert out == {'g5': dict(nut=None, q=None, q_chung=None)}

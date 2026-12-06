@@ -1032,16 +1032,15 @@ def yaw_bounds(t_log, psi_cam, wz, speed, t0, hs, level, log_path, t_end, mode='
 def certain_violations(lo, mask, so_do=frozenset(), q=None, hi=None):
     """Conditions G2-G5 with a violation on the frames of mask (R2V-4): a finite lo_k above the threshold; for a
     condition of so_do (rule 2b decided by the measured value, CODE 23/11, Liam "duyệt bảng luật mới"; report only and
-    not looked at before) q_k above it on a DEFINED frame (lo_k and hi_k finite: SD1-1, Codex 24/11; a frame that is
-    not defined keeps its q only as a diagnostic). q, hi: the per-frame q and hi of every condition, needed with
-    so_do."""
+    not looked at before) q_k above it on a DEFINED frame (O1 v11.49 rule 2b step 1, Liam 04/12: q_k finite; lo_k, hi_k
+    not finite are reported only. Before v11.49: lo_k and hi_k finite too, SD1-1, Codex 24/11). q, hi: the per-frame q
+    and hi of every condition, needed with so_do (hi is no longer read)."""
     if so_do and (q is None or hi is None):
         raise ValueError('certain_violations: so_do needs the per-frame q and hi')
     v = {}
     for c in o1_gate.MEASURED:
         if c in so_do:
-            qc = np.where(np.isfinite(lo[c]) & np.isfinite(hi[c]), q[c], np.nan)
-            v[c] = qc[mask]
+            v[c] = np.asarray(q[c], dtype=float)[mask]         # O1 v11.49 step 1: defined = q_k finite
         else:
             v[c] = lo[c][mask]
     return [c for c in o1_gate.MEASURED if bool(np.any(np.isfinite(v[c]) & (v[c] > o1_gate.THRESHOLDS[c])))]
@@ -1049,12 +1048,12 @@ def certain_violations(lo, mask, so_do=frozenset(), q=None, hi=None):
 
 def q_so_do_of(per, dom_common, dom_union, so_do) -> dict:
     """SD1-1 (Codex 24/11; CODE 23/11 point (4)): q_so_do {nut: null, q, q_chung} of each so_do condition, the
-    largest q on the DEFINED frames (q, lo, hi finite) of the union and of the common domain; null when no frame of
-    that domain is defined."""
+    largest q on the DEFINED frames of the union and of the common domain (O1 v11.49 rule 2b step 1, Liam 04/12: q
+    finite; before v11.49 q, lo, hi finite); null when no frame of that domain is defined."""
     out = {}
     for c in so_do:
         q, lo, hi = per[c]
-        ok = np.isfinite(q) & np.isfinite(lo) & np.isfinite(hi)
+        ok = np.isfinite(q)
 
         def top(m):
             v = q[m & ok]
@@ -1064,16 +1063,19 @@ def q_so_do_of(per, dom_common, dom_union, so_do) -> dict:
 
 
 # ---------------------------------------------------------------- gate
-def build_gate(per, dom_common, dom_union, lane, u_t, hs, g1, note):
+def build_gate(per, dom_common, dom_union, lane, u_t, hs, g1, note, so_do=frozenset()):
     """gate_v3 block in the B81-3 floor format (rq3_log.validate_gate 'HW'), every condition by its three branches
-    (gate_v3.2); the so_do conditions are applied on it by gate_c8.apply_so_do (score())."""
+    (gate_v3.2); the so_do conditions are applied on it by gate_c8.apply_so_do (score()). A condition of so_do takes
+    its numbers from gate_c8.aggregate_q (O1 v11.49 rule 2b step 1: n_undef counts the frames whose q is not finite;
+    its three-branch state is unchanged), the others from o1_gate.aggregate as before."""
     vmax, wzmax = lane.cmd_max
     g = dict(g1=g1)
     for c in o1_gate.MEASURED:
         q, lo, hi = per[c]
         thr = o1_gate.THRESHOLDS[c]
-        ac = o1_gate.aggregate(q[dom_common], lo[dom_common], hi[dom_common], thr)
-        au = o1_gate.aggregate(q[dom_union], lo[dom_union], hi[dom_union], thr)
+        agg = gate_c8.aggregate_q if c in so_do else o1_gate.aggregate
+        ac = agg(q[dom_common], lo[dom_common], hi[dom_common], thr)
+        au = agg(q[dom_union], lo[dom_union], hi[dom_union], thr)
         st = rq3_log.cond_state2(ac['lo'], au['lo'], au['hi'], au['n_undef'], thr)
         g[c] = dict({k: au[k] for k in ('q', 'lo', 'hi', 'n_undef', 'n_frames', 'ratio')}, threshold=thr, state=st,
                     chung={k: ac[k] for k in ('q', 'lo', 'hi', 'n_undef')})
@@ -2333,7 +2335,7 @@ def score(frames, esp32_path, task, hs, offset_s=None, offset_reason='', k_start
             reasons.append(f'loi theo doi tai t = {out["t_first_track_err"]:.3f} s')
     note = (('relative frame J v6 (CAM v5); ' if R is not None else '') + f'camera O1 v11.28; constants {hs["trang_thai"]} ({hs["file"]}); U_t = {u_t * 1e3:.1f} ms; '
             f'yaw check {"on" if yaw["compared"] else "off: " + yaw["reason"]}')
-    gate = build_gate(per, dom_c, dom_u, lane, u_t, hs, g1, note)
+    gate = build_gate(per, dom_c, dom_u, lane, u_t, hs, g1, note, frozenset(so_do) if sd_sha else frozenset())
     if sd_sha:
         gate = gate_c8.apply_so_do(gate, so_do, task, sd_sha, q_so_do=q_so_do_of(per, dom_c, dom_u, sorted(so_do)))
     # C8b v4 3 (CODE 17/11, interface 1): per frame its camera time (the key that joins a frame across the nodes of
