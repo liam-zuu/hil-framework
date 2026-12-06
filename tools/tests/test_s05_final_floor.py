@@ -1200,3 +1200,30 @@ def test_l4_kc2_3_retro_run_keeps_its_place(tmp_path, monkeypatch, capsys):
     errors += plan.route_problems(plan_rows, rows, item_of, str(f.root), stopped)
     assert errors == []
     assert state['4'] != 'done'
+
+
+def test_table_reads_each_floor_final_score_by_sha(tmp_path):
+    """S05 v3.67 4.3, 6.3: the final table reads a floor final run's primary score by its gate_json_sha256, whether it
+    came from the fast path (nhanh/cham/mot_nut/nut.json) or the full chain (another name); one --score-name cannot
+    name both. Other rows keep the --score-name file (a tune row with a wrong name is still refused)."""
+    fast_name = 'nhanh/cham/mot_nut/nut.json'
+
+    def run_dir(name, file_name, body):
+        d = tmp_path / name
+        (d / file_name).parent.mkdir(parents=True, exist_ok=True)
+        (d / file_name).write_text(json.dumps(body))
+        return d, R.sha256_file(str(d / file_name))
+
+    d_fast, sha_fast = run_dir('fast', fast_name, dict(src='fast', t_end_union=5.0, t0_log_us=1))
+    d_full, sha_full = run_dir('full', 'score.json', dict(src='full', t_end_union=6.0, t0_log_us=2))
+    row = dict(platform='HW', stage='final', run_outcome='dat')
+    assert table.read_run_score(dict(row, run_uid='S:1', results_dir=str(d_fast), gate_json_sha256=sha_fast),
+                                str(tmp_path), fast_name)['src'] == 'fast'
+    assert table.read_run_score(dict(row, run_uid='S:2', results_dir=str(d_full), gate_json_sha256=sha_full),
+                                str(tmp_path), fast_name)['src'] == 'full'
+    with pytest.raises((R.LogError, ValueError)):     # no file with that SHA under the run folder
+        table.read_run_score(dict(row, run_uid='S:3', results_dir=str(d_full), gate_json_sha256='0' * 64),
+                             str(tmp_path), fast_name)
+    with pytest.raises(ValueError, match='SHA-256 differs'):     # a tune row: unchanged
+        table.read_run_score(dict(row, stage='confirm', run_uid='S:4', results_dir=str(d_fast),
+                                  gate_json_sha256=sha_full), str(tmp_path), fast_name)

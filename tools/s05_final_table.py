@@ -464,6 +464,12 @@ def read_run_score(row, dataset, score_name):
     if (row.get('platform') == 'HIL' and row.get('run_outcome') == 'hong_he_do'
             and not rl._same_file(p, row.get('gate_json_sha256'))):
         p = rl.h0_file(row, dataset)
+    # S05 v3.67 4.3 (1)-(5), 6.3: a floor final run takes its primary number from the fast path (nhanh/cham/mot_nut/
+    # nut.json) or the full chain (another file), so one --score-name cannot name both. The file of a floor final run
+    # is the one under its results_dir whose SHA-256 is gate_json_sha256 of the row (rq3_log.h0_file, C9D-1).
+    if (row.get('platform') == 'HW' and row.get('stage') == 'final'
+            and not rl._same_file(p, row.get('gate_json_sha256'))):
+        p = rl.h0_file(row, dataset)
     score, sha = rl.read_json_sha(p, f'{uid}: score')
     if sha != row.get('gate_json_sha256'):
         raise ValueError(f'{uid}: {p} SHA-256 differs from gate_json_sha256')
