@@ -71,6 +71,8 @@ NO_ZERO = 'không về 0 trong cửa sổ'
 WITHIN, OVER = 'trong cận ước', 'vượt cận ước'
 INVALID, MISSING, UNCERTAIN = 'hỏng do hệ đo', 'không thu đủ lượt', 'chưa kết luận'
 CONTROLLERS = ('PID', 'LADRC')
+CAMPAIGN_ESP32 = 'f8bd538'
+CAMPAIGN_ENV = ('esp32-s3-devkitc-1', 'ladrc')
 CASES = ('nen', 'ibus_loss')
 PI_DIR = '~/s07_p4'
 
@@ -158,6 +160,10 @@ def plan(a):
     for sha in (a.esp32_sha, a.h7_sha, a.pi_sha):
         if not re.fullmatch(r'[0-9a-fA-F]{7,40}', sha):
             raise ValueError(f'expected Git SHA, got {sha!r}')
+    # S7C2-4: P4 runs the campaign binary f8bd538 with the campaign env of each controller (luật chung 3)
+    if not a.esp32_sha.lower().startswith(CAMPAIGN_ESP32) or (a.env_pid, a.env_ladrc) != CAMPAIGN_ENV:
+        raise ValueError(f'P4 needs ESP32 {CAMPAIGN_ESP32} env {CAMPAIGN_ENV}, got {a.esp32_sha} '
+                         f'{(a.env_pid, a.env_ladrc)}')
     a.out.mkdir(parents=True, exist_ok=True)
     schedule = a.out / 'ibus_loss.csv'
     schedule.write_bytes(SCHEDULE.encode())
@@ -236,11 +242,13 @@ def electrical(mosi, miso, send, run, stop, case):
     # First observation of the final all-zero suffix (an intermediate zero is insufficient).
     candidate = None
     gap_after = None
+    before = None          # S7C2-1: last valid reply with a non-zero duty before the final zero run
     if len(zero) and zero[-1]:
         nz = np.flatnonzero(~zero)
         i = int(nz[-1]+1) if len(nz) else 0
         candidate = int(kw[i])
         gap_after = max_gap(send, send[candidate], send[end], kw[i:])
+        before = int(kw[i-1]) if i > 0 else start
     sufficient = (gap_after if gap_after is not None else gap) <= PWM_TIMEOUT_MS
     t1 = candidate if sufficient and t0 is not None else None
     # The first four MOSI int16 are signed wheel speeds. All eight bytes zero
@@ -250,7 +258,9 @@ def electrical(mosi, miso, send, run, stop, case):
     return dict(bit_window_ok=bit_ok, t0_step=t0, t0_send_ns=int(send[t0]) if t0 is not None else None,
                 candidate_zero_step=candidate, t1_step=t1, t1_send_ns=int(send[t1]) if t1 is not None else None,
                 L_ms=float((send[t1]-send[t0])/1e6) if t1 is not None else None,
-                initial_duty_ok=bool(pre.any() and np.all(duty[pre] != 0)),
+                L_lo_ms=float((send[before]-send[t0])/1e6) if t1 is not None else None,
+                initial_duty_ok=bool(pre.any() and np.all(duty[pre] != 0)
+                                     and max_gap(send, pre_ns, send[start], steps[pre]) <= PWM_TIMEOUT_MS),
                 initial_valid_replies=int(pre.sum()), window_replies=len(kw),
                 max_valid_age_frames=age, max_seen_age_frames=seen, window_gap_ms=gap,
                 gap_after_t1_ms=gap_after if t0 is not None else None, sufficient=sufficient,
@@ -259,14 +269,29 @@ def electrical(mosi, miso, send, run, stop, case):
                 plant_zero_in_window=(plant < end) if plant is not None else None)
 
 
-def rs4_usable(edge):
+def map_s07(frames, esp_path, first_active_period):
     """S07 luật chung 8: the RS-4 interval is the clock error band (it widens L_max_lo/hi and the 1 s window of
-    delta_tick). A refusal only because the bracket is wider than hil_edge_map.BRACKET_MAX_STEPS (an O1 validity
-    cap, Liam 13/11) keeps the interval (CODE_S07 06/12; A-W1 starts with 2 s of wz 0, a looser PWM-side fit).
-    Any other refusal leaves the clock unknown."""
-    if edge['ok']:
-        return True
-    return str(edge.get('reason') or '').startswith('bracket ') and 'edge_step' in edge
+    delta_tick). hil_edge_map.BRACKET_MAX_STEPS is an O1 validity cap (Liam 13/11); A-W1 starts with 2 s of wz 0,
+    a looser PWM-side fit. When the first fit is refused for its width only, fit again with the cap lifted, so
+    every other RS-4 check (PWM cross-check, both lag bounds) still applies (S7C2-3, CODE_S07 06/12)."""
+    edge = hil_edge_map.map_run(frames, esp_path, first_active_period=first_active_period)
+    edge['s07_usable'], edge['s07_over_cap'] = bool(edge['ok']), False
+    if not edge['ok'] and str(edge.get('reason') or '').startswith('bracket '):
+        cap = hil_edge_map.BRACKET_MAX_STEPS
+        hil_edge_map.BRACKET_MAX_STEPS = float('inf')
+        try:
+            wide = hil_edge_map.map_run(frames, esp_path, first_active_period=first_active_period)
+        finally:
+            hil_edge_map.BRACKET_MAX_STEPS = cap
+        if wide['ok']:
+            edge = dict(wide, ok=False, reason=edge['reason'], s07_usable=True, s07_over_cap=True)
+        else:
+            edge['reason'] += '; cap lifted: ' + str(wide['reason'])
+    return edge
+
+
+def rs4_usable(edge):
+    return bool(edge.get('s07_usable', edge['ok']))
 
 
 def esp_metrics(esp, edge, start, end, mosi, descriptive):
@@ -286,7 +311,7 @@ def esp_metrics(esp, edge, start, end, mosi, descriptive):
     swa_end = start + int(swa_off[0]) if len(swa_off) else len(mosi)
     swa_end_us = t + (swa_end-start)*period
     u = edge['u_t_s'] * 1e6
-    pre = (t-100_000 <= ts) & (ts < t)
+    pre = (t-u-100_000 <= ts) & (ts < t+u)       # S7C2-2: union of the possible windows
     # Consecutive log rows, both with motors on. Filtering on motor first could bridge an off interval.
     tick = np.diff(ts) / 1000
     pairs = (motor[:-1] == 1) & (motor[1:] == 1)
@@ -345,7 +370,7 @@ def measure(mosi, miso, send, run, stop, esp, edge, case, descriptive=False):
         verdict = NO_ZERO
     elif r['L_ms'] <= r['L_max_lo_ms']:
         verdict = WITHIN
-    elif r['L_ms'] > r['L_max_hi_ms']:
+    elif r['L_lo_ms'] > r['L_max_hi_ms']:
         verdict = OVER
     else:
         verdict = UNCERTAIN
@@ -452,7 +477,7 @@ def score_attempt(folder, session, rec, summary, row, manifest, schedule):
         expected = fault_schedule.rows_as_json(fault_schedule.parse(SCHEDULE)) if row['case'] == 'ibus_loss' else []
         if actual != expected or bool(faults) != bool(expected):
             raise ValueError(f'{name}: fault manifest differs from --adhoc case')
-    edge = hil_edge_map.map_run(str(frames), str(esp_path), first_active_period=row['case'] == 'ibus_loss')
+    edge = map_s07(str(frames), str(esp_path), row['case'] == 'ibus_loss')
     r = measure(mosi, miso, send, phases['RUN'], phases['STOPPING'], esp, edge, row['case'],
                 descriptive=manifest is None)
     h7, lines = h7_evidence(folder, session, rec, summary)
@@ -470,6 +495,9 @@ def score_attempt(folder, session, rec, summary, row, manifest, schedule):
         issues.append(f'L50 bench_summary: {counts}')
     if h7.get('stuck_rise') or (manifest is not None and h7.get('stuck_rise') is None):
         issues.append(f'H7 SPIfix stuck rise={h7.get("stuck_rise")}')
+    if manifest is not None and row['case'] == 'ibus_loss' and not lines:
+        # S7C2-11: P4 section 2 needs the ibusoff line of the H7 log of this run, not only bench_summary
+        issues.append('không có dòng ibusoff trong log H7 thô của lượt (chỉ có bench_summary)')
     try:
         c7.check_h7_ibus(dict(name=name, faults=faults), h7)
         if bool(faults) != (row['case'] == 'ibus_loss'):
