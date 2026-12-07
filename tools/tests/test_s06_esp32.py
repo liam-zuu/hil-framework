@@ -581,3 +581,13 @@ def test_s6t8_15_imu_loss_windows_and_gap_only_report(tmp_path):
     assert res["status"] == "pass", [i for i in res["items"] if not i["ok"]]
     assert chk.main([d, "--out", str(tmp_path / "a")]) == 1
     assert chk.main([d, "--imu-loss", "--out", str(tmp_path / "b")]) == 0
+
+
+def test_s6t8_r2_3_imu_loss_print_info(tmp_path, capsys):
+    """S6T8-R2-3 (Sol vòng 2): lượt --imu-loss có mục 'info' không đạt -> báo in [CHỈ BÁO], không
+    in [KHÔNG] cho các mục imu_* (6bf979e: mọi mục hỏng đều in [KHÔNG])."""
+    d = make_run(tmp_path, drop_imu=(T0 + 1_500_000, T0 + 2_500_000))
+    assert chk.main([d, "--imu-loss"]) == 0
+    out = capsys.readouterr().out
+    assert "  [CHỈ BÁO] imu_gyro_windows" in out
+    assert "  [KHÔNG] imu_" not in out

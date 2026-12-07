@@ -735,6 +735,7 @@ def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx', shift_time='t_r
         cbs = cb_by_j.get(id(j), []) if j is not None else []
         r['esp32_cb'] = any(i['applied'] == 1 for i in cbs)
         r['esp32_t_us'] = j['t_us'] if j is not None else None
+        r['esp32_queued'] = j['queued'] if j is not None else None   # S6T8-7 (a): bằng chứng tầng 1 DUT bỏ
         r['scored'] = inside_h7(r)
     sc = [r for r in h7 if r['scored']]
     matched = sum(1 for r in sc if r['esp32_spi'])

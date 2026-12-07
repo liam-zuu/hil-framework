@@ -546,7 +546,9 @@ def write_outputs(out_dir, res, ev, imu):
 def print_report(res):
     print(f"Lượt: {res['run_dir']}")
     for i in res["items"]:
-        print(f"  [{'ĐẠT' if i['ok'] else 'KHÔNG'}] {i['item']}: {i['value']}  ({i['limit']})")
+        # S6T8-R2-3 (Sol vòng 2): mục category 'info' không đạt là CHỈ BÁO, không phải KHÔNG
+        nhan = 'ĐẠT' if i['ok'] else ('CHỈ BÁO' if i.get('category') == 'info' else 'KHÔNG')
+        print(f"  [{nhan}] {i['item']}: {i['value']}  ({i['limit']})")
     imu = res.get("imu")
     if imu:
         print("  IMU theo loại (ở cổng SPI / tới callback / bị ghi đè):")

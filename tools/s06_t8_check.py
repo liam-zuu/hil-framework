@@ -46,11 +46,32 @@ Sửa theo Sol vòng 1/2 (07/12, S6T8-1..20; Liam 07/12 ở CODE_S06 "Cho sửa 
   * S6T8-16 .. 20: shift x256 theo giờ Pi khi có clock (bộ giải), mốc (2) đủ khoảng, `--run` tới bộ giải,
     mã 2 không in `#ket_qua` (CB1), lệnh plan, cột idx mọi CSV.
 
+Sửa theo Sol vòng 2/2 (07/12, vòng 3 hẹp):
+  * S6T8-2: phục hồi encoder xét khoảng bất định của lần đổi count — cạnh có khoảng chứa B hay T
+    -> chua_ket_luan (§4); không còn lấy lần đọc đầu trọn sau B làm gốc.
+  * S6T8-3 (quyết #3): bánh của ca IMU chấm T3b trên CHÍNH đoạn bơm [k_on; k_off].
+  * S6T8-4: trước bơm đếm |Δcount| RÒNG của mọi cửa sổ trượt 20 ms (đổi qua lại không tính là quay).
+  * S6T8-7 (C1-5, quyết #17): report tới cổng SPI mà không callback LUÔN thieu_bang_chung — mất
+    sau cổng thuộc DUT, thiếu bằng chứng đầu-cuối; dut_flags + bằng chứng bộ đếm DUT (J queued=0,
+    imu_drop_run của #run_end, đếm dòng S so mốc trước START cùng lần khởi động).
+  * S6T8-8: độ phủ V4-3 cắt ở biên đoạn mở rộng (chuỗi kết thúc tại frame đầu đoạn mở rộng kế).
+  * S6T8-9: r·u_căn ≤ q áp cả delay và gyro (spec dòng 132).
+  * S6T8-10: s_ev_send_err/đếm DUT so với dòng S mốc TRƯỚC #run_start cùng lần khởi động (mốc = lần
+    cuối giờ ESP32 tụt > 1 s); #uart_fail đếm trong lần khởi động đang đo; §4.3 điều 3 (hở timestamp
+    DATA ≤ 20 ms) vi phạm -> khong_du_dieu_kien (mã 3, không phải mất dữ liệu).
+  * S6T8-11: clock.json có affine nhưng thiếu δ không còn mã 2; không đồng hồ thì mọi kết luận qua
+    ghép ESP32 ↔ H7 chỉ là thiếu bằng chứng (TBC/điều kiện), không phải lỗi sản phẩm.
+  * S6T8-14 (quyết #5): cửa sổ 1 s phục hồi CHUNG từ callback đầu muộn nhất của ba loại report.
+  * S6T8-17: mốc (2) cộng res_max_us của đoạn khớp f_H7 (§4.1).
+  * S6T8-R2-1: đầu phải lát thông lượng cuối không đếm thêm (mọi lát nửa mở [s; s + 1 s)).
+  * S6T8-R2-2: --step-log/--esp32-data phải là của đúng lượt (mã 2 khi nhầm file) — step log:
+    giờ monotonic + argv --frame-log (tên lượt) + argv --faults = manifest faults.file (lịch có SHA).
+
 Mã thoát (bảng mã kết quả): 0 mọi ca đếm được `dat` và có >= 1 ca; 1 có `khong_dat` (ca hay cấp lượt)
 hoặc mất dữ liệu đo (Z19); 3 còn lại (lý do trong s06_stream.REASONS); 2 lỗi đầu vào (CB1: không in `#ket_qua`).
 
 Chạy:
-  python tools/s06_t8_check.py enc --frames frames/T8_enc/frames.npz --esp32-events pi/T8_enc_esp/esp32_events.txt \
+  python tools/s06_t8_check.py enc --frames frames/T8_enc_frames.npz --esp32-events pi/T8_enc_esp/esp32_events.txt \
       --esp32-data pi/T8_enc_esp/esp32_data.txt --clock-json cham/T8_enc/clock.json --faults .t8/plan/T8_enc.csv \
       --step-log pi/T8_enc_steps.csv --out .t8/real/enc
 """
@@ -178,7 +199,15 @@ def load_ctx(a):
     """Đọc chung của mọi lệnh chấm: clock.json (affine + delta_sync, chống nhầm file), frames.npz +
     manifest, mốc lượt, decode, ghép callback -> frame nguồn (t4v.score_callbacks), dòng E và các
     luồng. InputError -> mã 2; RunProblem -> đường riêng của stm."""
+    # S6T8-11 (a) (Sol vòng 2): clock.json có affine nhưng delta_sync_us null không được làm mã 2 —
+    # tạm đặt nan để apply_clock_json không báo thiếu δ, trả lại `given`; δ của clock.json (nếu có)
+    # lấy lại bên dưới sau khi đọc file
+    given = getattr(a, 'delta_sync_us', None)
+    if given is None:
+        a.delta_sync_us = math.nan
     err = stm.apply_clock_json(a, a.frames, a.esp32_events)
+    if given is None:
+        a.delta_sync_us = None
     if err:
         raise InputError(err)
     ctx = dict(args=a)
@@ -226,6 +255,8 @@ def load_ctx(a):
             r['d_us'] = r['t_pi_us'] - ctx['t_send'][r['src_frame']]
         else:
             r['d_us'] = None
+    if given is None and ctx['clock'] is not None and ctx['clock'].get('delta_sync_us') is not None:
+        a.delta_sync_us = float(ctx['clock']['delta_sync_us'])   # S6T8-11 (a)
     ctx['delta'] = None
     c = ctx['clock']
     if c is not None and c.get('ma') == 3:       # TS-1, TS-2: đồng bộ chưa kết luận
@@ -240,6 +271,7 @@ def load_ctx(a):
     # S6T8-11: luật thời gian chỉ chấm khi có cả phép quy giờ ESP32 -> Pi và cận δ
     ctx['timed'] = ctx['has_clock'] and ctx['delta'] is not None
     ctx['reasons'] = []
+    ctx['dut_flags'] = []                        # S6T8-7 (C1-5): cờ DUT của ca, vào summary
     return ctx
 
 
@@ -388,28 +420,64 @@ def wheel_sub(ctx, run, case, wheels, k0, k1):
     return subs, nums
 
 
+def _stall_pairs(tb, a, b, win):
+    """S6T8-4 (Sol vòng 2): mọi cặp (ia, ib) khác nhau khi s chạy miền [a; b − win] — ia(s) = lần đọc đầu
+    có tb ≥ s, ib(s) = lần đọc đầu có tb ≥ s + win, Δ = c[ib] − c[ia]. Với s ∈ (tb[i−1]; tb[i]] thì
+    ia = i; ib chạy từ lần đọc đầu có tb > tb[i−1] + win (hay ≥ a + win ở mép trái miền) tới lần đọc đầu
+    có tb ≥ min(tb[i], b − win) + win. Khoảng cách các lần đọc tính trên tb (đồng hồ ESP32): δ chỉ áp ở
+    hai mép miền bởi lời gọi."""
+    n = len(tb)
+    i_first = bisect.bisect_left(tb, a)
+    pairs = []
+    for i in range(i_first, n):
+        if i > 0 and tb[i - 1] >= b - win:
+            break                                       # (tb[i−1]; tb[i]] không còn điểm nào ≤ b − win
+        j_min = bisect.bisect_left(tb, a + win) if i == i_first \
+            else bisect.bisect_right(tb, tb[i - 1] + win)
+        j_max = bisect.bisect_left(tb, min(tb[i], b - win) + win)
+        for j in range(j_min, min(j_max, n - 1) + 1):
+            pairs.append((i, j))
+    return pairs
+
+
 def stall_verdict(tb, ta, c, lo, hi, d, win=ENC_WIN_US):
-    """S6T8-4, Z14 "|Δcount| ≥ 1 trong MỌI cửa sổ 20 ms" của [lo; hi] (cửa sổ trượt). Một lần count đổi
-    giữa hai lần đọc liền nhau i, i+1 nằm trong (t_before_i − δ; t_after_(i+1) + δ). Đạt chắc khi khoảng
-    LỚN NHẤT có thể giữa hai lần đổi liền nhau (tính cả hai mép lo, hi, chỉ dùng lần đổi nằm trọn trong
-    [lo; hi]) ≤ 20 ms; không đạt chắc khi khoảng NHỎ NHẤT có thể > 20 ms (có cửa sổ 20 ms chắc chắn không
-    đổi); còn lại chưa kết luận (§4). None khi lần đọc không phủ [lo; hi]."""
-    i0 = max(0, bisect.bisect_left(tb, lo - win) - 1)
-    i1 = min(len(tb), bisect.bisect_right(tb, hi + win) + 1)
-    if i1 - i0 < 2 or tb[i0] - d > lo or ta[i1 - 1] + d < hi:
+    """S6T8-4, Z14 "|Δcount| ≥ 1 trong MỌI cửa sổ 20 ms" của [lo; hi] (cửa sổ trượt [s; s + win]):
+    đếm |Δcount| RÒNG giữa lần đọc đầu trong cửa sổ và lần đọc đầu sau cửa sổ — count đổi qua lại
+    (ví dụ nhấp nhô ±1 mỗi lần đọc) không tính là bánh quay. Có cặp Δ = 0 trên miền co [lo + δ; hi − δ]
+    -> khong_dat; không cặp Δ = 0 trên miền nở [lo − δ; hi + δ] -> dat; còn lại chua_ket_luan (§4).
+    None khi lần đọc không phủ (không có lần đọc tb ≤ lo − δ hay không có lần đọc tb ≥ hi + δ)."""
+    n = len(tb)
+    if not n or not bisect.bisect_right(tb, lo - d) or bisect.bisect_left(tb, hi + d) >= n:
         return None
-    ch = [(tb[i] - d, ta[i + 1] + d) for i in range(i0, i1 - 1) if int(c[i + 1]) != int(c[i])]
-    inner = [x for x in ch if x[0] >= lo and x[1] <= hi]
-    if inner:
-        g_max = max([inner[0][1] - lo, hi - inner[-1][0]]
-                    + [b[1] - a[0] for a, b in zip(inner, inner[1:])])
-        if g_max <= win:
-            return DAT
-    meet = [x for x in ch if x[1] >= lo and x[0] <= hi]
-    if not meet:
-        return KDAT
-    g_min = max([meet[0][0] - lo, hi - meet[-1][1]] + [b[0] - a[1] for a, b in zip(meet, meet[1:])])
-    return KDAT if g_min > win else CKL
+    for i, j in _stall_pairs(tb, lo + d, hi - d, win):
+        if int(c[j]) == int(c[i]):
+            return KDAT
+    for i, j in _stall_pairs(tb, lo - d, hi + d, win):
+        if int(c[j]) == int(c[i]):
+            return CKL
+    return DAT
+
+
+def recovery_verdict(tb, ta, c, B, T, d):
+    """S6T8-2 (Sol vòng 2), Z14 "phục hồi |Δcount| ≥ 1 trong ≤ 1 frame + hp + p sau frame hết bơm":
+    thời điểm count đổi giữa hai lần đọc liền nhau i−1, i nằm trong (tb[i−1] − δ; ta[i] + δ) (giờ Pi);
+    B = frame hết bơm, T = hạn phục hồi. p = lần đọc cuối có ta[p] + δ ≤ B, q = lần đọc đầu có
+    tb[q] − δ > T (thiếu -> khong_du_dieu_kien "lần đọc không phủ [B; T]"). Xét mọi lần đổi i trong
+    p+1..q: có lần đổi chắc chắn trong [B; T] (lo ≥ B và hi ≤ T) -> dat; không lần đổi nào có khoảng
+    chạm (B; T] (mọi lần đổi hi ≤ B hoặc lo > T) -> khong_dat "phục hồi trễ / không đổi sau hết bơm
+    trong hạn"; còn lại -> chua_ket_luan (bất định chứa B hoặc T, §4). Trả (kết, ta của lần đổi đầu có
+    hi > B — cho recovery_us/observed_end_us — hay None)."""
+    p = bisect.bisect_right(ta, B - d) - 1
+    q = bisect.bisect_right(tb, T + d)
+    if p < 0 or q >= len(tb):
+        return KDDK, None
+    ch = [(tb[i - 1] - d, ta[i] + d, ta[i]) for i in range(p + 1, q + 1) if int(c[i]) != int(c[i - 1])]
+    t_first = next((x[2] for x in ch if x[1] > B), None)
+    if any(lo >= B and hi <= T for lo, hi, _ in ch):
+        return DAT, t_first
+    if all(hi <= B or lo > T for lo, hi, _ in ch):
+        return KDAT, t_first
+    return CKL, t_first
 
 
 def enc_case(case, ctx, run):
@@ -454,8 +522,8 @@ def enc_case(case, ctx, run):
             subs.append((CKL, 'count đổi trong tập rộng (±δ), đứng trong tập hẹp (§4: bất định chứa ngưỡng)'))
         prev = [i for i in wide if int(c[i, w]) != v0]
         case['observed_start_us'] = float(ta[prev[-1]]) if prev else float(ta[wide[0]])
-    # 3. phục hồi: hp = nửa chu kỳ encoder ở ω_d(k_off); T = hết bơm + 1 ms + hp + p. S6T8-2: count phải
-    #    đổi SAU B: gốc = lần đọc đầu nằm trọn sau B (t_before − δ ≥ B), không phải lần đọc cuối trước B
+    # 3. phục hồi: hp = nửa chu kỳ encoder ở ω_d(k_off); T = hết bơm + 1 ms + hp + p. S6T8-2 (Sol vòng 2):
+    #    chấm theo khoảng bất định của từng lần đổi count — cạnh có khoảng chứa B hay T -> chua_ket_luan.
     wd = float(run.w_d[k_off, w])
     if abs(wd) <= ts.DEADBAND:
         subs.append((KDDK, f'|ω_d(k_off)| = {abs(wd):.4g} rad/s trong deadband: hp không xác định'))
@@ -463,25 +531,15 @@ def enc_case(case, ctx, run):
         hp_us = math.pi / (330.0 * abs(wd)) * 1e6
         T = t2 + 1000.0 + hp_us + P_US
         case['deadline_us'] = float(T - t2)
-        i_ref = bisect.bisect_left(tb, B + d)
-        if i_ref >= len(tb):
-            subs.append((KDDK, 'phục hồi: không lần đọc nào nằm trọn sau frame hết bơm'))
-        else:
-            goc = int(c[i_ref, w])
-            i1 = next((i for i in range(i_ref + 1, len(ta)) if int(c[i, w]) != goc), None)
-            if i1 is None:
-                subs.append((KDAT, 'phục hồi: không lần đọc nào sau hết bơm có count đổi so với lần đọc đầu '
-                             'sau hết bơm (S6T8-2)'))
-            else:
-                case['recovery_us'] = float(ta[i1] - t2)
-                case['observed_end_us'] = float(ta[i1])
-                if ta[i1] + d <= T:
-                    pass
-                elif tb[i1 - 1] - d > T and ta[i_ref] + d <= T:
-                    subs.append((KDAT, f'phục hồi trễ: count chưa đổi sau hết bơm tới lần đọc bắt đầu sau T '
-                                 f'({tb[i1 - 1] - d - T:.0f} µs quá hạn)'))
-                else:
-                    subs.append((CKL, 'phục hồi: bất định δ chứa hạn T (§4)'))
+        v, t_ch = recovery_verdict(tb, ta, c[:, w], B, T, d)
+        case['recovery_us'] = float(t_ch - t2) if t_ch is not None else None
+        case['observed_end_us'] = float(t_ch) if t_ch is not None else None
+        if v == KDDK:
+            subs.append((KDDK, 'phục hồi: lần đọc không phủ [B; T]'))
+        elif v == KDAT:
+            subs.append((KDAT, 'phục hồi trễ / không đổi sau hết bơm trong hạn'))
+        elif v == CKL:
+            subs.append((CKL, 'phục hồi: thời điểm đổi bất định chứa B hoặc T (§4)'))
     # 4. ba bánh không bơm đúng theo T3b trên CÙNG đoạn [frame bơm; frame hết bơm] (Z14, S6T8-3)
     s4, nums = wheel_sub(ctx, run, case, [x for x in range(4) if x != w], k_on, k_off)
     subs += s4
@@ -579,8 +637,12 @@ def imu_loss_case(case, ctx, run):
     bad_src = [r for r in ctx['cb_rows'] if r.get('src_frame') is not None and k_on < r['src_frame'] < k_off]
     if bad_src:
         r0 = bad_src[0]
-        subs.append((KDAT, f'{len(bad_src)} callback ESP32 có frame nguồn trong (k_on; k_off) (dựng trong lúc '
-                     f'bơm; đầu: {r0["kind"]} src={r0["src_frame"]})'))
+        txt = (f'{len(bad_src)} callback ESP32 có frame nguồn trong (k_on; k_off) (dựng trong lúc '
+               f'bơm; đầu: {r0["kind"]} src={r0["src_frame"]})')
+        # S6T8-11 (Sol vòng 2): không đồng hồ thì danh tính callback ↔ report không chứng minh được
+        subs.append((TBC if not ctx['has_clock'] else KDAT,
+                     txt + (' (S6T8-11: không có đồng hồ ESP32 → Pi, chỉ là thiếu bằng chứng)'
+                            if not ctx['has_clock'] else '')))
     miss = ctx.get('h7_miss')
     if not ctx['timed']:
         subs.append((TBC, NO_TIME))
@@ -630,9 +692,10 @@ def imu_loss_case(case, ctx, run):
             r0 = edge_in[0]
             subs.append((CKL, f'{len(edge_in)} callback sát biên [t1 + T5; hết bơm] (δ) '
                          f'(đầu: {r0["kind"]} t_pi−t1 = {r0["t_pi_us"] - t1:.0f} µs)'))
-        # 4. phục hồi: callback đầu có frame nguồn ≥ k_off của mỗi loại ≤ t_off + T5; rồi thông lượng T4 1 s
-        #    của loại đó từ callback đầu của chính nó (CẦN QUYẾT #5: cách đặt cửa sổ 1 s phục hồi)
-        firsts, tput = {}, {}
+        # 4. phục hồi: callback đầu có frame nguồn ≥ k_off của mỗi loại ≤ t_off + T5; rồi thông lượng T4
+        #    của CẢ BA loại trong cửa sổ 1 s CHUNG từ callback đầu muộn nhất (quyết #5, Sol vòng 2 S6T8-14:
+        #    một loại nối lại sớm hơn thì cửa sổ của nó không được phép kéo dài trước mốc chung)
+        firsts = {}
         for kind in KINDS3:
             aft = [r['t_pi_us'] for r in cb if r['kind'] == kind and r['src_frame'] >= k_off]
             firsts[kind] = min(aft) if aft else None
@@ -647,11 +710,15 @@ def imu_loss_case(case, ctx, run):
                              f'{firsts[kind] - t_off:.0f} µs > {T5_US:.0f} µs'))
             else:
                 subs.append((CKL, f'phục hồi {kind}: δ chứa hạn t_off + T5'))
-            ok_t, det_t = throughput_t4(ctx['j_pi'], firsts[kind], firsts[kind] + 1_000_000.0, (kind,))
-            tput[kind] = det_t
+        if all(firsts[k] is not None for k in KINDS3):
+            t_r = max(firsts.values())
+            ok_t, det_t = throughput_t4(ctx['j_pi'], t_r, t_r + 1_000_000.0)
+            case['recovery_tput'] = dict(t_r_us=t_r, det=det_t)
             if not ok_t:
-                subs.append((KDAT, f'phục hồi: thông lượng T4 {kind} trong 1 s từ callback đầu không đạt {det_t}'))
-        case['recovery_tput'] = tput
+                subs.append((KDAT, f'phục hồi: thông lượng T4 trong 1 s chung từ callback đầu muộn nhất '
+                             f'(t_off + {t_r - t_off:.0f} µs) không đạt {det_t} (S6T8-14)'))
+        else:
+            case['recovery_tput'] = None
         case['observed_end_us'] = min((t for t in firsts.values() if t is not None), default=None)
     # 5. HOLD_ON/OFF (bản ghi 0x31/0x32) đã ghép theo nf (assign_holds); đúng 1 mỗi đầu cửa sổ;
     #    ΔCYC = cyc_full(ghi) − cyc callback SPI1 của frame k ∈ [0; 1100/b] (TS-7, TS-9; TIM6 100 µs)
@@ -727,40 +794,73 @@ def imu_loss_case(case, ctx, run):
         if not mine or not segs:
             continue
         pkt = max(mine, key=lambda r: r['cyc_full'])
-        b, _ = seg_b(segs, pkt['cyc_full'])
+        b, seg = seg_b(segs, pkt['cyc_full'])
+        res = seg.get('res_max_us') or 0.0      # S6T8-17 (§4.1): cộng phần dư khớp f_H7 của đoạn
+        case.setdefault('_m2_res', {})[kind] = res
         dt = (pkt['cyc_full'] - fmap[nf_on]['cyc']) * b
-        lo_abs = t_edge + dt - l_us if (t_edge is not None and l_us is not None) else None
-        hi_abs = t_send[k_on + 2] + dt if (t_edge is not None and answered) else None
+        lo_abs = t_edge + dt - l_us - res if (t_edge is not None and l_us is not None) else None
+        hi_abs = t_send[k_on + 2] + dt + res if (t_edge is not None and answered) else None
         case[f'm2_{kind}_lo_us'] = lo_abs - t1 if lo_abs is not None else None
         case[f'm2_{kind}_hi_us'] = hi_abs - t1 if hi_abs is not None else None
         m3 = case.get(f'last_cb_{kind}_us')
         if m3 is not None:
             case[f'm3_m2_{kind}_lo_us'] = (m3 - d) - hi_abs if hi_abs is not None else None
             case[f'm3_m2_{kind}_hi_us'] = (m3 + d) - lo_abs if lo_abs is not None else None
+    case['m2_res_us'] = case.pop('_m2_res', {})
     case['m2_note'] = ('; '.join(x for x in ('' if t_edge is not None else 'frame bơm không có cạnh chân đánh dấu',
                                              '' if l_us is not None else 'thiếu --l-us',
                                              '' if answered else 'frame k+2 không trả lời k') if x))
-    # Z14 "encoder ở mọi ca … theo T3b": cả 4 bánh trên [k_on − 1000; k_off + 1000] (CẦN QUYẾT #3: đoạn của ca IMU)
+    # Z14 "encoder ở mọi ca … theo T3b" / "trên cùng đoạn": cả 4 bánh trên CHÍNH đoạn bơm [k_on; k_off]
+    # (S6T8-3, quyết #3 — Sol vòng 2)
     if ctx['timed']:
-        s4, nums = wheel_sub(ctx, run, case, [0, 1, 2, 3], k_on - t8s.WIDEN_MS, k_off + t8s.WIDEN_MS)
+        s4, nums = wheel_sub(ctx, run, case, [0, 1, 2, 3], k_on, k_off)
         subs += s4
         case.update(nums)
     return subs
 
 
-def coverage_ms(srcs, period_ms=t8s.PERIOD_MS, gap_ms=T_AGE_US / 1000.0):
+def coverage_ms(srcs, stops=(), n_frames=None, period_ms=t8s.PERIOD_MS, gap_ms=T_AGE_US / 1000.0):
     """S6T8-8, V4-3 "ít nhất 2 s frame nguồn (tổng)": thời lượng frame nguồn có độ phủ của một loại report =
-    tổng các chuỗi frame nguồn (1 frame = 1 ms) có report liền nhau cách ≤ T_age, mỗi chuỗi dài
-    (cuối − đầu) + 1 chu kỳ report."""
+    tổng các chuỗi frame nguồn (1 frame = 1 ms) có report liền nhau cách ≤ T_age. S6T8-8 (Sol vòng 2):
+    mỗi chuỗi kết thúc tại min(cuối + 1 chu kỳ, frame bắt đầu đoạn mở rộng kế sau cuối chuỗi, n_frames) —
+    `stops` = các frame đầu đoạn mở rộng (độ phủ bên trong đoạn không tính vào tập lập dung sai)."""
     s = sorted(set(srcs))
     if not s:
         return 0
+    stops = sorted(stops)
+
+    def chain_end(x):
+        end = x + period_ms
+        j = bisect.bisect_right(stops, x)
+        if j < len(stops):
+            end = min(end, stops[j])
+        return min(end, n_frames) if n_frames is not None else end
+
     tot, a = 0, s[0]
     for x, y in zip(s, s[1:]):
         if y - x > gap_ms:
-            tot += x - a + period_ms
+            tot += chain_end(x) - a
             a = y
-    return tot + s[-1] - a + period_ms
+    return tot + chain_end(s[-1]) - a
+
+
+def tput_slices(items, lo_t, hi_t):
+    """S6T8-R2-1 (Sol vòng 2): lát 1 s phủ đoạn [lo_t; hi_t] — mọi lát NỬA MỞ [s; s + 1 s), lát cuối căn
+    mép phải như cũ (bắt đầu hi_t − 1 s khi không chia hết); report ở đúng hi_t không đếm thêm (vẫn ở tập
+    chấm d_i vì in_span đóng). items = [(t_src_us, kind)]; trả [(độ lệch s − lo_t, {kind: n})] của lát
+    thiếu (một loại ngoài [F_LO; F_HI])."""
+    starts = [lo_t + i * 1e6 for i in range(int((hi_t - lo_t) // 1e6))]
+    if not starts or starts[-1] + 1e6 < hi_t:
+        starts.append(hi_t - 1e6)
+    bad = []
+    for s in starts:
+        per = {k: 0 for k in KINDS3}
+        for t, kind in items:
+            if s <= t < s + 1e6:
+                per[kind] = per.get(kind, 0) + 1
+        if any(not (F_LO <= c <= F_HI) for c in per.values()):
+            bad.append((round(s - lo_t), per))
+    return bad
 
 
 def delay_gyro_case(case, ctx, run, u_can, lo_d, hi_d):
@@ -793,33 +893,34 @@ def delay_gyro_case(case, ctx, run, u_can, lo_d, hi_d):
     off = next((r for r in firsts if r['src_frame'] >= k_off), None)
     case['observed_start_us'] = on['t_pi_us'] if on else None
     case['observed_end_us'] = off['t_pi_us'] if off else None
-    # S6T8-7: report H7 tới cổng SPI có frame nguồn trong đoạn phải có callback (bằng chứng (ii), (iii));
-    # không có: C1-5 quy về DUT khi bộ đếm bỏ ở callback của DUT tăng, không thì W5 (CẦN QUYẾT #17)
+    # S6T8-7 (C1-5, quyết #17 — Sol vòng 2): report H7 tới cổng SPI mà không có callback LUÔN là
+    # thieu_bang_chung — mất sau cổng SPI thuộc DUT, không quy lỗi HIL; thiếu bằng chứng đầu–cuối (ii)/(iii)
+    # nên ca không đạt. Bằng chứng bộ đếm DUT: (a) J queued = 0 của chính report, (b) imu_drop_run của
+    # #run_end, (c) đếm imu_rx+imu_cbq+imu_mutex của dòng S tăng so mốc trước START (ctx['dut_drop']).
     reps = [r for r in ctx['res']['_reports'] if r.get('esp32_spi') and r['src_frame'] is not None]
     have = {id(r['src']) for r in ctx['cb_rows'] if r.get('src') is not None}
     no_cb = [r for r in reps if in_span(ctx, r['src_frame'], span) and id(r) not in have]
     case['n_no_callback'] = len(no_cb)
+    case['dut_no_cb'] = len(no_cb)
     if no_cb:
         txt = (f'{len(no_cb)} report có frame nguồn trong đoạn tới cổng SPI mà không có callback '
                f'(đầu: {no_cb[0]["kind"]} src={no_cb[0]["src_frame"]})')
+        dut_ev = []
+        if any(r.get('esp32_queued') == 0 for r in no_cb):
+            dut_ev.append('J queued=0 của report không callback')
+        if ctx.get('imu_drop_run'):
+            dut_ev.append(f"#run_end imu_drop_run={ctx['imu_drop_run']}")
         if ctx.get('dut_drop'):
-            subs.append((TBC, txt + '; bộ đếm bỏ report ở callback của DUT tăng (C1-5) — CẦN QUYẾT #17'))
-        else:
-            subs.append((KDAT, txt + ' (L7-16 (ii)–(iii), W5) — CẦN QUYẾT #17'))
-    # thông lượng: lát 1 s theo giờ gửi frame nguồn phủ đoạn; lát cuối căn mép phải (TS-9, S6T8-6)
+            dut_ev.append('bộ đếm dòng S (imu_rx+imu_cbq+imu_mutex) tăng')
+        why = 'bộ đếm DUT xác nhận: ' + '; '.join(dut_ev) if dut_ev else 'bộ đếm DUT không tăng'
+        subs.append((TBC, txt + '; C1-5: mất sau cổng SPI thuộc DUT, không quy lỗi HIL; thiếu bằng chứng '
+                     'đầu–cuối (ii)/(iii) nên ca không đạt; ' + why))
+        ctx['dut_flags'].append(f"{case['id']}: {len(no_cb)} report tới cổng SPI không callback ({why})")
+    # thông lượng: lát 1 s nửa mở theo giờ gửi frame nguồn phủ đoạn; lát cuối căn mép phải (TS-9, S6T8-6,
+    # S6T8-R2-1)
     rate_a = ctx['rate']
     lo_t, hi_t = span
-    starts = [lo_t + i * 1e6 for i in range(int((hi_t - lo_t) // 1e6))]
-    if not starts or starts[-1] + 1e6 < hi_t:
-        starts.append(hi_t - 1e6)
-    bad = []
-    for s in starts:
-        per = {k: 0 for k in KINDS3}
-        for r in reps:
-            if s <= t_send[r['src_frame']] < s + 1e6 or (s == starts[-1] and t_send[r['src_frame']] == hi_t):
-                per[r['kind']] = per.get(r['kind'], 0) + 1
-        if any(not (F_LO <= c <= F_HI) for c in per.values()):
-            bad.append((round(s - lo_t), per))
+    bad = tput_slices([(t_send[r['src_frame']], r['kind']) for r in reps], lo_t, hi_t)
     g = sorted((r for r in reps if r['kind'] == 'gyro' and r.get('esp32_t_us') is not None),
                key=lambda r: r['esp32_t_us'])
     gaps = [rate_a * (b['esp32_t_us'] - a['esp32_t_us']) for a, b in zip(g, g[1:])
@@ -831,8 +932,9 @@ def delay_gyro_case(case, ctx, run, u_can, lo_d, hi_d):
     if bad:
         subs.append((KDAT, f'thông lượng trong đoạn mở rộng không đạt: {bad[:3]} '
                      '(spec: một loại thiếu report trong cửa sổ thì ca không đạt, TS-9)'))
+    # Z14 "encoder ở mọi ca … theo T3b" / "trên cùng đoạn": cả 4 bánh trên CHÍNH đoạn bơm (S6T8-3, quyết #3)
     if ctx['timed']:
-        s4, nums = wheel_sub(ctx, run, case, [0, 1, 2, 3], k_on - t8s.WIDEN_MS, k_off + t8s.WIDEN_MS)
+        s4, nums = wheel_sub(ctx, run, case, [0, 1, 2, 3], k_on, k_off)
         subs += s4
         case.update(nums)
     return subs
@@ -855,17 +957,26 @@ def case_of(ctx, src_or_k, margin_us):
 
 def value_assign(ctx, margin_us):
     """Phần chung mọi lệnh (Z14, L7-3): callback không ghép được, NaN hay lệch quá TOL T4 (4) ->
-    khong_dat; gán vào ca khi frame nguồn thuộc đoạn mở rộng của ca, không thì lỗi cấp lượt."""
-    run_bad = 0
+    khong_dat; gán vào ca khi frame nguồn thuộc đoạn mở rộng của ca, không thì lỗi cấp lượt.
+    S6T8-11 (b) (Sol vòng 2): không đồng hồ (has_clock False) thì ghép ESP32 ↔ H7 không chứng minh
+    được — ca nhận thieu_bang_chung (`_value_tbc`), cấp lượt đếm riêng `run_evid` -> add_evid,
+    không phải run_level_fails. Trả (run_bad, run_evid)."""
+    run_bad = run_evid = 0
+    no_clock = not ctx['has_clock']
     for r in ctx['cb_rows']:
         if r['ok']:
             continue
         tgt = case_of(ctx, r.get('src_frame'), margin_us)
         if tgt is not None:
-            tgt['_value_bad'] = tgt.get('_value_bad', 0) + 1
+            if no_clock:
+                tgt['_value_tbc'] = tgt.get('_value_tbc', 0) + 1
+            else:
+                tgt['_value_bad'] = tgt.get('_value_bad', 0) + 1
+        elif no_clock:
+            run_evid += 1
         else:
             run_bad += 1
-    return run_bad
+    return run_bad, run_evid
 
 
 def run_conditions(ctx, kind, rows):
@@ -921,40 +1032,97 @@ def add_evid(ctx, text):
     ctx['conds_evid'].append(text)
 
 
+def _esp32_boot(path, t0_rx):
+    """S6T8-10 (b) (Sol vòng 2): (t_rx, chỉ số dòng raw) của dòng đầu lần khởi động đang đo = dòng raw
+    ĐẦU TIÊN sau dòng có giờ ESP32 cuối của lần khởi động trước — dòng chữ nằm giữa dòng có giờ cuối
+    lần cũ và dòng có giờ đầu lần mới thuộc lần SAU (#uart_fail là dòng lúc khởi động, được đẩy khi
+    init đường UART chứ không phải khi kết thúc, AGV s06_load.c:409-427). Quét theo thứ tự file tới
+    t_rx ≤ t0_rx; giờ ESP32 ở trường thứ 3 (chỉ số 2) của dòng S/J/I/E; mốc = lần cuối giờ ESP32 tụt
+    > 1 s so với dòng có giờ liền trước. Không thấy tụt -> (None, 0): tính từ đầu file."""
+    last_t, boot_rx, boot_i = None, None, 0
+    cand = None                              # (t_rx, i) của dòng raw đầu sau dòng có giờ ESP32 gần nhất
+    for i, (t_rx, line) in enumerate(esp.read_raw(path)):
+        if t0_rx is not None and t_rx > t0_rx:
+            break
+        if cand is None:
+            cand = (t_rx, i)
+        f = line.split(',')
+        if f[0] not in ('S', 'J', 'I', 'E'):
+            continue
+        try:
+            t_esp = int(f[2])
+        except (ValueError, IndexError):
+            continue
+        if last_t is not None and last_t - t_esp > 1_000_000:
+            boot_rx, boot_i = cand           # = chính dòng này khi không có dòng chữ xen giữa
+        last_t = t_esp
+        cand = None                          # dòng raw kế là dòng đầu sau mốc giờ này
+    return boot_rx, boot_i
+
+
 def uart_data_losses(ctx):
     """S6T8-10 (TS-9 "lượt có dòng `#uart_fail`, `s_ev_send_err` > 0 hay thiếu dòng D là lượt mất dữ liệu
-    đo (Z19)", §4.3 điều 2, 4): `#uart_fail` trong lượt (cả hai file), cột ev_send_err của dòng S trong lượt,
-    log_qdrop_run của #run_end, log_send_err_run của #run_stats, luồng log_seq DATA + dòng sự kiện logger
-    trong [first_data_seq; last_data_seq] (đọc như s06_esp32_check). Thiếu --esp32-data: thiếu bằng chứng.
-    Kèm `dut_drop` (C1-5): bộ đếm bỏ report ở DUT (imu_rx, imu_cbq, imu_mutex của dòng S) tăng trong lượt."""
+    đo (Z19)", §4.3 điều 2, 3, 4). Sol vòng 2: (b) `#uart_fail` đếm trong CẢ lần khởi động đang đo của cả
+    hai file (mốc = lần cuối giờ ESP32 tụt > 1 s trước #run_start; đầu lần khởi động = dòng raw đầu
+    sau dòng có giờ cuối lần trước — dòng chữ nằm giữa thuộc lần sau, #uart_fail lúc khởi động
+    s06_load.c:427; mốc tính MỘT lần từ events, dùng chung cho DATA vì DATA không có dòng có giờ
+    ESP32), không chỉ từ #run_start; (a)
+    `s_ev_send_err` (cột 14 của dòng S 15/16 trường) so TĂNG với dòng S mốc cuối TRƯỚC #run_start CÙNG
+    lần khởi động — giá trị dương có sẵn từ trước START mà không tăng không phải mất dữ liệu; (c) §4.3
+    điều 3 (hở timestamp DATA ≤ DATA_GAP_US) vi phạm -> điều kiện lượt (khong_du_dieu_kien, không phải
+    mất dữ liệu). log_qdrop_run / log_send_err_run / luồng seq DATA như cũ. S6T8-R2-2 (b): --esp32-data
+    phải là của đúng lượt -> InputError. Kèm `dut_drop` (C1-5, cùng mốc S) và `imu_drop_run` (S6T8-7)."""
     a, m = ctx['args'], ctx['marks']
     out = []
-    t_lo = (m.get('run_start') or {}).get('t_rx')
+    t0_rx = (m.get('run_start') or {}).get('t_rx')
     t_hi = (m.get('run_end') or {}).get('t_rx')
     s0, s1 = stm._mark_int(m, 'run_start', 'timestamp_us'), stm._mark_int(m, 'run_end', 'timestamp_us')
     data = getattr(a, 'esp32_data', None)
+    # (b) #uart_fail trong lần khởi động đang đo, cả file events và DATA — brx là giờ nhận Pi nên
+    # dùng chung cho hai file (quét riêng thì DATA không có dòng S/J/I/E, không thấy lần tụt nào)
     n_uf = 0
+    brx, boot_i = _esp32_boot(a.esp32_events, t0_rx)
     for path in [a.esp32_events] + ([data] if data else []):
         for t_rx, line in esp.read_raw(path):
-            if line.startswith('#uart_fail') and (t_lo is None or t_rx >= t_lo) and (t_hi is None or t_rx <= t_hi):
+            if line.startswith('#uart_fail') and (brx is None or t_rx >= brx) \
+                    and (t_hi is None or t_rx <= t_hi):
                 n_uf += 1
     if n_uf:
-        out.append(f'{n_uf} dòng #uart_fail trong lượt (TS-9, Z19)')
-    send_err, dut = [], []
-    for _, line in esp.read_raw(a.esp32_events):
+        out.append(f'{n_uf} dòng #uart_fail trong lần khởi động đang đo (TS-9, Z19)')
+    # (a) dòng S: mốc = dòng S cuối trước #run_start (ts ESP32 < s0) cùng lần khởi động; cuối = dòng S
+    # cuối có t ≤ s1. Tăng = cuối − mốc (cuối < mốc: khởi động lại -> lấy giá trị cuối)
+    s_pre, s_in = None, []
+    for i, (t_rx, line) in enumerate(esp.read_raw(a.esp32_events)):
         f = line.split(',')
         if f[0] != 'S' or len(f) not in (15, 16):
             continue
         try:
-            t = int(f[2])
-            if (s0 is None or t >= s0) and (s1 is None or t <= s1):
-                send_err.append(int(f[14]))
-                dut.append(int(f[6]) + int(f[7]) + int(f[8]))
-        except ValueError:
+            t, se, du = int(f[2]), int(f[14]), int(f[6]) + int(f[7]) + int(f[8])
+        except (ValueError, IndexError):
             continue
-    if any(x > 0 for x in send_err):
-        out.append(f's_ev_send_err = {max(send_err)} > 0 ở dòng S trong lượt (TS-9, Z19)')
-    ctx['dut_drop'] = len(dut) >= 2 and dut[-1] > dut[0]
+        if s0 is not None and t < s0 and i >= boot_i:
+            s_pre = (se, du)
+        if (s0 is None or t >= s0) and (s1 is None or t <= s1):
+            s_in.append((se, du))
+    if s_in:
+        if s_pre is None:
+            add_evid(ctx, 'không có dòng S trước START cùng lần khởi động: không có mốc đối chiếu '
+                          's_ev_send_err — dùng dòng S đầu trong lượt làm mốc (S6T8-10)')
+            s_pre = s_in[0]
+        tang = s_in[-1][0] - s_pre[0] if s_in[-1][0] >= s_pre[0] else s_in[-1][0]
+        if tang > 0:
+            out.append(f's_ev_send_err tăng {s_pre[0]} -> {s_in[-1][0]} trong lượt (TS-9, Z19)')
+        ctx['dut_drop'] = (s_in[-1][1] - s_pre[1] if s_in[-1][1] >= s_pre[1] else s_in[-1][1]) > 0
+    else:
+        add_evid(ctx, 'không có dòng S trong lượt: không kiểm được s_ev_send_err/đếm DUT (S6T8-10)')
+        ctx['dut_drop'] = False
+    # S6T8-7 (b): #run_end imu_drop_run "a/b/c" tổng > 0 là bằng chứng bộ đếm DUT
+    try:
+        ctx['imu_drop_run'] = sum(int(x) for x in
+                                  str((m.get('run_end') or {}).get('kv', {}).get('imu_drop_run') or '')
+                                  .split('/') if x.strip())
+    except ValueError:
+        ctx['imu_drop_run'] = 0
     for name, key in (('run_end', 'log_qdrop_run'), ('run_stats', 'log_send_err_run')):
         v = stm._mark_int(m, name, key)
         if v:
@@ -968,20 +1136,53 @@ def uart_data_losses(ctx):
     if lo is None or hi is None:
         add_evid(ctx, 'thiếu first_data_seq (#run_start) / last_data_seq (#run_end): không kiểm được luồng DATA')
         return out
+    # S6T8-R2-2 (b): file DATA phải là của đúng lượt — dòng '#' run= khác run của lượt, hay dòng DATA
+    # trong dải seq có ts ngoài [ts(#run_start); ts(#run_end)] / t_rx ngoài [t_rx±1 s], hay không dòng
+    # DATA nào trong dải seq -> nhầm file (mã 2)
+    this_run = m.get('_run')
+    wrong = [t for t in lt if t['kv'].get('run') is not None and this_run is not None
+             and t['kv']['run'] != str(this_run)]
+    in_rng = [r for r in rows if lo <= r['seq'] <= hi]
+    bad_row = [r for r in in_rng
+               if (s0 is not None and s1 is not None and not (s0 <= r['ts'] <= s1))
+               or (t0_rx is not None and t_hi is not None
+                   and not (t0_rx - 1e6 <= r['t_rx'] <= t_hi + 1e6))]
+    if wrong or (rows and not in_rng) or bad_row:
+        raise InputError(f'--esp32-data {data}: không phải của lượt này (S6T8-R2-2)')
     ds = esp.seq_stream([r['seq'] for r in rows] + [int(t['kv']['seq']) for t in lt if 'seq' in t['kv']], lo, hi)
     ds.update(bad_lines=bad)
     ctx['data_stream'] = ds
     if ds['gaps'] or ds['dups'] or bad:
         out.append(f"luồng DATA [{lo}; {hi}]: thiếu {ds['gaps']}, trùng {ds['dups']}, dòng hỏng {bad} "
                    '(§4.3 điều 2, 4; TS-9, Z19)')
+    # (c) §4.3 điều 3 (spec_wrapped dòng 564): hở timestamp DATA ≤ 20 ms; vượt -> lượt không đủ điều
+    # kiện đo (điều kiện lượt, KHÔNG vào conds_evid), không phải mất dữ liệu
+    ts_in = sorted(r['ts'] for r in in_rng)
+    ds['data_gap_max_us'] = max([b - a for a, b in zip(ts_in, ts_in[1:])], default=0) if ts_in else None
+    ds['data_first_after_start_us'] = ts_in[0] - s0 if ts_in and s0 is not None else None
+    ds['data_last_before_end_us'] = s1 - ts_in[-1] if ts_in and s1 is not None else None
+    if ts_in and (ds['data_gap_max_us'] > esp.DATA_GAP_US
+                  or (ds['data_first_after_start_us'] or 0) > esp.DATA_GAP_US
+                  or (ds['data_last_before_end_us'] or 0) > esp.DATA_GAP_US):
+        ctx['conds'].append(f'§4.3 điều 3: hở timestamp DATA lớn nhất {ds["data_gap_max_us"]} µs, '
+                            f'đầu − #run_start {ds["data_first_after_start_us"]} µs, '
+                            f'#run_end − cuối {ds["data_last_before_end_us"]} µs — vượt '
+                            f'{esp.DATA_GAP_US} µs: lượt không đủ điều kiện đo (S6T8-10)')
     return out
 
 
 def data_losses(ctx):
     """Z19 -> mã 1: problems() của decode, manifest_check, luồng E (enc_stream), luồng qseq, UART/DATA
     (S6T8-10). Luồng `known` False (thiếu mốc chứng minh: #run_start/#run_end/#run_stats) là
-    thieu_bang_chung (mã 3, điều kiện), không phải mất dữ liệu. Đọc kèm bộ đếm miss của H7 (L7-21 (a))."""
-    out = list(dec.problems(ctx['res']))
+    thieu_bang_chung (mã 3, điều kiện), không phải mất dữ liệu. Đọc kèm bộ đếm miss của H7 (L7-21 (a)).
+    S6T8-11 (b) (Sol vòng 2): không đồng hồ thì mọi mục problems() qua ghép ESP32 ↔ H7 (bắt đầu
+    "ghép ESP32" hay chứa "cổng SPI ESP32") chỉ là thiếu bằng chứng (add_evid), không phải mất dữ liệu."""
+    out = []
+    for x in dec.problems(ctx['res']):
+        if not ctx['has_clock'] and (x.startswith('ghép ESP32') or 'cổng SPI ESP32' in x):
+            add_evid(ctx, x + ' (S6T8-11: không đồng hồ — thiếu bằng chứng)')
+        else:
+            out.append(x)
     out += dec.manifest_check(ctx['man'], ctx['z']['t_send_ns'], ctx['mosi'], ctx['miso'])
     es, qs = ctx['e_stream'], ctx['q_stream']
     if not es['ok']:
@@ -1034,7 +1235,8 @@ CASE_COLS = ['idx', 'id', 'fault', 'rep', 'wheel', 'frame_start', 'frame_end', '
              'hold_off_t_pi_us', 'epoch', 'rpt_seq_accel', 'rpt_seq_gyro', 'rpt_seq_game_rv',
              'm2_accel_lo_us', 'm2_accel_hi_us', 'm2_gyro_lo_us', 'm2_gyro_hi_us', 'm2_game_rv_lo_us',
              'm2_game_rv_hi_us', 'm3_m2_accel_lo_us', 'm3_m2_accel_hi_us', 'm3_m2_gyro_lo_us', 'm3_m2_gyro_hi_us',
-             'm3_m2_game_rv_lo_us', 'm3_m2_game_rv_hi_us', 'm2_note', 'n_test', 'n_no_callback', 'd_min_us',
+             'm3_m2_game_rv_lo_us', 'm3_m2_game_rv_hi_us', 'm2_note', 'm2_res_us', 'n_test',
+             'n_no_callback', 'dut_no_cb', 'd_min_us',
              'd_max_us', 'u_can_us', 'gyro_gap_max_us', 'tput_bad',
              'e_other_0', 'e_other_1', 'e_other_2', 'e_other_3',
              'n_tol_other_0', 'n_tol_other_1', 'n_tol_other_2', 'n_tol_other_3',
@@ -1117,6 +1319,7 @@ def finish(ctx, lenh):
                    streams={'E': ctx['e_stream'], 'qseq': ctx['q_stream'], 'rhythm': ctx['rhythm'],
                             'DATA': ctx.get('data_stream')},
                    step_log=ctx.get('step_log'), h7_miss_rise=ctx.get('h7_miss'), dut_drop=ctx.get('dut_drop'),
+                   dut_flags=ctx.get('dut_flags'), imu_drop_run=ctx.get('imu_drop_run'), ru=ctx.get('ru'),
                    f_report_hz=ctx.get('f_report'), u_ngoai_us=ctx.get('u_ngoai_us'),
                    u_can_us=ctx.get('u_can_us'), coverage_src_ms=ctx.get('coverage_src_ms'),
                    f7=ctx.get('f7'), base_path=getattr(a, 'base', None),
@@ -1135,6 +1338,64 @@ def finish(ctx, lenh):
     return stm.report_result(ma, reasons if ma == 3 else [])
 
 
+def _argv_opt(argv, flag):
+    """Giá trị của `flag` trong sys.argv (dạng `--flag VALUE` hay `--flag=VALUE`; None khi không có)."""
+    for i, x in enumerate(argv):
+        if x == flag:
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        elif isinstance(x, str) and x.startswith(flag + '='):
+            return x.split('=', 1)[1]
+    return None
+
+
+def step_log_identity(path, t_send_us, frames_path=None, man=None):
+    """S6T8-R2-2 (a) (Sol vòng 2): --step-log phải là file của đúng lượt — với mọi bước k < n có hàng:
+    t_start_us − 0,001 ≤ t_send_us[k] ≤ t_done_us + 0,001 (µs, cùng time.monotonic_ns; hil_node:
+    wake ≤ t_send ≤ t_done, rpi5/hil_node.py 405–410, 492, 560). Ràng thêm bằng meta <file>.json của
+    step log (run_hil.py ghi meta['argv'] = sys.argv, rpi5/run_hil.py:918): argv --frame-log phải
+    trùng tên file --frames (hil_bench_session đặt tên frame log theo lượt) và argv --faults phải
+    trùng manifest faults.file (lịch có SHA). Thiếu cột, có bước lệch hay argv lệch -> InputError
+    (mã 2); không có .json/argv thì chỉ kiểm giờ (thiếu .json đã là vấn đề ở fc.step_log_check)."""
+    try:
+        with open(path, newline='', encoding='utf-8', errors='replace') as fh:
+            rows = list(csv.DictReader(fh))
+    except OSError as ex:
+        raise InputError(f'--step-log {path}: {ex}') from None
+    if not rows or 't_start_us' not in rows[0] or 't_done_us' not in rows[0]:
+        raise InputError(f'--step-log {path}: không phải của lượt này (thiếu cột t_start_us/t_done_us, '
+                         'S6T8-R2-2)')
+    n = len(t_send_us)
+    for row in rows:
+        try:
+            k, t_a, t_b = int(row['step']), float(row['t_start_us']), float(row['t_done_us'])
+        except (TypeError, ValueError):
+            continue
+        if 0 <= k < n and not (t_a - 0.001 <= t_send_us[k] <= t_b + 0.001):
+            raise InputError(f'--step-log {path}: không phải của lượt này (giờ monotonic không bao '
+                             't_send của frame log, S6T8-R2-2)')
+    meta_p = path + '.json'
+    if not os.path.isfile(meta_p):
+        return
+    try:
+        with open(meta_p, encoding='utf-8', errors='replace') as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return
+    argv = meta.get('argv') if isinstance(meta, dict) else None
+    if not isinstance(argv, list):
+        return
+    v = _argv_opt(argv, '--frame-log')
+    if v is not None and frames_path and os.path.basename(v) != os.path.basename(frames_path):
+        raise InputError(f'--step-log {path}: argv --frame-log {os.path.basename(v)} khác tên file '
+                         f'--frames {os.path.basename(frames_path)} (tên lượt, S6T8-R2-2)')
+    v = _argv_opt(argv, '--faults')
+    fman = (man or {}).get('faults')
+    if v is not None and isinstance(fman, dict) and 'file' in fman and v != fman['file']:
+        raise InputError(f'--step-log {path}: argv --faults {v} khác lịch của manifest '
+                         f'{fman["file"]} (SHA lịch, S6T8-R2-2)')
+
+
 def cmd_score(a, lenh):
     """Đường chung của enc, imu_loss, delay, gyro."""
     ctx = load_ctx(a)
@@ -1147,6 +1408,7 @@ def cmd_score(a, lenh):
     n_frames = len(ctx['mosi'])
     # S6T8-12 (thiết kế §8.1 bước 4): mọi lượt có --faults chứng minh không bước nào lỡ hạn bằng step log
     if a.step_log:
+        step_log_identity(a.step_log, ctx['t_send'], a.frames, ctx['man'])   # S6T8-R2-2 (a): đúng lượt (mã 2)
         try:
             ctx['step_log'] = fc.step_log_check(a.step_log, n_frames)
         except (OSError, ValueError) as ex:
@@ -1166,10 +1428,13 @@ def cmd_score(a, lenh):
             tgt.setdefault('_frame_bad', []).append(k)
         else:
             ctx['run_level_fails'].append(f'frame {k} khác expected_sent (mosi != khung mong đợi, T8-F 1)')
-    # phần chung: giá trị callback (Z14, L7-3)
-    n_run_bad = value_assign(ctx, margin_us)
+    # phần chung: giá trị callback (Z14, L7-3); không đồng hồ -> thiếu bằng chứng, không phải lỗi (S6T8-11)
+    n_run_bad, n_run_evid = value_assign(ctx, margin_us)
     if n_run_bad:
         ctx['run_level_fails'].append(f'{n_run_bad} callback sai giá trị/không ghép được ngoài mọi ca')
+    if n_run_evid:
+        add_evid(ctx, f'{n_run_evid} callback sai giá trị/không ghép được ngoài mọi ca mà không có '
+                      'đồng hồ quy giờ ESP32 -> Pi: thiếu bằng chứng (S6T8-11)')
     if lenh == 'imu_loss':
         ctx['run_level_fails'] += assign_holds(ctx)
     # (ii)/(iii) theo lệnh
@@ -1187,8 +1452,10 @@ def cmd_score(a, lenh):
         spans = [s for s in (span_of(ctx, c, WIDEN_US) for c in ctx['cases']) if s is not None]
         out_set = [r for r in ctx['cb_rows'] if r.get('d_us') is not None
                    and not any(in_span(ctx, r['src_frame'], s) for s in spans)]
-        # độ phủ V4-3 (S6T8-8): thời lượng frame nguồn có độ phủ mỗi loại ≥ 2 s; thiếu -> mã 3, không tính max
-        cov = {k: coverage_ms([r['src_frame'] for r in out_set if r['kind'] == k]) for k in KINDS3}
+        # độ phủ V4-3 (S6T8-8, Sol vòng 2): chuỗi cắt ở biên đoạn mở rộng kế (frame đầu có t_send ≥ span.lo)
+        stops = [bisect.bisect_left(ctx['t_send'], s[0]) for s in spans]
+        cov = {k: coverage_ms([r['src_frame'] for r in out_set if r['kind'] == k], stops, n_frames)
+               for k in KINDS3}
         ctx['coverage_src_ms'] = cov
         u_ngoai = None
         if any(v < t8s.FREE_MS for v in cov.values()):
@@ -1203,20 +1470,22 @@ def cmd_score(a, lenh):
             u_can = max(float(base['u_nen_us']), u_ngoai) + 2.0 * max(float(base['delta_sync_us'] or 0.0),
                                                                     ctx['delta'] or 0.0)  # CẦN QUYẾT #6
         ctx['u_can_us'] = u_can
-        if lenh == 'delay' and u_can is not None:
-            # T8-F 7 (S6T8-9): a_min = min (t_send[k] − t_send[k−d]) trên frame của các cửa sổ; q = bước report
-            # Q9 (TS-6 D2); B = q + r·u_căn, cần a > 2B/r và r·u_căn ≤ q (spec dòng 132)
+        if u_can is not None:
+            # T8-F 7 (S6T8-9, Sol vòng 2): r·u_căn ≤ q (q = bước report Q9, r = WZ_RATE; spec dòng 132)
+            # áp cho CẢ delay và gyro; kiểm a_min > 2B/r chỉ của delay
             q, r_wz = Q_REPORT_GZ, t8p.WZ_RATE
             B = q + r_wz * u_can * 1e-6
-            a_min = min((ctx['t_send'][k] - ctx['t_send'][k - int(c['row'].p('d_ms'))]
-                         for c in ctx['cases'] if c['ket_qua'] != KTINH
-                         for k in range(c['k_on'], min(c['k_off'], n_frames))), default=None)
             ru_ok = r_wz * u_can * 1e-6 <= q
-            ctx['f7'] = dict(q=q, r=r_wz, a_min_s=(a_min * 1e-6 if a_min is not None else None),
-                             bound_s=2 * B / r_wz, ru_s=r_wz * u_can * 1e-6, ru_le_q=bool(ru_ok))
-            if a_min is None or a_min * 1e-6 <= 2 * B / r_wz:
-                ctx['conds'].append(f'T8-F 7: a_min {a_min * 1e-6 if a_min is not None else None} s <= '
-                                    f'2B/r = {2 * B / r_wz:.4f} s (lỗi độ lớn d, không phải lỗi sản phẩm)')
+            ctx['ru'] = dict(q=q, r=r_wz, ru_s=r_wz * u_can * 1e-6, ru_le_q=bool(ru_ok))
+            if lenh == 'delay':
+                a_min = min((ctx['t_send'][k] - ctx['t_send'][k - int(c['row'].p('d_ms'))]
+                             for c in ctx['cases'] if c['ket_qua'] != KTINH
+                             for k in range(c['k_on'], min(c['k_off'], n_frames))), default=None)
+                ctx['f7'] = dict(q=q, r=r_wz, a_min_s=(a_min * 1e-6 if a_min is not None else None),
+                                 bound_s=2 * B / r_wz, ru_s=r_wz * u_can * 1e-6, ru_le_q=bool(ru_ok))
+                if a_min is None or a_min * 1e-6 <= 2 * B / r_wz:
+                    ctx['conds'].append(f'T8-F 7: a_min {a_min * 1e-6 if a_min is not None else None} s <= '
+                                        f'2B/r = {2 * B / r_wz:.4f} s (lỗi độ lớn d, không phải lỗi sản phẩm)')
             if not ru_ok:
                 ctx['conds'].append(f'r·u_căn = {r_wz * u_can * 1e-6:.3g} rad/s > q = {q:.3g} rad/s (spec dòng 132: '
                                     'chọn r sao cho r·u_căn ≤ q; S6T8-9)')
@@ -1240,6 +1509,9 @@ def cmd_score(a, lenh):
                          f'(đầu {c["_frame_bad"][0]})'))
         if c.get('_value_bad'):
             subs.append((KDAT, f'{c["_value_bad"]} callback sai giá trị/không ghép được (Z14, L7-3)'))
+        if c.get('_value_tbc'):
+            subs.append((TBC, f'{c["_value_tbc"]} callback sai giá trị/không ghép được mà không có đồng '
+                         'hồ quy giờ ESP32 -> Pi: thiếu bằng chứng (S6T8-11)'))
         if c['k_on'] < 0 or c['k_off'] >= n_frames:
             subs.append((KDDK, f'cửa sổ [k_on; k_off] = [{c["k_on"]}; {c["k_off"]}] vượt '
                          f'log {n_frames} frame (thiếu bằng chứng)'))
