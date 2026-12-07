@@ -57,10 +57,42 @@ def test_window_inside_every_command(p3):
 
 def test_command_phase(p3):
     ph = {t: p3.command_phase(t) for t in p3.TASKS}
-    for t, x in ph.items():
-        assert 0 < x['progress_cmd'] < 1 and x['wz_min_rad_s'] <= x['wz_start_rad_s'] <= x['wz_max_rad_s']
+    assert all(0 < x['progress_cmd_danh_dinh'] < 1 for x in ph.values())
     # the same 5 s cover more of the figure 8 at a higher speed (P3 section 2: phases differ between speeds)
-    assert ph['O1-F02']['progress_cmd'] < ph['O1-F05']['progress_cmd'] < ph['O1-F08']['progress_cmd']
+    assert (ph['O1-F02']['progress_cmd_danh_dinh'] < ph['O1-F05']['progress_cmd_danh_dinh']
+            < ph['O1-F08']['progress_cmd_danh_dinh'])
+
+
+def test_wz_phase_reads_mosi(p3):
+    import numpy as np
+    import protocol as P
+    mosi = np.stack([np.frombuffer(P.encode_state([0] * 10, traj_ref=[0.0, 0.0, 0.5 if k < 20 else -1.0], seq=k),
+                                   np.uint8) for k in range(40)])
+    w = p3.wz_phase(mosi, 10, 30)
+    assert w['wz_cmd_fault_rad_s'] == pytest.approx(0.5, abs=1e-3)
+    assert w['wz_cmd_min_rad_s'] == pytest.approx(-1.0, abs=1e-3) and w['wz_cmd_max_rad_s'] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_initial_state(p3):
+    import numpy as np
+    esp = dict(timestamp_us=np.array([0., 10., 20., 30.]), wz_src=np.array([1., 1., 0., 0.]),
+               g_valid=np.array([1., 1., 0., 0.]), slip_flag=np.zeros(4), ws_flag=np.zeros(4))
+    assert p3.initial_state(esp, 15)['trang_thai_dau'] == 'như dự kiến'
+    s = p3.initial_state(esp, 25)                       # wz already from the encoders before the fault
+    assert s['trang_thai_dau'] == 'trạng thái đầu khác' and s['wz_src_truoc_bom'] == 0
+
+
+def test_run_config_defaults(p3):
+    """Explicit --ground traction --mu 0.436 and the params.py defaults give the same configuration (S7P3-1)."""
+    blob = '724f83e31aca635a5678dbee7ccebc8a43924a45'      # params.py of the L202 plant (P2 run11 frame manifest)
+    if p3.params_defaults(blob) == (None, None):
+        pytest.skip('params.py blob not in this repo')
+    fm = dict(plant='MecanumPlant', plant_src=dict(params_py=blob), imu_noise=dict(seed=1), enc_ripple=dict(seed=1),
+              swa_mode='arm', imu_source='plant')
+    explicit = p3.run_config(fm, '--o1 O1-F05 --seed 1 --imu-noise 20 --ground traction --mu 0.436 --swa arm')
+    default = p3.run_config(fm, '--o1 O1-F05 --seed 1 --swa arm')
+    assert explicit == default and explicit['ground'] == 'traction' and explicit['mu'] == 0.436
+    assert p3.run_config(fm, '--o1 O1-F05 --seed 1 --mu 0.3 --swa arm') != default
 
 
 def write_final_plan(folder, sets, platform='hil'):
@@ -93,46 +125,57 @@ def test_load_sets(p3, tmp_path):
     for o in p3.OWNERS:
         p = gain_file(tmp_path, o, p3.controller_of(o))
         glc.parse_gain_file(p.read_bytes(), str(p))
-        sets[o] = dict(gain_set_id=f'{o}/G1', gain_file=f'05_DATA/{p.name}',
+        # S7P3-4: an initial set written relative to M7_dataset (s05_kiem_cuoi_plan parse_init keeps it as given)
+        name = f'../{p.name}' if o.startswith('RQ2') else f'05_DATA/{p.name}'
+        sets[o] = dict(gain_set_id=f'{o}/G1', gain_file=name,
                        gain_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
     run = tmp_path / 'kc'
     run.mkdir()
     write_final_plan(run, sets)
-    info, got = p3.load_sets(run, tmp_path)
+    ds_dir = tmp_path / '05_DATA' / 'M7_dataset'
+    info, got = p3.load_sets(run, tmp_path, ds_dir)
     assert sorted(got) == sorted(p3.OWNERS) and got['B-PID']['label'] == 'B-PID_G1'
     (tmp_path / '05_DATA' / 'gain_B-PID.json').write_text('{}')            # file changed after the final plan
     with pytest.raises(ValueError):
-        p3.load_sets(run, tmp_path)
+        p3.load_sets(run, tmp_path, ds_dir)
     write_final_plan(run, {**sets, 'B-PID': sets['A-PID']}, platform='real')
     with pytest.raises(ValueError):
         p3.read_final_plan(run)
 
 
 def test_references(p3, tmp_path):
-    cols = ['stage', 'platform', 'gain_set_id', 'trajectory', 'run_outcome', 'notes', 'results_dir',
+    cols = ['stage', 'platform', 'gain_set_id', 'trajectory', 'run_outcome', p3.RETRO_FLAG, 'results_dir',
             'gate_json_sha256', 'run_uid']
     rows = []
 
-    def score_file(name, seed, outcome):
-        d = tmp_path / '05_DATA' / name
+    def add(uid, cell, seed, outcome, retro=''):
+        d = tmp_path / '05_DATA' / uid
         d.mkdir(parents=True)
-        sc = dict(imu_noise=dict(seed=seed), completed='true', e_perp_max=0.05, plant=dict(mu=0.436),
+        sc = dict(imu_noise=dict(seed=seed), completed='true', e_perp_max=0.05, frame_log='x_frames.npz',
                   gate_v3={c: dict(state=outcome, q=0.0) for c in p3.GATES})
-        (d / 'score.json').write_text(json.dumps(sc))
-        return f'05_DATA/{name}', hashlib.sha256((d / 'score.json').read_bytes()).hexdigest()
+        (d / 'diem.json').write_text(json.dumps(sc))              # any name (rq3_log.h0_file)
+        rows.append(dict(stage='final_hil', platform='HIL', gain_set_id=cell[0], trajectory=cell[1],
+                         run_outcome=outcome, results_dir=f'05_DATA/{uid}', run_uid=uid, **{p3.RETRO_FLAG: retro},
+                         gate_json_sha256=hashlib.sha256((d / 'diem.json').read_bytes()).hexdigest()))
 
-    for uid, seed, outcome, notes in (('r1', 2, 'dat', ''), ('r2', 1, 'hong_he_do', ''),
-                                      ('r3', 1, 'khong_dat', p3.RETRO_FLAG), ('r4', 1, 'dat', ''),
-                                      ('r5', 1, 'khong_dat', '')):
-        d, sha = score_file(uid, seed, outcome)
-        rows.append(dict(stage='final_hil', platform='HIL', gain_set_id='A-PID/G1', trajectory='O1-F05',
-                         run_outcome=outcome, notes=notes, results_dir=d, gate_json_sha256=sha, run_uid=uid))
-    ds = tmp_path / 'm7.csv'
+    a, b, c, e = ('S/1', 'O1-F05'), ('S/1', 'O1-F02'), ('S/1', 'O1-F08'), ('T/1', 'O1-F05')
+    add('a1', a, 1, 'hong_he_do')
+    add('a2', a, 1, 'khong_dat', retro='1')           # flagged by rq3_log: out of the sample
+    add('a3', a, 1, 'dat')                            # fills repetition 1 (lost run before it replaced)
+    add('a4', a, 2, 'dat')
+    add('b1', b, 2, 'dat')                            # first valid run of the cell has seed 2: not repetition 1
+    add('b2', b, 1, 'dat')
+    for i in range(3):
+        add(f'c{i}', c, 1, 'hong_he_do')              # three lost runs in a row: the cell stopped
+    add('c9', c, 1, 'dat')
+    add('e1', e, 1, 'dat')                            # another gain set
+    ds = tmp_path / '05_DATA' / 'M7_dataset' / 'm7.csv'
+    ds.parent.mkdir(parents=True)
     with ds.open('w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows(rows)
-    refs, skipped = p3.references(ds, tmp_path, {'A-PID/G1'})
-    # r1 another repetition, r2 lost, r3 flagged: the first sample run of seed 1 is r4
-    assert refs[('A-PID/G1', 'O1-F05')]['run_uid'] == 'r4' and not skipped
-    assert refs[('A-PID/G1', 'O1-F05')]['g5_state'] == 'dat'
+    refs = p3.references(ds, tmp_path, {'S/1'})
+    assert refs[a]['run_uid'] == 'a3' and refs[a]['status'] == 'có' and refs[a]['g5_state'] == 'dat'
+    assert refs[b]['run_uid'] == 'b1' and refs[b]['status'].startswith('seed')
+    assert refs[c]['status'] == p3.MISSING and e not in refs
