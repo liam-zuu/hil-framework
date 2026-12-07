@@ -107,6 +107,7 @@ sys.path.insert(0, HERE)
 import fwsim                 # noqa: E402
 import o1_feasibility as o1  # noqa: E402
 import s03_doe as s3         # noqa: E402
+import hil_timing             # noqa: E402  (Liam 07/12: HIL timing replay in every S04 simulation)
 import s03_jobs              # noqa: E402
 import o1_gate as og         # noqa: E402  (THETA_MAX_DEG of G5)
 import o1_gate_eval as oge   # noqa: E402  (G4 e_bao_max; evaluate_v7 inside, unchanged)
@@ -148,6 +149,17 @@ PYMOO_CV = ("core/individual.py:29 cv_ieq default func=np.sum, eps 0, no scale, 
             "tournament: if either is infeasible the smaller CV wins (random on a tie, 39-48), else dominance "
             "then crowding (50-75)")
 THETA_MAX_DEG = og.THETA_MAX_DEG    # deg, G5 (O1 v11.8 3.5; S04 v6.2 g5)
+# Liam 07/12 (HIL B 07/12: three candidates with fwsim G5 7.11-7.19 gave 7.64-8.73 on HIL at O1-F08): the GA
+# and the hill climb take G5 <= THETA_MAX_DEG - GA_G5_MARGIN_DEG; the gate, the post checks, HIL and floor
+# keep THETA_MAX_DEG. The margin is the largest G5 residual HIL - fwsim left after the timing model
+# (fwsim.simulate(timing=...)) on the gains and runs of HIL B 07/12 (L143: a number with its source).
+GA_G5_MARGIN_DEG = 1.55     # tools/hil_timing_margin.py -> fwsim/data/hil_timing_2026-12-07_margin.json: max over the
+                            # 12 HIL B 07/12 runs of HIL G5 - fwsim G5 (GA_TIMING, same gains, mu 0.436, seed 1):
+                            # 8.60 - 7.05 = 1.548 at B-LADRC_GA2_l1_O1-F08, rounded up to 0.05 deg
+GA_G5_LIMIT_DEG = THETA_MAX_DEG - (GA_G5_MARGIN_DEG or 0.0)
+# Liam 07/12: every S04 simulation (GA, hill, post, sens_after) replays the HIL timing (fwsim/hil_timing.py): the run of
+# the task of the speed picked by the plant / noise seed s03_doe.SEED
+GA_TIMING = dict(seed=s3.SEED)    # the JSON form of hil_timing.make (task from the speed)
 GATE_QUANTITIES = ('e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')
 PEN_KEYS = GATE_QUANTITIES + ('tv_duty',)
 PEN_COLS = ['pen_' + k for k in PEN_KEYS]
@@ -921,7 +933,7 @@ class Evaluator:
                 except Exception as exc:  # noqa: BLE001
                     retry_row = dict(status='diagnosis_failed', error=f'{type(exc).__name__}: {exc}')
                     self._rec(retry, apply_run_penalties(retry_row), '')
-        return score(rows, False)
+        return score(rows, False, GA_G5_LIMIT_DEG)
 
     def candidate(self, g, ga_seed, gen, cand):
         return self._score_candidate(g, self._run_keys(g, ga_seed, gen, cand), None)
@@ -956,7 +968,7 @@ def run_gate(fw, path, ctrl, g, v, mu):
                          f'{GA_SLIP_OMEGA_S}, {GA_SLIP_NSUB}: the GA runs with slip_omega_s = {GA_SLIP_OMEGA_S}, '
                          f'slip_nsub = {GA_SLIP_NSUB} and io_delay_ms = {GA_IO_DELAY_MS}')
     log = fwsim.simulate(fw, sch.setpoint, sch.Tcmd + o1.T_LATE, p, seed=s3.SEED, mode=ctrl, imu=dict(s3.IMU),
-                         io_delay_ms=GA_IO_DELAY_MS, **s3.sim_kwargs(fw, ctrl, g))
+                         io_delay_ms=GA_IO_DELAY_MS, timing=hil_timing.make(GA_TIMING, v), **s3.sim_kwargs(fw, ctrl, g))
     for k in ('pose', 'v_true', 'duty', 'pwm'):
         if not np.all(np.isfinite(log[k])):
             raise FloatingPointError(f'non-finite {k} in the log')
@@ -1043,8 +1055,9 @@ HILL_COLS = ['controller', 'lan_thu', 'step', 'start', 'factor', 'origin', 'visi
              'g5', 'status', 'n_runs', 'n_false', 'n_inconclusive', 'n_track_err', 'n_run_error', 'pen_f1', 'n_pen_runs']
 
 
-def score(rows, error):
-    """Aggregate the objectives, constraints and run counts of one candidate (S04 v6.10 §3)."""
+def score(rows, error, g5_limit=THETA_MAX_DEG):
+    """Aggregate the objectives, constraints and run counts of one candidate (S04 v6.10 §3). g5_limit: the
+    G5 bound of g5 (default the gate 7.5 deg; the GA evaluator passes GA_G5_LIMIT_DEG, Liam 07/12)."""
     rows = [(mu, v, apply_run_penalties(r)) for mu, v, r in rows]
     error = bool(error) or any(r.get('status') == 'run_error' for _, _, r in rows)
     n = len(rows)
@@ -1071,7 +1084,7 @@ def score(rows, error):
         q = {k: max(float(r[k]) for _, _, r in rows) for k in ('e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')}
         status = 'ok'
     s = dict(f1=f1, f2=f2, g1=g1, g2=(f1 - D) / D, g3=(q['e_trk_max'] - D) / D, g4=(q['e_bao_max'] - D) / D,
-             g5=(q['e_theta_cmd_max_deg'] - THETA_MAX_DEG) / THETA_MAX_DEG, status=status, **counts)
+             g5=(q['e_theta_cmd_max_deg'] - g5_limit) / THETA_MAX_DEG, status=status, **counts)
     bad = [k for k in ('g1', 'g2', 'g3', 'g4', 'g5') if not math.isfinite(s[k])]
     if bad:                                  # S04 v6.2 section 3: G is checked finite before the optimiser
         raise RuntimeError(f'constraint(s) {bad} not finite: {s}')
@@ -1360,7 +1373,7 @@ def run_custom(fw, path, ctrl, g, v, mu, b0_factor=1.0, r_factor=1.0, io_delay_m
     if ctrl == 'ADRC' and b0_factor != 1.0:
         kw['adrc'] = {i: (a, b, b0 * b0_factor, lim) for i, (a, b, b0, lim) in kw['adrc'].items()}
     log = fwsim.simulate(fw, sch.setpoint, sch.Tcmd + o1.T_LATE, p, seed=s3.SEED, mode=ctrl, imu=dict(s3.IMU),
-                         io_delay_ms=io_delay_ms, **kw)
+                         io_delay_ms=io_delay_ms, timing=hil_timing.make(GA_TIMING, v), **kw)
     back = [fw.get_adrc(i) for i in range(3)] if ctrl == 'ADRC' else [fw.get_pid(i) for i in range(3)]
     back.append(dict(pos=fwsim.pos_meta(fw, raw=True)))  # exact float32 pos_kp, pos_ki (S4C-8); k_psi has no getter (S3C-21)
     res, _, frames = oge.evaluate_fig8(log, path, sch, lsum=p.lx + p.ly)   # evaluate_v7 unchanged inside
@@ -1606,7 +1619,8 @@ def post(a):
         sys.exit(str(e))
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common.get('unsealed', False))
     check_fingerprint(common, fp, 'post')                                               # S4C-2
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])    # C3-45
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'],
+                     common.get('s03_nguon_khac', False))    # C3-45
     tc = common['tool_check']
     os.makedirs(pc, exist_ok=True)
     t0 = time.time()
@@ -1807,7 +1821,8 @@ def sens_after(a):
         sys.exit(str(e))
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common.get('unsealed', False))
     check_fingerprint(common, fp, 'sens_after')
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])    # C3-45
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'],
+                     common.get('s03_nguon_khac', False))    # C3-45
     measured = getattr(a, 'io_delay_ms', None)
     steps, rule = delay_steps(measured)
     tc = common['tool_check']
@@ -1903,6 +1918,10 @@ def main():
                                   'sealed/design.csv, sealed/runs.csv)')
     ap.add_argument('--s03-unsealed', action='store_true',
                     help='campaign A has ended (L56): the S03 results may be read for the mu rule')
+    ap.add_argument('--s03-nguon-khac', action='store_true',
+                    help='Liam 07/12: S04 is rerun on the kept S03 run although the S04 sources differ from the S03 '
+                         'script commit (DLL, plant, O1, IMU still checked); the differing blobs are written to '
+                         'lock.yaml / meta.yaml s03_source_diff and every later phase reads this from lock.yaml')
     ap.add_argument('--preconditions', help='JSON {condition: where checked} for the trial (S04 4.3)')
     ap.add_argument('--gate-speeds', type=float, nargs='+', default=None,
                     help='speeds still in the O1 gate (default: gate_speeds of the S03 meta.yaml)')
@@ -2006,7 +2025,9 @@ def main():
     check_s03_sealed(fp, a.tool_check)            # S04 v6.7 section 8
     check_s03_ket_qua(a.s03, controllers if a.tool_check else list(s3.CONTROLLERS))
     check_s03_manifest(a.s03, fp)                                                # C3-41
-    src_diff = check_s03_source(s03_meta, fp, a.dll, a.tool_check)   # S4C-2: the source the S03 run used
+    src_diff = check_s03_source(s03_meta, fp, a.dll, a.tool_check, a.s03_nguon_khac)   # S4C-2: the source the S03 run used
+    if GA_G5_MARGIN_DEG is None and not a.tool_check:
+        sys.exit('GA_G5_MARGIN_DEG is not set (Liam 07/12: the G5 margin measured from HIL B 07/12 first)')
 
     if a.phase == 'trial':
         ctrl = a.controller
@@ -2028,7 +2049,7 @@ def main():
         else:
             common = lock['common'] = dict(tool_check=a.tool_check, s03_run=os.path.abspath(a.s03), fingerprint=fp,
                                            s03_mu_levels=s03_mu, unsealed=bool(a.s03_unsealed and not a.tool_check),
-                                           s03_source_diff=src_diff)
+                                           s03_source_diff=src_diff, s03_nguon_khac=bool(a.s03_nguon_khac))
         pre = {}
         if not a.tool_check:
             if not a.preconditions:
@@ -2313,7 +2334,8 @@ def retry_hil(a):
     require_classify()
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
     check_fingerprint(common, fp, 'main')
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'],
+                     common.get('s03_nguon_khac', False))
 
     L = lock['controllers'][ctrl]
     dom = L['domain']
@@ -2528,6 +2550,7 @@ def replay_hill(nodes, pareto, selected, hill=None):
         raise s3.S03Stop('S3 needs a feasible GA winner')
     names = list(nodes)
     visited = {gain_key(winner['x'])}
+    anchor_f1 = float(winner['f1'])             # in_hill_band: the band of the hill start (Liam 07/12)
     hill_points = []
     first_hill = (r for r in (hill or ()) if int(r.get('lan_thu', 1)) == 1)
     steps = [(step, list(records)) for step, records in itertools.groupby(first_hill, lambda r: int(r['step']))]
@@ -2572,7 +2595,7 @@ def replay_hill(nodes, pareto, selected, hill=None):
             x = [float(r[n]) for n in nodes]
             point = dict(x=x, ga_seed=int(r['ga_seed']), f1=float(r['f1']), f2=float(r['f2']), nguon='leo_doi')
             hill_points.append(point)
-            if gain_key(x) not in visited:
+            if gain_key(x) not in visited and in_hill_band(point['f1'], anchor_f1):
                 options.append(point)
         next_point = select(options, incumbent=winner)
         chosen = [r for r in records if r['chosen'] in (True, 'true')]
@@ -2956,10 +2979,19 @@ def _score_hill_neighbors(ev, dom, neighbors, cache, seed, gen, level, deadline,
     return finished
 
 
+def in_hill_band(f1, anchor_f1):
+    """Liam 07/12 (HIL B 07/12, run06 leo_doi.csv: the band taken from the point standing at each step let
+    f1 drift 1.68 -> 3.52 cm and G5 6.65 -> 7.11 in 12 steps): a hill neighbour is an option only when its f1
+    is within F1_TOL of the f1 of the point the climb STARTED from (binary64, no epsilon, as select())."""
+    return float(f1) <= float(anchor_f1) + F1_TOL
+
+
 def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.inf, *, lan_thu=1, visited=()):
-    """Apply §5b to the ordered prefix scored by the shared deadline."""
+    """Apply §5b to the ordered prefix scored by the shared deadline; neighbours outside the band of the
+    start f1 (in_hill_band) are scored and logged but never chosen."""
     names = s3.FACTORS[ev.ctrl]
     current = select(pareto)
+    anchor_f1 = float(current['f1'])     # Liam 07/12: the 1 cm band is kept from the f1 of the hill START
     seen = set(visited)
     cache = {}
     for r in history:
@@ -3002,7 +3034,7 @@ def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.i
                 feasible = all(float(rec[f'g{k}']) <= 0 for k in range(1, N_CONSTR + 1))
                 rows.append(dict(rec, factor=factor, origin=origin, feasible=feasible, visited=key in seen,
                                  chosen=False))
-                if feasible and key not in seen:
+                if feasible and key not in seen and in_hill_band(rec['f1'], anchor_f1):
                     options.append(dict(_hill_point(rec, dom), row=len(rows) - 1))
             chosen = select(options, incumbent=current)
             count = len(rows)
@@ -3032,7 +3064,8 @@ SOURCES = ('fwsim/s04_ga.py', 'fwsim/s03_doe.py', 'fwsim/o1_feasibility.py', 'fw
            'rpi5/trajectory_pub.py', 'rpi5/imu_model.py', 'rpi5/plant_blob.py', 'tools/run_validity.py',
            'rpi5/data/imu_noise_replay_20hz.csv', 'rpi5/data/imu_noise_replay_100hz.csv',   # IMN-7: replay data
            'fwsim/o1_gate_eval.py', 'fwsim/o1_gate.py', 'tools/o1_lanes.py', 'rpi5/o1_tasks.py',   # g3-g5 (S04 v6.2)
-           'tools/gain_table.py', 'fwsim/s03_v88.py', 'fwsim/s03_jobs.py', 'fwsim/s03_w.py')            # S04 v6.8 section 2: the candidate check
+           'tools/gain_table.py', 'fwsim/s03_v88.py', 'fwsim/s03_jobs.py', 'fwsim/s03_w.py',
+           'fwsim/hil_timing.py', 'fwsim/data/hil_timing_2026-12-07.csv')     # Liam 07/12: HIL timing replay            # S04 v6.8 section 2: the candidate check
 PYMOO_FILES = ('core/individual.py', 'core/survival.py', 'algorithms/moo/nsga2.py')     # PYMOO_CV refers to these
 
 
@@ -3249,7 +3282,7 @@ def source_diff(commit):
     return out
 
 
-def check_s03_source(s03_meta, fp, dll, tool_check=False):
+def check_s03_source(s03_meta, fp, dll, tool_check=False, nguon_khac=False):
     """S4C-2 (Codex rounds 3, 4): S04 runs on the source the S03 run recorded, checked against the
     S03 meta.yaml at every trial and main start, so the first trial cannot lock a source S03 did not
     use (later phases compare with lock.yaml). By class, not file by file: the DLL
@@ -3284,10 +3317,11 @@ def check_s03_source(s03_meta, fp, dll, tool_check=False):
     diff = source_diff(script['commit'])
     if diff:
         txt = '; '.join(f'{n} (blob {now}, at {script["commit"]}: {then})' for n, now, then in diff)
-        if not tool_check:
+        if not tool_check and not nguon_khac:
             sys.exit(f'not the sources of the S03 script commit: {txt}. Run S03 from the commit S04 runs on '
-                     f'(S04 7; L34; S4C-2)')
-        print(f'WARNING (--tool-check): not the sources of the S03 script commit: {txt}; written to '
+                     f'(S04 7; L34; S4C-2), or --s03-nguon-khac (Liam 07/12: S04 rerun on the kept S03 run)')
+        flag = '--tool-check' if tool_check else '--s03-nguon-khac'
+        print(f'WARNING ({flag}): not the sources of the S03 script commit: {txt}; written to '
               f'lock.yaml / meta.yaml s03_source_diff')
     return [dict(path=n, blob=now, s03_blob=then) for n, now, then in diff]
 
@@ -3349,9 +3383,13 @@ def write_root_meta(out, dll, lock, running=None, machine=None):
                  script=s3.git_state(os.path.join(HERE, '..')), fwsim_build=fw_info,
                  s03_run=common.get('s03_run'), s03_mu_levels=common.get('s03_mu_levels'),
                  fingerprint=common.get('fingerprint'), s03_source_diff=common.get('s03_source_diff'),
+                 s03_nguon_khac=common.get('s03_nguon_khac', False),
                  pymoo=dict(version=pymoo.__version__, checked_version=PYMOO_CHECKED, constraint_handling=PYMOO_CV,
                             recheck=pymoo.__version__ != PYMOO_CHECKED),
                  selection_rule=SELECTION_RULE, D=D, imu=s3.IMU, plant_seed=s3.SEED, controllers=ctrls,
+                 ga_g5=dict(gate_deg=THETA_MAX_DEG, margin_deg=GA_G5_MARGIN_DEG, ga_limit_deg=GA_G5_LIMIT_DEG),
+                 hil_timing={str(v): hil_timing.make(GA_TIMING, v).describe() for v in sorted(hil_timing.SPEED_TASK)},
+                 hill_band='f1 <= f1 of the hill start + F1_TOL (Liam 07/12)',
                  phases=phases, elapsed_s=sum(int(x.get('elapsed_s', 0)) for x in phases),
                  code_notes=code_notes, pre_hil=pre_hil, pymoo_files=pymoo_file_hashes(),
                  files=('lock.yaml, phases.json, code_notes.json (CODE notes, optional), trial/<controller>/, '
@@ -3409,7 +3447,7 @@ plant_by_mu: {json.dumps(plant)}
 imu: {json.dumps(s3.IMU)}
 plant_seed: {s3.SEED}
 objectives: "f1 = max e_perp_max over the evaluation runs (m); f2 = max over mu of the mean over the gate speeds of tv_duty (1/s) or {PENALTY:g} when any tv_duty is penalised; minimised"
-constraints: "g1 = runs not completed, inconclusive or with a track error or penalised tv_duty (all runs when a run_error); g2 = (f1 - D) / D, D = {D} m; g3 = (max e_trk_max - D) / D; g4 = (max e_bao_max - D) / D; g5 = (max e_theta_cmd_max_deg - {THETA_MAX_DEG}) / {THETA_MAX_DEG} (S04 v6.2); a run_error run, or a quantity missing or not finite, takes {PENALTY:g} with pen_<quantity> = 1 in evals.csv (S04 v6.3 RS2-8); a candidate outside the LADRC triangle (tools/gain_table.py) is not run: the same penalty as a run_error candidate, status ngoai_bang (S04 v6.8 section 2); pymoo G <= 0"
+constraints: "g1 = runs not completed, inconclusive or with a track error or penalised tv_duty (all runs when a run_error); g2 = (f1 - D) / D, D = {D} m; g3 = (max e_trk_max - D) / D; g4 = (max e_bao_max - D) / D; g5 = (max e_theta_cmd_max_deg - {GA_G5_LIMIT_DEG}) / {THETA_MAX_DEG}, GA bound = gate {THETA_MAX_DEG} - margin {GA_G5_MARGIN_DEG} deg (S04 v6.2; Liam 07/12: the gate, post, HIL and floor keep {THETA_MAX_DEG}); a run_error run, or a quantity missing or not finite, takes {PENALTY:g} with pen_<quantity> = 1 in evals.csv (S04 v6.3 RS2-8); a candidate outside the LADRC triangle (tools/gain_table.py) is not run: the same penalty as a run_error candidate, status ngoai_bang (S04 v6.8 section 2); pymoo G <= 0"
 pymoo: {json.dumps(dict(version=pymoo.__version__, checked_version=PYMOO_CHECKED, constraint_handling=PYMOO_CV,
                        recheck=pymoo.__version__ != PYMOO_CHECKED))}
 libraries: {json.dumps(fwsim.lib_versions())}
