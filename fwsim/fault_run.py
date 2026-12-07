@@ -7,7 +7,9 @@ fwsim.simulate while it runs:
   1. the module global fwsim.plant_step is wrapped: it keeps the plant state of every 1 ms step (IMU delay)
      and integrates wheel angle. The legacy enc_loss path omits each affected wheel's motion during its window.
   2. imu['noise'] becomes an object with .apply(sample, t_us) (simulate only calls that): the IMU sample of
-     step k - d with its noise row at (k - d) ms (delay), then gz * (1 - s) on the int16 of the frame
+     step k - D - d with its noise row at (k - d) ms (delay; D = params imu_delay_ms, the plant IMU delay that
+     simulate and hil_node._imu_sample already apply, so the Pi ring of frame k - d carries state k - d - D),
+     then gz * (1 - s) on the int16 of the frame
      (gyro scale); simulate then passes it through imu_model.firmware_view as on the HIL;
   3. imu['hook'] (fwsim extension point) drops the three reports in an imu_loss window;
   4. the fw proxy passes the resulting counts to fw.tick. With S07 replay, it holds the affected count after ripple.
@@ -144,7 +146,7 @@ class _Noise:
         true = self._noisy(sample, t_us)
         out = true
         if a.delay:
-            kd = k - a.delay
+            kd = k - o.imu_d - a.delay          # the frame k - d of the Pi carries state k - d - imu_delay_ms
             s = imu_from_plant(o.X[kd], o.X[kd - 1] if kd >= 1 else None, 0.001, o.g)
             out = self._noisy(s, t_us - a.delay * 1000)
         if a.scale is not None:
@@ -204,6 +206,10 @@ class FwsimFaults:
             self.encoder_loss = _EncoderLoss(ripple)
         self.rec_tick, self.rec_imu, self.rec_plant = [], [], []
         self.g = params.g
+        self.imu_d = int(getattr(params, 'imu_delay_ms', 0) or 0)     # plant IMU delay (a993f22), as simulate
+        if kw.get('timing') is not None and any(r.fault == 'imu_delay' for r in self.schedule.rows):
+            # with a HIL timing replay simulate calls noise.apply at the state time, not the report time
+            raise ValueError('imu_delay rows with a timing replay are not modelled in fault_run')
         fault_plant.check_params(self.schedule.rows, params)       # batch 2: against the nominal values
         var = fault_plant.PlantVariant(self.schedule.rows, params)
         body = fault_plant.BodyForce(self.schedule.rows)              # s14 body loads
