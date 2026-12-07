@@ -1,0 +1,211 @@
+{
+ "tool": "tools/hil_timing_trace.py",
+ "csv": "hil_timing_2026-12-07.csv",
+ "csv_sha256": "734b01145343cb03938f246716226c32b0b5c08cae9b5b26047f60ff4d4acdfe",
+ "sources": [
+  {
+   "run": "B-LADRC_GA1_l1_O1-F02",
+   "task": "O1-F02",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l1_O1-F02\\pi\\f02.csv",
+   "log_sha256": "7be1173939af8a34c8b2c5810c5cd1e9437c77d7b45fdbb741fd80a55f800c07",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l1_O1-F02\\score.json",
+   "score_sha256": "271e2aba16cd84f2b2c146a7bfa1e9ec23ba7bed77c719aaca105d95356b069b",
+   "edge_timestamp_us": 20379694,
+   "esp_pi_ppm": -15.861417730157152,
+   "t_end_s": 33.06905585818363,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 3312,
+    "gyro": 664,
+    "rv": 663
+   }
+  },
+  {
+   "run": "B-LADRC_GA1_l1_O1-F05",
+   "task": "O1-F05",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l1_O1-F05\\pi\\f05.csv",
+   "log_sha256": "289f1e2a0ec35137c3f844b935eed03b51604125ca1bca7f7de375e9eabac0b9",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l1_O1-F05\\score.json",
+   "score_sha256": "212009e0ffee1d1219c341e5b71a2d4a67764807bf97a797ba692cb68e14aaf3",
+   "edge_timestamp_us": 20399703,
+   "esp_pi_ppm": -27.660935953168888,
+   "t_end_s": 15.651793209357457,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1570,
+    "gyro": 315,
+    "rv": 312
+   }
+  },
+  {
+   "run": "B-LADRC_GA1_l1_O1-F08",
+   "task": "O1-F08",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l1_O1-F08\\pi\\f08.csv",
+   "log_sha256": "3093c8c9fd99226efcce37baa9074dc72225fa9326b058336487ea48e0d4d53f",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l1_O1-F08\\score.json",
+   "score_sha256": "542a122f61e0956fb53f07d8de0274b58a97af08ceba69ae240a1f88fb1b3808",
+   "edge_timestamp_us": 20309713,
+   "esp_pi_ppm": -32.81243004754533,
+   "t_end_s": 11.953283368267344,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1200,
+    "gyro": 241,
+    "rv": 241
+   }
+  },
+  {
+   "run": "B-LADRC_GA1_l2_O1-F02",
+   "task": "O1-F02",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l2_O1-F02\\pi\\f02.csv",
+   "log_sha256": "2fb4a471c0ab81d0b217486413bb818e1da6d9cc307b5b93aa707a52ce26ebaf",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l2_O1-F02\\score.json",
+   "score_sha256": "993f6d3c0fdf954d98c5f4f290e8b3a1c9a930e90bc4c55f71b8cf8f80e08561",
+   "edge_timestamp_us": 20509702,
+   "esp_pi_ppm": -15.62820368534285,
+   "t_end_s": 33.06905585818363,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 3311,
+    "gyro": 661,
+    "rv": 660
+   }
+  },
+  {
+   "run": "B-LADRC_GA1_l2_O1-F05",
+   "task": "O1-F05",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l2_O1-F05\\pi\\f05.csv",
+   "log_sha256": "07fba9f09b931770235dbccf9c3693abe35aeab38127ed2feb182c1e135863e6",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l2_O1-F05\\score.json",
+   "score_sha256": "b4dd411a62b6f2191e5589f36a62b2c347b680c2b9e2ac6c57506931b139d132",
+   "edge_timestamp_us": 20359702,
+   "esp_pi_ppm": -29.508213834278788,
+   "t_end_s": 15.651793209357457,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1570,
+    "gyro": 315,
+    "rv": 313
+   }
+  },
+  {
+   "run": "B-LADRC_GA1_l2_O1-F08",
+   "task": "O1-F08",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l2_O1-F08\\pi\\f08.csv",
+   "log_sha256": "87f48a31563c7b8e070bd08db9777b81399d8079d1fd535e41313809cdb9f64d",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA1_l2_O1-F08\\score.json",
+   "score_sha256": "1327ce78190baf071d062d582fb50ab9901952608197a25f9cc204e09fbc6057",
+   "edge_timestamp_us": 20509706,
+   "esp_pi_ppm": -33.70508636810715,
+   "t_end_s": 11.953283368267344,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1200,
+    "gyro": 241,
+    "rv": 239
+   }
+  },
+  {
+   "run": "B-LADRC_GA2_l1_O1-F02",
+   "task": "O1-F02",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F02\\pi\\f02.csv",
+   "log_sha256": "6d06273eb221bb79eba83b91d09542fa890806d56f7ae81f853c815b4ee11852",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F02\\score.json",
+   "score_sha256": "3e0a76a8bd4343ce64d86365316cd246c60d232334ad8574d096b32e985e182a",
+   "edge_timestamp_us": 20294813,
+   "esp_pi_ppm": -19.263397172679536,
+   "t_end_s": 33.06905585818363,
+   "ticks_interpolated": 1,
+   "n": {
+    "tick": 3311,
+    "gyro": 662,
+    "rv": 658
+   }
+  },
+  {
+   "run": "B-LADRC_GA2_l1_O1-F05",
+   "task": "O1-F05",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F05\\pi\\f05.csv",
+   "log_sha256": "99fa01198e0bb1be5597c570d482250b73de461d712d1777e4e31924b9f5c581",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F05\\score.json",
+   "score_sha256": "3105988980137b3ccb32a308d53ae83df7745844625722ca17710e31f69c5b42",
+   "edge_timestamp_us": 20239707,
+   "esp_pi_ppm": -27.60301751708927,
+   "t_end_s": 15.651793209357457,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1570,
+    "gyro": 315,
+    "rv": 312
+   }
+  },
+  {
+   "run": "B-LADRC_GA2_l1_O1-F08",
+   "task": "O1-F08",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F08\\pi\\f08.csv",
+   "log_sha256": "f7019d7b724c292c8eafb039a361e677db78ebbd56f26098d2421e19e7dfbf41",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F08\\score.json",
+   "score_sha256": "6bac5d609caef3d933205c62f5d1f511f4c8487c500ea26fb594ca299181c832",
+   "edge_timestamp_us": 20529707,
+   "esp_pi_ppm": -36.22269180908965,
+   "t_end_s": 11.953283368267344,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1200,
+    "gyro": 240,
+    "rv": 239
+   }
+  },
+  {
+   "run": "B-PID_GA1_l1_O1-F02",
+   "task": "O1-F02",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-PID_HIL/2026-12-07_h1/B-PID_GA1_l1_O1-F02\\pi\\f02.csv",
+   "log_sha256": "138672d85cf96b9acd65274134d99a5abafe1165da72aa2cb12d8b2ae9d0edb7",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-PID_HIL/2026-12-07_h1/B-PID_GA1_l1_O1-F02\\score.json",
+   "score_sha256": "62e933c96090b7f7cc645d24294c0b82f59cb10a7bc316b7d06256df4127573f",
+   "edge_timestamp_us": 20369702,
+   "esp_pi_ppm": -16.192205939054148,
+   "t_end_s": 33.06905585818363,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 3311,
+    "gyro": 664,
+    "rv": 659
+   }
+  },
+  {
+   "run": "B-PID_GA1_l1_O1-F05",
+   "task": "O1-F05",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-PID_HIL/2026-12-07_h1/B-PID_GA1_l1_O1-F05\\pi\\f05.csv",
+   "log_sha256": "0e0d563b6e2e5be060d257920ddf916fdbf13fbf3317012ebd9d9084385f4140",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-PID_HIL/2026-12-07_h1/B-PID_GA1_l1_O1-F05\\score.json",
+   "score_sha256": "d62f6e12bd5d99d2a2e4404264561d8013338463c5f24cb9554b74ac2e25bea3",
+   "edge_timestamp_us": 20397029,
+   "esp_pi_ppm": -27.119398240400802,
+   "t_end_s": 15.651793209357457,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1569,
+    "gyro": 315,
+    "rv": 314
+   }
+  },
+  {
+   "run": "B-PID_GA1_l1_O1-F08",
+   "task": "O1-F08",
+   "log": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-PID_HIL/2026-12-07_h1/B-PID_GA1_l1_O1-F08\\pi\\f08.csv",
+   "log_sha256": "a02e1fd214fc3d446e038f8706a1e6045b18ffa9ae36934fecd35c29abf44be3",
+   "score": "D:/CLAUDE_THESIS/05_DATA/_NOI_BO/2026-12-07_phat_trien_B/S05/B-PID_HIL/2026-12-07_h1/B-PID_GA1_l1_O1-F08\\score.json",
+   "score_sha256": "9ba9eb73a28f3c257ef5f9108ebb59490c5a749f2b1edf55deafa448adf94ec2",
+   "edge_timestamp_us": 20559708,
+   "esp_pi_ppm": -40.18994483433676,
+   "t_end_s": 11.953283368267344,
+   "ticks_interpolated": 0,
+   "n": {
+    "tick": 1200,
+    "gyro": 241,
+    "rv": 240
+   }
+  }
+ ]
+}
