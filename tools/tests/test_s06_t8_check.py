@@ -200,7 +200,7 @@ def events_t8(tmp_path, t_send_ns, mosi, counts, n=N8, name='esp32_events.txt', 
               leak_report=(), e_skip=(), cb_shift=None, value_fault=None, stats_kv=None,
               rx_delay=0, drop_reports=(), no_cb=(), no_cb_kinds=(), s_lines=None,
               extra_lines=(), run_id=None, pre_run=False, reset_at=None, e_off=0, e_dur=30,
-              s_pre=None, j_queued0=(), last_data_seq=None):
+              s_pre=None, j_queued0=(), last_data_seq=None, no_j_kinds=()):
     """esp32_events.txt của lượt: #run_start + #cfg (20 Hz), J/I của mỗi read F = 30 + 50 m
     (callback sau cổng SPI 50 µs; holds/leak/drop_reports/no_cb như build_t8), dòng E 1 ms ngắn
     (e_off, e_dur µs như log thật), dòng S 1 s khi có s_lines, #run_stats, #run_end.
@@ -212,7 +212,8 @@ def events_t8(tmp_path, t_send_ns, mosi, counts, n=N8, name='esp32_events.txt', 
     S6T8-7/10 (Sol vòng 2): luôn có một dòng S TRƯỚC START (t_rx = giờ ESP32 = RUN_US[0] − 1 s,
     mọi bộ đếm 0, `s_pre` dict ghi đè) và dòng S mỗi 1 s trong lượt (mặc định bộ đếm 0, `s_lines`
     ghi đè như cũ); `j_queued0` = tập (kind, src) ghi cột queued của J = 0 (bằng chứng tầng 1 DUT
-    bỏ); `last_data_seq` của #run_end (None -> 9 như cũ)."""
+    bỏ); `last_data_seq` của #run_end (None -> 9 như cũ). `no_j_kinds`: loại report không tới cổng SPI
+    ESP32 (không J, không I, ns giữ) dù H7 vẫn dựng (R4-3 Sol vòng 5)."""
     t_send = np.asarray(t_send_ns, dtype=float) / 1e3
     hold_win = list(holds)
     drop_set = set(drop_reports)
@@ -270,7 +271,7 @@ def events_t8(tmp_path, t_send_ns, mosi, counts, n=N8, name='esp32_events.txt', 
             continue
         src = k - 3
         for s, code, kind in KINDS:
-            if (kind, src) in drop_set:
+            if (kind, src) in drop_set or kind in no_j_kinds:
                 continue                        # report không tồn tại: không J, không I, ns giữ
             t_j = t_send[k] + 300 + 2 * s
             nn = ns[s]
@@ -396,7 +397,7 @@ BUILD_KW = ('hold_missing', 'hold_late', 'seq_jump', 'extra_report_cyc', 'leak_r
             'reset_at')
 EVENTS_KW = ('leak_report', 'e_skip', 'cb_shift', 'value_fault', 'stats_kv', 'rx_delay',
              'drop_reports', 'no_cb', 'no_cb_kinds', 's_lines', 'extra_lines', 'run_id', 'pre_run',
-             'reset_at', 'e_off', 'e_dur', 's_pre', 'j_queued0')
+             'reset_at', 'e_off', 'e_dur', 's_pre', 'j_queued0', 'no_j_kinds')
 AUX_KW = ('data_skip', 'miss_step', 'steps', 'steps_t_off_us', 'data_t_off_us', 'data_period_us',
           'steps_argv', 'data_extra_lines')
 
@@ -1767,54 +1768,78 @@ def test_s6t8_r4_1_reverse_edge_before_segment():
     assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.DAT
 
 
+def _cut_line(ev_path, t_rx_lost):
+    """Bỏ dòng có t_rx = t_rx_lost khỏi file events (dòng không tới Pi: để lại lỗ qseq)."""
+    with open(ev_path, encoding='utf-8') as fh:
+        lines = [x for x in fh if not x.startswith(f'{t_rx_lost}\t')]
+    with open(ev_path, 'w', encoding='utf-8') as fh:
+        fh.writelines(lines)
+
+
+def _run_imu_loss(r, out, clock=True):
+    argv = ['imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--faults', r['sched']]
+    if clock:
+        argv += ['--clock-json', r['clock']]
+    code = run_tool(*argv, '--out', str(out))
+    return code, json.load(open(os.path.join(str(out), 'T8_imu_loss_summary.json'), encoding='utf-8'))
+
+
 def test_s6t8_r4_2_send_err_in_run_qseq_below_start(tmp_path):
     """S6T8-R4-2 (phản ví dụ Sol vòng 4): qseq không theo thứ tự giờ ESP32 quanh START (firmware gán
     qseq lúc dequeue theo thứ tự đẩy FIFO, s06_load.c:193) — dòng S mất có qseq ngay dưới #run_start
-    mà giờ ESP32 TRONG lượt (s0 + 200 µs) là mất trong lượt, không trừ vào s_ev_send_err -> mã 1,
-    lo_qseq_truoc_start = 0 (a1fcf03: trừ -> mã 0). (b) thứ tự run04 (dòng 1236–1238): #ack có t_us
-    SAU START đứng giữa dòng mất và #run_start — dòng có giờ đầu ≥ s0 chặn tiền tố -> vẫn mã 1."""
+    mà giờ ESP32 TRONG lượt (s0 + 200 µs): lỗ KHÔNG được trừ vào s_ev_send_err, lượt không được ra mã
+    0 (a1fcf03: trừ -> mã 0). Thiết kế lại biên 07/12: dòng mất không ai thấy; lỗ nằm dưới #run_start,
+    không dòng đã nhận nào DƯỚI lỗ mang giờ ≥ s0, dòng liền trên lỗ không tới Pi trước giờ Pi của s0 − δ
+    -> thời điểm lần gửi hỏng không tách được trước/sau START -> chua_ket_luan, mã 3 (1bbd7ec: mã 1 nhờ
+    luật tiền tố, luật đó sai ở R4-2 vòng 5 và R5-2). (b) thứ tự run04 (dòng 1236–1238): dòng mất,
+    #ack (t_us > s0), #run_start — #ack đứng TRÊN lỗ, giờ sự kiện của nó không chặn được lần gửi hỏng
+    trước nó -> vẫn không tách được, mã 3. (c) #ack (t_us > s0) đứng DƯỚI lỗ: gói chứa #ack phát trước
+    gói hỏng và sau s0 -> lần gửi hỏng trong lượt, chứng minh được -> mã 1."""
     s_lost = f'S,%Q%,{RUN_US[0] + 200},1,0,0,0,0,0,0,0,0,0,0,1,nan'
-
-    def _cut(ev_path, t_rx_lost):
-        with open(ev_path, encoding='utf-8') as fh:
-            lines = [x for x in fh if not x.startswith(f'{t_rx_lost}\t')]
-        with open(ev_path, 'w', encoding='utf-8') as fh:
-            fh.writelines(lines)
-
+    ack = f'#ack,t_us={RUN_US[0] + 629},ok=1,why=ok,cmd=START heavy 60 1'
     # (a) dòng S mất ngay trước #run_start (qseq dưới qseq #run_start) nhưng t_esp trong lượt
     t_lost = int(RUN_US[0]) - 1
     r = save_run(tmp_path / 'a', 'imu_loss', [('imu', 3000, 5000)],
                  s_lines={'ev_send_err': 1}, extra_lines=[(float(t_lost), s_lost, True)])
-    _cut(r['ev'], t_lost)
-    code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
-                    r['clock'], '--faults', r['sched'], '--out', str(tmp_path / 'a' / 'o'))
-    assert code == 1
-    s = json.load(open(tmp_path / 'a' / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    _cut_line(r['ev'], t_lost)
+    code, s = _run_imu_loss(r, tmp_path / 'a' / 'o')
+    assert code == 3 and s['ly_do'] == 'chua_ket_luan'
     assert s['s_ev_send_err']['lo_qseq_truoc_start'] == 0
+    assert s['s_ev_send_err']['ket_luan'] == 'khong_tach' and s['s_ev_send_err']['lo_qseq_khong_tach'] == 1
     # (b) thứ tự run04: dòng mất, #ack (t_us > s0), #run_start
     t_lost, t_ack = int(RUN_US[0]) - 2, int(RUN_US[0]) - 1
-    r = save_run(tmp_path / 'b', 'imu_loss', [('imu', 3000, 5000)],
-                 s_lines={'ev_send_err': 1},
-                 extra_lines=[(float(t_lost), s_lost, True),
-                              (float(t_ack),
-                               f'#ack,t_us={RUN_US[0] + 629},ok=1,why=ok,cmd=START heavy 60 1', True)])
-    _cut(r['ev'], t_lost)
-    code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
-                    r['clock'], '--faults', r['sched'], '--out', str(tmp_path / 'b' / 'o'))
-    assert code == 1
+    r = save_run(tmp_path / 'b', 'imu_loss', [('imu', 3000, 5000)], s_lines={'ev_send_err': 1},
+                 extra_lines=[(float(t_lost), s_lost, True), (float(t_ack), ack, True)])
+    _cut_line(r['ev'], t_lost)
+    code, s = _run_imu_loss(r, tmp_path / 'b' / 'o')
+    assert code == 3 and s['s_ev_send_err']['ket_luan'] == 'khong_tach'
+    # (c) #ack (t_us > s0), dòng mất, #run_start: chứng minh được trong lượt
+    t_ack, t_lost = int(RUN_US[0]) - 2, int(RUN_US[0]) - 1
+    r = save_run(tmp_path / 'c', 'imu_loss', [('imu', 3000, 5000)], s_lines={'ev_send_err': 1},
+                 extra_lines=[(float(t_ack), ack, True), (float(t_lost), s_lost, True)])
+    _cut_line(r['ev'], t_lost)
+    code, s = _run_imu_loss(r, tmp_path / 'c' / 'o')
+    assert code == 1 and s['s_ev_send_err']['ket_luan'] == 'trong_luot'
+    assert s['s_ev_send_err']['lo_qseq_sau_start'] == 1
 
 
-def test_s6t8_r3_1b_capture_span(tmp_path):
-    """Đơn vị _capture_span (S6T8-R3-1, Sol vòng 4): lo = min(t0_rx_us của capture.yaml, t_rx đầu
-    file events, rs_rx − listen_before); hi = max(t_rx cuối file, re_rx + linger)."""
+def test_s6t8_r3_1b_capture_meta(tmp_path):
+    """Đơn vị capture_meta (thay _capture_span của 1bbd7ec; S6T8-R3-1, R5-3): đọc t0_rx_us và
+    lines.data/lines.events của capture.yaml kề file events (s06_logger.py ghi); trường thiếu -> None;
+    không có file -> None. Không còn cửa sổ ± --listen-before/--linger quanh mốc."""
     d = tmp_path / 'cap'
     d.mkdir()
     (d / 'esp32_events.txt').write_text('5000000\t#cfg,x=1\n9000000\tJ,1,2,3,4,5,6\n')
     ev = str(d / 'esp32_events.txt')
+    assert t8.capture_meta(ev) is None
     (d / 'capture.yaml').write_text('t0_rx_us: 123\n')
-    assert t8._capture_span(ev, 10_000_000, 20_000_000) == (123.0, 22_000_000.0)
-    (d / 'capture.yaml').unlink()
-    assert t8._capture_span(ev, 10_000_000, 20_000_000) == (5_000_000.0, 22_000_000.0)
+    c = t8.capture_meta(ev)
+    assert (c['t0_rx_us'], c['lines_data'], c['lines_events']) == (123, None, None)
+    (d / 'capture.yaml').write_text('script: tools/s06_logger.py\nt0_rx_us: 529423268\n'
+                                    'lines: {data: 6401, events: 100495}\n')
+    c = t8.capture_meta(ev)
+    assert (c['t0_rx_us'], c['lines_data'], c['lines_events']) == (529423268, 6401, 100495)
+    assert t8._count_lines(ev) == 2
 
 
 def test_s6t8_r3_1b_data_lines_1_2s_outside_run(tmp_path):
@@ -1852,3 +1877,215 @@ def test_s6t8_r4_3_no_gyro_at_all_no_clock(tmp_path, lenh):
             '--base', base_json(tmp_path)]
     assert run_tool(*argv, '--clock-json', r['clock'], '--out', str(tmp_path / 'c')) == 1
     assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 1
+
+
+# ───────────────── Thiết kế lại biên lượt (07/12, sau Sol vòng 5): R5-1, R4-2, R5-2, R4-3, R3-1, R5-3 ─────────────────
+
+def test_s6t8_4r1_stall_15_to_36ms():
+    """S6T8-4 (phản ví dụ Sol vòng 1, đơn vị): count đứng giữa đoạn từ 15 ms — hai lát [0; 20] và
+    [20; 40] đều thấy count đổi, cửa sổ trượt [15,2; 35,2] đứng -> khong_dat. Lần đọc 1 ms (rộng 30 µs)
+    chỉ chứng minh được khi có 22 lần đọc liền cùng count (đứng tới 36,5 ms); đứng đúng 15 -> 36 ms cho
+    21 lần đọc cùng count cách nhau 20 ms − 30 µs: bất định của lần đọc chứa ngưỡng -> chua_ket_luan."""
+    def stall(t_end):
+        return lambda x: int((min(x, 15_000.0) + 50_000.0) // 1_000.0) + (
+            int((x - t_end) // 1_000.0) + 1 if x >= t_end else 0)
+    tb, ta, cnt = _sol_grid(stall(36_500.0))
+    assert t8.stall_verdict(tb, ta, cnt, 0.0, 500_000.0, 5.0) == t8.KDAT
+    tb, ta, cnt = _sol_grid(stall(36_000.0))
+    assert t8.stall_verdict(tb, ta, cnt, 0.0, 500_000.0, 5.0) == t8.CKL
+
+
+def test_s6t8_r5_1_stall_at_segment_start_unit():
+    """S6T8-R5-1 (phản ví dụ Sol vòng 5, đơn vị): count đứng suốt 20,5 ms ĐẦU đoạn [0; 500 ms] (cạnh cuối
+    trước đoạn tại −5 ms, cạnh kế tại 20,5 ms rồi mỗi 10 ms). Lần đọc ngay trước đầu đoạn (−0,9 ms) và
+    các lần đọc tới 20,1 ms cùng count: cửa sổ [δ; 20 ms + δ] có hai đầu nằm trên đoạn count đứng ->
+    khong_dat (1bbd7ec: chua_ket_luan — bỏ cửa sổ vì mẫu bên trái nằm trước đầu đoạn). Đối xứng ở CUỐI
+    đoạn (đứng từ 478,9 ms tới sau 500 ms: lần đọc bên phải nằm sau cuối đoạn) -> khong_dat. Đối chứng:
+    chỉ đứng 18,5 ms (cạnh tại 0,3 và 18,8 ms: 18 lần đọc liền cùng count, đoạn đứng dài nhất có thể
+    19,03 ms < 20 ms) -> mọi cửa sổ 20 ms chắc chắn có cạnh -> dat."""
+    lo, hi = 0.0, 500_000.0
+
+    def edges(ts_):
+        return lambda x: sum(1 for e in ts_ if e <= x)
+
+    head = [-45_000.0 + 10_000.0 * n for n in range(5)]              # … −15 ms, −5 ms
+    tail = [20_500.0 + 10_000.0 * n for n in range(60)]
+    tb, ta, c = _sol_grid(edges(head + tail))
+    for d in (0.0, 5.0, 50.0):
+        assert t8.stall_verdict(tb, ta, c, lo, hi, d) == t8.KDAT
+    pre = [-45_000.0 + 10_000.0 * n for n in range(53)]             # … 465 ms, 475 ms
+    tb, ta, c = _sol_grid(edges(pre + [478_900.0, 505_000.0, 515_000.0]))
+    assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.KDAT
+    tb, ta, c = _sol_grid(edges(head + [300.0, 18_800.0] + [28_800.0 + 10_000.0 * n for n in range(60)]))
+    assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.DAT
+
+
+def test_s6t8_r5_1_enc_stall_at_segment_start(tmp_path):
+    """S6T8-R5-1 (phản ví dụ Sol vòng 5, cả lệnh enc): count FL đứng 22 lần đọc đầu của 0,5 s trước bơm
+    (từ lần đọc ngay trước đầu đoạn) dù MOSI vẫn lệnh quay -> khong_dat '20 ms', mã 1 (a1fcf03: 1;
+    1bbd7ec: 3 chua_ket_luan)."""
+    k_on = T0 + 3000
+    code, _ = _rerun(tmp_path, 'enc', [('FL', 3000, 5000)], count_flat=[(0, k_on - 500, k_on - 478)])
+    assert code == 1
+    s = json.load(open(tmp_path / 'o' / 'T8_enc_summary.json', encoding='utf-8'))
+    assert s['cases'][0]['ket_qua'] == 'khong_dat' and '20 ms' in s['cases'][0]['ly_do']
+    assert s['cases'][0]['pre_stall'] == 'khong_dat'
+
+
+def test_s6t8_r4_2r5_lost_I_below_T3_edge(tmp_path):
+    """S6T8-10 / R4-2 (phản ví dụ Sol vòng 5): dòng I mất mang giờ ESP32 START + 200 µs; qseq ngay sau
+    lỗ là một cạnh T3 mang giờ ISR START − 20 µs (firmware xả hàng đợi sự kiện rồi mới xả bộ đệm cạnh,
+    s06_load.c tx_task), kế đó là #run_start. Giờ sự kiện < s0 của dòng đứng TRÊN lỗ không chứng minh
+    lần gửi hỏng xảy ra trước START -> không trừ, không tách được -> chua_ket_luan, mã 3 (1bbd7ec: trừ
+    lỗ vào phần tăng 0 -> 1, mã 0)."""
+    t_lost, t_t3 = int(RUN_US[0]) - 2, int(RUN_US[0]) - 1
+    i_lost = f'I,%Q%,{RUN_US[0] + 200},2,1,0,2,0,0,0,0,0.5'
+    t3 = f'T3,%Q%,{RUN_US[0] - 20},M,38,1,7,0'
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)], s_lines={'ev_send_err': 1},
+                 extra_lines=[(float(t_lost), i_lost, True), (float(t_t3), t3, True)])
+    _cut_line(r['ev'], t_lost)
+    code, s = _run_imu_loss(r, tmp_path / 'o')
+    assert code == 3 and s['ly_do'] == 'chua_ket_luan'
+    assert s['s_ev_send_err']['ket_luan'] == 'khong_tach'
+    assert s['s_ev_send_err']['lo_qseq_truoc_start'] == 0
+
+
+def test_s6t8_r5_2_send_err_before_start_cpu_line(tmp_path):
+    """S6T8-R5-2 (phản ví dụ Sol vòng 5): lỗi gửi thật sự TRƯỚC START — dòng mất ở START − 6,1 ms, dòng
+    ngay sau lỗ là `#cpu` (payload không có giờ ESP32) tới Pi 6 ms TRƯỚC giờ Pi của START (đồng hồ đã
+    căn, δ = 5 µs): Pi không thể nhận #cpu trước khi ESP32 phát nó, gói hỏng phát trước gói chứa #cpu
+    -> lần gửi hỏng trước START, không tính vào lượt -> mã 0 (a1fcf03: 0; 1bbd7ec: 1 — bỏ qua dòng không
+    mang giờ ESP32). Không có đồng hồ thì không quy được t_rx về START: không tách được."""
+    t_lost, t_cpu = int(RUN_US[0]) - 6_100, int(RUN_US[0]) - 6_000
+    lost = f'S,%Q%,{t_lost},0,0,0,0,0,0,0,0,0,0,0,0,nan'
+    cpu = '#cpu,run=0,win_us=1000000,IDLE0=900,IDLE1=800,s06_tx@1=50,sum=1750,nf=0,cut=0'
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)], s_lines={'ev_send_err': 1},
+                 extra_lines=[(float(t_lost), lost, True), (float(t_cpu), cpu, True)])
+    _cut_line(r['ev'], t_lost)
+    code, s = _run_imu_loss(r, tmp_path / 'o')
+    assert code == 0
+    assert s['s_ev_send_err']['ket_luan'] == 'truoc_start'
+    assert s['s_ev_send_err']['lo_qseq_truoc_start'] == 1 and s['s_ev_send_err']['tang_trong_luot'] == 0
+    code, s = _run_imu_loss(r, tmp_path / 'o2', clock=False)
+    assert code == 3 and s['s_ev_send_err']['ket_luan'] == 'khong_tach'
+
+
+@pytest.mark.parametrize('lenh', ['delay', 'gyro'])
+def test_s6t8_r4_3r5_j_gyro_before_start_same_block(tmp_path, lenh):
+    """S6T8-R4-3 (phản ví dụ Sol vòng 5): H7 vẫn dựng gyro, cổng SPI ESP32 không nhận gyro nào trong
+    lượt; dòng J gyro duy nhất mang giờ ESP32 START − 300 µs, nằm cùng khối UART với #run_start (cùng
+    t_rx). Dòng J thuộc lượt theo giờ ESP32 của chính nó, không theo t_rx -> gyro thiếu toàn bộ trong
+    lượt -> khong_dat, mã 1 cả khi không có đồng hồ (1bbd7ec: coi dòng J đó thuộc lượt -> mã 3)."""
+    params = (('d_ms', 10),) if lenh == 'delay' else (('s', 1.5),)
+    j_pre = (float(RUN_US[0]), f'J,%Q%,{RUN_US[0] - 300},2,1,0,2', True)
+    r = save_run(tmp_path, lenh, [('imu', 3000, 5000)], params, no_j_kinds=('gyro',),
+                 extra_lines=[j_pre])
+    rx = [x.split('\t')[0] for x in open(r['ev'], encoding='utf-8')
+          if x.split('\t')[1].startswith(('#run_start', 'J,')) and f',{RUN_US[0] - 300},2,' in x
+          or '\t#run_start' in x]
+    assert len(rx) == 2 and rx[0] == rx[1]                          # cùng t_rx
+    argv = [lenh, '--frames', r['frames'], '--esp32-events', r['ev'], '--faults', r['sched'],
+            '--base', base_json(tmp_path)]
+    assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 1
+    s = json.load(open(tmp_path / 'o' / f'T8_{lenh}_summary.json', encoding='utf-8'))
+    assert s['cases'][0]['ket_qua'] == 'khong_dat' and 'R4-3' in s['cases'][0]['ly_do']
+    assert run_tool(*argv, '--clock-json', r['clock'], '--out', str(tmp_path / 'c')) == 1
+
+
+def _only_tail_data(tmp_path, t_data_after_end, t_last_event_after_end):
+    """Lượt imu_loss có dòng events cuối ở END + t_last_event và file DATA chỉ còn MỘT dòng (seq N + 1)
+    nhận ở END + t_data. Trả (r, đường dẫn DATA, N, argv)."""
+    t_ev = RUN_US[1] + t_last_event_after_end
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)],
+                 extra_lines=[(float(t_ev), f'S,%Q%,{t_ev},0,0,0,0,0,0,0,0,0,0,0,0,nan', True)])
+    assert open(r['ev'], encoding='utf-8').read().splitlines()[-1].startswith(f'{t_ev}\t')
+    p = os.path.join(os.path.dirname(r['frames']), 'esp32_data.txt')
+    n_data = int((RUN_US[1] - RUN_US[0] - 10_000) // 10_000) + 1
+    t_d = RUN_US[1] + t_data_after_end
+    with open(p, 'w', encoding='utf-8') as fh:
+        fh.write('0\ttimestamp_us,log_seq,log_qdrop,log_send_err\n' + f'{t_d}\t{t_d},{n_data + 1},0,0\n')
+    argv = ['imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json', r['clock'],
+            '--faults', r['sched'], '--esp32-data', p]
+    return r, p, n_data, argv
+
+
+def test_s6t8_r3_1r5_data_after_last_event_line(tmp_path):
+    """S6T8-R3-1 (phản ví dụ Sol vòng 5): --linger mặc định, lần đọc cuối của bộ thu kéo qua END + 2 s —
+    file DATA đúng lượt chỉ còn dòng ở END + 2.025 ms, dòng events cuối ở END + 2.019 ms. capture.yaml
+    của lần thu (cùng thư mục) ghi lines.data = số dòng file DATA -> đúng file, mất cả 1.100 dòng DATA
+    của lượt -> Z19, mã 1 (1bbd7ec: 2, cửa sổ END + 2 s). capture.yaml ghi lines.data khác -> file
+    không nguyên vẹn/nhầm -> mã 2. Không có capture.yaml: bộ thu không ghi thời điểm kết thúc thu, dòng
+    sau dòng events cuối không tách được là đuôi lần thu này hay lần thu sau -> mã 2 (không suy mất
+    DATA từ file chưa chứng minh được là của lượt)."""
+    r, p, n_data, argv = _only_tail_data(tmp_path, 2_025_000, 2_019_000)
+    d = os.path.dirname(r['ev'])
+    n_ev = len(open(r['ev'], encoding='utf-8').read().splitlines())
+    cap = os.path.join(d, 'capture.yaml')
+    with open(cap, 'w', encoding='utf-8') as fh:
+        fh.write(f'script: tools/s06_logger.py\nt0_rx_us: 0\nlines: {{data: 2, events: {n_ev}}}\n')
+    assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 1
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['streams']['DATA']['gaps'] == n_data and 'P1' in s['data_identity']['proof']
+    with open(cap, 'w', encoding='utf-8') as fh:
+        fh.write(f'script: tools/s06_logger.py\nt0_rx_us: 0\nlines: {{data: 1102, events: {n_ev}}}\n')
+    assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
+    os.remove(cap)
+    assert run_tool(*argv, '--out', str(tmp_path / 'o3')) == 2
+
+
+def test_s6t8_r5_3_listen_before_short_wrong_data(tmp_path):
+    """S6T8-R5-3 (phản ví dụ Sol vòng 5): bộ thu chạy --listen-before 0,2 (capture.yaml t0_rx_us = START
+    − 0,25 s; file events không có dòng nào trước đó). --esp32-data nhầm sang DATA của lượt TRƯỚC (cùng
+    lần khởi động ESP32: seq < first_data_seq, dòng cuối nhận 1,2 s trước START) -> không dòng nào nhận
+    từ lúc lần thu này bắt đầu -> nhầm file, mã 2 (1bbd7ec: cận dưới bị kéo về START − 2 s -> "mất toàn
+    bộ DATA", mã 1). Đối chứng: đúng file DATA của lượt với cùng capture.yaml -> mã 0."""
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
+    d = os.path.dirname(r['ev'])
+    t0_cap = RUN_US[0] - 250_000
+    with open(r['ev'], encoding='utf-8') as fh:
+        lines = [x for x in fh if int(x.split('\t')[0]) >= t0_cap]
+    with open(r['ev'], 'w', encoding='utf-8') as fh:
+        fh.writelines(lines)
+    with open(os.path.join(d, 'capture.yaml'), 'w', encoding='utf-8') as fh:
+        fh.write(f'script: tools/s06_logger.py\nt0_rx_us: {t0_cap}\n')
+    argv = ['imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json', r['clock'],
+            '--faults', r['sched']]
+    prev = tmp_path / 'prev_run'
+    prev.mkdir()
+    rows = [f'{t}\t{t},{seq},0,0' for seq, t in
+            zip(range(-20, 1), range(RUN_US[0] - 1_400_000, RUN_US[0] - 1_199_999, 10_000))]
+    (prev / 'esp32_data.txt').write_text('0\ttimestamp_us,log_seq,log_qdrop,log_send_err\n'
+                                         + '\n'.join(rows) + '\n')
+    assert int(rows[-1].split('\t')[0]) == RUN_US[0] - 1_200_000
+    assert run_tool(*argv, '--esp32-data', str(prev / 'esp32_data.txt'),
+                    '--out', str(tmp_path / 'o_bad')) == 2
+    good = os.path.join(d, 'esp32_data.txt')
+    code = run_tool(*argv, '--esp32-data', good, '--out', str(tmp_path / 'o_ok'))
+    assert code == 3                               # đúng file; chỉ thiếu dòng S mốc trước START (đã cắt)
+    s = json.load(open(tmp_path / 'o_ok' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['data_loss'] == [] and s['streams']['DATA']['gaps'] == 0
+    assert 'P2' in s['data_identity']['proof']
+
+
+def test_data_identity_missing_file(tmp_path):
+    """--esp32-data trỏ tới đường dẫn không có file -> lỗi đầu vào, mã 2 (1bbd7ec: coi là file rỗng ->
+    "mất toàn bộ DATA", mã 1)."""
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
+    code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
+                    r['clock'], '--faults', r['sched'], '--esp32-data', str(tmp_path / 'khong_co.txt'),
+                    '--out', str(tmp_path / 'o'))
+    assert code == 2
+
+
+@pytest.mark.parametrize('run_us, where', [((1_500_000, 6_020_000), 'cuối'), ((2_500_000, N8 * 1000 - 1_500_000), 'đầu')])
+def test_bien_luot_doan_cham_ngoai_luot(tmp_path, monkeypatch, run_us, where):
+    """Bảng ca biên, hàng "cửa sổ chấm × mốc lượt" (§4.3 điều 3): lượt ESP32 kết thúc ở 6,02 s — trước
+    callback phục hồi đầu tiên của cửa sổ mất IMU [4; 6] s (đoạn bằng chứng tới 7,25 s) — hay bắt đầu ở
+    2,5 s (đoạn bằng chứng từ 2,0 s). Callback/dòng E ngoài lượt không thuộc lượt: thiếu chúng không
+    phải lỗi sản phẩm -> ca khong_du_dieu_kien, mã 3 (1bbd7ec: 'cuối' ra khong_dat "phục hồi: không có
+    callback", mã 1)."""
+    monkeypatch.setattr(sys.modules[__name__], 'RUN_US', run_us)
+    code, _ = _rerun(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
+    assert code == 3
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['cases'][0]['ket_qua'] == 'khong_du_dieu_kien' and '§4.3 điều 3' in s['cases'][0]['ly_do']
