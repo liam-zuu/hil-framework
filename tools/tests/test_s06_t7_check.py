@@ -282,17 +282,58 @@ def make_run(side, env, opt=None, cold=False, j=0):
             if n == 0:
                 tr.input_packet(RIDS if side == 'ban' else (0x02, 0x08))  # gói chờ giao trước 0xFC
             tr.chip(2, bytes([0xFC, rid]) + (fd[2:] if side == 'ban' else bytes(15)))
+    elif opt.get('s3_two_new'):
+        # S6T7-R5-1 (Sol vòng 5): bàn ghi FD accel ở một cạnh INT (bản 'int_rong': cạnh INT rỗng, cách CS của
+        # lần đọc rỗng trước đúng 10 ms như D3; bản 'lien': cạnh INT ngay sau lần đọc trước); hai report accel
+        # nhịp mới đọc ở +10 018 và +19 996 µs tính từ CS xuống của FD (cách nhau 9 978 µs), 0xFC accel chỉ
+        # đến ở +20 136 µs → nhịp mới trước 0xFC
+        if opt['s3_two_new'] == 'int_rong':
+            tr.t = max(tr.t, tr.last_cs + 10000)
+        for rid in RIDS:
+            fd = bytes([0xFD, rid, 0, 0, 0]) + struct.pack('<I', alt) + bytes(8)
+            tr.write(2, fd)
+            if rid == 0x01:
+                tr.t += 9878
+                first = tr.t
+                tr.input_packet((rid,))
+                tr.t = first + 9978
+                tr.input_packet((rid,))
+            tr.chip(2, bytes([0xFC, rid]) + (fd[2:] if side == 'ban' else bytes(15)))
+    elif opt.get('s3_pend_old'):
+        # phía xe (TS-12, D3 chip chỉ hạ INT khi có gói): gói gyro+RV cũ đã chờ lúc ghi FD gyro (cạnh INT chưa
+        # phục vụ, INT_LOW), đọc ngay sau FD; n report gyro+RV nữa cách nhau 10 ms đọc TRƯỚC 0xFC gyro. n = 1:
+        # khoảng duy nhất bắt đầu ở gói đã chờ (nguồn trước FD) → không chứng minh nhịp mới; n = 2: hai report
+        # cuối đều có nguồn sau FD và cách nhau một kỳ mới → nhịp mới trước 0xFC
+        for rid in RIDS:
+            fd = bytes([0xFD, rid, 0, 0, 0]) + struct.pack('<I', alt) + bytes(8)
+            if rid == 0x02:
+                tr.rec(1, tr.t)                                     # gói gyro+RV cũ đang chờ
+                tr.t += 10
+                tr.write(2, fd, need_int=False)
+                tr.input_packet((0x02, 0x08))                       # gói chờ giao ngay sau FD
+                for _ in range(opt['s3_pend_old']):
+                    tr.t += 10_000 - 140
+                    tr.input_packet((0x02, 0x08))
+            else:
+                tr.write(2, fd)
+            tr.chip(2, bytes([0xFC, rid]) + bytes(15))
+            tr.t += 30000
     else:
         tr.enable_all(alt)
     if opt.get('s3_gap') and alt < P:
         tr.run_reports(1e6)
         tr.t += P                                # một khoảng theo chu kỳ cũ sau khoảng mới đầu (S6T7-09)
     s3a = opt.get('s3_actual')                                        # S6T7-09: chu kỳ report thực ≠ lệnh
-    tr.run_reports(5e6, period=s3a[0] if s3a else None)
+    # Mỗi đoạn S3 sau lần đổi chu kỳ dài s3_s giây. Firmware vết AGV 941fb65 chạy 5 s (test_imu_trace.c:
+    # wait_s(5)); với 5 s, phía xe ở chu kỳ 50 ms có bất định (w0 + w1)/độ trải ≈ 0,7–1,3 % > 0,6 % nên S3 xe
+    # 'chưa kết luận' theo §4 (test_v6_s6t7_09_s3_xe_so_khai_bao_ba_muc, ca s3_s=5). Mặc định 20 s để cặp vết chuẩn
+    # kết luận được; bốn test S3 bàn vòng 3–5 (s3_actual) ghi s3_s=5 để giữ nguyên vết cũ.
+    s3_us = opt.get('s3_s', 20) * 1e6
+    tr.run_reports(s3_us, period=s3a[0] if s3a else None, adiv=opt.get('s3_accel_div'))   # S6T7-09 vòng 6
     tr.mark(3, P // 100)
     tr.cur_period = P
     tr.enable_all(P)
-    tr.run_reports(5e6, period=s3a[1] if s3a else None)
+    tr.run_reports(s3_us, period=s3a[1] if s3a else None)
     tr.end('S3')
     # S4: reset chân RST rồi reset bằng lệnh host
     tr.begin('S4')
@@ -1161,7 +1202,7 @@ def test_s6t7_09_s3_chu_ky_moi_sai_van_gan_hon(tmp_path, base, f3_ok, capsys):
     # report chạy 20 ms/40 ms nhưng gần kỳ lệnh (10 ms/50 ms) hơn kỳ cũ → sai chu kỳ mới → không đạt
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(s3_actual=(20000, 40000)), cold=True, j=j)
+            return make_run(side, env, dict(s3_actual=(20000, 40000), s3_s=5), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 1
     assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
@@ -1307,7 +1348,7 @@ def test_v5_s6t7_09_lech_trong_bat_dinh_khong_truot_s3(tmp_path, base, f3_ok, ca
     # bất định đo của đoạn S3 (≈ 0,4 % / 2 %) → khớp chu kỳ mới → đạt; không có ngưỡng 0,6 % riêng cho bàn
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(s3_actual=(10010, 50100)), cold=True, j=j)
+            return make_run(side, env, dict(s3_actual=(10010, 50100), s3_s=5), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 0, text
 
@@ -1398,7 +1439,7 @@ def test_v5_s6t7_09_ky_moi_50ms_chay_40ms(tmp_path, base, f3_ok, capsys):
     # Sol vòng 4: lệnh 50 → 10 → 50 ms, bàn phát 10 → 40 ms; 40 ms gần 50 hơn 10 nhưng không phải chu kỳ mới
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(s3_actual=(None, 40000)), cold=True, j=j)
+            return make_run(side, env, dict(s3_actual=(None, 40000), s3_s=5), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 1, text
     assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
@@ -1409,7 +1450,7 @@ def test_v5_s6t7_09_lech_1pct_10ms_ngoai_bat_dinh(tmp_path, base, f3_ok, capsys)
     # theo chu kỳ mới (vòng 4 cho đạt)
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(s3_actual=(10100, None)), cold=True, j=j)
+            return make_run(side, env, dict(s3_actual=(10100, None), s3_s=5), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 1, text
     assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
@@ -1450,3 +1491,140 @@ def test_v5_r4_2_hai_report_cu_doc_lien_khong_la_som(tmp_path, base, f3_ok, caps
             return make_run(side, env, dict(s3_late_old=True), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 0, text
+
+
+# ── test vòng 6 (Sol vòng 5: S6T7-04, S6T7-09, S6T7-R5-1; test đánh dấu "base hỏng" phải sai trên a3b1d14) ──
+
+def _kiem(tmp_path, scenario, field, run_suffix):
+    kiem = list(csv.DictReader(open(tmp_path / 'out' / 'T7_kiem.csv', encoding='utf-8')))
+    return [r for r in kiem if r['scenario'] == scenario and r['field'] == field
+            and r['run'].endswith(run_suffix)]
+
+
+@pytest.mark.parametrize('div, ma, d4, kt', [
+    (1.00599, 3, 'chua_ket_luan', 'chua_ket_luan'),    # Sol vòng 5: +0,599 %, bất định ≈ 0,02 % (base hỏng: mã 0)
+    (1.0050, 0, 'dat', 'dat'),                         # đối chứng: 0,50 % + 0,02 % ≤ 0,6 %
+    (1.0070, 1, 'khong_dat', 'khong_du_dieu_kien'),    # đối chứng: 0,70 % − 0,02 % > 0,6 %
+])
+def test_v6_s6t7_04_s2_accel_xe_so_khai_bao_ba_muc(tmp_path, base, f3_ok, capsys, div, ma, d4, kt):
+    # accel xe ở S2 lệch số khai báo D4 128,04 Hz: §4 — khoảng [sai số − bất định; sai số + bất định] chứa ngưỡng
+    # 0,6 % → chưa kết luận (mã 3), không phải đạt; chỉ đạt khi |sai số| + bất định ≤ 0,6 %
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_100' and j == 0:
+            return make_run(side, env, dict(accel_div=1.2804 * div), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == ma, text
+    assert s['scenarios']['S2']['ma'] == ma
+    r = _kiem(tmp_path, 'S2', 'D4_accel_xe', 'xe_imu_trace_100_0')
+    assert [x['status'] for x in r] == [d4], r
+    r = _kiem(tmp_path, 'S2', 'kich_thich', 'xe_imu_trace_100_0')
+    assert [x['status'] for x in r] == [kt], r
+    if ma == 3:
+        assert text.strip().splitlines()[-1] == '#ket_qua,ma=3,ly_do=chua_ket_luan'
+        assert not s['scenarios']['S2']['khong_dat']
+
+
+@pytest.mark.parametrize('gyro_us, kt', [
+    (10060.5, 'chua_ket_luan'),          # Sol vòng 5: −0,601 %, bất định ≈ 0,006 % (base hỏng: mã 0)
+    (10065, 'khong_du_dieu_kien'),       # đối chứng: 0,646 % − 0,007 % > 0,6 % → không có đoạn đều theo chu kỳ đặt
+])
+def test_v6_s6t7_04_s2_gyro_xe_sat_nguong(tmp_path, base, f3_ok, capsys, gyro_us, kt):
+    # gyro + game RV xe ở S2 (đặt 10 ms) lệch chu kỳ đặt quanh 0,6 %: khoảng bất định chứa ngưỡng → hàng
+    # kich_thich 'chua_ket_luan' (§4); ngoài hẳn ngưỡng → thiếu kích thích như vòng 5
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_100' and j == 0:
+            return make_run(side, env, dict(boot_gyro_us=gyro_us), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3, text
+    r = _kiem(tmp_path, 'S2', 'kich_thich', 'xe_imu_trace_100_0')
+    assert [x['status'] for x in r] == [kt], r
+    assert any('thoi_luong_60s' in x and 'xe_imu_trace_100_0' in x for x in s['scenarios']['S2']['chua_du'])
+
+
+@pytest.mark.parametrize('opt, ma, st', [
+    (dict(s3_accel_div=1.2804 * 1.0065), 3, 'chua_ket_luan'),   # Sol vòng 5: 128,872 Hz, +0,65 % (base hỏng: mã 0)
+    (dict(s3_s=5), 3, 'chua_ket_luan'),    # đoạn 5 s như firmware 941fb65: bất định 50 ms > 0,6 % (base hỏng: mã 0)
+    (dict(s3_accel_div=1.2804 * 1.0050), 0, 'dat'),             # đối chứng: 0,50 % + bất định ≤ 0,6 %
+    (dict(s3_accel_div=1.2804 * 1.02), 1, 'khong_dat'),         # đối chứng: 2 % − bất định > 0,6 %
+])
+def test_v6_s6t7_09_s3_xe_so_khai_bao_ba_muc(tmp_path, base, f3_ok, capsys, opt, ma, st):
+    # S3 phía xe: tần số mới sau 0xFC so số khai báo D4 theo cùng luật §4 như S2 — khoảng bất định chứa ngưỡng
+    # 0,6 % → S3 chưa kết luận (mã 3), không phải đạt; thứ tự FD → FC → nhịp mới vẫn đúng
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, opt, cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == ma, text
+    assert s['scenarios']['S3']['ma'] == ma
+    r = _kiem(tmp_path, 'S3', 'S3_thu_tu', 'xe_imu_trace_20_0')
+    assert [x['status'] for x in r] == [st], r
+    if ma == 3:
+        assert not s['scenarios']['S3']['khong_dat']
+        assert text.strip().splitlines()[-1] == '#ket_qua,ma=3,ly_do=chua_ket_luan'
+    if ma == 1:
+        assert any('Z13' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_v6_s6t7_04_09_tol_verdict_va_period_match_xe():
+    # luật §4 dùng chung (F8, D4 xe): biên |sai số| + u = ngưỡng là đạt; |sai số| − u = ngưỡng chưa phải không đạt
+    assert t7.tol_verdict(0.0050, 0.0009) == 'dat'
+    assert t7.tol_verdict(-0.0040, 0.0030) == 'chua_ket_luan'
+    assert t7.tol_verdict(0.0061, 0.0002) == 'chua_ket_luan'
+    assert t7.tol_verdict(-0.0070, 0.0005) == 'khong_dat'
+    assert t7.tol_verdict(0.0, 0.0125) == 'chua_ket_luan'          # bất định lớn hơn ngưỡng: không kết luận được
+    assert t7.tol_verdict(0.5, 0.25, limit=0.75) == 'dat' and t7.tol_verdict(1.0, 0.25, limit=0.75) == 'chua_ket_luan'
+    # period_match: xe tính sai số theo tần số (D4 khai báo bằng Hz) và trả verdict ba mức; bàn |err| ≤ u
+    reps = [dict(k=10 + i, t=1_000_000 + i * 9940) for i in range(1001)]     # 100,604 Hz khi đặt 100 Hz
+    p3 = {r['k']: r['t'] - 3000 for r in reps}                                # w = 3 000 µs mỗi đầu mút
+    pm = t7.period_match(None, reps, 'xe', 'gyro', 10000, 0.0, p3)       # +0,604 %, u 0,060 %
+    assert pm['verdict'] == 'chua_ket_luan' and not pm['ok']
+    assert abs(pm['err'] - (10000 / 9940 - 1)) < 1e-12 and abs(pm['u'] - 6000 / 9_940_000) < 1e-12
+    assert t7.period_match(None, reps, 'xe', 'gyro', 10000, 0.001, p3)['verdict'] == 'chua_ket_luan'
+    reps2 = [dict(k=10 + i, t=1_000_000 + i * 9960) for i in range(1001)]    # +0,402 %, u 0,060 %
+    p3b = {r['k']: r['t'] - 3000 for r in reps2}
+    assert t7.period_match(None, reps2, 'xe', 'gyro', 10000, 0.0, p3b)['verdict'] == 'dat'
+    assert t7.period_match(None, reps2, 'xe', 'gyro', 10000, 0.0025, p3b)['verdict'] == 'chua_ket_luan'   # + chi phí ghi vết
+    pb = t7.period_match(None, reps2, 'ban', 'gyro', 10000, 0.0, p3b)        # bàn: kỳ vọng 9 978, lệch −0,18 % > u
+    assert pb['verdict'] == 'khong_dat' and not pb['ok']
+
+
+@pytest.mark.parametrize('kieu', ['int_rong', 'lien'])
+def test_v6_r5_1_hai_report_nhip_moi_truoc_fc_ban(tmp_path, base, f3_ok, capsys, kieu):
+    # Sol vòng 5 (base hỏng: mã 0): bàn ghi FD accel 50 → 10 ms ở một cạnh INT (rỗng theo D3 hay ngay sau lần đọc
+    # trước); hai report accel đọc ở +10 018 và +19 996 µs từ CS của FD (cách 9 978 µs = kỳ mới), 0xFC chỉ ở
+    # +20 136 µs → nhịp mới trước 0xFC, S3 không đạt; cạnh INT trước lần ghi không quy report đầu về lịch cũ
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_two_new=kieu), cold=True, j=j)
+    lines, _ = make_run('ban', 'imu_trace_20', dict(s3_two_new=kieu), cold=True, j=0)
+    r = types.SimpleNamespace(p=t7.parse_raw(lines), side='ban', env='imu_trace_20', period_us=50000)
+    t7.Run._build(r)
+    A = t7.Analysis(r)
+    m = A.phase_marks('S3', t7.MK_PERIOD)[0]
+    w = next(x for x in A.writes if x['k'] > m['k'])
+    fc = next(p for p in A.packets if p['k'] > w['k'] and t7.fc_ok(A, p, 0x01))
+    assert [x['t'] - w['t'] for x in A.reports if x['kind'] == 'accel' and w['k'] < x['k'] < fc['k']] == [10018, 19996]
+    assert fc['t'] - w['t'] == 20136
+    prev_cs = max(x['t'] for x in A.trans if x['k'] < w['k'])
+    e_w = max(x['t'] for x in A.ints if x['k'] < w['k'])
+    assert (e_w - prev_cs == 10000) if kieu == 'int_rong' else (e_w - prev_cs < 9900)
+    row = t7.s3_order(r, A, cost=0.0)[0]
+    assert row['kind'] == 'accel' and row['early'] and not row['ok'] and not row['chua_ket_luan'], row
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1, text
+    assert s['scenarios']['S3']['ma'] == 1
+    assert any('S3_thu_tu' in x and 'ban_imu_trace_20_0' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+@pytest.mark.parametrize('n, ma', [(1, 0), (2, 1)])
+def test_v6_r5_1_xe_goi_da_cho_luc_ghi_la_lich_cu(tmp_path, base, f3_ok, capsys, n, ma):
+    # giữ luật R4-2 ở phía xe (chip thật chỉ hạ INT khi có gói, D3): gói gyro cũ đã chờ lúc ghi FD, đọc ngay sau
+    # FD, rồi một report nữa cách 10 ms trước 0xFC → khoảng bắt đầu ở gói đã chờ không phải nhịp mới (n = 1, đạt);
+    # thêm một report nữa (n = 2): hai report cuối đều có nguồn sau FD, cách một kỳ mới → nhịp mới trước 0xFC
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_pend_old=n), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == ma, text
+    r = _kiem(tmp_path, 'S3', 'S3_thu_tu', 'xe_imu_trace_20_0')
+    assert [x['status'] for x in r] == ['dat' if ma == 0 else 'khong_dat'], r

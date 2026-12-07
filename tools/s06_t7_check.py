@@ -52,9 +52,13 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
   S3  (khóa §3) mỗi lần đổi chu kỳ (MK_PERIOD, kỳ mới = b·100 µs) và mỗi loại: ghi FD đúng interval → 0xFC →
       khoảng mới đầu rồi MỌI khoảng sau đều đúng một chu kỳ kỳ vọng mới (bàn kỳ × (1 + RATE_PPM·1e-6); xe
       accel theo D4, gyro/game RV kỳ mới) VÀ chu kỳ trung bình các khoảng sau khoảng mới đầu khớp kỳ vọng
-      mới trong bất định đo (`period_match`, S6T7-09); nhịp mới giữa ghi FD và 0xFC (hai report liền nhau
-      cùng có nguồn sau FD: đọc sau ghi, không phải gói đã chờ lúc ghi theo TS-12, R4-2) → sai thứ tự;
-      thời gian lệnh → chu kỳ mới chỉ báo.
+      mới (`period_match`, S6T7-09): bàn trong bất định đo; xe so số khai báo D4 ± 0,6 % theo §4 (đạt chỉ
+      khi |sai số| + bất định ≤ 0,6 %; |sai số| − bất định > 0,6 % → không đạt; khoảng bất định chứa ngưỡng
+      → chưa kết luận, mã 3). Nhịp mới giữa ghi FD và 0xFC (hai report liền nhau cách một kỳ mới, cùng có
+      nguồn sau FD) → sai thứ tự. Nguồn sau FD = đọc sau ghi; phía xe trừ gói đã chờ lúc ghi (TS-12: cạnh
+      INT chưa phục vụ + INT_LOW; D3: chip thật chỉ hạ INT khi có gói; R4-2). Phía bàn không trừ: cạnh INT
+      trước lần ghi có thể là INT rỗng (G0 §4, D3) nên không quy report đầu sau FD về lịch cũ theo cạnh
+      INT (S6T7-R5-1). Thời gian lệnh → chu kỳ mới chỉ báo.
   F8  (tiêu chí (b)) bàn S1 (20 Hz), S2 (100 Hz): chu kỳ trung bình 60 s mỗi loại so chu kỳ RA LỆNH =
       interval (payload[5:9]) của ghi FD <id> cuối trước cửa sổ; cửa sổ mở ở report đầu có lần đọc chan-3 có
       dữ liệu trước nó, chỉ chấm khi còn report của loại ở t ≥ t0 + 60 s; sai số ≤ 0,6 %; bất định =
@@ -67,8 +71,9 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
   Kích thích L7-15 (thiếu → kịch bản không đủ điều kiện đo): S1/S2 có reset khởi tạo trước gói đầu, ≥ 257
   report liền mỗi loại và ≥ 257 gói liền kênh input (quay vòng 255 → 0), mỗi loại có đoạn report ĐỀU
   (mọi khoảng đúng một chu kỳ kỳ vọng theo chu kỳ host đặt = interval của ghi FD <id> cuối trước
-  MK_INIT_DONE, và chu kỳ trung bình của đoạn khớp kỳ vọng đó trong bất định đo như F8 — `period_match`,
-  S6T7-04) trải ≥ 60 s sau MK_INIT_DONE cả hai phía, ít nhất một lượt khởi động
+  MK_INIT_DONE, và chu kỳ trung bình của đoạn khớp kỳ vọng đó — `period_match`, S6T7-04: bàn trong bất
+  định đo như F8; xe so số khai báo D4 ± 0,6 % theo §4, khoảng bất định chứa ngưỡng → hàng kich_thich
+  'chua_ket_luan', mã 3) trải ≥ 60 s sau MK_INIT_DONE cả hai phía, ít nhất một lượt khởi động
   nguội mỗi phía (meta cold_boot ∧ reset 'none' ∧ rst '1'; bàn thêm host_uptime_ms ≤ up_ms + slack — Pi
   trong hộp khởi động cùng lần bật nguồn); S3 hai lần đổi chu kỳ; S4 reset chân RST và reset lệnh host đã
   xác nhận; S5 mọi lần đọc F_DELAYED có CS − cạnh INT đầu ≥ MK_HOST_DELAY·1000 µs, và các lần ghi lúc rảnh
@@ -79,7 +84,8 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
   đọc rỗng; TS-13 chỉ khóa cận dưới: từng khoảng < 9 900 µs → không đạt; khoảng không dò lại > 10 100 µs
   chỉ báo, không làm trượt), D3 xe đọc rỗng →
   không đạt (chip chỉ hạ INT khi có gói), D4 accel xe (đo trên đoạn report đều dài nhất ≥ 60 s) so tần số
-  khai báo 32,03/128,04 Hz ±0,6 % và D4 bàn so kỳ vọng chu kỳ đặt × (1 + RATE_PPM·1e-6) với RATE_PPM −2240
+  khai báo 32,03/128,04 Hz ±0,6 % có xét bất định đo (§4: đạt / không đạt / chưa kết luận như trên, cùng
+  luật `period_match`) và D4 bàn so kỳ vọng chu kỳ đặt × (1 + RATE_PPM·1e-6) với RATE_PPM −2240
   trong bất định F8 (không còn ngưỡng 0,6 %), D9 mọi gói input sau gói FC cuối của kịch bản phải gom đủ 3
   loại report.
   Mất dữ liệu vết (thiếu kịch bản, thiếu TRACE END/DONE, STAT thiếu trường hay lệch chỉ số bản ghi, lost/
@@ -883,13 +889,6 @@ def deu_range(ts, exp):
     return best
 
 
-def deu_segment(ts, exp):
-    """Đoạn report liền nhau dài nhất (theo độ trải) mà mọi khoảng đúng một chu kỳ kỳ vọng theo chu kỳ host
-    đặt (S6T7-04); trả danh sách thời điểm của đoạn ([] khi < 2 report)."""
-    i0, i1 = deu_range(ts, exp)
-    return ts[i0:i1]
-
-
 def prev_input_end(A):
     """{k lần đọc: END lần đọc chan-3 có dữ liệu trước nó (None khi chưa có)} — đầu mút bất định của F8."""
     out, last = {}, None
@@ -901,16 +900,33 @@ def prev_input_end(A):
     return out
 
 
+def tol_verdict(err, u, limit=B_LIMIT):
+    """Spec §4 (đạt / không đạt / chưa kết luận) cho một sai số tương đối `err` có bất định đo `u` so ngưỡng
+    `limit`: 'dat' khi |err| + u ≤ limit; 'khong_dat' khi |err| − u > limit; còn lại khoảng [|err| − u;
+    |err| + u] chứa ngưỡng → 'chua_ket_luan' (không nới ngưỡng). Dùng chung cho F8 và số khai báo D4 phía xe."""
+    if abs(err) + u <= limit:
+        return 'dat'
+    if abs(err) - u > limit:
+        return 'khong_dat'
+    return 'chua_ket_luan'
+
+
 def period_match(A, reps, side, kind, set_us, cost=None, p3=None):
     """S6T7-04, S6T7-09: chu kỳ trung bình của dãy report liền nhau `reps` (cùng loại) so chu kỳ kỳ vọng theo
     chu kỳ host đặt set_us (exp_period: bàn khóa D4 = đặt × (1 + RATE_PPM·1e-6); xe accel 1e6 / tần số khai
     báo D4, gyro / game RV = đặt). Bất định đo như F8: u = (w0 + w1) / độ trải, w = t(report) − END(lần đọc
-    chan-3 có dữ liệu trước), cộng chi phí ghi vết khi có (§4.1, TS-14). Khớp khi |trung bình / kỳ vọng − 1|
-    ≤ u (bàn: kỳ vọng đã khóa đúng giá trị, D4) hay ≤ 0,6 % + u (xe: số đo khớp số khai báo trong 0,6 %, D4
-    W12). Như cửa sổ F8, dãy bắt đầu ở report đầu có lần đọc chan-3 có dữ liệu trước nó. Trả dict(ok, mean_us,
-    exp_us, err, u); ok False khi thiếu kỳ vọng, < 2 report hay thiếu đầu mút."""
+    chan-3 có dữ liệu trước), cộng chi phí ghi vết khi có (§4.1, TS-14). Như cửa sổ F8, dãy bắt đầu ở report
+    đầu có lần đọc chan-3 có dữ liệu trước nó.
+    Bàn: err = trung bình / kỳ vọng − 1; verdict 'dat' khi |err| ≤ u (kỳ vọng đã khóa đúng giá trị, D4),
+    ngoài ra 'khong_dat'.
+    Xe (khóa D4: "số đo phía xe khớp số khai báo trong 0,6 %", số khai báo tính bằng Hz): err = tần số đo /
+    tần số khai báo − 1 = kỳ vọng / trung bình − 1; verdict theo §4 (`tol_verdict`): 'dat' chỉ khi |err| + u
+    ≤ 0,6 %; 'khong_dat' khi |err| − u > 0,6 %; khoảng bất định chứa ngưỡng → 'chua_ket_luan' (S6T7-04,
+    S6T7-09 vòng 6; một luật cho S1/S2 và S3).
+    Trả dict(ok, verdict, mean_us, exp_us, err, u); ok = (verdict == 'dat'); verdict None (ok False) khi thiếu
+    kỳ vọng, < 2 report hay thiếu đầu mút."""
     exp = exp_period(side, kind, set_us) if set_us else None
-    res = dict(ok=False, mean_us=None, exp_us=exp, err=None, u=None)
+    res = dict(ok=False, verdict=None, mean_us=None, exp_us=exp, err=None, u=None)
     p3 = prev_input_end(A) if p3 is None else p3
     reps = reps[next((i for i, r in enumerate(reps) if p3.get(r['k']) is not None), len(reps)):]
     if exp is None or len(reps) < 2:
@@ -921,16 +937,25 @@ def period_match(A, reps, side, kind, set_us, cost=None, p3=None):
         return res
     mean = span / (len(reps) - 1)
     u = ((reps[0]['t'] - e0) + (reps[-1]['t'] - e1)) / span + (cost or 0.0)
-    err = mean / exp - 1.0
-    res.update(ok=abs(err) <= (B_LIMIT if side == 'xe' else 0.0) + u, mean_us=mean, err=err, u=u)
+    if side == 'xe':
+        err = exp / mean - 1.0                  # tần số đo / tần số khai báo − 1 (D4 khai báo bằng Hz)
+        verdict = tol_verdict(err, u)
+    else:
+        err = mean / exp - 1.0
+        verdict = 'dat' if abs(err) <= u else 'khong_dat'
+    res.update(ok=verdict == 'dat', verdict=verdict, mean_us=mean, err=err, u=u)
     return res
 
 
-def pending_read_k(A, wr):
-    """TS-12: k của lần đọc có dữ liệu đầu sau lần ghi wr khi lúc ghi chip có gói chờ (cạnh INT k < ghi, sau
-    END giao dịch trước, t ≤ CS, chưa lần đọc nào phục vụ, và cờ INT_LOW của lần ghi) — report của lần đọc
-    đó có nguồn trước lần ghi (H7 giữ gói chờ khi host ghi, bno_emu.c:596); None khi không chứng minh được."""
-    if not (wr['flags'] & F_INT_LOW):
+def pending_read_k(A, wr, side):
+    """S3 phía xe (TS-12): k của lần đọc có dữ liệu đầu sau lần ghi wr khi lúc ghi chip có gói chờ (cạnh INT
+    k < ghi, sau END giao dịch trước, t ≤ CS, chưa lần đọc nào phục vụ, và cờ INT_LOW của lần ghi) — report
+    của lần đọc đó có nguồn trước lần ghi. Chứng cứ này chỉ đủ ở phía xe: khóa D3 khai báo chip thật chỉ hạ
+    INT khi có gói (lần đọc rỗng phía xe làm D3_chip_doc_rong không đạt), nên cạnh INT chưa phục vụ là một
+    gói đang chờ. Phía bàn → None (S6T7-R5-1): H7 hạ INT với gói độ dài 0 mỗi 10 ms khi rảnh và host dùng
+    đúng lần INT đó để ghi (G0 §4 điểm 2, D3), nên cạnh INT trước lần ghi không chứng minh có gói chờ; không
+    quy report đầu sau FD về lịch cũ theo cạnh INT đó. None cả khi không chứng minh được."""
+    if side != 'xe' or not (wr['flags'] & F_INT_LOW):
         return None
     last_end = next((x['t'] + x['a'] for x in reversed(A.trans) if x['k'] < wr['k']), -math.inf)
     if not any(x['k'] < wr['k'] and last_end < x['t'] <= wr['t'] for x in A.ints):
@@ -939,8 +964,11 @@ def pending_read_k(A, wr):
                  and (r['b'] & 0x7FFF) > 0 and not (r['flags'] & F_FAIL)), None)
 
 
-def stimuli(run, A, phase, f4c, f5c, ws=None, cost=None):
-    """Kích thích bắt buộc (L7-15) có trong vết của lượt: {tên: bool}. cost = chi phí ghi vết (bất định)."""
+def stimuli(run, A, phase, f4c, f5c, ws=None, cost=None, und=None):
+    """Kích thích bắt buộc (L7-15) có trong vết của lượt: {tên: bool}. cost = chi phí ghi vết (bất định).
+    Riêng 'thoi_luong_60s' phía xe có ba mức (§4): True, False, hay chuỗi 'chua_ket_luan' khi đoạn đều 60 s
+    có nhưng tần số đo so số khai báo D4 rơi vào khoảng bất định chứa ngưỡng 0,6 % (không loại nào ngoài
+    hẳn ngưỡng); `und` (list, nếu đưa) nhận mô tả từng loại report chưa kết luận."""
     s = {}
     if phase in ('S1', 'S2'):
         first_pk = next((p['k'] for p in A.packets if p['phase'] == phase), None)
@@ -954,8 +982,10 @@ def stimuli(run, A, phase, f4c, f5c, ws=None, cost=None):
         # G0 §7: mỗi loại report phải có đoạn chạy ĐỀU trải đủ 60 s sau MK_INIT_DONE (cả hai phía, khóa
         # §4 TS-7); 'đều' = mọi khoảng đúng một chu kỳ kỳ vọng theo chu kỳ host đặt = interval của ghi
         # FD <id> cuối trước MK_INIT_DONE (S6T7-04); chu kỳ trung bình của đoạn khớp kỳ vọng theo chu kỳ đặt
-        # trong bất định đo như F8 (period_match) — luật đếm [0,5T; 1,5T) riêng không xác nhận được nhịp
-        ok_deu = True
+        # trong bất định đo như F8 (period_match) — luật đếm [0,5T; 1,5T) riêng không xác nhận được nhịp.
+        # Xe (vòng 6, S6T7-04): so số khai báo D4 theo §4 — ngoài hẳn 0,6 % → không có đoạn đều theo số khai
+        # báo (thiếu kích thích); khoảng bất định chứa ngưỡng → 'chua_ket_luan', không tính là đạt
+        ok_deu, chua = True, False
         p3 = prev_input_end(A)
         for rid, (kind, _, _) in RPT.items():
             wrs = [w for w in A.writes if w['phase'] == phase and w['k'] < k0
@@ -969,9 +999,18 @@ def stimuli(run, A, phase, f4c, f5c, ws=None, cost=None):
             rr = [r for r in A.reports if r['phase'] == phase and r['kind'] == kind and r['k'] > k0]
             i0, i1 = deu_range([r['t'] for r in rr], exp)
             seg = rr[i0:i1]
-            ok_deu = ok_deu and len(seg) >= 2 and seg[-1]['t'] - seg[0]['t'] >= B_WINDOW_US \
-                and period_match(A, seg, run.side, kind, set_us, cost, p3)['ok']
-        s['thoi_luong_60s'] = ok_deu
+            if len(seg) < 2 or seg[-1]['t'] - seg[0]['t'] < B_WINDOW_US:
+                ok_deu = False
+                continue
+            pm = period_match(A, seg, run.side, kind, set_us, cost, p3)
+            if pm['verdict'] == 'chua_ket_luan':
+                chua = True
+                if und is not None:
+                    und.append(f'thoi_luong_60s {kind}: tần số đo lệch số khai báo D4 {100 * pm["err"]:+.3f} %, '
+                               f'bất định {100 * pm["u"]:.3f} %, khoảng bất định chứa ngưỡng 0,6 %')
+            elif not pm['ok']:
+                ok_deu = False
+        s['thoi_luong_60s'] = 'chua_ket_luan' if ok_deu and chua else ok_deu
     elif phase == 'S3':
         s['doi_chu_ky_2_lan'] = len(A.phase_marks(phase, MK_PERIOD)) >= 2
     elif phase == 'S4':
@@ -1190,12 +1229,16 @@ def s3_order(run, A, cost=None):
     Khoảng giữa hai report liền nhau của loại xếp 'mới' khi đúng một chu kỳ kỳ vọng mới (one_period); nhịp kỳ
     vọng = exp_period (bàn new·(1+RATE_PPM·1e-6); xe accel 1e6/tần số khai báo D4 của kỳ — không có khóa → ok
     False; xe gyro/game_rv new). Nhịp mới xuất hiện TRƯỚC FC → sai thứ tự FD → FC → report nhịp mới: chỉ xét
-    khoảng giữa hai report đều có nguồn sau FD — đọc sau WR và không thuộc lần đọc gói đã chờ lúc ghi
-    (pending_read_k, TS-12) — đọc trước FC (R4-2: report cũ đọc muộn rồi report cũ đang chờ đọc ngay sau FD
-    không phải nhịp mới). OK khi có WR, FC, exp_new, không có nhịp mới sớm, ít nhất một khoảng mới sau FC,
-    MỌI khoảng sau đều mới VÀ chu kỳ trung bình các khoảng sau khoảng mới đầu (bỏ khoảng chuyển tiếp) khớp
-    kỳ mới trong bất định đo (period_match; S6T7-09: 'gần kỳ mới hơn kỳ cũ' không đủ). t_cmd_to_new_ms chỉ
-    để báo."""
+    khoảng giữa hai report đều có nguồn sau FD, đọc trước FC. Nguồn sau FD = đọc sau WR; phía xe trừ thêm
+    lần đọc gói đã chờ lúc ghi (pending_read_k, TS-12 + D3 chip chỉ hạ INT khi có gói). Phía bàn không trừ
+    (S6T7-R5-1): cạnh INT trước lần ghi có thể là INT rỗng, hai report cách nhau một kỳ mới cùng đọc sau FD
+    và trước FC là nhịp mới sớm (H7 đúng thứ tự xếp 0xFC ngay lúc nhận FD nên giữa FD và 0xFC có nhiều
+    nhất một gói input đã chờ). R4-2: report cũ đọc muộn TRƯỚC FD rồi report cũ đang chờ đọc ngay sau FD
+    không phải nhịp mới (khoảng bắt đầu trước FD). 'ok' khi có WR, FC, exp_new, không có nhịp mới sớm, ít
+    nhất một khoảng mới sau FC, MỌI khoảng sau đều mới VÀ chu kỳ trung bình các khoảng sau khoảng mới đầu
+    (bỏ khoảng chuyển tiếp) khớp kỳ mới (period_match; S6T7-09: 'gần kỳ mới hơn kỳ cũ' không đủ): bàn
+    trong bất định đo; xe theo §4 so số khai báo D4 ± 0,6 % — mọi điều kiện thứ tự đạt mà khoảng bất định
+    chứa ngưỡng thì hàng có chua_ket_luan=True (ok False; vòng 6, S6T7-09). t_cmd_to_new_ms chỉ để báo."""
     out = []
     marks = A.phase_marks('S3', MK_PERIOD)
     p3 = prev_input_end(A)
@@ -1220,7 +1263,7 @@ def s3_order(run, A, cost=None):
             if fc is not None:
                 reps = [r for r in A.reports if r['kind'] == kind and r['phase'] == 'S3'
                         and r['k'] < end_k]
-                pend_k = pending_read_k(A, wr)
+                pend_k = pending_read_k(A, wr, run.side)
 
                 def src_after_fd(r, _w=wr['k'], _p=pend_k):
                     return r['k'] > _w and r['k'] != _p
@@ -1237,20 +1280,27 @@ def s3_order(run, A, cost=None):
             # khoảng sau phải theo chu kỳ mới trong bất định đo (S6T7-09)
             steady = reps_after[first_new:] if first_new is not None else []
             pm = period_match(A, steady, run.side, kind, new, cost, p3) if len(steady) >= 2 else None
-            ok = wr is not None and fc is not None and exp_new is not None and not early \
-                and first_new is not None and all(ds[first_new:]) and pm is not None and pm['ok']
+            order_ok = wr is not None and fc is not None and exp_new is not None and not early \
+                and first_new is not None and all(ds[first_new:]) and pm is not None
+            ok = order_ok and pm['ok']
+            # §4: thứ tự đúng nhưng tần số đo phía xe so số khai báo D4 có khoảng bất định chứa ngưỡng 0,6 %
+            chua = order_ok and pm['verdict'] == 'chua_ket_luan'
             t_ms = round((reps_after[first_new]['t'] - wr['t']) / 1000.0, 3) \
                 if wr is not None and first_new is not None else None
             note = '' if exp_new is not None else 'không có tần số khai báo D4'
             if exp_new is not None and first_new is not None and pm is None:
                 note = 'không đủ khoảng sau khoảng mới đầu để đo chu kỳ mới'
+            if chua:
+                note = 'khoảng bất định chứa ngưỡng 0,6 % (D4 phía xe, §4)'
             out.append(dict(change=j, kind=kind, old_us=old, new_us=new, write=wr is not None, fc=fc is not None,
-                            early=early, new_period=first_new is not None, ok=ok, t_cmd_to_new_ms=t_ms,
+                            early=early, new_period=first_new is not None, ok=ok, chua_ket_luan=chua,
+                            t_cmd_to_new_ms=t_ms,
                             mean_new_us=round(pm['mean_us'], 3) if pm and pm['mean_us'] is not None else None,
                             exp_new_us=round(exp_new, 3) if exp_new is not None else None,
                             err_pct=round(100 * pm['err'], 4) if pm and pm['err'] is not None else None,
                             u_pct=round(100 * pm['u'], 4) if pm and pm['u'] is not None else None,
-                            period_ok=bool(pm and pm['ok']), note=note))
+                            period_ok=bool(pm and pm['ok']),
+                            period_verdict=pm['verdict'] if pm else None, note=note))
         old = new
     return out
 
@@ -1321,8 +1371,7 @@ def period_b(run, A, phase, cost=None):
                             row['verdict'] = 'thieu_bang_chung'
                             row['note'] = 'chưa có hiệu chuẩn chi phí ghi vết (§4.1, TS-14)'
                         else:
-                            row['verdict'] = ('dat' if abs(err) + u <= B_LIMIT else 'khong_dat'
-                                              if abs(err) - u > B_LIMIT else 'chua_ket_luan')
+                            row['verdict'] = tol_verdict(err, u)
                     elif cost is None:
                         row['verdict'] = 'thieu_bang_chung'
                         row['note'] = 'chưa có hiệu chuẩn chi phí ghi vết (§4.1, TS-14)'
@@ -1539,17 +1588,22 @@ def check(runs, out_dir=None, trace_cost=None):
                 if name not in run.p['phases']:
                     continue
                 ws = write_stimuli(A, name, side) if name == 'S5' else None
-                st = stimuli(run, A, name, c4, c5, ws, cost=trace_cost_frac(trace_cost, env))
+                und = []
+                st = stimuli(run, A, name, c4, c5, ws, cost=trace_cost_frac(trace_cost, env), und=und)
                 missing = [k for k, v in st.items() if not v]
+                chua = [k for k, v in st.items() if v == 'chua_ket_luan']    # §4: khoảng bất định chứa ngưỡng
                 f['stim_ok'] = not missing                # R2-3: thiếu kích thích → không so hai phía
                 det = 'thiếu ' + ', '.join(missing) if missing else ', '.join(st)
+                if und:
+                    det += '; chưa kết luận (§4): ' + '; '.join(und)
                 if name == 'S5' and missing and ws:
                     # kèm lý do của các mốc ghi chưa chứng minh được trạng thái còn thiếu (S6T7-02)
                     need = {MK_WRITE_IDLE: 'ghi_luc_ranh', MK_WRITE_PEND: 'ghi_luc_co_goi_cho'}
                     rs = sorted({x['reason'] for x in ws if x['reason'] and need.get(x['code']) in missing})[:3]
                     if rs:
                         det += ' (lý do: ' + '; '.join(rs) + ')'
-                sc.add(side, run.name, 'kich_thich', 'khong_du_dieu_kien' if missing else 'dat', det)
+                sc.add(side, run.name, 'kich_thich',
+                       'khong_du_dieu_kien' if missing else 'chua_ket_luan' if chua else 'dat', det)
                 bad4 = [x for x in b4 if x['phase'] == name]
                 bad5 = [x for x in b5 if x['phase'] == name]
                 side_rule(sc, side, run.name, 'F4', not bad4, f'{len(bad4)} chỗ sai' +
@@ -1646,15 +1700,21 @@ def check(runs, out_dir=None, trace_cost=None):
                     k0 = next((x['k'] for x in A.phase_marks(name, MK_INIT_DONE)), -1)
                     if side == 'xe':
                         decl = DECL_ACCEL_HZ_BY_SET.get(run.period_us)
-                        # đo trên đoạn report đều dài nhất (S6T7-04): khoảng ngừng không kéo tần số xuống
-                        seg = deu_segment([r['t'] for r in A.reports if r['phase'] == name
-                                           and r['kind'] == 'accel' and r['k'] > k0],
-                                          1e6 / decl) if decl else []
-                        if decl and seg and seg[-1] - seg[0] >= B_WINDOW_US:
-                            f_hz = (len(seg) - 1) / (seg[-1] - seg[0]) * 1e6
-                            sc.add(side, run.name, 'D4_accel_xe',
-                                   'dat' if abs(f_hz / decl - 1.0) <= B_LIMIT else 'khong_dat',
-                                   f'{f_hz:.2f} Hz so khai báo D4 {decl} Hz (dung sai 0,6 %, TS-13)')
+                        # đo trên đoạn report đều dài nhất (S6T7-04): khoảng ngừng không kéo tần số xuống;
+                        # vòng 6 (S6T7-04/09): so số khai báo theo §4 bằng cùng luật period_match — sai số tần
+                        # số ± bất định đo so 0,6 %, khoảng bất định chứa ngưỡng → chưa kết luận
+                        rr = [r for r in A.reports if r['phase'] == name and r['kind'] == 'accel' and r['k'] > k0]
+                        i0, i1 = deu_range([r['t'] for r in rr], 1e6 / decl) if decl else (0, 0)
+                        seg = rr[i0:i1]
+                        pm = period_match(A, seg, 'xe', 'accel', run.period_us,
+                                          trace_cost_frac(trace_cost, env)) \
+                            if decl and len(seg) >= 2 and seg[-1]['t'] - seg[0]['t'] >= B_WINDOW_US else None
+                        if pm is not None and pm['verdict'] is not None:
+                            sc.add(side, run.name, 'D4_accel_xe', pm['verdict'],
+                                   f'{1e6 / pm["mean_us"]:.2f} Hz so khai báo D4 {decl} Hz: sai số '
+                                   f'{100 * pm["err"]:+.3f} %, bất định {100 * pm["u"]:.3f} % (dung sai 0,6 %, '
+                                   'TS-13' + ('; khoảng bất định chứa ngưỡng, §4)'
+                                              if pm['verdict'] == 'chua_ket_luan' else ')'))
                         else:
                             sc.add(side, run.name, 'D4_accel_xe', 'khong_du_dieu_kien',
                                    'thiếu đoạn report accel đều trải 60 s' if decl else
@@ -1700,9 +1760,18 @@ def check(runs, out_dir=None, trace_cost=None):
                 if name == 'S3':
                     od = s3_order(run, A, cost=trace_cost_frac(trace_cost, env))
                     f['s3'] = od
-                    bad = [x for x in od if not x['ok']]
-                    side_rule(sc, side, run.name, 'S3_thu_tu', bool(od) and not bad,
-                              f'{len(od)} cặp (lần đổi, loại), sai {bad[:2]}')
+                    bad = [x for x in od if not x['ok'] and not x['chua_ket_luan']]
+                    chua3 = [x for x in od if x['chua_ket_luan']]
+                    if od and not bad and chua3:
+                        # §4 (S6T7-09 vòng 6): thứ tự đúng, chu kỳ mới phía xe so số khai báo D4 chưa kết luận
+                        sc.add(side, run.name, 'S3_thu_tu', 'chua_ket_luan',
+                               f'{len(od)} cặp (lần đổi, loại), thứ tự đúng; {len(chua3)} cặp có tần số mới so '
+                               'số khai báo D4 trong khoảng bất định chứa ngưỡng 0,6 % (§4): ' +
+                               ', '.join(f'lần {x["change"]} {x["kind"]} sai số {x["err_pct"]} % bất định '
+                                         f'{x["u_pct"]} %' for x in chua3[:3]))
+                    else:
+                        side_rule(sc, side, run.name, 'S3_thu_tu', bool(od) and not bad,
+                                  f'{len(od)} cặp (lần đổi, loại), sai {bad[:2]}')
                 if name == 'S4':
                     rs = s4_resume(A)
                     bad = [x for x in rs if not x['ok']]
