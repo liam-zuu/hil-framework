@@ -610,8 +610,8 @@ def enc_case(case, ctx, run):
         subs.append((KDDK, 'trước bơm: không có lần đọc count phủ 0,5 s trước bơm'))
     elif st == KDAT:
         # S6T8-4 (W5/Z19): MOSI đã lệnh quay, luồng E chấm riêng, count đứng ≥ 20 ms là lỗi quan sát được
-        subs.append((KDAT, 'trước bơm: có cửa sổ 20 ms |Δcount| ròng = 0 (count đứng) dù MOSI lệnh '
-                     '|ω_eff| ≥ 2 rad/s (Z14, W5)'))
+        subs.append(obs('trước bơm: có cửa sổ 20 ms |Δcount| ròng = 0 (count đứng) dù MOSI lệnh '
+                        '|ω_eff| ≥ 2 rad/s (Z14, W5)'))
     elif st == CKL:
         subs.append((CKL, 'trước bơm: bất định của lần đọc/δ chứa ngưỡng 20 ms hay mép đoạn — không chứng '
                      'minh được mọi cửa sổ 20 ms có |Δcount| ≥ 1, cũng không chứng minh được có cửa sổ đứng (§4)'))
@@ -627,7 +627,7 @@ def enc_case(case, ctx, run):
         same = all(int(c[i, w]) == v0 for i in narrow)
         case['during_ok'] = same
         if not same:
-            subs.append((KDAT, 'count của bánh bơm đổi trong khoảng bơm (tập hẹp)'))
+            subs.append(obs('count của bánh bơm đổi trong khoảng bơm (tập hẹp)'))
         elif not all(int(c[i, w]) == v0 for i in wide):
             subs.append((CKL, 'count đổi trong tập rộng (±δ), đứng trong tập hẹp (§4: bất định chứa ngưỡng)'))
         prev = [i for i in wide if int(c[i, w]) != v0]
@@ -647,7 +647,7 @@ def enc_case(case, ctx, run):
         if v == KDDK:
             subs.append((KDDK, 'phục hồi: lần đọc không phủ [B; T]'))
         elif v == KDAT:
-            subs.append((KDAT, 'phục hồi trễ / không đổi sau hết bơm trong hạn'))
+            subs.append(obs('phục hồi trễ / không đổi sau hết bơm trong hạn'))   # lần đọc đã phủ [B; T]
         elif v == CKL:
             subs.append((CKL, 'phục hồi: thời điểm đổi bất định chứa B hoặc T (§4)'))
     # 4. ba bánh không bơm đúng theo T3b trên CÙNG đoạn [frame bơm; frame hết bơm] (Z14, S6T8-3)
@@ -815,8 +815,9 @@ def imu_loss_case(case, ctx, run):
             if firsts[kind] + d <= t_off + T5_US:
                 pass
             elif firsts[kind] - d > t_off + T5_US:
-                subs.append((KDAT, f'phục hồi trễ: callback {kind} đầu (nguồn ≥ hết bơm) − t_off = '
-                             f'{firsts[kind] - t_off:.0f} µs > {T5_US:.0f} µs'))
+                # S6T8-R6-3 (Sol vòng 7): callback đầu đã có mặt trong lượt, sau hạn -> quan sát được
+                subs.append(obs(f'phục hồi trễ: callback {kind} đầu (nguồn ≥ hết bơm) − t_off = '
+                                f'{firsts[kind] - t_off:.0f} µs > {T5_US:.0f} µs'))
             else:
                 subs.append((CKL, f'phục hồi {kind}: δ chứa hạn t_off + T5'))
         if all(firsts[k] is not None for k in KINDS3):
@@ -1936,6 +1937,7 @@ def cmd_score(a, lenh):
         else:
             # biên lượt × đoạn chấm (§4.3 điều 3): đoạn bằng chứng của ca phải nằm trọn trong lượt ESP32
             outside = run_cover(ctx, case_evidence_span(ctx, c, lenh, run))
+            n_flags = len(ctx['dut_flags'])
             if lenh == 'enc':
                 cs = enc_case(c, ctx, run) if ctx['timed'] else [(TBC, NO_TIME)]
             elif lenh == 'imu_loss':
@@ -1951,7 +1953,16 @@ def cmd_score(a, lenh):
                 # quan sát (obs) giữ -> khong_dat, mã 1 (Z19); phần còn lại có thể do thiếu dòng ESP32
                 # ngoài lượt nên chỉ ghi chẩn đoán, ca theo cổng phủ (mã 3 khi không có lỗi quan sát)
                 subs += [x for x in cs if len(x) > 2 and x[2] == OBS] + [outside]
-                c['chan_doan_ngoai_luot'] = sorted({x[1] for x in cs if not (len(x) > 2 and x[2] == OBS)})
+                c['chan_doan_ngoai_luot'] = sorted({x[1] for x in cs if not (len(x) > 2 and x[2] == OBS)}
+                                                   | set(ctx['dut_flags'][n_flags:]))
+                # S6T8-R7-1: cờ DUT của ca vượt lượt chỉ là chẩn đoán (callback có thể nằm ngoài lượt)
+                del ctx['dut_flags'][n_flags:]
+                # S6T8-R6-3 (Sol vòng 7, CẦN QUYẾT 4): kết luận phủ thời gian giữ ở CẤP LƯỢT kể cả khi ca
+                # có lỗi quan sát được (ca đó khong_dat, mã 1)
+                if outside[0] == KDDK:
+                    ctx['conds'].append(f'ca {c["id"]}: ' + outside[1])
+                elif 'chua_ket_luan' not in ctx['reasons']:
+                    ctx['reasons'].append('chua_ket_luan')
         c['ket_qua'], c['ly_do'] = case_verdict(c, subs)
     return finish(ctx, lenh)
 

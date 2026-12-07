@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import struct
 import sys
 
@@ -2103,6 +2104,13 @@ def test_s6t8_r5_3_listen_before_short_wrong_data(tmp_path):
     s = json.load(open(tmp_path / 'o_ok' / 'T8_imu_loss_summary.json', encoding='utf-8'))
     assert s['data_loss'] == [] and s['streams']['DATA']['gaps'] == 0
     assert 'P1' in s['data_identity']['proof']        # R6-1: chỉ còn P1
+    # Sol vòng 7 (R5-3 sau R6-1): bản sao đúng byte của file DATA đúng, ở thư mục khác -> mã 2 theo thư mục,
+    # không phải theo số dòng (file nhầm ở trên đã bị loại vì lệch số dòng)
+    other = tmp_path / 'ban_sao'
+    other.mkdir()
+    shutil.copyfile(good, other / 'esp32_data.txt')
+    assert run_tool(*argv, '--esp32-data', str(other / 'esp32_data.txt'),
+                    '--out', str(tmp_path / 'o_copy')) == 2
 
 
 def test_data_identity_missing_file(tmp_path):
@@ -2135,15 +2143,20 @@ def test_s6t8_r6_1_clean_data_other_capture_same_times(tmp_path):
     """S6T8-R6-1 (phản ví dụ Sol vòng 6): hai lần thu (hai thư mục) cùng dải seq, giờ ESP32, giờ nhận
     và số dòng; lần thu a thiếu một dòng DATA (mã 1), lần thu b sạch. Trỏ --esp32-data của a sang DATA
     sạch của b -> giờ nhận chồng nhau không còn là bằng chứng (bf4ff87: 0) -> mã 2."""
-    ra = save_run(tmp_path / 'a', 'imu_loss', [('imu', 3000, 5000)], data_skip={5})
+    # S6T8-R7-2 (Sol vòng 7): a thiếu seq 5 nhưng có một dòng trùng seq 6, nên hai file CÙNG số dòng
+    # (không để phép so số dòng che phép thử thư mục)
+    ts6 = RUN_US[0] + 5_000 + 5 * 10_000
+    ra = save_run(tmp_path / 'a', 'imu_loss', [('imu', 3000, 5000)], data_skip={5},
+                  data_extra_lines=[(ts6, f'{ts6},6,0,0')])
     base = ['imu_loss', '--frames', ra['frames'], '--esp32-events', ra['ev'], '--clock-json',
             ra['clock'], '--faults', ra['sched']]
     assert run_tool(*base, '--out', str(tmp_path / 'o_a')) == 1          # file của chính nó
     rb = save_run(tmp_path / 'b', 'imu_loss', [('imu', 3000, 5000)])
     d_b = os.path.dirname(rb['frames'])
-    fixture_capture(rb['ev'], os.path.join(d_b, 'esp32_data.txt'))     # lần thu b có capture.yaml riêng
-    assert run_tool(*base, '--esp32-data', os.path.join(d_b, 'esp32_data.txt'),
-                    '--out', str(tmp_path / 'o_ab')) == 2
+    p_a, p_b = os.path.join(os.path.dirname(ra['frames']), 'esp32_data.txt'), os.path.join(d_b, 'esp32_data.txt')
+    assert t8._count_lines(p_a) == t8._count_lines(p_b)
+    fixture_capture(rb['ev'], p_b)                                       # lần thu b có capture.yaml riêng
+    assert run_tool(*base, '--esp32-data', p_b, '--out', str(tmp_path / 'o_ab')) == 2
 
 
 def test_s6t8_r6_2_end_gate_actual_recovery(tmp_path, monkeypatch):
@@ -2170,3 +2183,49 @@ def test_s6t8_r6_3_end_gate_keeps_observed_h7_fault(tmp_path, monkeypatch):
     assert code == 1, c
     assert c['ket_qua'] == 'khong_dat' and 'CYCCNT giữa HOLD' in c['ly_do']
     assert 'chan_doan_ngoai_luot' in c
+    # S6T8-R6-3 (Sol vòng 7, CẦN QUYẾT 4): kết luận phủ vẫn ở cấp lượt khi ca có lỗi quan sát được
+    assert any('§4.3 điều 3' in x for x in s['conditions'])
+
+
+# ───────────────── Sol vòng 7 (hẹp): S6T8-R6-3 (phần còn), -R7-1 ─────────────────
+
+def test_s6t8_r7_imu_recovery_late_observed_end_7s(tmp_path, monkeypatch):
+    """S6T8-R6-3 (phản ví dụ Sol vòng 7): END ở 7,0 s, game_rv không có callback phục hồi tới khoảng
+    t_off + 280 ms (> hạn 5 chu kỳ 250 ms; lượt phủ qua hạn đó). Callback trễ có mặt trong lượt là lỗi
+    quan sát được -> khong_dat, mã 1 dù đoạn chấm (tới t_off + T5 + 1 s) vượt lượt (5f45f36: 3)."""
+    monkeypatch.setattr(sys.modules[__name__], 'RUN_US', (1_500_000, 7_000_000))
+    k_off = T0 + 5000
+    code, _ = _rerun(tmp_path, 'imu_loss', [('imu', 3000, 5000)],
+                     drop_reports={('game_rv', s) for s in range(k_off, k_off + 260)})
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    c = s['cases'][0]
+    assert code == 1, c
+    assert c['ket_qua'] == 'khong_dat' and 'phục hồi trễ' in c['ly_do']
+    assert any('§4.3 điều 3' in x for x in s['conditions'])
+
+
+def test_s6t8_r7_enc_count_changes_during_injection_end_cut(tmp_path, monkeypatch):
+    """S6T8-R6-3 (phản ví dụ Sol vòng 7): lượt ESP32 kết thúc ngay sau frame hết bơm (đoạn phục hồi
+    vượt lượt), count bánh bơm đổi trong khoảng bơm (lần đọc có mặt trong lượt) -> lỗi quan sát được,
+    khong_dat, mã 1 (5f45f36: 3)."""
+    monkeypatch.setattr(sys.modules[__name__], 'RUN_US', (1_500_000, (T0 + 5000) * 1000 + 500))
+
+    def fill(c):
+        for m in range(T0 + 3000, T0 + 5000):
+            c[m, 0] = c[T0 + 2999, 0] + int(round((m - T0 - 2999) * 5.0 * ts.K_COUNT / 1000))
+    code, _ = _rerun(tmp_path, 'enc', [('FL', 3000, 5000)], count_edit=[fill])
+    s = json.load(open(tmp_path / 'o' / 'T8_enc_summary.json', encoding='utf-8'))
+    c = s['cases'][0]
+    assert code == 1, c
+    assert c['ket_qua'] == 'khong_dat' and 'đổi trong khoảng bơm' in c['ly_do']
+
+
+def test_s6t8_r7_1_dut_flags_not_from_case_outside_run(tmp_path, monkeypatch):
+    """S6T8-R7-1 (Sol vòng 7): ca delay có đoạn mở rộng [bơm − 1 s; hết bơm + 1 s] = [3; 7] s vượt END
+    (6,9 s): report trong đoạn mà callback nằm ngoài lượt không được thành cờ DUT cấp lượt; chỉ ghi chẩn
+    đoán của ca; mã 3."""
+    monkeypatch.setattr(sys.modules[__name__], 'RUN_US', (1_500_000, 6_900_000))
+    code, _ = _rerun(tmp_path, 'delay', [('imu', 3000, 5000)], params=(('d_ms', 10),))
+    s = json.load(open(tmp_path / 'o' / 'T8_delay_summary.json', encoding='utf-8'))
+    assert code == 3, s['cases'][0]
+    assert s['dut_flags'] == []
