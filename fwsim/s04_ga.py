@@ -148,6 +148,18 @@ PYMOO_CV = ("core/individual.py:29 cv_ieq default func=np.sum, eps 0, no scale, 
             "tournament: if either is infeasible the smaller CV wins (random on a tie, 39-48), else dominance "
             "then crowding (50-75)")
 THETA_MAX_DEG = og.THETA_MAX_DEG    # deg, G5 (O1 v11.8 3.5; S04 v6.2 g5)
+# Liam 07/12 (CODE local_91e14c3f, phuong an C of the Fable review, "lề riêng, giữ leo đồi theo bạn"): HIL B 07/12
+# gave G5 7.64-8.73 at O1-F08 for candidates with fwsim G5 7.11-7.19. The GA (lan_thu 1) is not rerun; the next
+# candidate after a HIL failure (retry_hil, section 5b) must have G5 <= THETA_MAX_DEG - RETRY_G5_MARGIN_DEG[ctrl]
+# (g1..g4 <= 0 as before); the gate, post, HIL and floor keep THETA_MAX_DEG. Margin per controller = the largest
+# G5 rise (timing replay - nominal fwsim) of the candidates sent to HIL B 07/12 over the 12 HIL timing traces,
+# plus the largest G5 residual HIL - replay at O1-F08 (tools/hil_timing_margin.py ->
+# fwsim/data/hil_timing_2026-12-07_margin.json; the replay is fwsim.simulate(timing=...), not used in S04 runs).
+# Values: the larger of (i) the project replay above: PID 1.880 + 0.919 -> 2.80, ADRC 0.490 + 0.919 -> 1.45 and
+# (ii) the Fable review (03_CODE/docs/2026-12-07_Phan_tich_lech_G5_fwsim_HIL/fable_pa2/bao_cao.md, thA.py, thB.py:
+# its replay also shifts the scorer clock by the offsets measured on 3/12 runs, -5.5 / -9 / -21 ms, which the
+# project replay does not model): PID 2.52 + 1.27 = 3.8, ADRC 0.71 + 1.27 = 2.0. Liam 07/12: "phuong an C fable".
+RETRY_G5_MARGIN_DEG = {'PID': 3.8, 'ADRC': 2.0}
 GATE_QUANTITIES = ('e_perp_max', 'e_trk_max', 'e_bao_max', 'e_theta_cmd_max_deg')
 PEN_KEYS = GATE_QUANTITIES + ('tv_duty',)
 PEN_COLS = ['pen_' + k for k in PEN_KEYS]
@@ -343,7 +355,7 @@ def gain_key(x):
     return tuple(map(gain_table._f32, x))
 
 
-def select(points, incumbent=None, f32=False):
+def select(points, incumbent=None, f32=False, band_max=None):
     """Section 5 on a list of feasible points (dicts f1, f2, x (gain list), ga_seed): the chosen one,
     after a non-dominated filter, or None. With an incumbent (5b, §13 item 4) it comes first on ties.
     CQ-1 (THESIS 29/11, X5 fix round): f1, f2, the 0.01 m band and every tie on them are binary64,
@@ -353,8 +365,13 @@ def select(points, incumbent=None, f32=False):
     nd = nondominated(points)
     if not nd:
         return None
-    f1s = min(p['f1'] for p in nd)
-    keep = [p for p in nd if p['f1'] <= f1s + F1_TOL]
+    if band_max is not None:                   # Liam 07/12 (retry_hil): the fixed band of the hill start
+        keep = [p for p in nd if p['f1'] <= band_max]
+        if not keep:
+            return None
+    else:
+        f1s = min(p['f1'] for p in nd)
+        keep = [p for p in nd if p['f1'] <= f1s + F1_TOL]
     return min(keep, key=lambda p: (p['f2'], p['f1'], p is not incumbent, gain_key(p['x']), p['ga_seed']))
 
 
@@ -1606,7 +1623,8 @@ def post(a):
         sys.exit(str(e))
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common.get('unsealed', False))
     check_fingerprint(common, fp, 'post')                                               # S4C-2
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])    # C3-45
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'],
+                     common.get('s03_nguon_khac', False))    # C3-45
     tc = common['tool_check']
     os.makedirs(pc, exist_ok=True)
     t0 = time.time()
@@ -1807,7 +1825,8 @@ def sens_after(a):
         sys.exit(str(e))
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common.get('unsealed', False))
     check_fingerprint(common, fp, 'sens_after')
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])    # C3-45
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'],
+                     common.get('s03_nguon_khac', False))    # C3-45
     measured = getattr(a, 'io_delay_ms', None)
     steps, rule = delay_steps(measured)
     tc = common['tool_check']
@@ -1903,6 +1922,10 @@ def main():
                                   'sealed/design.csv, sealed/runs.csv)')
     ap.add_argument('--s03-unsealed', action='store_true',
                     help='campaign A has ended (L56): the S03 results may be read for the mu rule')
+    ap.add_argument('--s03-nguon-khac', action='store_true',
+                    help='Liam 07/12: S04 is rerun on the kept S03 run although the S04 sources differ from the S03 '
+                         'script commit (DLL, plant, O1, IMU still checked); the differing blobs are written to '
+                         'lock.yaml / meta.yaml s03_source_diff and every later phase reads this from lock.yaml')
     ap.add_argument('--preconditions', help='JSON {condition: where checked} for the trial (S04 4.3)')
     ap.add_argument('--gate-speeds', type=float, nargs='+', default=None,
                     help='speeds still in the O1 gate (default: gate_speeds of the S03 meta.yaml)')
@@ -2006,7 +2029,7 @@ def main():
     check_s03_sealed(fp, a.tool_check)            # S04 v6.7 section 8
     check_s03_ket_qua(a.s03, controllers if a.tool_check else list(s3.CONTROLLERS))
     check_s03_manifest(a.s03, fp)                                                # C3-41
-    src_diff = check_s03_source(s03_meta, fp, a.dll, a.tool_check)   # S4C-2: the source the S03 run used
+    src_diff = check_s03_source(s03_meta, fp, a.dll, a.tool_check, a.s03_nguon_khac)   # S4C-2: the source the S03 run used
 
     if a.phase == 'trial':
         ctrl = a.controller
@@ -2028,7 +2051,7 @@ def main():
         else:
             common = lock['common'] = dict(tool_check=a.tool_check, s03_run=os.path.abspath(a.s03), fingerprint=fp,
                                            s03_mu_levels=s03_mu, unsealed=bool(a.s03_unsealed and not a.tool_check),
-                                           s03_source_diff=src_diff)
+                                           s03_source_diff=src_diff, s03_nguon_khac=bool(a.s03_nguon_khac))
         pre = {}
         if not a.tool_check:
             if not a.preconditions:
@@ -2309,11 +2332,17 @@ def retry_hil(a):
     with open(os.path.join(out, 'lock.yaml'), encoding='utf-8') as f:     # X5V3-4: after the record
         lock = json.load(f)
     common = lock['common']
+    if getattr(a, 's03_nguon_khac', False):     # Liam 07/12 (phuong an C): kept in lock.yaml for post / sens_after
+        common['s03_nguon_khac'] = True
+    margin = RETRY_G5_MARGIN_DEG.get(ctrl)
+    if margin is None:
+        sys.exit(f'RETRY_G5_MARGIN_DEG[{ctrl!r}] is not set (Liam 07/12: margin measured from HIL B 07/12 first)')
     check_s03_trial(common, 'retry_hil')
     require_classify()
     fp = fingerprint(a.dll, common['s03_run'], unsealed=common['unsealed'])
-    check_fingerprint(common, fp, 'main')
-    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'])
+    scripts_diff = check_fingerprint(common, fp, 'main')
+    check_s03_source(s03_text(common['s03_run'], 'meta.yaml'), fp, a.dll, common['tool_check'],
+                     common.get('s03_nguon_khac', False))
 
     L = lock['controllers'][ctrl]
     dom = L['domain']
@@ -2324,7 +2353,7 @@ def retry_hil(a):
     prior = read_csv(os.path.join(out, 'leo_doi.csv'))
     starts = []
     for r in read_csv(os.path.join(out, f'pareto_{ctrl}.csv')):
-        if r['feasible'] == 'true':
+        if r['feasible'] == 'true' and feasible_margin(r, margin):
             gains = json.loads(r['gains'])
             starts.append(_hill_point(dict(r, **dict(zip(names, gains))), dom))
     for r in prior:
@@ -2332,11 +2361,11 @@ def retry_hil(a):
             continue
         if r['chosen'] == 'true':
             visited.add(gain_key(json.loads(r['start'])))
-        if r['feasible'] == 'true':
+        if r['feasible'] == 'true' and feasible_margin(r, margin):
             starts.append(_hill_point(r, dom))
     start = select([p for p in starts if gain_key(p['x']) not in tried])
     if start is None:
-        sys.exit(f'{ctrl}: all feasible candidates have been tried')
+        sys.exit(f'{ctrl}: all feasible candidates (G5 margin {margin} deg) have been tried')
 
     history = read_csv(os.path.join(out, 'history.csv'))
     ctrl_history = [r for r in history if r['controller'] == ctrl]
@@ -2351,13 +2380,15 @@ def retry_hil(a):
     trace = []
     try:
         ch = hill_climb(ev, dom, nodes, [start], ctrl_history, trace, level, t0 + remaining,
-                        lan_thu=attempt, visited=visited)
+                        lan_thu=attempt, visited=visited, anchor=True, g5_margin=margin)
     except ClampStop as exc:
         a.machine = s03_jobs.machine_info(a.jobs)
         return stop_clamp(a, exc, time.monotonic() - t0, lock)
     row = dict(kind='send_to_HIL', controller=ctrl, feasible=True, **hill_selection(dom, ch, level, attempt))
     phases.append(dict(phase='retry_hil', controller=ctrl, lan_thu=attempt, failed_attempt=a.failed_attempt,
-                       jobs=a.jobs, elapsed_s=time.monotonic() - t0, ended=time.strftime('%Y-%m-%d %H:%M:%S')))
+                       jobs=a.jobs, elapsed_s=time.monotonic() - t0, ended=time.strftime('%Y-%m-%d %H:%M:%S'),
+                       g5_margin_deg=margin, hill_band='start f1 + F1_TOL', scripts_diff=scripts_diff,
+                       s03_nguon_khac=bool(common.get('s03_nguon_khac'))))
     with tempfile.TemporaryDirectory(dir=out) as work:
         stage = os.path.join(work, 'attempt')
         os.mkdir(stage)
@@ -2368,9 +2399,15 @@ def retry_hil(a):
         with open(os.path.join(stage, 'phases.json'), 'w', encoding='utf-8') as f:
             json.dump(phases, f, indent=1)
         os.rename(stage, os.path.join(out, '_hil_pending'))
+    # SOL-LE2-1: the lock (s03_nguon_khac for post / sens_after) is replaced atomically BEFORE the attempt is
+    # published, so a published attempt always has the flag in the lock
+    tmp = os.path.join(out, 'lock.yaml.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(lock, f, indent=1, default=str)
+    os.replace(tmp, os.path.join(out, 'lock.yaml'))
     publish_pending_retry(out)
     write_root_meta(out, a.dll, lock)
-    print(f'[{ctrl}] lan_thu {attempt}: {ch["hill_note"]}')
+    print(f'[{ctrl}] lan_thu {attempt} (G5 margin {margin} deg, band from the start f1): {ch["hill_note"]}')
     return 0
 
 
@@ -2956,10 +2993,30 @@ def _score_hill_neighbors(ev, dom, neighbors, cache, seed, gen, level, deadline,
     return finished
 
 
-def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.inf, *, lan_thu=1, visited=()):
-    """Apply §5b to the ordered prefix scored by the shared deadline."""
+def in_hill_band(f1, anchor_f1):
+    """Liam 07/12 (HIL B 07/12, run06 leo_doi.csv: the band taken from the point standing at each step let
+    f1 drift 1.68 -> 3.52 cm and G5 6.65 -> 7.11 in 12 steps): a hill neighbour is an option only when its f1
+    is within F1_TOL of the f1 of the point the climb STARTED from (binary64, no epsilon, as select())."""
+    return float(f1) <= float(anchor_f1) + F1_TOL
+
+
+def feasible_margin(rec, g5_margin=0.0):
+    """g1..g4 <= 0 and G5 <= THETA_MAX_DEG - g5_margin (g5 = (G5 - THETA_MAX_DEG) / THETA_MAX_DEG as scored);
+    g5_margin 0 is the GA feasibility (all g <= 0)."""
+    return (all(float(rec[f'g{k}']) <= 0 for k in range(1, N_CONSTR))
+            and float(rec['g5']) <= -float(g5_margin) / THETA_MAX_DEG)
+
+
+def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.inf, *, lan_thu=1, visited=(),
+               anchor=False, g5_margin=0.0):
+    """Apply §5b to the ordered prefix scored by the shared deadline. anchor False, g5_margin 0: the rule of
+    lan_thu 1 (band from the current options, GA feasibility). retry_hil (Liam 07/12) passes anchor True: a
+    neighbour is an option only within F1_TOL of the f1 of the hill START and the pick keeps that fixed band
+    (select band_max), and g5_margin: feasible only when G5 <= THETA_MAX_DEG - g5_margin."""
     names = s3.FACTORS[ev.ctrl]
     current = select(pareto)
+    anchor_f1 = float(current['f1'])
+    band_max = anchor_f1 + F1_TOL if anchor else None
     seen = set(visited)
     cache = {}
     for r in history:
@@ -2999,12 +3056,12 @@ def hill_climb(ev, dom, nodes, pareto, history, log_rows, level, deadline=math.i
                     origin = 'chay_moi'
                 else:
                     origin = 'GA' if int(rec['gen']) >= 0 else 'leo_doi'
-                feasible = all(float(rec[f'g{k}']) <= 0 for k in range(1, N_CONSTR + 1))
+                feasible = feasible_margin(rec, g5_margin)
                 rows.append(dict(rec, factor=factor, origin=origin, feasible=feasible, visited=key in seen,
                                  chosen=False))
-                if feasible and key not in seen:
+                if feasible and key not in seen and (not anchor or in_hill_band(rec['f1'], anchor_f1)):
                     options.append(dict(_hill_point(rec, dom), row=len(rows) - 1))
-            chosen = select(options, incumbent=current)
+            chosen = select(options, incumbent=current, band_max=band_max)
             count = len(rows)
             if chosen is not current:
                 rows[chosen['row']]['chosen'] = True
@@ -3249,7 +3306,7 @@ def source_diff(commit):
     return out
 
 
-def check_s03_source(s03_meta, fp, dll, tool_check=False):
+def check_s03_source(s03_meta, fp, dll, tool_check=False, nguon_khac=False):
     """S4C-2 (Codex rounds 3, 4): S04 runs on the source the S03 run recorded, checked against the
     S03 meta.yaml at every trial and main start, so the first trial cannot lock a source S03 did not
     use (later phases compare with lock.yaml). By class, not file by file: the DLL
@@ -3284,18 +3341,29 @@ def check_s03_source(s03_meta, fp, dll, tool_check=False):
     diff = source_diff(script['commit'])
     if diff:
         txt = '; '.join(f'{n} (blob {now}, at {script["commit"]}: {then})' for n, now, then in diff)
-        if not tool_check:
+        if not tool_check and not nguon_khac:
             sys.exit(f'not the sources of the S03 script commit: {txt}. Run S03 from the commit S04 runs on '
-                     f'(S04 7; L34; S4C-2)')
-        print(f'WARNING (--tool-check): not the sources of the S03 script commit: {txt}; written to '
+                     f'(S04 7; L34; S4C-2), or --s03-nguon-khac (Liam 07/12: S04 rerun on the kept S03 run)')
+        flag = '--tool-check' if tool_check else '--s03-nguon-khac'
+        print(f'WARNING ({flag}): not the sources of the S03 script commit: {txt}; written to '
               f'lock.yaml / meta.yaml s03_source_diff')
     return [dict(path=n, blob=now, s03_blob=then) for n, now, then in diff]
 
 
 def check_fingerprint(common, fp, phase):
+    """sys.exit on a fingerprint difference; with s03_nguon_khac in the lock (Liam 07/12, phuong an C) a
+    difference only in the script hashes is allowed: returned [(path, locked, now)] and printed."""
     old = common['fingerprint']
     diff = sorted(k for k in set(old) | set(fp) if json.dumps(old.get(k), sort_keys=True, default=str)
                   != json.dumps(fp.get(k), sort_keys=True, default=str))
+    if diff == ['scripts'] and common.get('s03_nguon_khac'):
+        o, n = old.get('scripts') or {}, fp.get('scripts') or {}
+        changed = [(k, o.get(k), n.get(k)) for k in sorted(set(o) | set(n)) if o.get(k) != n.get(k)]
+        data = [c[0] for c in changed if not c[0].endswith('.py')]
+        if data:                               # SOL-LE2-2: data files (IMU noise replay CSVs) never
+            sys.exit(f'{phase}: data files {data} differ from lock.yaml (S04 7; s03_nguon_khac allows code only)')
+        print(f'WARNING ({phase}, s03_nguon_khac): scripts differ from lock.yaml: {[c[0] for c in changed]}')
+        return changed
     if diff:
         sys.exit(f'{phase}: {diff} differ from lock.yaml (S04 7: a change of DLL, S03, plant, O1 or scripts needs '
                  f'a new S04 folder; S4C-2)')
@@ -3349,9 +3417,12 @@ def write_root_meta(out, dll, lock, running=None, machine=None):
                  script=s3.git_state(os.path.join(HERE, '..')), fwsim_build=fw_info,
                  s03_run=common.get('s03_run'), s03_mu_levels=common.get('s03_mu_levels'),
                  fingerprint=common.get('fingerprint'), s03_source_diff=common.get('s03_source_diff'),
+                 s03_nguon_khac=common.get('s03_nguon_khac', False),
                  pymoo=dict(version=pymoo.__version__, checked_version=PYMOO_CHECKED, constraint_handling=PYMOO_CV,
                             recheck=pymoo.__version__ != PYMOO_CHECKED),
                  selection_rule=SELECTION_RULE, D=D, imu=s3.IMU, plant_seed=s3.SEED, controllers=ctrls,
+                 retry_g5=dict(gate_deg=THETA_MAX_DEG, margin_deg=RETRY_G5_MARGIN_DEG,
+                               rule='retry_hil (lan_thu >= 2): G5 <= gate - margin; hill band from the start f1 (Liam 07/12)'),
                  phases=phases, elapsed_s=sum(int(x.get('elapsed_s', 0)) for x in phases),
                  code_notes=code_notes, pre_hil=pre_hil, pymoo_files=pymoo_file_hashes(),
                  files=('lock.yaml, phases.json, code_notes.json (CODE notes, optional), trial/<controller>/, '
@@ -3409,7 +3480,7 @@ plant_by_mu: {json.dumps(plant)}
 imu: {json.dumps(s3.IMU)}
 plant_seed: {s3.SEED}
 objectives: "f1 = max e_perp_max over the evaluation runs (m); f2 = max over mu of the mean over the gate speeds of tv_duty (1/s) or {PENALTY:g} when any tv_duty is penalised; minimised"
-constraints: "g1 = runs not completed, inconclusive or with a track error or penalised tv_duty (all runs when a run_error); g2 = (f1 - D) / D, D = {D} m; g3 = (max e_trk_max - D) / D; g4 = (max e_bao_max - D) / D; g5 = (max e_theta_cmd_max_deg - {THETA_MAX_DEG}) / {THETA_MAX_DEG} (S04 v6.2); a run_error run, or a quantity missing or not finite, takes {PENALTY:g} with pen_<quantity> = 1 in evals.csv (S04 v6.3 RS2-8); a candidate outside the LADRC triangle (tools/gain_table.py) is not run: the same penalty as a run_error candidate, status ngoai_bang (S04 v6.8 section 2); pymoo G <= 0"
+constraints: "g1 = runs not completed, inconclusive or with a track error or penalised tv_duty (all runs when a run_error); g2 = (f1 - D) / D, D = {D} m; g3 = (max e_trk_max - D) / D; g4 = (max e_bao_max - D) / D; g5 = (max e_theta_cmd_max_deg - {THETA_MAX_DEG}) / {THETA_MAX_DEG} (S04 v6.2; retry_hil after a HIL failure: g5 <= -margin / {THETA_MAX_DEG}, margin {RETRY_G5_MARGIN_DEG} deg, Liam 07/12); a run_error run, or a quantity missing or not finite, takes {PENALTY:g} with pen_<quantity> = 1 in evals.csv (S04 v6.3 RS2-8); a candidate outside the LADRC triangle (tools/gain_table.py) is not run: the same penalty as a run_error candidate, status ngoai_bang (S04 v6.8 section 2); pymoo G <= 0"
 pymoo: {json.dumps(dict(version=pymoo.__version__, checked_version=PYMOO_CHECKED, constraint_handling=PYMOO_CV,
                        recheck=pymoo.__version__ != PYMOO_CHECKED))}
 libraries: {json.dumps(fwsim.lib_versions())}

@@ -789,6 +789,8 @@ def test_cli_end_requires_the_query_files(ds, tmp_path, capsys, platform, stage,
         extra += ['--gain-file', fr.write_trial_gain(os.path.join(d, 'r'))]
     if stage in ('final', 'final_hil'):
         fr.write_trial_gain(os.path.join(d, 'r'))
+    if (platform, stage) == ('HW', 'final'):      # 4fc163f: a floor final run names its scoring route first
+        extra += ['--duong-cham', 'nhanh', '--ly-do', 'F']
     qb, qa = fr.write_queries(str(tmp_path), gid=fr.sample_gain()['id'])
     for q in ([], ['--query-before', qb]):
         rc = rl.main(['--dataset', d, 'end', '--outcome', outcome] + extra + q)
@@ -798,9 +800,15 @@ def test_cli_end_requires_the_query_files(ds, tmp_path, capsys, platform, stage,
             assert rc == 2 and rl._load_open(d) is not None               # refused, the run still open
         else:
             break
+    if (platform, stage) == ('HW', 'final'):
+        # 4fc163f: closing a floor final run also needs its plan, C8 gate file and fast H0 node under the results
+        # dir; that close, with both query files, is test_rq3_x3::test_x3v4_2_round5_session_paths[floor]. Here: the refusals above only.
+        return
     if needed:
         rc = rl.main(['--dataset', d, 'end', '--outcome', outcome] + extra + ['--query-before', qb, '--query-after', qa])
-        assert 'needs --query-before' not in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert 'needs --query-before' not in err
+        assert rc == 0, err
     assert rc == 0 and rl._load_open(d) is None, capsys.readouterr()      # closed
     r = _rows(d)[-1]
     assert (r['platform'], r['stage'], r['run_outcome']) == (platform, stage, outcome)

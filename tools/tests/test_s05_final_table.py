@@ -223,8 +223,8 @@ def init_args(ds):
 
 
 def LR(ds, **kw):
-    return T.load_runs(ds, 'score.json', 'esp32.csv', init_gain=kw.pop('init_gain', {'PID': os.path.join(
-        ds, 'gain_init_PID.json')}), **kw)
+    return T.load_runs(ds, kw.pop('score_name', 'score.json'), 'esp32.csv', init_gain=kw.pop('init_gain',
+        {'PID': os.path.join(ds, 'gain_init_PID.json')}), **kw)
 
 
 def ack_text(boot='4753dc47', mac='aa:bb', gid=7, ok=1, ma=0):

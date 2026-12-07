@@ -1,9 +1,9 @@
-"""s05_cau_hinh_nhanh.py: cau_hinh.json of `c7_nhanh.py cham` for one tune run of a floor campaign (S05 v3.53 4.3
+"""s05_cau_hinh_nhanh.py: cau_hinh.json of `c7_nhanh.py cham` for one floor tuning or final run (S05 v3.53 4.3
 "Cham nhanh"; campaign A guide 03_CODE/docs/2026-12-03_Huong_dan_chien_dich_A_v2.md item T1).
 
 python tools/s05_cau_hinh_nhanh.py --gate-file GATE --hang-so HS --luot-dir RUN/luot/<id> --task O1-F05
     --clip RUN/video/<clip>.MOV --session <H dau>/calib33_v2/session.json --mau-clip RUN/video/<H dau>.MOV
-    [--luot-id <id>] [--out RUN/luot/<id>/cau_hinh.json]
+    [--final] [--luot-id <id>] [--out RUN/luot/<id>/cau_hinh.json]
 
 The config of the fast path validated on C8 (C7_VIDEO/2026-11-26_kiem_dinh_cham_nhanh, e.g. run07 C8-L-F08-2_lai1
 cham_lai_52b0ea5) with the per-session parts of a campaign session:
@@ -40,6 +40,8 @@ MAU_N = 500
 CAMPAIGNS = ('A-PID', 'A-LADRC', 'B-PID', 'B-LADRC')
 # <campaign>_G<nn>_<task>_<n>[_lai<k>] (guide 4b; reruns after a lost run, S05 4.2)
 RUN_ID = re.compile(r'^(?P<cd>[AB]-(?:PID|LADRC))_G\d{2}_(?P<task>O1-F\d{2})_\d+(?:_lai\d+)?$')
+FINAL_ID = re.compile(r'^(?P<cd>(?:[AB]|RQ2-INIT)-(?:PID|LADRC))_[A-Za-z0-9][\w.-]*_'
+                      r'(?P<task>O1-(?:F02|F05|F08|K1|K2))_\d+(?:_lai\d+)?$')
 LOCKED_ROLES = ('a6', 'xoay', 'truc_xe')
 
 
@@ -111,13 +113,15 @@ def check_sources(nguon, what) -> dict:
 def build(a) -> dict:
     luot_dir = Path(a.luot_dir)
     rid = a.luot_id or luot_dir.resolve().name
-    m = RUN_ID.match(rid)
-    if not m or m['cd'] not in CAMPAIGNS:
+    m = (FINAL_ID if a.final else RUN_ID).fullmatch(rid)
+    if not m and a.final:
+        raise Refused(f'{rid!r}: expected <owner>_<gain id>_<final task>_<n>[_lai<k>]')
+    if not m:
         raise Refused(f'run id {rid!r}: expected <A-PID|A-LADRC|B-PID|B-LADRC>_G<nn>_<task>_<n>[_lai<k>]')
     if m['task'] != a.task:
         raise Refused(f'run id {rid!r} names task {m["task"]}, --task is {a.task}')
     levels, gate_sha, locked = locked_inputs(a.gate_file)
-    if a.task not in levels:
+    if not a.final and a.task not in levels:
         raise Refused(f'--task {a.task}: not a level of the C8 gate {levels}')
     esp32 = need_file(luot_dir / f'{rid}.csv', 'ESP32 log')
     need_file(luot_dir / f'{rid}.csv.events.txt', 'ESP32 events')
@@ -135,7 +139,7 @@ def build(a) -> dict:
     gf = gate_c8.read_gate_c8(str(a.gate_file))
     if gf.sha256 != gate_sha:
         raise Refused('--gate-file changed while the config was built')
-    so_do = dict(dieu=list(gf.run_so_do(a.task, 'HW', 'screen', m['cd'])), sha256=gate_sha)   # floor: stage moot
+    so_do = dict(dieu=list(gf.run_so_do(a.task, 'HW', 'final' if a.final else 'screen', m['cd'])), sha256=gate_sha)   # floor: stage moot
     cfg = dict(task=a.task, luot_id=rid, esp32=esp32, sender=sender, clip=clip, session=session,
                f8=dict(neo=NEO_RONG, mau_n=MAU_N, tam_id=TAM_ID, mau_clip=mau),
                hang_so=hang_so, a6=locked['a6'], xoay=locked['xoay'], truc_xe=locked['truc_xe'],
@@ -155,6 +159,7 @@ def main(argv=None) -> int:
     p.add_argument('--luot-dir', required=True, help='results_dir of the run ($RUN/luot/<id>)')
     p.add_argument('--luot-id', default=None, help='run id (default: name of --luot-dir)')
     p.add_argument('--task', required=True)
+    p.add_argument('--final', action='store_true', help='final session, all six owners and five planned tasks')
     p.add_argument('--clip', required=True, help='video of the run')
     p.add_argument('--session', required=True, help='calib33_v2/session.json of the opening clip H of the segment')
     p.add_argument('--mau-clip', required=True, help='opening clip H of the segment (F8 template, frame 500)')

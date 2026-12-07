@@ -111,25 +111,31 @@ class MecanumParams:
         # s01_fit_dir.py; chosen out of sample, eval_ngoai_mau_out.txt]. K, R, u0, knee, u_z unchanged.
         # Before (A, c918a2c): J 0.00209 0.00236 0.00204 0.00249, b 0.00062 0.00081 0.00074 0.00180,
         # Tc 0.02394 0.02738 0.02347 0.02595, Ts 0.05985 0.06845 0.05868 0.07135.
+        # L202 (Liam 06/12 at CODE local_d33cb0e3: "chơi lớn đi, chạy lại toàn bộ để ra một plant mới"): the four
+        # wheels use the MEAN of the per-wheel values below (written inside np.mean, FL FR RL RR, each with its
+        # own source as before) for the 12 motor arrays motor_K ... motor_brake_c. [calculated: mean of four wheels]
+        # Why: the per-wheel set made the plant turn by itself (PWM 500 on all wheels: wz -3.73 deg/s, mostly RR),
+        # which the car does not show (03_CODE/docs/2026-12-06_Fable_plant_lech_xe; HIL check
+        # 05_DATA/results/CLOSED_LOOP/2026-12-06_thu_plant_4tb).
         self.motor_model  = 'dc'
-        self.motor_K      = np.array([0.30394, 0.32210, 0.30917, 0.28811])   # [V.s/rad] = [N.m/A]
-        self.motor_R      = np.array([3.31, 3.38, 3.73, 3.95])               # [ohm]
-        self.motor_u0     = np.array([0.05223, 0.03170, 0.03574, 0.06842])   # duty offset (brush drop etc.)
-        self.motor_Tc     = np.array([0.02298, 0.02579, 0.02141, 0.02045])   # Coulomb friction [N.m]
+        self.motor_K      = np.full(4, np.mean([0.30394, 0.32210, 0.30917, 0.28811]))   # [V.s/rad] = [N.m/A]
+        self.motor_R      = np.full(4, np.mean([3.31, 3.38, 3.73, 3.95]))               # [ohm]
+        self.motor_u0     = np.full(4, np.mean([0.05223, 0.03170, 0.03574, 0.06842]))   # duty offset (brush drop etc.)
+        self.motor_Tc     = np.full(4, np.mean([0.02298, 0.02579, 0.02141, 0.02045]))   # Coulomb friction [N.m]
         # Static breakaway torque [N.m] = 2.5 x motor_Tc since 03/12 (low-duty knee below); RR 2.75 x Tc (run02 fit).
         # [measured: S01 run01 steps PWM 50-200, fit 05_DATA/results/PLANT_CHIEU/2026-12-03_run01,
         # matlab/identification/s01_fit_knee.py]; was 0.11878 0.14760 0.10489 0.08129 (u_start rule)
-        self.motor_Ts     = np.array([0.05745, 0.06447, 0.05351, 0.05625])
+        self.motor_Ts     = np.full(4, np.mean([0.05745, 0.06447, 0.05351, 0.05625]))
         # Low-duty knee and dead zone by direction (Liam 03/12 at THESIS: plant change before the
         # main numbers, part 2). a = |duty|: a >= motor_knee_u -> a - u0 as before (tau, gain
         # unchanged); below, a straight line from (u_z, 0) to (motor_knee_u, motor_knee_u - u0);
         # 0 at or below u_z. u_z by the sign of the duty command before motor_polarity
         # (_pos = PWM > 0 = S01 'pos'). [measured: same fit as motor_Ts]
-        self.motor_knee_u = np.array([0.21, 0.21, 0.21, 0.30])   # RR 0.30 (run02 fit, grid edge 0.19-0.30)
-        self.motor_uz_pos = np.array([0.1510, 0.1405, 0.1155, 0.0080])
-        self.motor_uz_neg = np.array([0.1135, 0.1210, 0.1205, 0.1075])
-        self.motor_b      = np.array([0.0005861, 0.0007324, 0.000644, 0.001416])   # viscous [N.m.s/rad]
-        self.J_wheels     = np.array([0.002009, 0.002216, 0.001853, 0.001963])   # wheel+gear+rotor [kg.m^2]
+        self.motor_knee_u = np.full(4, np.mean([0.21, 0.21, 0.21, 0.30]))   # RR 0.30 (run02 fit, grid edge 0.19-0.30)
+        self.motor_uz_pos = np.full(4, np.mean([0.1510, 0.1405, 0.1155, 0.0080]))
+        self.motor_uz_neg = np.full(4, np.mean([0.1135, 0.1210, 0.1205, 0.1075]))
+        self.motor_b      = np.full(4, np.mean([0.0005861, 0.0007324, 0.000644, 0.001416]))   # viscous [N.m.s/rad]
+        self.J_wheels     = np.full(4, np.mean([0.002009, 0.002216, 0.001853, 0.001963]))   # wheel+gear+rotor [kg.m^2]
         self.V_batt       = 12.4      # [V] (S01 run01 mean 12.435 V)
         self.motor_enable = 1.0       # 1 = driver enabled; 0 = EN low, motor open (free coast)
         # Static brake (duty 0, EN 1, both half-bridges high; plant_step.brake_torque):
@@ -141,8 +147,8 @@ class MecanumParams:
         # script scripts/fit_ham2.py; brake scenario runs (S02 P1 H1) not in the fit. RR cb at its bound 0.
         # Before (fit on the old J, 2026-12-03_run01): B 0.043527 0.047457 0.038246 0.029456,
         # c 0.031023 0.030161 0.022767 0.011389]
-        self.motor_brake_B = np.array([0.038845, 0.041574, 0.033550, 0.019861])   # [N.m.s/rad]
-        self.motor_brake_c = np.array([0.024397, 0.023626, 0.019265, 0.000000])   # [s/rad]
+        self.motor_brake_B = np.full(4, np.mean([0.038845, 0.041574, 0.033550, 0.019861]))   # [N.m.s/rad]
+        self.motor_brake_c = np.full(4, np.mean([0.024397, 0.023626, 0.019265, 0.000000]))   # [s/rad]
         self.wheels_lifted = False    # True: wheels off the ground, no body coupling (S01 bench)
         self.g         = 9.81     # gravity [m/s²]
 
@@ -203,6 +209,16 @@ class MecanumParams:
         self.imu_accel_noise       = 0.01254       # [m/s²]  (was 0.05 before 21/10)
         self.imu_gyro_noise        = 0.00031       # [rad/s] (was 0.002 before 21/10)
         self.imu_rate_hz           = 20            # BNO085 report rate in imu.cpp (50 ms)
+        # Delay of the IMU values against the plant state [ms] (gyro and game RV, both): an IMU report carries the
+        # body state imu_delay_ms before its time. Used by the HIL plant (hil_node._imu_sample) and fwsim.simulate.
+        # [measured: the real car on the floor, gyro (and the yaw rate of the game RV, in phase with it) lags the wheel
+        # yaw rate of the encoders 21-31 ms when the body oscillates (HIL plant 2-3 ms); fwsim with the delay against 39
+        # floor cells (A-PID G01, G02, A-LADRC G01-G10, B-PID GA2, B-LADRC GA3): G5 rmse 1.88 -> 1.40 deg, yaw
+        # oscillation 2-6 Hz rms off by ~17 x -> ~2.5 x, best at 26 ms (PID alone 21, LADRC alone 31); 
+        # 05_DATA/results/PLANT_TRE_IMU/2026-12-07_run01 (thesis repo 42d758d31); Liam 07/12 at CODE: sua plant cho HIL
+        # truoc, 'duoc, may lam di'. Mechanism not established: drivetrain backlash or sensor delay; a substitute model].
+        # Before 07/12: 0 (the plant state of the frame).
+        self.imu_delay_ms          = 26
         self.imu_accel_bias_drift  = 0.001
         self.imu_gyro_bias_drift   = 0.0001
         self.imu_filter_tau        = 0.003         # [s]

@@ -43,6 +43,7 @@ def ds(tmp_path, monkeypatch):
     fr.write_gain_file(str(d / 'gain_init_LADRC.json'), fr.sample_gain('LADRC'))
     LATE.clear()
     monkeypatch.setattr(rl, 'apply_after', fake_apply_after)    # no clip H / premise files in these tests
+    monkeypatch.setattr(kc, 'route_problems', lambda *args: [])  # route evidence uses real files in test_s05_final_floor
     return str(d)
 
 
@@ -206,14 +207,14 @@ def test_never_over_an_existing_plan(tmp_path, ds, capsys):
 
 
 # ── next, check ─────────────────────────────────────────────────────────────────────────────────────────────────
-def run_next(run, ds, capsys):
-    code = kc.main(['next', run, '--dataset', ds])
+def run_next(run, ds, capsys, session=''):
+    code = kc.main(['next', run, '--dataset', ds] + (['--session', session] if session else []))
     out = capsys.readouterr().out
     return code, out
 
 
 def test_next_follows_plan_and_replacement_right_after(tmp_path, ds, capsys):
-    run = make_plan(tmp_path, ds)
+    run = make_plan(tmp_path, ds, platform='hil')
     plan = plan_csv(run)
     code, out = run_next(run, ds, capsys)
     assert code == 0 and 'luot moi: order 1,' in out
@@ -232,6 +233,8 @@ def test_loss_seen_at_clip_H_runs_first_next_session(tmp_path, ds, capsys):
     LATE.add(log_row(ds, plan[0], 'dat', session='B1'))   # became hong_he_do at the end-of-session clip H comparison
     log_row(ds, plan[1], 'dat', session='B1')
     code, out = run_next(run, ds, capsys)
+    assert code == 2 and '--session' in out               # KC1-2: the answer depends on the session
+    code, out = run_next(run, ds, capsys, 'B2')
     assert 'LUOT THAY: order 1,' in out
     assert kc.main(['check', run, '--dataset', ds]) == 0
     capsys.readouterr()
@@ -253,7 +256,7 @@ def test_replacement_first_in_next_session_passes_check(tmp_path, ds, capsys):
 
 
 def test_three_lost_in_a_row_drop_the_cell(tmp_path, ds, capsys):
-    run = make_plan(tmp_path, ds)
+    run = make_plan(tmp_path, ds, platform='hil')
     plan = plan_csv(run)
     first = plan[0]
     u = ''
@@ -269,7 +272,7 @@ def test_three_lost_in_a_row_drop_the_cell(tmp_path, ds, capsys):
 
 
 def test_two_lost_then_valid_resets_the_count(tmp_path, ds, capsys):
-    run = make_plan(tmp_path, ds)
+    run = make_plan(tmp_path, ds, platform='hil')
     plan = plan_csv(run)
     first = plan[0]
     u = log_row(ds, first, 'hong_he_do')
@@ -353,11 +356,14 @@ def test_ks2_1_first_cell_stopped_then_next_cell_is_in_order(tmp_path, ds, capsy
     run = make_plan(tmp_path, ds)
     plan = plan_csv(run)
     u = ''
-    for _ in range(3):
+    u = log_row(ds, plan[0], 'hong_he_do')
+    for p in plan[1:15]:
+        log_row(ds, p, 'dat')
+    for _ in range(2):
         u = log_row(ds, plan[0], 'hong_he_do', replaces=u)
     code, out = run_next(run, ds, capsys)
-    assert code == 0 and 'luot moi: order 2,' in out and 'PROBLEM' not in out
-    log_row(ds, plan[1], 'dat')
+    assert code == 0 and 'luot moi: order 16,' in out and 'PROBLEM' not in out
+    log_row(ds, plan[15], 'dat')
     assert kc.main(['check', run, '--dataset', ds]) == 0
     out = capsys.readouterr().out
     assert f"khong thu du luot: {plan[0]['cell']}" in out and 'PROBLEM' not in out
@@ -372,10 +378,10 @@ def test_ks2_2_late_loss_keeps_its_item_and_rep2_keeps_its_own(tmp_path, ds, cap
     rep2 = next(p for p in plan[1:] if p['cell'] == cell)
     uids = [log_row(ds, p, 'dat') for p in plan[:int(rep2['order'])]]
     LATE.add(uids[0])                                     # lost only at the clip H comparison
-    code, out = run_next(run, ds, capsys)
+    code, out = run_next(run, ds, capsys, 'B2')           # a late loss: next judges the begin of the session to run
     assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {uids[0]}' in out
     log_row(ds, plan[0], 'dat', session='B2', replaces=uids[0])
-    code, out = run_next(run, ds, capsys)
+    code, out = run_next(run, ds, capsys, 'B2')
     assert f"luot moi: order {int(rep2['order']) + 1}," in out
     assert kc.main(['check', run, '--dataset', ds]) == 0
     capsys.readouterr()
@@ -428,7 +434,7 @@ def test_ks3_1_replacement_opening_a_session_lost_at_its_own_clip_H(tmp_path, ds
     LATE.add(u2)                                          # comparison closing B2
     assert kc.main(['check', run, '--dataset', ds]) == 0
     assert 'PROBLEM' not in capsys.readouterr().out
-    code, out = run_next(run, ds, capsys)
+    code, out = run_next(run, ds, capsys, 'B3')
     assert code == 0 and 'LUOT THAY: order 1,' in out and f'replaces_run_uid {u2}' in out
     log_row(ds, plan[4], 'dat', session='B3')             # wrong: the replacement of u2 opens B3
     assert kc.main(['check', run, '--dataset', ds]) == 1
@@ -452,7 +458,7 @@ def test_ks3_1_replacement_opening_b3_passes(tmp_path, ds, capsys):
 
 def test_ks3_1_loss_known_at_once_is_replaced_right_after(tmp_path, ds, capsys):
     """S05 4.6: a run lost at once (logged hong_he_do) is replaced by the very next run of the session."""
-    run = make_plan(tmp_path, ds)
+    run = make_plan(tmp_path, ds, platform='hil')
     plan = plan_csv(run)
     log_row(ds, plan[0], 'hong_he_do')
     log_row(ds, plan[1], 'dat')                           # wrong: the replacement of order 1 comes first
@@ -462,7 +468,7 @@ def test_ks3_1_loss_known_at_once_is_replaced_right_after(tmp_path, ds, capsys):
 
 def test_ks3_3_replaces_run_uid_must_be_the_last_lost_run(tmp_path, ds, capsys):
     """KS3-3 (Sol): A lost, B replaces A and is lost, C names A again instead of B."""
-    run = make_plan(tmp_path, ds)
+    run = make_plan(tmp_path, ds, platform='hil')
     plan = plan_csv(run)
     a = log_row(ds, plan[0], 'hong_he_do')
     b = log_row(ds, plan[0], 'hong_he_do', replaces=a)

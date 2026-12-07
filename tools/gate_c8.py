@@ -677,6 +677,34 @@ def so_do_state(q_common, q_union, n_undef_union, threshold: float) -> str:
     return 'dat'
 
 
+def aggregate_q(q_k, lo_k, hi_k, threshold: float, undef=None) -> dict:
+    """One condition over the camera frames of a domain, O1 v11.49 3.9 rule 2b step 1 (Liam 04/12 at THESIS "Duyệt,
+    áp"; at CODE local_b9366f4d "Sửa code đi"; L197: U reported only): a frame is DEFINED when its q_k is finite;
+    lo_k, hi_k not finite are reported and do not make the frame undefined. o1_gate.aggregate (S04 SIM_SOURCES lock,
+    not changed) counts a frame undefined unless q, lo, hi are all finite; here n_undef counts the frames whose q is
+    not finite. So that the three-branch state (kept as state_ba_nhanh, reported) stays what it was, hi is NaN when a
+    defined frame has a bound not finite (cond_state then gives chua_ket_luan where the old n_undef gave it; lo and
+    its khong_dat are unchanged). q, lo, ratio: as o1_gate.aggregate (q keeps the q of every frame as a diagnostic).
+    undef: frames made undefined by a measurement decision whatever their q (the D2 mask, c8b_mat_na_d2), or None."""
+    out = o1_gate.aggregate(q_k, lo_k, hi_k, threshold)
+    q, lo, hi = (np.asarray(x, dtype=float).ravel() for x in (q_k, lo_k, hi_k))
+    fq = np.isfinite(q)
+    if undef is not None:
+        fq = fq & ~np.asarray(undef, bool).ravel()
+    out['n_undef'] = int(np.count_nonzero(~fq))
+    if np.any(fq & ~(np.isfinite(lo) & np.isfinite(hi))):
+        out['hi'] = float('nan')
+    out['state'] = o1_gate.cond_state(out['lo'], out['hi'], out['n_undef'], threshold)
+    return out
+
+
+def q_defined_max(q_k, mask) -> float:
+    """The largest q_k over the DEFINED frames of mask (q_k finite; O1 v11.49 rule 2b step 1), NaN when none."""
+    q = np.asarray(q_k, dtype=float)
+    ok = np.asarray(mask, bool) & np.isfinite(q)
+    return float(q[ok].max()) if ok.any() else float('nan')
+
+
 # Two node distances to the middle of the grid within TIE_S are equal (SD1-2). Basis of 1 ns: the offsets are those
 # of c8b_gio.nodes, a linspace of k + 1 nodes over [c - h, c + h] with k = ceil(2h / STEP_S), STEP_S = 1 ms. Their
 # distances to the middle c are |i - k/2| * s with s = 2h / k, so two distances that are not equal differ by a whole

@@ -22,7 +22,10 @@ True body velocity (v_true) comes from the plant's body state (spec controller-I
 v2 section 10), so it stays right with the wheels lifted.
 
 Not modelled: RC, ultrasonic interlock, SPI/UART latency (--io-delay-ms adds a
-pure delay on the duty), H7 timing jitter, BNO085 report latency.
+pure delay on the duty). The HIL timing (IMU report arrival and age, irregular
+control ticks, lost RV reports) is modelled only when simulate(timing=...) is
+given: a replay of measured HIL runs (fwsim/hil_timing.py, Liam 07/12/2026);
+without it the reports come on the tick grid with no delay, as before.
 
   python fwsim/fwsim.py --traj circle --speed 0.3 --radius 0.5 --duration 20 --out <dir>
   python fwsim/fwsim.py --traj steps --duration 12 --out <dir>
@@ -47,6 +50,7 @@ from trajectory_pub import TrajectorySpec, get_body_velocity   # noqa: E402
 from imu_model import imu_from_plant, firmware_view, ImuNoise          # noqa: E402
 from enc_ripple import EncoderRipple, describe_replay                  # noqa: E402
 from plant_blob import plant_source           # noqa: E402
+import hil_timing                             # noqa: E402  (fwsim/, simulate(timing=...))
 # L34 (Fable F-ND #7): git blobs of the plant_step.py / params.py imported just above, taken
 # now (not from the DLL build); written by plant_meta() into every meta.yaml 'plant'
 PLANT_SRC = plant_source()
@@ -299,7 +303,7 @@ def make_setpoint(args):
 
 def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_mode='idf',
              io_delay_ms=0, pid=None, mode=None, adrc=None, imu=None, run_active=True,
-             fw_params=None, motor_on=True, enc_ripple=None):
+             fw_params=None, motor_on=True, enc_ripple=None, timing=None):
     """Run one closed-loop simulation. Returns a dict of arrays sampled at the
     firmware tick (100 Hz). With a DLL that has it, log['kep'] (KEP_COLS) is the PID integral clamp
     indicator of every tick. mode: 'PID' / 'ADRC' (None = firmware CTRL_MODE).
@@ -333,7 +337,12 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
     (rpi5/enc_ripple.py), added to the continuous wheel angle before the count quantization.
     Default ON for every run whose params come from plant_params() (Liam 03/12, L186, via
     CODE); a bare MecanumParams() (unit tests, older tools) has no attribute, so off.
-    fw_params: {name: value} thresholds of imu_fusion / heading (fwsim_set_param)."""
+    fw_params: {name: value} thresholds of imu_fusion / heading (fwsim_set_param).
+    timing: None (ticks every FW_DT_US, IMU reports on the report grid, no delay) or a
+    hil_timing.TimingReplay (hil_timing.make builds it from the JSON form and the speed): firmware ticks
+    and gyro / RV report arrivals of a measured HIL run on the 1 ms grid; a report carries the plant
+    state lat_ms steps before its arrival (and the noise row of that time); accel goes with each gyro
+    report; lost RV reports stay lost (Liam 07/12/2026)."""
     p = params or MecanumParams()
     rng = np.random.default_rng(seed)
     fw.reset(pcnt_mode)
@@ -375,6 +384,16 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
 
     dt = 0.001
     n_plant = int(round(duration / dt))
+    tr = timing
+    if tr is not None:
+        if not isinstance(tr, hil_timing.TimingReplay):
+            raise ValueError(f'timing {tr!r}: a hil_timing.TimingReplay (hil_timing.make) or None')
+        tr.check_duration(n_plant)
+    # IMU delay of the plant (params imu_delay_ms, 07/12): a report carries the body state imu_delay_ms (+ the
+    # replayed transport lat_ms) steps before its time, as hil_node._imu_sample sends it on HIL
+    imu_d = int(getattr(p, 'imu_delay_ms', 0) or 0)
+    n_back = imu_d + (tr.lat_ms if tr is not None else 0)
+    hist = []                                      # (x, x_prev) of the last n_back + 1 steps
     x = np.zeros(10)
     theta_w = np.zeros(4)
     duty_q = [np.zeros(4)] * (io_delay_ms + 1)     # duty pipeline, 1 ms per slot
@@ -398,9 +417,29 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         while resets and resets[0] * 1e6 <= t_us:      # chip SH2_RESET
             fw.imu_reset(t_us)
             resets.pop(0)
-        if use_imu and t_us >= imu_next_us:              # BNO085 reports (host receive time = t_us)
+        if tr is not None or imu_d:
+            hist.append((x, x_prev))
+            del hist[:-(n_back + 1)]
+        if use_imu and tr is not None and (k in tr.gyro or k in tr.rv):   # replayed HIL report arrivals
+            xs, xps = hist[0]
+            t_s_us = (k - len(hist) + 1) * 1000           # time of the plant state the report carries
+            gz, ax, ay, az, yaw = imu_from_plant(xs, xps, dt, p.g)
+            t = t_us * 1e-6
+            if inj is not None:
+                gz = inj.apply(gz, t_s_us * 1e-6)
+            if noise is not None:
+                gz, acc, yaw_deg = firmware_view(noise.apply((gz, ax, ay, az, yaw), t_s_us))
+            else:
+                acc, yaw_deg = (ax, ay, az), math.degrees(yaw)
+            kinds = ((('accel', acc), ('gyro', gz)) if k in tr.gyro else ()) + ((('rv', yaw_deg),) if k in tr.rv else ())
+            for kind, v in kinds:
+                v = hook(t, kind, v)
+                if v is not None:
+                    fw.imu_report(kind, t_us, v)
+        elif use_imu and tr is None and t_us >= imu_next_us:   # BNO085 reports (host receive time = t_us)
             imu_next_us += imu_period_us
-            gz, ax, ay, az, yaw = imu_from_plant(x, x_prev, dt, p.g)
+            xs, xps = hist[0] if imu_d else (x, x_prev)
+            gz, ax, ay, az, yaw = imu_from_plant(xs, xps, dt, p.g)
             t = t_us * 1e-6
             if inj is not None:
                 gz = inj.apply(gz, t)
@@ -412,7 +451,7 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
                 v = hook(t, kind, v)
                 if v is not None:
                     fw.imu_report(kind, t_us, v)
-        if k > 0 and t_us % FW_DT_US == 0:           # firmware tick
+        if k > 0 and ((k in tr.ticks) if tr is not None else t_us % FW_DT_US == 0):   # firmware tick
             if enc is None:
                 counts = np.floor(theta_w * COUNTS_PER_REV / (2 * np.pi))
             else:

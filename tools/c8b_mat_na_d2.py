@@ -69,6 +69,7 @@ for _p in (os.path.join(HERE, '..', 'fwsim'), HERE):
         sys.path.insert(0, _p)
 import c8_u_imu as cu                                                    # noqa: E402
 import c8b_a6 as a6m                                                     # noqa: E402
+import gate_c8                                                           # noqa: E402  (aggregate_q, O1 v11.49)
 import o1_gate                                                           # noqa: E402
 
 VERSION = 'c8b_mat_na_d2_v1'
@@ -149,22 +150,31 @@ def doc_hang(path):
     return H
 
 
-def _top_defined(q, lo, hi, m):
-    ok = m & np.isfinite(q) & np.isfinite(lo) & np.isfinite(hi)
-    return float(q[ok].max()) if ok.any() else math.nan
+def _top_defined(q, lo, hi, m, an=None):
+    """Largest q over the DEFINED frames of m: O1 v11.49 rule 2b step 1 (Liam 04/12), q finite (before: q, lo, hi),
+    and not masked (an: the frames the D2 mask made undefined, or None)."""
+    return gate_c8.q_defined_max(q, m if an is None else (m & ~an))
 
 
-def so_lieu(H):
-    """The node numbers of G2-G5 as c8b_luoi.node_from_files keeps them (plus q_sd, q_sd_chung: SD1-1)."""
+def so_lieu(H, so_do=frozenset()):
+    """The node numbers of G2-G5 as c8b_luoi.node_from_files keeps them (plus q_sd, q_sd_chung: SD1-1). A condition
+    of so_do (its gate block carries q_so_do) is aggregated as c7_score.build_gate does it: gate_c8.aggregate_q
+    (O1 v11.49 rule 2b step 1); the others by o1_gate.aggregate."""
     out = {}
     for c in MEASURED:
         thr = o1_gate.THRESHOLDS[c]
         q, lo, hi = H['q'][c], H['lo'][c], H['hi'][c]
-        au = o1_gate.aggregate(q[H['mu']], lo[H['mu']], hi[H['mu']], thr)
-        ac = o1_gate.aggregate(q[H['mc']], lo[H['mc']], hi[H['mc']], thr)
+        an = H.get('an')                                 # frames masked at this node (ap_dung), else None
+        if c in so_do:
+            au = gate_c8.aggregate_q(q[H['mu']], lo[H['mu']], hi[H['mu']], thr, None if an is None else an[H['mu']])
+            ac = gate_c8.aggregate_q(q[H['mc']], lo[H['mc']], hi[H['mc']], thr, None if an is None else an[H['mc']])
+        else:
+            au = o1_gate.aggregate(q[H['mu']], lo[H['mu']], hi[H['mu']], thr)
+            ac = o1_gate.aggregate(q[H['mc']], lo[H['mc']], hi[H['mc']], thr)
         out[c] = dict(q=au['q'], lo=au['lo'], hi=au['hi'], n_undef=au['n_undef'], n_frames=au['n_frames'],
                       q_chung=ac['q'], lo_chung=ac['lo'], hi_chung=ac['hi'], n_undef_chung=ac['n_undef'],
-                      q_sd=_top_defined(q, lo, hi, H['mu']), q_sd_chung=_top_defined(q, lo, hi, H['mc']))
+                      q_sd=_top_defined(q, lo, hi, H['mu'], H.get('an')),
+                      q_sd_chung=_top_defined(q, lo, hi, H['mc'], H.get('an')))
     return out
 
 
@@ -186,9 +196,14 @@ def _co_q_so_do(node, c):
     return isinstance(((node.get('gate') or {}).get(c) or {}).get('q_so_do'), dict)
 
 
+def _so_do_nut(node):
+    """The so_do conditions of a node: those whose gate block carries q_so_do."""
+    return frozenset(c for c in MEASURED if _co_q_so_do(node, c))
+
+
 def tu_kiem(node, H, k):
     """Step 1: the rebuilt numbers equal the node's gate numbers, else MatNaError."""
-    got = so_lieu(H)
+    got = so_lieu(H, _so_do_nut(node))
     bad = []
     for c in MEASURED:
         want = node['nums'][c]
@@ -224,8 +239,9 @@ def _certain_before(H, so_do):
     for c in MEASURED:
         thr = o1_gate.THRESHOLDS[c]
         m = H['mc']
-        if c in so_do:
-            v = np.where(np.isfinite(H['lo'][c]) & np.isfinite(H['hi'][c]), H['q'][c], np.nan)[m]
+        if c in so_do:                                   # O1 v11.49 step 1: defined = q finite, not masked
+            an = H.get('an')
+            v = np.where(an, math.nan, H['q'][c])[m] if an is not None else H['q'][c][m]
         else:
             v = H['lo'][c][m]
         if np.any(np.isfinite(v) & (v > thr)):
@@ -264,8 +280,9 @@ def ap_dung(nodes, out_dir, mn, state_fn, key_dec=6):
             raise MatNaError(f'node {k}: rows with an empty or repeated frame_id (not a relative C8 scoring)')
         che = np.array([f not in mn['mo'] for f in H['fid']], bool)
         dinh = np.zeros(len(che), bool)
-        for c in MEASURED:
-            dinh |= np.isfinite(H['lo'][c]) & np.isfinite(H['hi'][c])
+        sd_k = _so_do_nut(x)
+        for c in MEASURED:                               # defined before the mask (O1 v11.49 step 1 for so_do: q finite)
+            dinh |= np.isfinite(H['q'][c]) if c in sd_k else (np.isfinite(H['lo'][c]) & np.isfinite(H['hi'][c]))
         pre[k] = dict(rp=rp, H=H, che=che, moi=che & dinh)   # moi: frames newly undefined by the mask (reported)
     # D2-5; Codex round 2 D2v2-3: a t_som node with ANY masked frame (not only one in its union domain: a frame
     # outside the domain the scorer cut can still be a sample of the turn rate that places t_som) cannot be masked
@@ -284,6 +301,7 @@ def ap_dung(nodes, out_dir, mn, state_fn, key_dec=6):
         for c in MEASURED:
             H['lo'][c] = np.where(ap, -math.inf, H['lo'][c])
             H['hi'][c] = np.where(ap, math.inf, H['hi'][c])
+        H['an'] = ap                                     # O1 v11.49 step 1: a masked frame is undefined, its q a diagnostic
         truoc = dict(x['states'])
         # rows: the frame file the mask was applied on (GATE 24/11: the mask goes by frame_id, the node score names
         # only its own sha); n_che ...: the frames outside khung_mo (also when the whole run is not concluded)
@@ -299,7 +317,7 @@ def ap_dung(nodes, out_dir, mn, state_fn, key_dec=6):
             nodes[k] = dict(x, ok=False, kind='loi', why=why)
             tom.append(dict(e, trang_thai_sau=None, ly_do=why))
             continue
-        nums = so_lieu(H)
+        nums = so_lieu(H, _so_do_nut(x))
         st = dict(truoc)
         for c in MEASURED:
             nm = x['nums'][c]
