@@ -204,7 +204,7 @@ def test_session_ref(p3, tmp_path):
 def test_reference_config_reads_only_the_run_folder(p3, tmp_path):
     """S7P3-R2-1: a backup copy of the session in a sub-folder is never read; no session -> None."""
     import shutil
-    src = Path(r'D:/CLAUDE_THESIS/05_DATA/results/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F08')
+    src = Path(r'D:/CLAUDE_THESIS/05_DATA/results/S05/B-LADRC_HIL/2026-12-07_h2/B-LADRC_GA3_l1_O1-F08')
     if not src.exists():
         pytest.skip('no B candidate run folder here')
     d = tmp_path / 'run'
