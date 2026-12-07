@@ -273,9 +273,14 @@ def map_s07(frames, esp_path, first_active_period):
     """S07 luật chung 8: the RS-4 interval is the clock error band (it widens L_max_lo/hi and the 1 s window of
     delta_tick). hil_edge_map.BRACKET_MAX_STEPS is an O1 validity cap (Liam 13/11); A-W1 starts with 2 s of wz 0,
     a looser PWM-side fit. When the first fit is refused for its width only, fit again with the cap lifted, so
-    every other RS-4 check (PWM cross-check, both lag bounds) still applies (S7C2-3, CODE_S07 06/12)."""
+    every other RS-4 check (PWM cross-check, both lag bounds) still applies (S7C2-3, CODE_S07 06/12).
+    Count side only (Liam 07/12 at CODE_S07 local_5a03546d, box "P4 RS-4": "Dùng phía số đếm"): in an iBUS-loss run
+    the motors stop about 3.05 s after RUN, so the PWM side of the first active period fits only its 1 s window and
+    RS-4 refuses with 'PWM side: 1 distinct window(s) (need 2)' (8 of 10 bench runs of 07/12). For that reason only,
+    the count-side bracket is the clock band, provided the one PWM window left passes the two time-direction checks
+    of hil_edge_map.map_edge (a duty cannot precede its write; lag <= PWM_LAG_MAX_STEPS); s07_count_only is written."""
     edge = hil_edge_map.map_run(frames, esp_path, first_active_period=first_active_period)
-    edge['s07_usable'], edge['s07_over_cap'] = bool(edge['ok']), False
+    edge['s07_usable'], edge['s07_over_cap'], edge['s07_count_only'] = bool(edge['ok']), False, False
     if not edge['ok'] and str(edge.get('reason') or '').startswith('bracket '):
         cap = hil_edge_map.BRACKET_MAX_STEPS
         hil_edge_map.BRACKET_MAX_STEPS = float('inf')
@@ -284,10 +289,31 @@ def map_s07(frames, esp_path, first_active_period):
         finally:
             hil_edge_map.BRACKET_MAX_STEPS = cap
         if wide['ok']:
-            edge = dict(wide, ok=False, reason=edge['reason'], s07_usable=True, s07_over_cap=True)
+            edge = dict(wide, ok=False, reason=edge['reason'], s07_usable=True, s07_over_cap=True,
+                        s07_count_only=False)
+        elif count_only(wide, first_active_period):
+            edge = dict(wide, ok=False, reason=edge['reason'] + '; cap lifted: ' + str(wide['reason']),
+                        s07_usable=True, s07_over_cap=True, s07_count_only=True)
         else:
             edge['reason'] += '; cap lifted: ' + str(wide['reason'])
+    elif count_only(edge, first_active_period):
+        edge.update(s07_usable=True, s07_count_only=True)
     return edge
+
+
+ONE_WINDOW = 'PWM cross-check failed: PWM side: 1 distinct window(s) (need 2)'
+
+
+def count_only(edge, first_active_period):
+    """map_s07 docstring: the refusal is the missing PWM window only, and the one window left agrees in time."""
+    if not first_active_period or edge.get('ok') or edge.get('reason') != ONE_WINDOW or 'edge_step' not in edge:
+        return False
+    fits = list(((edge.get('pwm_side') or {}).get('fits') or {}).values())
+    if len(fits) != 1:
+        return False
+    w = fits[0]
+    return (edge['early_step'] <= w['a_hi'] + hil_edge_map.PWM_SLACK_STEPS
+            and w['a_lo'] - edge['late_step'] <= hil_edge_map.PWM_LAG_MAX_STEPS)
 
 
 def rs4_usable(edge):
@@ -299,7 +325,8 @@ def esp_metrics(esp, edge, start, end, mosi, descriptive):
     if (not len(ts) or not np.all(np.isfinite(ts)) or np.any(np.diff(ts) <= 0)
             or not np.isin(motor, (0, 1)).all()):
         raise ValueError('invalid timestamp_us / motor_on')
-    out = dict(map_ok=edge['ok'], map_wide_used=not edge['ok'] and rs4_usable(edge), map_reason=edge['reason'], map_u_ms=None, initial_motor_ok=None,
+    out = dict(map_ok=edge['ok'], map_wide_used=not edge['ok'] and rs4_usable(edge), map_count_only=bool(edge.get('s07_count_only')),
+               map_reason=edge['reason'], map_u_ms=None, initial_motor_ok=None,
                delta_tick_ms=None, L_max_ms=None, motor_off_lo_us=None, motor_off_hi_us=None,
                motor_reenabled=None, motor_back_us=None, esp_coverage=False)
     if 'edge_step' not in edge or not (rs4_usable(edge) or descriptive):
