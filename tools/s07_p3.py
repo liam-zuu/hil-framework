@@ -24,7 +24,9 @@ Output (P3 section 3): ghep gives one row per planned ID (counted P3 run or 'kh�
   blobs, IMU noise and encoder ripple replay, SWA, ground model and mu as run or as params.py default). Results
   unfavourable to the GA gains are reported as any. The scoring folder must be the score output of the plan
   (SHA-256 of the manifest and of p3_runs.csv in p3_summary.json) and its sessions inside the run folder of the plan
-  (<run>/ke_hoach, <run>/luot/<ID>). The reference configuration is read only from its run folder layout
+  (<run>/ke_hoach, <run>/luot/<ID>; score writes them relative to that folder, so the run folder may be renamed).
+  The initial-state label is 'chưa kết luận' when the state changes within the RS-4 bound of the fault step.
+  The reference configuration is read only from its run folder layout
   (frames/<frame_log>, session.json); an unreadable one makes the cell not comparable, not the table fail.
 Interpretations (written, not in the spec): (a) P3 runs no new run without fault (luật chung 6 "lượt nền trước"):
   P3 section 3 takes the final HIL run as the reference and section 1 counts 54 runs; (b) order: PID sets then LADRC
@@ -321,15 +323,20 @@ def initial_state(esp, t_lo, u=0.0):
     """Luật chung 5 (S7P3-10): the firmware state at the last ESP32 row before the fault; 'trạng thái đầu khác' when
     wz is not from the IMU (WZ_SRC_IMU = 1, AGV f8bd538 imu_fusion.h 61) or a slip / wheel-speed flag is on. The run
     stays valid; reported apart. S7P3-R2-3: the row is taken before t_lo - u (u the RS-4 bound, us), so it is before
-    the fault for every step the mapping allows."""
-    before = np.flatnonzero(esp['timestamp_us'] < t_lo - u)
+    the fault for every step the mapping allows; S7P3-R3-2: when that row is as expected but a row within
+    [t_lo - u, t_lo + u] is not, the label is 'chưa kết luận' (the change may come before or after the fault)."""
+    ts = esp['timestamp_us']
+    before = np.flatnonzero(ts < t_lo - u)
     if not len(before):
         raise ValueError('no ESP32 row before the fault')
+    keys = ('wz_src', 'g_valid', 'slip_flag', 'ws_flag')
+    other = lambda j: esp['wz_src'][j] != 1 or bool(esp['slip_flag'][j]) or bool(esp['ws_flag'][j])
     i = before[-1]
-    vals = {k: (int(esp[k][i]) if k in esp else None) for k in ('wz_src', 'g_valid', 'slip_flag', 'ws_flag')}
-    other = vals['wz_src'] != 1 or bool(vals['slip_flag']) or bool(vals['ws_flag'])
-    return dict(**{f'{k}_truoc_bom': v for k, v in vals.items()},
-                trang_thai_dau='trạng thái đầu khác' if other else 'như dự kiến')
+    vals = {k: (int(esp[k][i]) if k in esp else None) for k in keys}
+    near = np.flatnonzero((ts >= t_lo - u) & (ts <= t_lo + u))
+    label = ('trạng thái đầu khác' if other(i) else
+             'chưa kết luận (đổi trong khoảng sai số mốc bơm)' if any(other(j) for j in near) else 'như dự kiến')
+    return dict(**{f'{k}_truoc_bom': v for k, v in vals.items()}, trang_thai_dau=label)
 
 
 def params_defaults(blob):
@@ -508,6 +515,7 @@ def score(a):
         if not a.plan or not a.manifest:
             raise ValueError('score needs --plan and --manifest or --adhoc')
         plan_list, man = load_plan(a)
+    run_dir = a.manifest.resolve().parent.parent if man is not None else None
     planned = {r['id']: r for r in plan_list}
     attempts = {n: [] for n in planned}
     results, seen = [], set()
@@ -531,7 +539,7 @@ def score(a):
             schedule = a.manifest.parent / schedule_name(row['fault']) if man is not None else None
             result = dict(id=key, name=actual, attempt=n, owner=row['owner'], controller=row['controller'],
                           gain_set_id=row['gain_set_id'], task=row['task'], fault=row['fault'], seed=row['seed'],
-                          session=str(folder.resolve()), counted=False)
+                          session=session_ref(folder, run_dir), counted=False)
             try:
                 if not one:
                     raise ValueError(f'{folder}: {len(records)} runs or no --boot record in the bench session '
@@ -556,6 +564,15 @@ def score(a):
         runs_sha256=hashlib.sha256((a.out / 'p3_runs.csv').read_bytes()).hexdigest()))
     print(json.dumps(results[0] if adhoc else summ, ensure_ascii=False))
     return 3 if summ and summ['verdict'] == MISSING else 0
+
+
+def session_ref(folder, run_dir):
+    """S7P3-5, R3-1: a session of a planned run as a path relative to the run folder of the plan (<run>/ke_hoach,
+    <run>/luot/<ID>), so a renamed run folder still pairs; absolute when outside it (ghep refuses those)."""
+    full = folder.resolve()
+    if run_dir is not None and full.is_relative_to(run_dir):
+        return full.relative_to(run_dir).as_posix()
+    return str(full)
 
 
 def find_score_file(results_dir, sha):
@@ -623,8 +640,8 @@ def references(dataset, root, gain_ids):
             seed = (sc.get('imu_noise') or {}).get('seed')
             try:
                 cfg = reference_config(d, sc)
-            except INPUT_ERRORS:                       # S7P3-R2-2: an unreadable frame log: not comparable
-                cfg = None
+            except Exception:                          # S7P3-R2-2, R3: any unreadable frame log (np.load may raise
+                cfg = None                             # NotImplementedError on a damaged zip): not comparable
             refs[key] = dict(status='có' if seed == SEED else f'seed lượt mẫu lần lặp 1 là {seed}',
                              run_uid=r.get('run_uid'), outcome=r.get('run_outcome'), score_file=str(path),
                              completed=sc.get('completed'), e_perp_max_m=sc.get('e_perp_max'),
@@ -646,10 +663,9 @@ def ghep(a):
         raise ValueError(f'{a.cham}: not the score output of this plan manifest (p3_summary.json SHA-256)')
     with runs_path.open(encoding='utf-8-sig', newline='') as f:
         counted = {r['id']: r for r in csv.DictReader(f) if r['counted'] == 'True'}
-    run_dir = a.manifest.resolve().parent.parent           # S7P3-5 (round 2): <run>/ke_hoach and <run>/luot/<ID>
-    away = [r['id'] for r in counted.values() if not Path(r['session']).resolve().is_relative_to(run_dir)]
+    away = [r['id'] for r in counted.values() if Path(r['session']).is_absolute()]    # S7P3-5, R3-1: session_ref
     if away:
-        raise ValueError(f'{len(away)} scored sessions outside the run folder {run_dir} of the plan (e.g. {away[0]})')
+        raise ValueError(f'{len(away)} scored sessions outside the run folder of the plan (e.g. {away[0]})')
     root = a.root or a.dataset.resolve().parents[2]
     refs = references(a.dataset, root, {g['gain_set_id'] for g in man['gains'].values()})
     cols = ('verdict', 'completed', 'e_perp_max_m', *(f'{c}_state' for c in GATES), *(f'{c}_q' for c in GATES),

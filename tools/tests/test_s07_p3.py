@@ -186,7 +186,19 @@ def test_initial_state_outside_the_mapping_bound(p3):
     esp = dict(timestamp_us=np.array([990., 998., 1003., 1010.]), wz_src=np.ones(4), g_valid=np.ones(4),
                slip_flag=np.array([0., 0., 1., 1.]), ws_flag=np.zeros(4))
     assert p3.initial_state(esp, 1005, 0)['trang_thai_dau'] == 'trạng thái đầu khác'
-    assert p3.initial_state(esp, 1005, 5)['trang_thai_dau'] == 'như dự kiến'      # S7P3-R2-3: 1003 may be after
+    # S7P3-R2-3, R3-2: 998 is surely before the fault; the flag rises at 1003, within the bound: not decided
+    assert p3.initial_state(esp, 1005, 5)['trang_thai_dau'].startswith('chưa kết luận')
+    assert p3.initial_state(esp, 1020, 5)['trang_thai_dau'] == 'trạng thái đầu khác'
+    quiet = dict(esp, slip_flag=np.zeros(4))
+    assert p3.initial_state(quiet, 1005, 5)['trang_thai_dau'] == 'như dự kiến'
+
+
+def test_session_ref(p3, tmp_path):
+    run = tmp_path / 'run'
+    (run / 'luot' / 'X').mkdir(parents=True)
+    (tmp_path / 'other').mkdir()
+    assert p3.session_ref(run / 'luot' / 'X', run.resolve()) == 'luot/X'
+    assert Path(p3.session_ref(tmp_path / 'other', run.resolve())).is_absolute()
 
 
 def test_reference_config_reads_only_the_run_folder(p3, tmp_path):
