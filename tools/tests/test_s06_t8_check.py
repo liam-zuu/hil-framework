@@ -1742,3 +1742,113 @@ def test_s6t8_r3_1_all_data_lost_in_run(tmp_path):
     with open(p, 'w', encoding='utf-8') as fh:
         fh.write(hdr + f'{t_far}\t{t_far},{n_data + 1},0,0\n')
     assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
+
+
+# ───────────────── Sol vòng 4 (vòng 5 hẹp): test mới S6T8-R4-1, -R4-2, -R4-3, -R3-1b ─────────────────
+
+def test_s6t8_r4_1_reverse_edge_before_segment():
+    """S6T8-R4-1 (phản ví dụ Sol vòng 4, đơn vị): cạnh −1 tại −50 µs (TRƯỚC đoạn [0; 500 ms]) triệt
+    cạnh +1 tại 5 ms trong cặp bao -> Δ ngoài = 0 mà count đổi ròng trong đoạn -> chua_ket_luan
+    (a1fcf03: khong_dat). Đối chứng: bỏ cạnh −1 thì cùng các cạnh sau -> dat."""
+    lo, hi = 0.0, 500_000.0
+
+    def c_rev(x):
+        return (-1 if x >= -50.0 else 0) + (1 if x >= 5_000.0 else 0) \
+            + sum(1 for n in range(60) if 21_000.0 + 10_000.0 * n <= x)
+
+    tb, ta, c = _sol_grid(c_rev)
+    for d in (0.0, 5.0):
+        assert t8.stall_verdict(tb, ta, c, lo, hi, d) == t8.CKL
+
+    def c_fwd(x):
+        return (1 if x >= 5_000.0 else 0) + sum(1 for n in range(60) if 21_000.0 + 10_000.0 * n <= x)
+
+    tb, ta, c = _sol_grid(c_fwd)
+    assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.DAT
+
+
+def test_s6t8_r4_2_send_err_in_run_qseq_below_start(tmp_path):
+    """S6T8-R4-2 (phản ví dụ Sol vòng 4): qseq không theo thứ tự giờ ESP32 quanh START (firmware gán
+    qseq lúc dequeue theo thứ tự đẩy FIFO, s06_load.c:193) — dòng S mất có qseq ngay dưới #run_start
+    mà giờ ESP32 TRONG lượt (s0 + 200 µs) là mất trong lượt, không trừ vào s_ev_send_err -> mã 1,
+    lo_qseq_truoc_start = 0 (a1fcf03: trừ -> mã 0). (b) thứ tự run04 (dòng 1236–1238): #ack có t_us
+    SAU START đứng giữa dòng mất và #run_start — dòng có giờ đầu ≥ s0 chặn tiền tố -> vẫn mã 1."""
+    s_lost = f'S,%Q%,{RUN_US[0] + 200},1,0,0,0,0,0,0,0,0,0,0,1,nan'
+
+    def _cut(ev_path, t_rx_lost):
+        with open(ev_path, encoding='utf-8') as fh:
+            lines = [x for x in fh if not x.startswith(f'{t_rx_lost}\t')]
+        with open(ev_path, 'w', encoding='utf-8') as fh:
+            fh.writelines(lines)
+
+    # (a) dòng S mất ngay trước #run_start (qseq dưới qseq #run_start) nhưng t_esp trong lượt
+    t_lost = int(RUN_US[0]) - 1
+    r = save_run(tmp_path / 'a', 'imu_loss', [('imu', 3000, 5000)],
+                 s_lines={'ev_send_err': 1}, extra_lines=[(float(t_lost), s_lost, True)])
+    _cut(r['ev'], t_lost)
+    code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
+                    r['clock'], '--faults', r['sched'], '--out', str(tmp_path / 'a' / 'o'))
+    assert code == 1
+    s = json.load(open(tmp_path / 'a' / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['s_ev_send_err']['lo_qseq_truoc_start'] == 0
+    # (b) thứ tự run04: dòng mất, #ack (t_us > s0), #run_start
+    t_lost, t_ack = int(RUN_US[0]) - 2, int(RUN_US[0]) - 1
+    r = save_run(tmp_path / 'b', 'imu_loss', [('imu', 3000, 5000)],
+                 s_lines={'ev_send_err': 1},
+                 extra_lines=[(float(t_lost), s_lost, True),
+                              (float(t_ack),
+                               f'#ack,t_us={RUN_US[0] + 629},ok=1,why=ok,cmd=START heavy 60 1', True)])
+    _cut(r['ev'], t_lost)
+    code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
+                    r['clock'], '--faults', r['sched'], '--out', str(tmp_path / 'b' / 'o'))
+    assert code == 1
+
+
+def test_s6t8_r3_1b_capture_span(tmp_path):
+    """Đơn vị _capture_span (S6T8-R3-1, Sol vòng 4): lo = min(t0_rx_us của capture.yaml, t_rx đầu
+    file events, rs_rx − listen_before); hi = max(t_rx cuối file, re_rx + linger)."""
+    d = tmp_path / 'cap'
+    d.mkdir()
+    (d / 'esp32_events.txt').write_text('5000000\t#cfg,x=1\n9000000\tJ,1,2,3,4,5,6\n')
+    ev = str(d / 'esp32_events.txt')
+    (d / 'capture.yaml').write_text('t0_rx_us: 123\n')
+    assert t8._capture_span(ev, 10_000_000, 20_000_000) == (123.0, 22_000_000.0)
+    (d / 'capture.yaml').unlink()
+    assert t8._capture_span(ev, 10_000_000, 20_000_000) == (5_000_000.0, 22_000_000.0)
+
+
+def test_s6t8_r3_1b_data_lines_1_2s_outside_run(tmp_path):
+    """S6T8-R3-1 (Sol vòng 4): cửa sổ khớp file DATA = dải capture của logger, không phải ±1 s quanh
+    mốc — dòng seq 0 nhận 1,2 s TRƯỚC START và seq N + 1 nhận 1,2 s SAU END vẫn chứng minh đúng file
+    -> mất cả luồng, mã 1, DATA.gaps = 1100 (a1fcf03: 2). Đối chứng: chỉ dòng N + 1 cách END 5 s
+    (ngoài dải capture) -> nhầm file, mã 2."""
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
+    p = os.path.join(os.path.dirname(r['frames']), 'esp32_data.txt')
+    n_data = int((RUN_US[1] - RUN_US[0] - 10_000) // 10_000) + 1
+    hdr = '0\ttimestamp_us,log_seq,log_qdrop,log_send_err\n'
+    t_a, t_b = RUN_US[0] - 1_200_000, RUN_US[1] + 1_200_000
+    with open(p, 'w', encoding='utf-8') as fh:
+        fh.write(hdr + f'{t_a}\t{t_a},0,0,0\n{t_b}\t{t_b},{n_data + 1},0,0\n')
+    argv = ['imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json', r['clock'],
+            '--faults', r['sched'], '--esp32-data', p]
+    assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 1
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['streams']['DATA']['gaps'] == n_data
+    t_far = RUN_US[1] + 5_000_000
+    with open(p, 'w', encoding='utf-8') as fh:
+        fh.write(hdr + f'{t_far}\t{t_far},{n_data + 1},0,0\n')
+    assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
+
+
+@pytest.mark.parametrize('lenh', ['delay', 'gyro'])
+def test_s6t8_r4_3_no_gyro_at_all_no_clock(tmp_path, lenh):
+    """S6T8-R4-3 (Sol vòng 4): thiếu TOÀN BỘ report gyro của lượt (H7 không bản ghi, không dòng J
+    trong lượt) — mọi cửa sổ thiếu loại này bất kể quy giờ -> khong_dat -> mã 1 cả khi không có
+    đồng hồ (a1fcf03: không clock -> thieu_bang_chung, mã 3)."""
+    params = (('d_ms', 10),) if lenh == 'delay' else (('s', 1.5),)
+    r = save_run(tmp_path, lenh, [('imu', 3000, 5000)], params,
+                 drop_reports={('gyro', s) for s in range(N8)})
+    argv = [lenh, '--frames', r['frames'], '--esp32-events', r['ev'], '--faults', r['sched'],
+            '--base', base_json(tmp_path)]
+    assert run_tool(*argv, '--clock-json', r['clock'], '--out', str(tmp_path / 'c')) == 1
+    assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 1
