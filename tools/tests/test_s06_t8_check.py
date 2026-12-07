@@ -467,9 +467,34 @@ _OPT_FLAGS = {'--esp32-data': 1, '--step-log': 1, '--clock-affine': 2, '--delta-
               '--run': 1, '--h7-serial': 1, '--l-us': 1}
 
 
-def run_tool(*argv):
+FIXTURE_CAP = '# test fixture: capture.yaml như tools/s06_logger.py ghi'
+
+
+def fixture_capture(ev, data):
+    """capture.yaml của lần thu giả (S6T8-R6-1: data_identity chỉ nhận DATA cùng thư mục thu gốc với
+    file events, có capture.yaml ghi lines.data/lines.events khớp — bộ thu thật luôn ghi, 66/66 lượt
+    S06 thật có `lines:`). Chỉ ghi khi file DATA cùng thư mục với file events, và capture.yaml chưa có
+    hay do chính hàm này ghi (test tự viết capture.yaml thì giữ nguyên). Ghi lại mỗi lần chạy để số
+    dòng theo file hiện tại (test sửa file events/DATA sau save_run)."""
+    d = os.path.dirname(os.path.abspath(ev))
+    if not (os.path.isfile(data) and os.path.isfile(ev)
+            and os.path.dirname(os.path.abspath(data)) == d):
+        return
+    cap = os.path.join(d, 'capture.yaml')
+    if os.path.isfile(cap):
+        with open(cap, encoding='utf-8') as fh:
+            if fh.readline().rstrip('\n') != FIXTURE_CAP:
+                return
+    with open(cap, 'w', encoding='utf-8') as fh:
+        fh.write(f'{FIXTURE_CAP}\nscript: tools/s06_logger.py\nt0_rx_us: 0\n'
+                 f'lines: {{data: {t8._count_lines(data)}, events: {t8._count_lines(ev)}}}\n')
+
+
+def run_tool(*argv, capture=True):
     """t8.main; tự nối --esp32-data/--step-log khi file có trong thư mục của --frames và cờ chưa cho;
-    lọc cờ mà parser không nhận (chạy test trên code cũ)."""
+    lọc cờ mà parser không nhận (chạy test trên code cũ). capture=True: ghi capture.yaml giả của lần
+    thu (fixture_capture); False: không ghi, xóa capture.yaml giả đã ghi ở lần chạy trước (ca thiếu
+    capture.yaml)."""
     argv = list(argv)
     if '--frames' in argv:
         d = os.path.dirname(os.path.abspath(argv[argv.index('--frames') + 1]))
@@ -481,6 +506,16 @@ def run_tool(*argv):
             p = os.path.join(d, 'steps.csv')
             if os.path.isfile(p):
                 argv += ['--step-log', p]
+    if capture and '--esp32-events' in argv and '--esp32-data' in argv:
+        fixture_capture(argv[argv.index('--esp32-events') + 1], argv[argv.index('--esp32-data') + 1])
+    elif not capture and '--esp32-events' in argv:
+        cap = os.path.join(os.path.dirname(os.path.abspath(argv[argv.index('--esp32-events') + 1])),
+                           'capture.yaml')
+        if os.path.isfile(cap):
+            with open(cap, encoding='utf-8') as fh:
+                mine = fh.readline().rstrip('\n') == FIXTURE_CAP
+            if mine:
+                os.remove(cap)
     out, skip = [], 0
     for x in argv:
         if skip:
@@ -1724,8 +1759,9 @@ def test_s6t8_11r3_no_clock_rx_delay_delay_gyro_base(tmp_path, lenh):
 def test_s6t8_r3_1_all_data_lost_in_run(tmp_path):
     """S6T8-R3-1 (phản ví dụ Sol vòng 3): đúng file DATA của lượt, còn dòng ngay trước START (seq 0) và
     ngay sau END (seq N + 1), mất cả N = 1100 dòng trong dải seq -> mất dữ liệu đo (Z19) -> mã 1
-    (2c02658: 2, coi là nhầm file). Đối chứng: chỉ có dòng seq N + 1 sau END 5 s (không dòng nào nhận
-    trong ±1 s của lượt) -> nhầm file -> mã 2."""
+    (2c02658: 2, coi là nhầm file). Đối chứng: chỉ có dòng seq N + 1 sau END 5 s và KHÔNG có
+    capture.yaml của lần thu -> không chứng minh được là file của lượt -> mã 2 (R6-1: chỉ capture.yaml
+    cùng thư mục khớp số dòng là bằng chứng; có nó thì vẫn mã 1, CẦN QUYẾT 2)."""
     r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
     p = os.path.join(os.path.dirname(r['frames']), 'esp32_data.txt')
     n_data = int((RUN_US[1] - RUN_US[0] - 10_000) // 10_000) + 1
@@ -1742,7 +1778,8 @@ def test_s6t8_r3_1_all_data_lost_in_run(tmp_path):
     t_far = RUN_US[1] + 5_000_000
     with open(p, 'w', encoding='utf-8') as fh:
         fh.write(hdr + f'{t_far}\t{t_far},{n_data + 1},0,0\n')
-    assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
+    assert run_tool(*argv, '--out', str(tmp_path / 'o2'), capture=False) == 2
+    assert run_tool(*argv, '--out', str(tmp_path / 'o3')) == 1
 
 
 # ───────────────── Sol vòng 4 (vòng 5 hẹp): test mới S6T8-R4-1, -R4-2, -R4-3, -R3-1b ─────────────────
@@ -1845,8 +1882,8 @@ def test_s6t8_r3_1b_capture_meta(tmp_path):
 def test_s6t8_r3_1b_data_lines_1_2s_outside_run(tmp_path):
     """S6T8-R3-1 (Sol vòng 4): cửa sổ khớp file DATA = dải capture của logger, không phải ±1 s quanh
     mốc — dòng seq 0 nhận 1,2 s TRƯỚC START và seq N + 1 nhận 1,2 s SAU END vẫn chứng minh đúng file
-    -> mất cả luồng, mã 1, DATA.gaps = 1100 (a1fcf03: 2). Đối chứng: chỉ dòng N + 1 cách END 5 s
-    (ngoài dải capture) -> nhầm file, mã 2."""
+    -> mất cả luồng, mã 1, DATA.gaps = 1100 (a1fcf03: 2). Đối chứng: chỉ dòng N + 1 cách END 5 s,
+    không có capture.yaml -> không chứng minh được file, mã 2 (R6-1)."""
     r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
     p = os.path.join(os.path.dirname(r['frames']), 'esp32_data.txt')
     n_data = int((RUN_US[1] - RUN_US[0] - 10_000) // 10_000) + 1
@@ -1862,7 +1899,7 @@ def test_s6t8_r3_1b_data_lines_1_2s_outside_run(tmp_path):
     t_far = RUN_US[1] + 5_000_000
     with open(p, 'w', encoding='utf-8') as fh:
         fh.write(hdr + f'{t_far}\t{t_far},{n_data + 1},0,0\n')
-    assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
+    assert run_tool(*argv, '--out', str(tmp_path / 'o2'), capture=False) == 2
 
 
 @pytest.mark.parametrize('lenh', ['delay', 'gyro'])
@@ -2030,7 +2067,7 @@ def test_s6t8_r3_1r5_data_after_last_event_line(tmp_path):
         fh.write(f'script: tools/s06_logger.py\nt0_rx_us: 0\nlines: {{data: 1102, events: {n_ev}}}\n')
     assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
     os.remove(cap)
-    assert run_tool(*argv, '--out', str(tmp_path / 'o3')) == 2
+    assert run_tool(*argv, '--out', str(tmp_path / 'o3'), capture=False) == 2
 
 
 def test_s6t8_r5_3_listen_before_short_wrong_data(tmp_path):
@@ -2046,8 +2083,10 @@ def test_s6t8_r5_3_listen_before_short_wrong_data(tmp_path):
         lines = [x for x in fh if int(x.split('\t')[0]) >= t0_cap]
     with open(r['ev'], 'w', encoding='utf-8') as fh:
         fh.writelines(lines)
+    good = os.path.join(d, 'esp32_data.txt')
     with open(os.path.join(d, 'capture.yaml'), 'w', encoding='utf-8') as fh:
-        fh.write(f'script: tools/s06_logger.py\nt0_rx_us: {t0_cap}\n')
+        fh.write(f'script: tools/s06_logger.py\nt0_rx_us: {t0_cap}\n'
+                 f'lines: {{data: {t8._count_lines(good)}, events: {t8._count_lines(r["ev"])}}}\n')
     argv = ['imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json', r['clock'],
             '--faults', r['sched']]
     prev = tmp_path / 'prev_run'
@@ -2059,12 +2098,11 @@ def test_s6t8_r5_3_listen_before_short_wrong_data(tmp_path):
     assert int(rows[-1].split('\t')[0]) == RUN_US[0] - 1_200_000
     assert run_tool(*argv, '--esp32-data', str(prev / 'esp32_data.txt'),
                     '--out', str(tmp_path / 'o_bad')) == 2
-    good = os.path.join(d, 'esp32_data.txt')
     code = run_tool(*argv, '--esp32-data', good, '--out', str(tmp_path / 'o_ok'))
     assert code == 3                               # đúng file; chỉ thiếu dòng S mốc trước START (đã cắt)
     s = json.load(open(tmp_path / 'o_ok' / 'T8_imu_loss_summary.json', encoding='utf-8'))
     assert s['data_loss'] == [] and s['streams']['DATA']['gaps'] == 0
-    assert 'P2' in s['data_identity']['proof']
+    assert 'P1' in s['data_identity']['proof']        # R6-1: chỉ còn P1
 
 
 def test_data_identity_missing_file(tmp_path):
@@ -2089,3 +2127,46 @@ def test_bien_luot_doan_cham_ngoai_luot(tmp_path, monkeypatch, run_us, where):
     assert code == 3
     s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
     assert s['cases'][0]['ket_qua'] == 'khong_du_dieu_kien' and '§4.3 điều 3' in s['cases'][0]['ly_do']
+
+
+# ───────────────── Sol vòng 6 (Liam 07/12 "Sửa 3, dừng rà"): S6T8-R6-1, -R6-2, -R6-3 ─────────────────
+
+def test_s6t8_r6_1_clean_data_other_capture_same_times(tmp_path):
+    """S6T8-R6-1 (phản ví dụ Sol vòng 6): hai lần thu (hai thư mục) cùng dải seq, giờ ESP32, giờ nhận
+    và số dòng; lần thu a thiếu một dòng DATA (mã 1), lần thu b sạch. Trỏ --esp32-data của a sang DATA
+    sạch của b -> giờ nhận chồng nhau không còn là bằng chứng (bf4ff87: 0) -> mã 2."""
+    ra = save_run(tmp_path / 'a', 'imu_loss', [('imu', 3000, 5000)], data_skip={5})
+    base = ['imu_loss', '--frames', ra['frames'], '--esp32-events', ra['ev'], '--clock-json',
+            ra['clock'], '--faults', ra['sched']]
+    assert run_tool(*base, '--out', str(tmp_path / 'o_a')) == 1          # file của chính nó
+    rb = save_run(tmp_path / 'b', 'imu_loss', [('imu', 3000, 5000)])
+    d_b = os.path.dirname(rb['frames'])
+    fixture_capture(rb['ev'], os.path.join(d_b, 'esp32_data.txt'))     # lần thu b có capture.yaml riêng
+    assert run_tool(*base, '--esp32-data', os.path.join(d_b, 'esp32_data.txt'),
+                    '--out', str(tmp_path / 'o_ab')) == 2
+
+
+def test_s6t8_r6_2_end_gate_actual_recovery(tmp_path, monkeypatch):
+    """S6T8-R6-2 (phản ví dụ Sol vòng 6): bơm hết ở 6,0 s, callback phục hồi muộn nhất quanh 6,0x s,
+    lượt ESP32 kết thúc ở 7,15 s — đủ lát thông lượng 1 s từ mốc phục hồi thật. Cổng END theo mốc thật,
+    không theo hạn t_off + 5 chu kỳ + 1 s = 7,25 s (bf4ff87: khong_du_dieu_kien, mã 3) -> mã 0."""
+    monkeypatch.setattr(sys.modules[__name__], 'RUN_US', (1_500_000, 7_150_000))
+    code, _ = _rerun(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert code == 0, s['cases'][0]
+    assert s['cases'][0]['ket_qua'] == 'dat'
+
+
+def test_s6t8_r6_3_end_gate_keeps_observed_h7_fault(tmp_path, monkeypatch):
+    """S6T8-R6-3 (phản ví dụ Sol vòng 6), CẦN QUYẾT 4: lượt ESP32 kết thúc ở 6,02 s (đoạn chấm vượt
+    lượt) và H7 dựng REPORT có CYCCNT giữa HOLD_ON/OFF — lỗi H7 đã quan sát không bị cổng phủ che
+    (bf4ff87: 3) -> khong_dat, mã 1 (Z19); phần chấm còn lại chỉ ghi chẩn đoán. Đối chứng: không có
+    REPORT thừa -> vẫn khong_du_dieu_kien, mã 3 (test_bien_luot_doan_cham_ngoai_luot)."""
+    monkeypatch.setattr(sys.modules[__name__], 'RUN_US', (1_500_000, 6_020_000))
+    code, _ = _rerun(tmp_path, 'imu_loss', [('imu', 3000, 5000)],
+                     extra_report_cyc=(T0 + 3010, 1, T0 + 2990, 500))
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    c = s['cases'][0]
+    assert code == 1, c
+    assert c['ket_qua'] == 'khong_dat' and 'CYCCNT giữa HOLD' in c['ly_do']
+    assert 'chan_doan_ngoai_luot' in c
