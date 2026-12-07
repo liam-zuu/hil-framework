@@ -1528,3 +1528,50 @@ def test_audit_close_error_after_pass_revokes_and_ends_on_error(log, clock, monk
     assert not sent
     audit = records(log)
     assert [r['status'] for r in audit[-3:]] == ['pass', 'revoked', 'error']
+
+
+def _pass_and_capture(log, clock, monkeypatch, args):
+    """Run main to the sender exec on a log that passes the gate at once; return the exec argv."""
+    append(log, 0, 800, slope=0)
+    end = 800
+
+    def feed():
+        nonlocal end
+        append(log, end, end + 5, slope=0)
+        end += 5
+
+    sent = []
+
+    def sender(executable, argv):
+        sent.append(argv)
+        raise SystemExit(0)
+
+    clock.on_sleep = feed
+    monkeypatch.setattr(gui.os, 'execvp', sender)
+    with pytest.raises(SystemExit) as done:
+        gui.main(['--csv', str(log), '--sender', 'stub.py', *args])
+    assert done.value.code == 0
+    return sent[0], records(log)[0]
+
+
+@pytest.mark.parametrize('task', ['O1-K1', 'O1-K2'])
+def test_final_set_task_passes_allow_final_set_to_sender(log, clock, monkeypatch, task):
+    argv, start = _pass_and_capture(log, clock, monkeypatch, ['--o1', task, '--allow-final-set'])
+    assert argv[1:] == ['stub.py', '--ip', '192.168.1.69', '--o1', task, '--allow-final-set']
+    assert start['allow_final_set'] is True
+
+
+def test_figure8_send_keeps_exact_sender_args(log, clock, monkeypatch):
+    argv, start = _pass_and_capture(log, clock, monkeypatch, ['--o1', 'O1-F05'])
+    assert argv[1:] == ['stub.py', '--ip', '192.168.1.69', '--o1', 'O1-F05']
+    assert start['allow_final_set'] is False
+
+
+@pytest.mark.parametrize('task', ['O1-K1', 'O1-K2'])
+def test_final_set_task_without_flag_stops_before_the_gate(log, clock, capsys, task):
+    append(log, 0, 800, slope=0)
+    with pytest.raises(SystemExit) as exc:
+        gui.main(['--csv', str(log), '--o1', task])
+    assert exc.value.code == 2
+    assert not list(log.parent.glob('*.jsonl'))
+    assert '--allow-final-set' in capsys.readouterr().err

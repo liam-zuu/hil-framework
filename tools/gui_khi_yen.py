@@ -19,6 +19,8 @@ l140_yaw_gate do tren phan duoi can thiet cua cung anh chup CSV da loai trung (c
 theo lich su). Sau hold, cho du mot cua so log moi theo vi tri mau sau cua so da giu de do lai.
 --het-gio dem den khi pass hoac vao hold dau (ke ca luc L140 not_ready), va chi dem lai khi mat
 dieu kien cu (1)-(4) trong luc hold.
+O1-K1, O1-K2 (tap kiem cuoi S05 4.6) can --allow-final-set; co nay duoc chuyen nguyen cho pc_sender (thieu thi
+dung ngay, ma 2, truoc khi cho cong). CODE_KIEMCUOI 07/12, Liam: "Sua H1-H3 luon".
 Khi gui that, khong duoc noi --threshold > 0.015 hay --min-still-s < 7.0 (chi dung voi --kho).
 Truoc khi ghi pass, doc lai CSV mot lan tren dung anh chup moi nhat; dat thi ghi pass, dong audit
 va exec pc_sender.py --ip <ip> --o1 <task> (khe giua lan doc cuoi va execvp la gioi han C14V3-1).
@@ -56,6 +58,7 @@ NHIP_ON = 100.0   # Hz khi motor_on = 1 (do 25/11 tren 4 log run03, run05, run06
 STALE_S = 0.5
 COUNTS = ('fl_count', 'fr_count', 'rl_count', 'rr_count')
 SP = ('sp_vx', 'sp_vy', 'sp_wz')
+FINAL_SET = ('O1-K1', 'O1-K2')   # tap kiem cuoi (O1 3.7; rpi5/o1_tasks.FINAL_SET): pc_sender can --allow-final-set
 
 
 def check_events(path, env, ctrl):
@@ -649,6 +652,8 @@ def main(argv=None):
                     help='thoi luong cua so do yaw (s)')
     ap.add_argument('--trim-s', type=finite_float, default=l140_yaw_gate.DEFAULT_TRIM_S,
                     help='thoi gian cat dau doan dung yen (s)')
+    ap.add_argument('--allow-final-set', action='store_true',
+                    help='O1-K1, O1-K2 (tap kiem cuoi, O1 3.7): chuyen --allow-final-set cho pc_sender')
     ap.add_argument('--kho', action='store_true')
     ap.add_argument('--replay', nargs=2, metavar=('CSV', 'T_BAT_DAU_S'))
     a = ap.parse_args(argv)
@@ -657,6 +662,8 @@ def main(argv=None):
         return 0 if t is not None and bad == 0 else 1
     if not a.csv or not (a.o1 or a.kho):
         ap.error('can --csv va (--o1 hoac --kho)')
+    if a.o1 in FINAL_SET and not a.allow_final_set and not a.kho:
+        ap.error(f'{a.o1} la tap kiem cuoi (O1 3.7): can --allow-final-set (pc_sender tu choi neu thieu)')
     if not a.kho:
         if a.threshold > l140_yaw_gate.DEFAULT_THRESHOLD:
             ap.error(
@@ -679,7 +686,7 @@ def main(argv=None):
             try:
                 hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in (Path(__file__), Path(l140_yaw_gate.__file__))}
-                write_record(audit, status='start', csv=a.csv, o1=a.o1, dry_run=a.kho, sha256=hashes,
+                write_record(audit, status='start', csv=a.csv, o1=a.o1, allow_final_set=a.allow_final_set, dry_run=a.kho, sha256=hashes,
                              threshold_deg_s=a.threshold, min_still_s=a.min_still_s, trim_s=a.trim_s)
                 code = wait_to_send(a, audit, state)
             except KeyboardInterrupt:
@@ -692,7 +699,8 @@ def main(argv=None):
             return 0
         # C14V3-1 (gioi han da biet): khe giua lan doc cuoi va execvp khong dong duoc neu khong bat tay voi logger.
         # execvp nam trong try (C14V3-3, -4): Ctrl-C ngay truoc exec -> cancelled; exec loi -> revoked, error.
-        os.execvp(a.python, [a.python, a.sender, '--ip', a.ip, '--o1', a.o1])
+        os.execvp(a.python, [a.python, a.sender, '--ip', a.ip, '--o1', a.o1]
+                  + (['--allow-final-set'] if a.allow_final_set else []))
     except KeyboardInterrupt:
         _record_cancelled(audit, audit_path, state, close_open=True)
         return 130
