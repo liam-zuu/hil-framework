@@ -4358,6 +4358,8 @@ def test_v78_hill_T_GA_workers_finish_out_of_order(tmp_path, monkeypatch, jobs):
 
 
 def test_v78_lan_thu_retry_after_failed_hil(tmp_path, monkeypatch):
+    # the retry flow of lan_thu; the G5 margin of retry_hil (Liam 07/12) has its own tests (test_s04_retry_le.py)
+    monkeypatch.setattr(s4, 'RETRY_G5_MARGIN_DEG', {'PID': 0.0, 'ADRC': 0.0})
     dll = _fake_dll(tmp_path)
     s03 = _s03_dir(tmp_path, trial=True, mu=(.5,), gate=(.2,), dll=str(dll))
     out = tmp_path / 'out'
