@@ -23,7 +23,9 @@ Output (P3 section 3): ghep gives one row per planned ID (counted P3 run or 'kh�
   and must have noise seed 1), and compares the plant configuration of both runs (run_config: plant and source
   blobs, IMU noise and encoder ripple replay, SWA, ground model and mu as run or as params.py default). Results
   unfavourable to the GA gains are reported as any. The scoring folder must be the score output of the plan
-  (SHA-256 of the manifest and of p3_runs.csv in p3_summary.json).
+  (SHA-256 of the manifest and of p3_runs.csv in p3_summary.json) and its sessions inside the run folder of the plan
+  (<run>/ke_hoach, <run>/luot/<ID>). The reference configuration is read only from its run folder layout
+  (frames/<frame_log>, session.json); an unreadable one makes the cell not comparable, not the table fail.
 Interpretations (written, not in the spec): (a) P3 runs no new run without fault (luật chung 6 "lượt nền trước"):
   P3 section 3 takes the final HIL run as the reference and section 1 counts 54 runs; (b) order: PID sets then LADRC
   sets (one ESP32 env change, as the final check sub-blocks), inside a controller the six-set label order
@@ -121,12 +123,12 @@ def label_of(gain_set_id):
     return gain_set_id.replace('/', '_')
 
 
-def command_phase(task):
+def command_phase(task, start_ms=START_MS):
     """P3 section 2, nominal part: the figure 8 schedule at 5000 ms of the RUN clock (arc length and progress as
     fwsim/fault_run.py fault_phase; S7P3-7: the ideal schedule, not the bench command, which the publisher sends at
     50 Hz and holds; the commanded wz of each run is read from its MOSI frames, wz_phase)."""
     path, sch = Path8(), Schedule(o1_tasks.FIG8[task])
-    s_cmd = float(path.s_of_tau(sch.tau(START_MS / 1000)[0]))
+    s_cmd = float(path.s_of_tau(sch.tau(start_ms / 1000)[0]))
     return dict(s_cmd_danh_dinh_m=s_cmd, progress_cmd_danh_dinh=s_cmd / path.S)
 
 
@@ -216,7 +218,8 @@ def plan(a):
                           PLANT_COMMIT, a.pi_sha], capture_output=True, text=True)
     if git.returncode != 0:
         raise ValueError(f'Pi SHA {a.pi_sha} does not contain the L202 plant {PLANT_COMMIT} ({git.stderr.strip()})')
-    info, gains = load_sets(a.kiem_cuoi, a.root, a.dataset.parent)
+    dataset = a.dataset or a.root / '05_DATA' / 'M7_dataset' / 'm7_tuning_log.csv'      # S7P3-R2 (S7P3-4)
+    info, gains = load_sets(a.kiem_cuoi, a.root, dataset.parent)
     reasons = {}
     for spec in a.liam_da_quyet or []:                # S7P3-9: the reason the final HIL session gave for a B set
         owner, sep, rest = spec.partition('=')
@@ -314,11 +317,12 @@ def gate_fields(sc):
     return out
 
 
-def initial_state(esp, t_lo):
+def initial_state(esp, t_lo, u=0.0):
     """Luật chung 5 (S7P3-10): the firmware state at the last ESP32 row before the fault; 'trạng thái đầu khác' when
     wz is not from the IMU (WZ_SRC_IMU = 1, AGV f8bd538 imu_fusion.h 61) or a slip / wheel-speed flag is on. The run
-    stays valid; reported apart."""
-    before = np.flatnonzero(esp['timestamp_us'] < t_lo)
+    stays valid; reported apart. S7P3-R2-3: the row is taken before t_lo - u (u the RS-4 bound, us), so it is before
+    the fault for every step the mapping allows."""
+    before = np.flatnonzero(esp['timestamp_us'] < t_lo - u)
     if not len(before):
         raise ValueError('no ESP32 row before the fault')
     i = before[-1]
@@ -404,7 +408,7 @@ def score_attempt(folder, session, rec, summary, row, man, schedule):
              **gate_fields(sc), e_perp_pre_max_m=w['pre_max_m'], e_perp_post_max_m=w['post_max_m'],
              first_over_d_ms=w['first_over_d_ms'], **wz_phase(mosi, k_lo, k_end))
     if row['task'] in o1_tasks.FIG8:
-        r.update(command_phase(row['task']))
+        r.update(command_phase(row['task'], k_lo - k_run))
     issues = []
     try:
         if got != want:
@@ -414,7 +418,7 @@ def score_attempt(folder, session, rec, summary, row, man, schedule):
         if not em.get('ok'):                          # S05 4.6: a refused mapping is a run lost by the measuring system
             issues.append(f'RS-4 không ánh xạ: {em.get("reason")}')
         t_lo, t_hi, u = esp_window(esp, em, k_run, k_lo, k_hi)
-        r.update(initial_state(esp, t_lo))
+        r.update(initial_state(esp, t_lo, u))
         if not (esp['timestamp_us'][0] <= t_lo - 1e6 - u and esp['timestamp_us'][-1] >= t_hi + u):
             issues.append('log ESP32 không phủ [bơm - 1 s, hết RUN]')
         else:
@@ -527,7 +531,7 @@ def score(a):
             schedule = a.manifest.parent / schedule_name(row['fault']) if man is not None else None
             result = dict(id=key, name=actual, attempt=n, owner=row['owner'], controller=row['controller'],
                           gain_set_id=row['gain_set_id'], task=row['task'], fault=row['fault'], seed=row['seed'],
-                          session=str(folder), counted=False)
+                          session=str(folder.resolve()), counted=False)
             try:
                 if not one:
                     raise ValueError(f'{folder}: {len(records)} runs or no --boot record in the bench session '
@@ -566,18 +570,18 @@ def find_score_file(results_dir, sha):
 
 
 def reference_config(results_dir, sc):
-    """The run_config of a final HIL run: its frame log (score 'frame_log') and the bench args of that run."""
-    frames = next(iter(sorted(results_dir.rglob(sc.get('frame_log') or '-'))), None)
-    if frames is None:
+    """The run_config of a final HIL run: its frame log (score 'frame_log') and the bench args of that run, read only
+    from the bench session layout of its results_dir (frames/<frame_log>, session.json with exactly one run of that
+    name; S7P3-R2-1: no search, so a copy in a sub-folder is never taken). None when either is not there."""
+    frames = results_dir / 'frames' / Path(sc.get('frame_log') or '-').name
+    sess = results_dir / 'session.json'
+    if not frames.is_file() or not sess.is_file():
         return None
-    name = Path(sc['frame_log']).name.removesuffix('_frames.npz')
-    args = None
-    for sess in sorted(results_dir.rglob('session.json')):
-        for rec in p4.read_json(sess).get('runs') or []:
-            if rec.get('name') == name:
-                args = rec.get('args')
-    if args is None:
+    name = frames.name.removesuffix('_frames.npz')
+    recs = [rec for rec in p4.read_json(sess).get('runs') or [] if rec.get('name') == name]
+    if len(recs) != 1 or not recs[0].get('args'):
         return None
+    args = recs[0]['args']
     with np.load(frames, allow_pickle=False) as z:
         fm, _, _, _ = c7.bench_frames(name, z)
     return run_config(fm, args)
@@ -617,7 +621,10 @@ def references(dataset, root, gain_ids):
                 break
             sc = json.loads(path.read_text(encoding='utf-8'))
             seed = (sc.get('imu_noise') or {}).get('seed')
-            cfg = reference_config(d, sc)
+            try:
+                cfg = reference_config(d, sc)
+            except INPUT_ERRORS:                       # S7P3-R2-2: an unreadable frame log: not comparable
+                cfg = None
             refs[key] = dict(status='có' if seed == SEED else f'seed lượt mẫu lần lặp 1 là {seed}',
                              run_uid=r.get('run_uid'), outcome=r.get('run_outcome'), score_file=str(path),
                              completed=sc.get('completed'), e_perp_max_m=sc.get('e_perp_max'),
@@ -639,6 +646,10 @@ def ghep(a):
         raise ValueError(f'{a.cham}: not the score output of this plan manifest (p3_summary.json SHA-256)')
     with runs_path.open(encoding='utf-8-sig', newline='') as f:
         counted = {r['id']: r for r in csv.DictReader(f) if r['counted'] == 'True'}
+    run_dir = a.manifest.resolve().parent.parent           # S7P3-5 (round 2): <run>/ke_hoach and <run>/luot/<ID>
+    away = [r['id'] for r in counted.values() if not Path(r['session']).resolve().is_relative_to(run_dir)]
+    if away:
+        raise ValueError(f'{len(away)} scored sessions outside the run folder {run_dir} of the plan (e.g. {away[0]})')
     root = a.root or a.dataset.resolve().parents[2]
     refs = references(a.dataset, root, {g['gain_set_id'] for g in man['gains'].values()})
     cols = ('verdict', 'completed', 'e_perp_max_m', *(f'{c}_state' for c in GATES), *(f'{c}_q' for c in GATES),
@@ -675,8 +686,9 @@ def main(argv=None):
     for opt in ('esp32-sha', 'h7-sha', 'pi-sha'):
         pp.add_argument('--' + opt, required=True)
     pp.add_argument('--root', type=Path, default=Path.cwd(), help='thesis repo (gain_file paths start at 05_DATA)')
-    pp.add_argument('--dataset', type=Path, default=Path('05_DATA/M7_dataset/m7_tuning_log.csv'),
-                    help='m7 log; its folder is tried first for relative gain_file paths (rq3_log.read_gain)')
+    pp.add_argument('--dataset', type=Path, default=None,
+                    help='m7 log (default <root>/05_DATA/M7_dataset/m7_tuning_log.csv); its folder is tried first '
+                         'for relative gain_file paths (rq3_log.read_gain)')
     pp.add_argument('--liam-da-quyet', action='append', metavar='OWNER=LAN:LY_DO',
                     help='the Liam reason of the final HIL session for a B set from S04 (bench X5V3-3)')
     ps = sub.add_parser('score')

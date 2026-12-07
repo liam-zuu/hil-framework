@@ -179,3 +179,34 @@ def test_references(p3, tmp_path):
     assert refs[a]['run_uid'] == 'a3' and refs[a]['status'] == 'có' and refs[a]['g5_state'] == 'dat'
     assert refs[b]['run_uid'] == 'b1' and refs[b]['status'].startswith('seed')
     assert refs[c]['status'] == p3.MISSING and e not in refs
+
+
+def test_initial_state_outside_the_mapping_bound(p3):
+    import numpy as np
+    esp = dict(timestamp_us=np.array([990., 998., 1003., 1010.]), wz_src=np.ones(4), g_valid=np.ones(4),
+               slip_flag=np.array([0., 0., 1., 1.]), ws_flag=np.zeros(4))
+    assert p3.initial_state(esp, 1005, 0)['trang_thai_dau'] == 'trạng thái đầu khác'
+    assert p3.initial_state(esp, 1005, 5)['trang_thai_dau'] == 'như dự kiến'      # S7P3-R2-3: 1003 may be after
+
+
+def test_reference_config_reads_only_the_run_folder(p3, tmp_path):
+    """S7P3-R2-1: a backup copy of the session in a sub-folder is never read; no session -> None."""
+    import shutil
+    src = Path(r'D:/CLAUDE_THESIS/05_DATA/results/S05/B-LADRC_HIL/2026-12-07_h1/B-LADRC_GA2_l1_O1-F08')
+    if not src.exists():
+        pytest.skip('no B candidate run folder here')
+    d = tmp_path / 'run'
+    (d / 'frames').mkdir(parents=True)
+    shutil.copy(src / 'frames' / 'f08_frames.npz', d / 'frames')
+    shutil.copy(src / 'session.json', d)
+    sc = dict(frame_log='f08_frames.npz')
+    base = p3.reference_config(d, sc)
+    assert base is not None and base['mu'] == 0.436
+    bak = d / 'zz_backup'
+    bak.mkdir()
+    sess = json.loads((src / 'session.json').read_text(encoding='utf-8'))
+    sess['runs'][0]['args'] += ' --mu 0.3'
+    (bak / 'session.json').write_text(json.dumps(sess), encoding='utf-8')
+    assert p3.reference_config(d, sc) == base
+    (d / 'session.json').unlink()
+    assert p3.reference_config(d, sc) is None
