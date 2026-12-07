@@ -209,6 +209,16 @@ class MecanumParams:
         self.imu_accel_noise       = 0.01254       # [m/s²]  (was 0.05 before 21/10)
         self.imu_gyro_noise        = 0.00031       # [rad/s] (was 0.002 before 21/10)
         self.imu_rate_hz           = 20            # BNO085 report rate in imu.cpp (50 ms)
+        # Delay of the IMU values against the plant state [ms] (gyro and game RV, both): an IMU report carries the
+        # body state imu_delay_ms before its time. Used by the HIL plant (hil_node._imu_sample) and fwsim.simulate.
+        # [measured: the real car on the floor, gyro (and the yaw rate of the game RV, in phase with it) lags the wheel
+        # yaw rate of the encoders 21-31 ms when the body oscillates (HIL plant 2-3 ms); fwsim with the delay against 39
+        # floor cells (A-PID G01, G02, A-LADRC G01-G10, B-PID GA2, B-LADRC GA3): G5 rmse 1.88 -> 1.40 deg, yaw
+        # oscillation 2-6 Hz rms off by ~17 x -> ~2.5 x, best at 26 ms (PID alone 21, LADRC alone 31); 
+        # 05_DATA/results/PLANT_TRE_IMU/2026-12-07_run01 (thesis repo 42d758d31); Liam 07/12 at CODE: sua plant cho HIL
+        # truoc, 'duoc, may lam di'. Mechanism not established: drivetrain backlash or sensor delay; a substitute model].
+        # Before 07/12: 0 (the plant state of the frame).
+        self.imu_delay_ms          = 26
         self.imu_accel_bias_drift  = 0.001
         self.imu_gyro_bias_drift   = 0.0001
         self.imu_filter_tau        = 0.003         # [s]

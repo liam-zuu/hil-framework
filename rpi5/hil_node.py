@@ -311,6 +311,10 @@ class HILNode:
         self._step      = 0
         self._imu_seq   = 0
         self._prev_state: Optional[list] = None
+        # IMU delay of the plant (params imu_delay_ms, 07/12): (state, prev_state) of the last d + 1 frames,
+        # the IMU sample is made from the oldest (the body state d frames back), as fwsim.simulate does
+        self._imu_delay_ms = int(getattr(PARAMS, 'imu_delay_ms', 0) or 0)
+        self._imu_hist: list = []
         # MecanumPlant keeps its own state order; MockPlant (--fixed-omega)
         # already uses the frame order
         self._mecanum   = isinstance(plant, MecanumPlant)
@@ -634,8 +638,10 @@ class HILNode:
         elif self.cfg.imu_profile == 't4':
             imu = t4_imu_profile.sample(self._step * self.cfg.period_us / 1e6)
         elif self._mecanum:
-            imu = imu_from_plant(state, self._prev_state,
-                                 self.cfg.period_us / 1e6, PARAMS.g)
+            self._imu_hist.append((state, self._prev_state))
+            del self._imu_hist[:-(self._imu_delay_ms + 1)]
+            st, prev = self._imu_hist[0]
+            imu = imu_from_plant(st, prev, self.cfg.period_us / 1e6, PARAMS.g)
             self._prev_state = state
             if self.cfg.imu_noise is not None:
                 # replay row by frame time // report period, held over the report period;
@@ -664,6 +670,7 @@ class HILNode:
         manifest = dict(step_first=0, step_last=n - 1, steps=n, period_us=self.cfg.period_us,
                         max_steps=self.cfg.max_steps, stop_reason=self._stop_reason,
                         imu_source=imu_source, imu_profile=self.cfg.imu_profile, imu_static=self.cfg.imu_static,
+                        imu_delay_ms=(self._imu_delay_ms if imu_source == 'plant' else None),
                         imu_noise=(None if self.cfg.imu_noise is None or imu_source != 'plant' else
                                    self.cfg.imu_noise.describe()),
                         enc_ripple=(None if self.cfg.enc_ripple is None else

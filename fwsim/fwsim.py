@@ -389,7 +389,11 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         if not isinstance(tr, hil_timing.TimingReplay):
             raise ValueError(f'timing {tr!r}: a hil_timing.TimingReplay (hil_timing.make) or None')
         tr.check_duration(n_plant)
-        hist = []                                  # (x, x_prev) of the last lat_ms + 1 steps
+    # IMU delay of the plant (params imu_delay_ms, 07/12): a report carries the body state imu_delay_ms (+ the
+    # replayed transport lat_ms) steps before its time, as hil_node._imu_sample sends it on HIL
+    imu_d = int(getattr(p, 'imu_delay_ms', 0) or 0)
+    n_back = imu_d + (tr.lat_ms if tr is not None else 0)
+    hist = []                                      # (x, x_prev) of the last n_back + 1 steps
     x = np.zeros(10)
     theta_w = np.zeros(4)
     duty_q = [np.zeros(4)] * (io_delay_ms + 1)     # duty pipeline, 1 ms per slot
@@ -413,9 +417,9 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         while resets and resets[0] * 1e6 <= t_us:      # chip SH2_RESET
             fw.imu_reset(t_us)
             resets.pop(0)
-        if tr is not None:
+        if tr is not None or imu_d:
             hist.append((x, x_prev))
-            del hist[:-(tr.lat_ms + 1)]
+            del hist[:-(n_back + 1)]
         if use_imu and tr is not None and (k in tr.gyro or k in tr.rv):   # replayed HIL report arrivals
             xs, xps = hist[0]
             t_s_us = (k - len(hist) + 1) * 1000           # time of the plant state the report carries
@@ -434,7 +438,8 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
                     fw.imu_report(kind, t_us, v)
         elif use_imu and tr is None and t_us >= imu_next_us:   # BNO085 reports (host receive time = t_us)
             imu_next_us += imu_period_us
-            gz, ax, ay, az, yaw = imu_from_plant(x, x_prev, dt, p.g)
+            xs, xps = hist[0] if imu_d else (x, x_prev)
+            gz, ax, ay, az, yaw = imu_from_plant(xs, xps, dt, p.g)
             t = t_us * 1e-6
             if inj is not None:
                 gz = inj.apply(gz, t)

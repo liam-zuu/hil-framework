@@ -202,6 +202,7 @@ function params = params_mecanum()
     params.mu_hd        = 0.436 * ones(1,4); % effective mu = F_max/(m g) of the force-gauge test [measured: mean of 10 runs, 05_DATA/results/MU_FLOOR/2026-11-09_run02; 0.5 assumed before 09/11]
     params.slip_omega_s = 0.33;            % creep band of the traction law (rad/s) [measured: zero mode n of the floor logs with the floor load, fit 2026-11-20 C8 run02 + HC, out of sample C7_VIDEO 2026-11-16 + CAR_FLOOR 2026-11-10, 05_DATA/results/PLANT_TRUOT_CHEO/2026-12-03_run01/fit_ws.txt, thesis repo 647eb5902; Liam 03/12 L196]; before 03/12: 0.1 [ASSUMPTION — numerical smoothing]
     params.slip_nsub    = 7;               % sub-steps per 1 ms of 'traction' (Python only) [calculated: keeps the accuracy and Pi time of omega_s 0.1 (bound gave 7); CODE check 03/12]; before 03/12: none (from the stability bound)
+    params.imu_delay_ms = 26;              % delay of the IMU values against the plant state, ms (Python HIL plant and fwsim only) [measured: floor gyro vs encoder yaw rate 21-31 ms, fit over 39 floor cells best at 26 ms, 05_DATA/results/PLANT_TRE_IMU/2026-12-07_run01, thesis repo 42d758d31; Liam 07/12]; before 07/12: 0
     % Floor load (rolling resistance on the floor), Python 'traction' only (03/12/2026, see params.py): extra
     % Coulomb (also added to Ts) and viscous friction at the wheel shaft, same for the four wheels (form F2).
     % [measured: replay of the logged floor PWM, fit 2026-11-20 C8 run02 + HC, out of sample C7_VIDEO 2026-11-16 and
