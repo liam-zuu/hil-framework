@@ -267,6 +267,21 @@ def make_run(side, env, opt=None, cold=False, j=0):
             fc = bytes([0xFC, rid]) + (fd[2:] if side == 'ban' else bytes(15))
             tr.chip(2, fc)
             tr.t += 5000
+    elif opt.get('s3_late_old'):
+        # R4-2 (Sol vòng 4): đổi 50 → 10 ms — report cũ đọc muộn, ghi FD lúc report cũ kế tiếp đang chờ (cạnh
+        # INT chưa phục vụ, INT_LOW), report cũ đó đọc ngay sau FD (khoảng đọc ≈ 10 ms), rồi 0xFC; nhịp mới
+        # chỉ đến sau 0xFC (H7 giữ gói chờ khi host ghi)
+        t_a = tr.t
+        tr.input_packet(RIDS if side == 'ban' else (0x02, 0x08))      # report cũ đọc muộn
+        tr.t = t_a + 9_810
+        tr.rec(1, tr.t)                                                 # report cũ kế tiếp đang chờ
+        tr.t += 10
+        for n, rid in enumerate(RIDS):
+            fd = bytes([0xFD, rid, 0, 0, 0]) + struct.pack('<I', alt) + bytes(8)
+            tr.write(2, fd, need_int=n > 0)
+            if n == 0:
+                tr.input_packet(RIDS if side == 'ban' else (0x02, 0x08))  # gói chờ giao trước 0xFC
+            tr.chip(2, bytes([0xFC, rid]) + (fd[2:] if side == 'ban' else bytes(15)))
     else:
         tr.enable_all(alt)
     if opt.get('s3_gap') and alt < P:
@@ -325,7 +340,7 @@ def make_run(side, env, opt=None, cold=False, j=0):
     tr.run_reports(2e6)
     tr.mark(5, 20)
     tr.run_reports(5e6, delayed_n=50)
-    for _ in range(5):
+    for it in range(5):
         tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)
         tr.t += 1000
         hold_fail = opt.get('wr_hold_fail')                          # R2-3: mọi mốc ghi b = 0xFFFF
@@ -335,6 +350,10 @@ def make_run(side, env, opt=None, cold=False, j=0):
         fc2 = bytes([0xFC, 0x02]) + (b'' if opt.get('fc_short') else bytes(15))
         if not (hold_fail or no_idle):
             tr.write(2, fd)
+            if it == 0 and opt.get('idle_pend'):
+                # R4-1: mốc MK_WRITE_IDLE nhưng lúc ghi chip có gói chờ (cạnh INT + INT_LOW, gói chờ giao trước
+                # 0xFC) → trạng thái chứng minh 'có gói chờ' (TS-12), không phải 'rảnh'
+                tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)
             tr.chip(2, fc2)
             tr.mark(13, 1)
         tr.run_reports(300_000)
@@ -1283,11 +1302,12 @@ def test_v4_s6t7_09_nhip_moi_truoc_fc(tmp_path, base, f3_ok, capsys):
     assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
 
 
-def test_v4_s6t7_09_lech_1pct_khong_truot_s3(tmp_path, base, f3_ok, capsys):
-    # report chạy lệch 1 % so lệnh (10,1 ms / 50,5 ms): vòng 4 không còn so trung bình 0,6 % → đạt
+def test_v5_s6t7_09_lech_trong_bat_dinh_khong_truot_s3(tmp_path, base, f3_ok, capsys):
+    # vòng 5 (thay test 'lệch 1 %' của vòng 4): report lệch lệnh 0,1 % / 0,2 % (10,01 ms / 50,1 ms) nằm trong
+    # bất định đo của đoạn S3 (≈ 0,4 % / 2 %) → khớp chu kỳ mới → đạt; không có ngưỡng 0,6 % riêng cho bàn
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(s3_actual=(10100, 50500)), cold=True, j=j)
+            return make_run(side, env, dict(s3_actual=(10010, 50100)), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 0, text
 
@@ -1302,14 +1322,22 @@ def test_v4_s6t7_10_d4_ban_50000_khong_dat(tmp_path, base, f3_ok, capsys):
     assert any('D4_accel_ban' in x for x in s['scenarios']['S1']['khong_dat'])
 
 
-def test_v4_s6t7_10_d3_mot_khoang_cham(tmp_path, base, f3_ok, capsys):
-    # một khoảng INT rỗng 15 ms (không dò lại): từng khoảng phải nằm trong 10 000 ± 100 µs
+def _d3_row(tmp_path, run_suffix):
+    kiem = list(csv.DictReader(open(tmp_path / 'out' / 'T7_kiem.csv', encoding='utf-8')))
+    return next(r for r in kiem if r['scenario'] == 'S1' and r['field'] == 'D3_INT_rong'
+                and r['run'].endswith(run_suffix))
+
+
+def test_v5_s6t7_10_d3_khoang_cham_chi_bao(tmp_path, base, f3_ok, capsys):
+    # vòng 5 (thay test vòng 4 'một khoảng chậm 15 ms không đạt'): TS-13 chỉ khóa cận dưới → khoảng INT rỗng
+    # 15 ms (không dò lại) chỉ báo, không làm trượt D3
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
             return make_run(side, env, dict(idle_first_us=15000), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
-    assert code == 1
-    assert any('D3_INT_rong' in x for x in s['scenarios']['S1']['khong_dat'])
+    assert code == 0, text
+    r = _d3_row(tmp_path, 'ban_imu_trace_20_0')
+    assert r['status'] == 'dat' and 'chỉ báo' in r['detail'] and '15000' in r['detail'], r
 
 
 def test_v4_s6t7_14_xe_thieu_stationary_khong_du(tmp_path, base, f3_ok, capsys):
@@ -1349,5 +1377,76 @@ def test_v4_r3_1_ca_ranh_rieng_ban_khong_vao_F1(tmp_path, base, f3_ok, capsys):
     def ch(side, env, j):
         if side == 'xe' and env == 'imu_trace_20':
             return make_run(side, env, dict(no_idle_write=True), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
+
+
+# ── test vòng 5 (Sol vòng 4; mọi test phải sai trên bản base_v4) ──
+
+def test_v5_s6t7_04_s2_gyro_14ms_khong_deu(tmp_path, base, f3_ok, capsys):
+    # gyro+RV xe chạy đều 14 ms (~71,4 Hz) khi đặt 10 ms, sequence liên tục, accel đúng 128,04 Hz: luật đếm
+    # [0,5T; 1,5T) cho qua nhưng chu kỳ trung bình không khớp chu kỳ đặt → thiếu đoạn đều 60 s
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_100' and j == 0:
+            return make_run(side, env, dict(boot_gyro_us=14000), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3, text
+    assert any('thoi_luong_60s' in x and 'xe_imu_trace_100_0' in x for x in s['scenarios']['S2']['chua_du'])
+
+
+def test_v5_s6t7_09_ky_moi_50ms_chay_40ms(tmp_path, base, f3_ok, capsys):
+    # Sol vòng 4: lệnh 50 → 10 → 50 ms, bàn phát 10 → 40 ms; 40 ms gần 50 hơn 10 nhưng không phải chu kỳ mới
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_actual=(None, 40000)), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1, text
+    assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_v5_s6t7_09_lech_1pct_10ms_ngoai_bat_dinh(tmp_path, base, f3_ok, capsys):
+    # bàn chạy 10,1 ms khi lệnh 10 ms: lệch ≈ 1 % so kỳ vọng D4 9 978 µs, bất định đoạn S3 ≈ 0,4 % → không
+    # theo chu kỳ mới (vòng 4 cho đạt)
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_actual=(10100, None)), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1, text
+    assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_v5_s6t7_10_d3_tick_tre_10108_khong_truot(tmp_path, base, f3_ok, capsys):
+    # Sol vòng 4: H7 xử lý CS sau mốc ESP32, tick 10 008 µs còn sớm, tick kế 10 108 µs hạ INT rỗng — đúng lịch;
+    # TS-13 chỉ khóa cận dưới → D3 đạt, khoảng > 10 100 µs chỉ báo
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(idle_first_us=10108), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
+    r = _d3_row(tmp_path, 'ban_imu_trace_20_0')
+    assert r['status'] == 'dat' and '10108' in r['detail'], r
+
+
+def test_v5_r4_1_ghi_moc_ranh_co_goi_cho_giu_trong_F1(tmp_path, base, f3_ok, capsys):
+    # Sol vòng 4: lần ghi đầu của bàn mang mốc MK_WRITE_IDLE nhưng chứng minh 'có gói chờ' (TS-12) → cặp FD/FC
+    # đó giữ trong chữ ký F1; bàn còn 6 cặp, xe 5 cặp (ca 'giới hạn' bỏ) → F1 S5 không đạt (vòng 4 báo khớp)
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(idle_pend=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1, text
+    assert any('F1_chuoi_kenh_0_2' in x for x in s['scenarios']['S5']['khong_dat'])
+    kiem = list(csv.DictReader(open(tmp_path / 'out' / 'T7_kiem.csv', encoding='utf-8')))
+    st = [r for r in kiem if r['scenario'] == 'S5' and r['field'] in ('kich_thich', 'F7_tra_loi')
+          and r['run'].endswith('ban_imu_trace_20_0')]
+    assert st and all(r['status'] == 'dat' for r in st), st          # đủ kích thích, phản hồi đúng
+
+
+def test_v5_r4_2_hai_report_cu_doc_lien_khong_la_som(tmp_path, base, f3_ok, capsys):
+    # Sol vòng 4: report cũ đọc muộn, FD, report cũ đang chờ đọc ngay sau FD (khoảng 10 ms), rồi 0xFC; nhịp mới
+    # chỉ sau 0xFC → không phải nhịp mới sớm → S3 đạt (vòng 4 đánh trượt)
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_late_old=True), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 0, text
