@@ -10,7 +10,7 @@ tick, 32-40 % of the ticks are off 10 ms and 10 of 12 runs lose 1-6 RV reports
 
 Per run (one O1-F0x run folder of a HIL session: pi/f0x.csv, score.json with edge_map):
   t = 0 is the run_active rising edge of the ESP32 log (edge_map.edge_timestamp_us), the same t = 0 the HIL scorer
-  and fwsim use; ESP32 time is scaled by (1 + esp_pi_ppm 1e-6) to the Pi (plant) clock, as hil_o1_score.
+  and fwsim use; ESP32 time is divided by (1 + esp_pi_ppm 1e-6) to the Pi (plant) clock (esp_pi_ppm = f_ESP/f_Pi - 1).
   tick  every logged control tick in (0, t_end] (100 Hz lines of the logger); a tick whose logger line was lost
         (log_seq and tick skip together) is placed by linear interpolation and counted (ticks_interpolated)
   gyro  arrival = tick time - age_g_ms of the first tick that sees a new gyro_n (gyro_n steps by one, else refused)
@@ -103,10 +103,13 @@ def trace(run_dir):
     if not em.get('ok'):
         raise ValueError(f'{score_path}: edge map not ok')
     L = read_log(log_path)
-    scale = 1.0 + float(em['esp_pi_ppm']) * 1e-6
-    t_ms = (L['timestamp_us'] - float(em['edge_timestamp_us'])) * 1e-3 * scale
+    # esp_pi_ppm = f_ESP / f_Pi - 1 (hil_edge_map.esp_clock_ppm): ESP32 durations / (1 + ppm 1e-6) = Pi time
+    # (Sol SOL-LE-1); report ages are ESP32 time too, subtracted before the conversion
+    scale = 1.0 / (1.0 + float(em['esp_pi_ppm']) * 1e-6)
+    t_esp_ms = (L['timestamp_us'] - float(em['edge_timestamp_us'])) * 1e-3
+    t_ms = t_esp_ms * scale
     w = (t_ms > -200.0) & (t_ms <= (t_end + T_AFTER_S) * 1e3)
-    t, tick, seq = t_ms[w], L['tick'][w], L['log_seq'][w]
+    t, tick, seq, t_esp = t_ms[w], L['tick'][w], L['log_seq'][w], t_esp_ms[w]
     dt, ds = np.diff(tick), np.diff(seq)
     if np.any(dt < 1) or np.any(dt != ds):
         raise ValueError(f'{log_path}: tick steps {sorted(set(dt.tolist()))} that are not lost logger lines '
@@ -118,7 +121,7 @@ def trace(run_dir):
         raise ValueError(f'{log_path}: the log ends at {t[-1]:.1f} ms, before {t_end * 1e3:.1f} ms')
     ev = [('tick', v) for v in sorted(list(t) + lost) if v > 0.0]
     for kind, n, age in (('gyro', 'gyro_n', 'age_g_ms'), ('rv', 'rv_n', 'age_r_ms')):
-        ev += [(kind, v) for v in arrivals(t, L[n][w], L[age][w], f'{log_path} {n}') if v > 0.0]
+        ev += [(kind, v * scale) for v in arrivals(t_esp, L[n][w], L[age][w], f'{log_path} {n}') if v * scale > 0.0]
     ev = sorted(((k, int(round(v * 1e3))) for k, v in ev), key=lambda e: (e[1], e[0]))
     src = dict(run=name, task=task, log=log_path, log_sha256=sha256(log_path), score=score_path,
                score_sha256=sha256(score_path), edge_timestamp_us=em['edge_timestamp_us'],
