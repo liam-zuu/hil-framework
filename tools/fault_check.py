@@ -279,10 +279,12 @@ def truth_self_check(man, true):
         g, w = IMU_RANGES[0] / 32767.0, STATE_RANGES[9] / 32767.0
         tol = 0.5 * g + 0.5 * w + 1e-9
         yaw_bad = gz_bad = 0
-        for fr in true:
-            yaw_bad += _i16(fr, OFS_IMU_YAW) != _i16(fr, OFS_THETA)
-            wz = _i16(fr, OFS_WZ) * w
-            if abs(_i16(fr, OFS_WZ)) < 32767:                 # wz not clamped at its range
+        d = int(man.get('imu_delay_ms') or 0)     # plant IMU delay (a993f22): frame k carries the IMU of state k - d
+        for k, fr in enumerate(true):
+            st = true[max(k - d, 0)]              # hil_node keeps state 0 until d + 1 states are held
+            yaw_bad += _i16(fr, OFS_IMU_YAW) != _i16(st, OFS_THETA)
+            wz = _i16(st, OFS_WZ) * w
+            if abs(_i16(st, OFS_WZ)) < 32767:                 # wz not clamped at its range
                 gz_bad += abs(_i16(fr, OFS_IMU_GZ) * g - wz) > tol
         out.update(imu_checked=True, yaw_theta_bad=yaw_bad, gz_wz_bad=gz_bad)
     return out
