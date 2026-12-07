@@ -1650,3 +1650,95 @@ def test_s6t8_r2_2b_step_log_argv(tmp_path):
     code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
                     r['clock'], '--faults', r['sched'], '--out', str(tmp_path / 'c' / 'o'))
     assert code == 2
+
+
+# ───────────────── Sol vòng 3 (vòng 4 hẹp): test mới S6T8-4, -10, -11, -R3-1 ─────────────────
+
+def _sol_grid(edge_fn, n_ms=600):
+    """Lần đọc 1 ms tại x,10 ms (tb, µs float như log quy giờ), ta = tb + 30 µs; count = số cạnh ≤ tb."""
+    tb = [(k + 0.10) * 1000.0 for k in range(-50, n_ms)]
+    ta = [x + 30.0 for x in tb]
+    return tb, ta, np.array([edge_fn(x) for x in tb], dtype=np.int64)
+
+
+def test_s6t8_4r3_edges_every_19_9ms():
+    """S6T8-4 (phản ví dụ Sol vòng 3, đơn vị): cạnh đều mỗi 19,9 ms tại 1,05; 20,95; 40,85 ms… — mọi
+    cửa sổ 20 ms có cạnh, nhưng lần đọc 1 ms không chứng minh được (dời cạnh trong khoảng giữa hai lần
+    đọc thì có cửa sổ trống) -> chua_ket_luan (2c02658: khong_dat, cặp lần đọc 240,10/259,10 ms cách
+    19 ms do làm tròn float). Đối chứng: cạnh mỗi 10 ms -> dat; đứng -> khong_dat; nhấp nhô 0,1,0,1
+    (Sol vòng 2) -> khong_dat."""
+    lo, hi = 0.0, 500_000.0
+    tb, ta, c = _sol_grid(lambda x: sum(1 for n in range(-5, 40) if 1050.0 + 19_900.0 * n <= x))
+    for d in (0.0, 5.0, 50.0):
+        assert t8.stall_verdict(tb, ta, c, lo, hi, d) == t8.CKL
+    tb, ta, c = _sol_grid(lambda x: int((x + 50_000.0) // 10_000.0))
+    assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.DAT
+    tb, ta, c = _sol_grid(lambda x: 7)
+    assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.KDAT
+    tb, ta, c = _sol_grid(lambda x: int(round((x - 100.0) / 1000.0)) % 2)
+    assert t8.stall_verdict(tb, ta, c, lo, hi, 5.0) == t8.KDAT
+
+
+def test_s6t8_10r3_send_err_after_last_S_before_start(tmp_path):
+    """S6T8-10 (a) (phản ví dụ Sol vòng 3): lỗi gửi SAU dòng S mốc (−1 s) nhưng TRƯỚC #run_start —
+    dòng S trước/sau START là 0/1, lỗ qseq (dòng −0,5 s không tới Pi) nằm trọn trước START, luồng
+    trong lượt đủ -> phần tăng thuộc trước START -> mã 0 (2c02658: 1). Đối chứng: tăng 0 -> 1 mà
+    không có lỗ qseq trước START -> vẫn quy vào lượt -> mã 1."""
+    lost = (float(RUN_US[0]) - 500_000, '#lost_line_marker', True)
+    r = save_run(tmp_path / 'a', 'imu_loss', [('imu', 3000, 5000)],
+                 s_lines={'ev_send_err': 1}, extra_lines=[lost])
+    with open(r['ev'], encoding='utf-8') as fh:
+        lines = [x for x in fh if '#lost_line_marker' not in x]
+    with open(r['ev'], 'w', encoding='utf-8') as fh:
+        fh.writelines(lines)
+    code = run_tool('imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json',
+                    r['clock'], '--faults', r['sched'], '--out', str(tmp_path / 'a' / 'o'))
+    assert code == 0
+    s = json.load(open(tmp_path / 'a' / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['s_ev_send_err']['lo_qseq_truoc_start'] == 1 and s['s_ev_send_err']['tang_trong_luot'] == 0
+    code, _ = _rerun(tmp_path / 'b', 'imu_loss', [('imu', 3000, 5000)], s_lines={'ev_send_err': 1})
+    assert code == 1
+
+
+@pytest.mark.parametrize('lenh', ['delay', 'gyro', 'base'])
+def test_s6t8_11r3_no_clock_rx_delay_delay_gyro_base(tmp_path, lenh):
+    """S6T8-11 (b) (phản ví dụ Sol vòng 3): J/I tới Pi trễ 210 ms — có --clock-json -> mã 0; bỏ clock
+    -> ghép report ↔ cổng SPI/callback chưa xác nhận -> thông lượng (delay, gyro) và callback không ghép
+    được (base) là thiếu bằng chứng -> mã 3 thieu_bang_chung (2c02658: 1 ở cả ba lệnh)."""
+    if lenh == 'base':
+        r = save_raw(tmp_path, [], manifest(rows=[], faults_off=True), rx_delay=210_000)
+        argv = ['base', '--frames', r['frames'], '--esp32-events', r['ev']]
+    else:
+        params = (('d_ms', 10),) if lenh == 'delay' else (('s', 1.5),)
+        r = save_run(tmp_path, lenh, [('imu', 3000, 5000)], params, rx_delay=210_000)
+        argv = [lenh, '--frames', r['frames'], '--esp32-events', r['ev'], '--faults', r['sched'],
+                '--base', base_json(tmp_path)]
+    assert run_tool(*argv, '--clock-json', r['clock'], '--out', str(tmp_path / 'c')) == 0
+    assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 3
+    name = 'T8_base.json' if lenh == 'base' else f'T8_{lenh}_summary.json'
+    s = json.load(open(tmp_path / 'o' / name, encoding='utf-8'))
+    assert (s['ket_qua'] if lenh == 'base' else s['ly_do']) == 'thieu_bang_chung'
+
+
+def test_s6t8_r3_1_all_data_lost_in_run(tmp_path):
+    """S6T8-R3-1 (phản ví dụ Sol vòng 3): đúng file DATA của lượt, còn dòng ngay trước START (seq 0) và
+    ngay sau END (seq N + 1), mất cả N = 1100 dòng trong dải seq -> mất dữ liệu đo (Z19) -> mã 1
+    (2c02658: 2, coi là nhầm file). Đối chứng: chỉ có dòng seq N + 1 sau END 5 s (không dòng nào nhận
+    trong ±1 s của lượt) -> nhầm file -> mã 2."""
+    r = save_run(tmp_path, 'imu_loss', [('imu', 3000, 5000)])
+    p = os.path.join(os.path.dirname(r['frames']), 'esp32_data.txt')
+    n_data = int((RUN_US[1] - RUN_US[0] - 10_000) // 10_000) + 1
+    assert n_data == 1100
+    hdr = '0\ttimestamp_us,log_seq,log_qdrop,log_send_err\n'
+    t_a, t_b = RUN_US[0] - 5_000, RUN_US[1] + 5_000
+    with open(p, 'w', encoding='utf-8') as fh:
+        fh.write(hdr + f'{t_a}\t{t_a},0,0,0\n{t_b}\t{t_b},{n_data + 1},0,0\n')
+    argv = ['imu_loss', '--frames', r['frames'], '--esp32-events', r['ev'], '--clock-json', r['clock'],
+            '--faults', r['sched'], '--esp32-data', p]
+    assert run_tool(*argv, '--out', str(tmp_path / 'o')) == 1
+    s = json.load(open(tmp_path / 'o' / 'T8_imu_loss_summary.json', encoding='utf-8'))
+    assert s['streams']['DATA']['gaps'] == n_data
+    t_far = RUN_US[1] + 5_000_000
+    with open(p, 'w', encoding='utf-8') as fh:
+        fh.write(hdr + f'{t_far}\t{t_far},{n_data + 1},0,0\n')
+    assert run_tool(*argv, '--out', str(tmp_path / 'o2')) == 2
