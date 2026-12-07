@@ -475,7 +475,15 @@ class HilDaemon:
         """start() and the run number seen under the same lock (Sol WEB-12: a reply never pairs
         one side's result with the other side's run)."""
         with self._lock:
-            return self._start_locked(index, source), self.run_no
+            res = self._start_locked(index, source)
+            if res == pp.RES_BUSY:
+                # S06 T9 TS-15 (THESIS 07/12): the refused START / RESET DUT while a PC run holds the bench is
+                # the controlled error of the T2 run with the panel; this line (daemon log) is its evidence
+                name = self.tests[index][0] if 0 <= index < len(self.tests) else str(index)
+                print(f"#start_refused,wall={_dt.datetime.now().astimezone().isoformat(timespec='seconds')},"
+                      f"t_mono_us={time.monotonic_ns() // 1000},index={index},name={name},source={source},"
+                      f"reason={self._busy_reason() or 'state ' + str(self.state)}", flush=True)
+            return res, self.run_no
 
     def _start_locked(self, index: int, source: str) -> int:
         if not 0 <= index < len(self.tests):

@@ -32,7 +32,8 @@ Two commands, exit code 0 pass, 1 fail, 3 bad input / not enough evidence (as th
         luot        t2 for the operations made during the T2 run with the panel, else empty
       Checked by machine where the files allow it: start_stop rows need an ok ack.json; chon_cau_hinh rows need a
       meta.json among the evidence whose 'test' is mong_doi; bao_loi rows need a meta.json with an 'error' or outcome
-      'error'. A function passes with >= N_PER_FUNC rows 'dung' that pass their checks and no row 'sai' (reading
+      'error', except the luot t2 rows (TS-15, THESIS 07/12): a '#start_refused' line of the daemon log within
+      REFUSED_TOL_S of gio (START / RESET DUT pressed on the panel while the PC run holds the bench). A function passes with >= N_PER_FUNC rows 'dung' that pass their checks and no row 'sai' (reading
       of spec line 135 "mỗi chức năng 3 lần làm đúng", CODE 04/12: one wrong time fails the function). With --capture-t2 (the s06_logger folder of
       the T2 run): the rows with luot t2 must hold >= 3 xem_trang_thai and >= 1 bao_loi inside the scored 10 minutes
       [t_rx(#run_start) + 10 s, t_rx(#run_start) + 610 s] (wall time mapped to the Pi clock by capture.yaml
@@ -47,6 +48,7 @@ import csv
 import datetime
 import json
 import os
+import re
 import sys
 
 PASS, FAIL, BAD = 0, 1, 3
@@ -56,6 +58,10 @@ N_PER_FUNC = 3
 T2_SKIP_S = 10                    # T2 with the panel: 10 s start-up, not scored
 T2_SCORED_S = 600                 # then 10 minutes
 T2_NEED = dict(xem_trang_thai=3, bao_loi=1)
+# TS-15: the row's gio is written by hand (1 s resolution, Claude notes it as Liam acts) against the daemon's
+# own clock: match within this many seconds [ĐỀ XUẤT CODE_S06 07/12, tool tolerance, not a criterion]
+REFUSED_TOL_S = 10
+REFUSED_RE = re.compile(r'#start_refused,wall=([0-9T:+\-]+),')
 EDGE_S = 2.0                      # wall-time rows this close to an edge of the scored window: reported, not counted
 
 
@@ -178,10 +184,37 @@ def check_row(r, base):
     elif fn == 'chon_cau_hinh':
         if not any(m.get('test') == r.get('mong_doi') for m in metas):
             why.append(f"chon_cau_hinh: no meta.json with test {r.get('mong_doi')!r}")
+    elif fn == 'bao_loi' and r.get('luot') == 't2':
+        # TS-15 (THESIS 07/12, Q10 (a)): during the T2 run Liam presses START or RESET DUT on the panel, the daemon
+        # refuses it (RES_BUSY); the evidence is the daemon log line '#start_refused' at the row's time
+        if not refused_near(files, r.get('gio')):
+            why.append(f"bao_loi t2: no '#start_refused' line in the evidence within {REFUSED_TOL_S} s of gio")
     elif fn == 'bao_loi':
         if not any(m.get('error') or m.get('outcome') == 'error' for m in metas):
             why.append('bao_loi: no meta.json with an error')
     return why
+
+
+def refused_near(files, gio):
+    """True when a non-JSON evidence file (daemon log) has a '#start_refused,wall=...' line within
+    REFUSED_TOL_S of the row's wall time gio (both local times; the table and the Pi use +07:00)."""
+    try:
+        g = datetime.datetime.fromisoformat(gio)
+    except (TypeError, ValueError):
+        return False
+    for f in files:
+        if f.endswith('.json') or not os.path.isfile(f):
+            continue
+        with open(f, encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                m = REFUSED_RE.search(line)
+                if not m:
+                    continue
+                w = datetime.datetime.fromisoformat(m.group(1))
+                gg = g.replace(tzinfo=w.tzinfo) if g.tzinfo is None else g
+                if abs((w - gg).total_seconds()) <= REFUSED_TOL_S:
+                    return True
+    return False
 
 
 def t2_window(capture):

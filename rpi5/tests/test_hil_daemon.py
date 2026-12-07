@@ -164,6 +164,19 @@ def test_mock_mode_ignores_the_fake_h7_miso_counters(tmp_path, monkeypatch):
     assert '--mock' in run_meta(d)['argv']
 
 
+def test_refused_start_prints_the_t9_evidence_line(tmp_path, capsys):
+    """S06 T9 TS-15 (THESIS 07/12): START refused while a PC run holds the bench prints '#start_refused' (daemon log)."""
+    import datetime
+    d = make(tmp_path, busy=True)
+    capsys.readouterr()
+    assert d.start(0) == pp.RES_BUSY
+    line, = [l for l in capsys.readouterr().out.splitlines() if l.startswith('#start_refused,')]
+    assert ',reason=PC' in line and f',name={d.tests[0][0]},' in line and ',source=panel' in line
+    assert datetime.datetime.fromisoformat(line.split('wall=')[1].split(',')[0]).tzinfo is not None
+    assert d.select(1) == pp.RES_OK
+    assert '#start_refused' not in capsys.readouterr().out     # no line without a refused START
+
+
 def test_refusals_without_side_effects(tmp_path):
     d = make(tmp_path, busy=True)
     assert d.start(0) == pp.RES_BUSY and d.snapshot().run_no == 0 and d.proc is None

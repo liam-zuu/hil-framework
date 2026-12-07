@@ -133,8 +133,9 @@ def test_bang_t2_counts_inside_the_scored_ten_minutes(tmp_path):
     cap = capture(tmp_path, [], name='t2')
     t2 = [dict(chuc_nang='xem_trang_thai', lan=k, gio=g, quan_sat='RUN', ket_qua='dung', bang_chung='run1/meta.json',
                luot='t2') for k, g in ((1, '2026-12-05T10:01:00'), (2, '2026-12-05T10:05:00'), (3, '2026-12-05T10:09:00'))]
-    t2.append(dict(chuc_nang='bao_loi', lan=1, gio='2026-12-05T10:07:00', quan_sat='FAULT', ket_qua='dung',
-                   bang_chung='run2/meta.json', luot='t2'))
+    _daemon_log(tmp_path, '2026-12-05T10:07:02+07:00')
+    t2.append(dict(chuc_nang='bao_loi', lan=1, gio='2026-12-05T10:07:00', quan_sat='START: BUSY', ket_qua='dung',
+                   bang_chung='daemon.log', luot='t2'))
     args = ['bang', '--table', str(_table(tmp_path, _good_rows() + t2)), '--capture-t2', str(cap)]
     assert t9.main(args + ['--out', str(tmp_path / 'o1')]) == 0
     t2[2]['gio'] = '2026-12-05T10:10:30'                    # after the scored window: only 2 views count
@@ -152,3 +153,31 @@ def test_bang_t2_capture_must_be_a_pi_stop_run(tmp_path):
     cap = capture(tmp_path, [], name='t2', yaml_extra=dict(auto_end=1))
     assert t9.main(['bang', '--table', str(_table(tmp_path, _good_rows())), '--capture-t2', str(cap),
                     '--out', str(tmp_path / 'o')]) == t9.BAD
+
+
+def _daemon_log(tmp_path, wall, name='daemon.log'):
+    (tmp_path / name).write_text('hil_daemon on /dev/ttyAMA0\n'
+                                 f'#start_refused,wall={wall},t_mono_us=1,index=3,name=A-L1,source=panel,reason=PC\n',
+                                 encoding='utf-8')
+
+
+def _t2_rows(bao_loi):
+    rows = [dict(chuc_nang='xem_trang_thai', lan=k, gio=g, quan_sat='RUN', ket_qua='dung', bang_chung='run1/meta.json',
+                 luot='t2') for k, g in ((1, '2026-12-05T10:01:00'), (2, '2026-12-05T10:05:00'), (3, '2026-12-05T10:09:00'))]
+    return rows + [dict(dict(chuc_nang='bao_loi', lan=1, gio='2026-12-05T10:07:00', quan_sat='START: BUSY',
+                             ket_qua='dung', luot='t2'), **bao_loi)]
+
+
+@pytest.mark.parametrize('wall, evidence, code', [
+    ('2026-12-05T10:07:03+07:00', 'daemon.log', 0),          # TS-15: refused START logged 3 s after the noted time
+    ('2026-12-05T10:07:40+07:00', 'daemon.log', 1),          # the refusal is another press (40 s away)
+    ('2026-12-05T10:07:03+07:00', 'run2/meta.json', 1),      # TS-15: a meta.json error is not the T2 evidence
+])
+def test_bang_t2_bao_loi_is_the_refused_start_in_the_daemon_log(tmp_path, wall, evidence, code):
+    _evidence(tmp_path)
+    _daemon_log(tmp_path, wall)
+    cap = capture(tmp_path, [], name='t2')
+    rows = _good_rows() + _t2_rows(dict(bang_chung=evidence))
+    assert t9.main(['bang', '--table', str(_table(tmp_path, rows)), '--capture-t2', str(cap),
+                    '--out', str(tmp_path / 'o')]) == code
+
