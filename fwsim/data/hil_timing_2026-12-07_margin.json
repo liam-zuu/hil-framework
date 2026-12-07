@@ -328,7 +328,7 @@
  "spread": {
   "B-LADRC_GA1": {
    "ctrl": "ADRC",
-   "gain_file": "D:\\CLAUDE_THESIS\\05_DATA\\results\\S05\\B-LADRC_HIL\\gain\\gain_B-LADRC_GA1.json",
+   "gain_file": "D:\\CLAUDE_THESIS\\05_DATA\\_NOI_BO\\2026-12-07_phat_trien_B\\S05\\B-LADRC_HIL\\gain\\gain_B-LADRC_GA1.json",
    "nominal": 7.152784683294215,
    "traces": {
     "B-LADRC_GA1_l1_O1-F02": 6.986226970084532,
@@ -347,7 +347,7 @@
   },
   "B-LADRC_GA2": {
    "ctrl": "ADRC",
-   "gain_file": "D:\\CLAUDE_THESIS\\05_DATA\\results\\S05\\B-LADRC_HIL\\gain\\gain_B-LADRC_GA2.json",
+   "gain_file": "D:\\CLAUDE_THESIS\\05_DATA\\_NOI_BO\\2026-12-07_phat_trien_B\\S05\\B-LADRC_HIL\\gain\\gain_B-LADRC_GA2.json",
    "nominal": 7.185999441864632,
    "traces": {
     "B-LADRC_GA1_l1_O1-F02": 7.009665246122105,
@@ -366,7 +366,7 @@
   },
   "B-PID_GA1": {
    "ctrl": "PID",
-   "gain_file": "D:\\CLAUDE_THESIS\\05_DATA\\results\\S05\\B-PID_HIL\\gain\\gain_B-PID_GA1.json",
+   "gain_file": "D:\\CLAUDE_THESIS\\05_DATA\\_NOI_BO\\2026-12-07_phat_trien_B\\S05\\B-PID_HIL\\gain\\gain_B-PID_GA1.json",
    "nominal": 7.108999657728761,
    "traces": {
     "B-LADRC_GA1_l1_O1-F02": 8.164780406091564,

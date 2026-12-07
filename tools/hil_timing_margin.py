@@ -8,7 +8,7 @@
 #   margin[ctrl]= rise[ctrl] + resid, rounded up to 0.05 deg
 # Also: every HIL run of the 12 with nominal / own-trace G5 (the residual table of all three tasks).
 # Writes fwsim/data/hil_timing_2026-12-07_margin.json (not with --check-gains).
-#   python tools/hil_timing_margin.py [--s05 <05_DATA/results/S05>] [--check-gains <gain json> ...]
+#   python tools/hil_timing_margin.py [--s05 <folder holding B-*_HIL/2026-12-07_h1>] [--check-gains <gain json> ...]
 import argparse
 import glob
 import json
@@ -53,7 +53,8 @@ def under_traces(fw, path, ctrl, g):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument('--s05', default=r'D:\CLAUDE_THESIS\05_DATA\results\S05')
+    # HIL B 07/12 13h, in the internal area since 07/12 (Liam: not reported, kept as the margin source)
+    ap.add_argument('--s05', default=r'D:\CLAUDE_THESIS\05_DATA\_NOI_BO\2026-12-07_phat_trien_B\S05')
     ap.add_argument('--check-gains', nargs='*', default=[], help='gain JSON files to show under the 12 traces')
     a = ap.parse_args(argv)
     fw, path = fwsim.FirmwareSim(DLL), o1.Path8()
