@@ -17,13 +17,15 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
       host): phần tử ('H' ghi host, 'C' gói chip kênh ≤ 2, 'RST', 'RST_HOST', 'TMO'); đoạn bàn phải trùng
       nguyên đoạn trên một kiểu xe. Miễn duy nhất cách đóng gói phản hồi product ID (D10: một gói nhiều
       report 0xF8 hay nhiều gói riêng đều thành một phần tử mỗi report; gói không tách được → 'khong_tach').
-      Nội dung không so (D1, D8, D11). S1/S2: khởi tạo thư viện thành công (rc = 0). S4: sau mỗi reset được
-      yêu cầu cả 3 report chạy lại sau gói Reset Complete của nó.
+      Nội dung không so (D1, D8, D11). S5 bỏ khỏi chữ ký ở cả hai phía lần ghi lúc rảnh (mốc MK_WRITE_IDLE:
+      ghi FD 02 và phản hồi) — TS-12 ca rảnh chỉ áp cho bàn (R3-1). S1/S2: khởi tạo thư viện thành công
+      (rc = 0). S4: sau mỗi reset được yêu cầu cả 3 report chạy lại sau gói Reset Complete của nó.
   F2  bảng kênh và độ dài 3 report trong advertisement trùng hai phía (D8: phần khác miễn); mọi gói input tách
       đúng theo độ dài đó (không thừa, thiếu byte, không ID lạ).
   F3  raw·2⁻ᵠ (accel Q8, gyro Q9, game RV Q14). Xe: chuẩn quaternion trong [1/√2; √2] luôn kiểm; |a|/9,81 ngoài
-      dải chỉ không đạt khi meta car_stationary = true, không có → không đủ điều kiện (S6T7-14). Bàn: gx, gy,
-      qi, qj phải bằng 0 (TS-11, F3_truc_khong_mang; hoán đổi các trục này là giới hạn H7). Bàn: ghép
+      dải không đạt khi meta car_stationary = true; thiếu car_stationary → F3 không đủ điều kiện kể cả khi
+      |a| ≈ g (S6T7-14). Bàn: gx, gy, qi, qj phải đúng 0 raw, không dung sai (TS-11, F3_truc_khong_mang;
+      hoán đổi các trục này là giới hạn H7). Bàn: ghép
       report với frame nguồn theo khóa (epoch, loại, số thứ tự mở vòng) qua luồng log H7 của frames.npz
       (`s06_frames_decode.decode`), neo epoch trong khoảng [pi_mono_ns_ready, pi_mono_ns_done]; frames.npz
       phải ràng buộc lượt (t_send_ns phủ hết [ready, done]: không phủ → không đạt, ngoài hẳn → mã 2); so
@@ -40,15 +42,15 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
   F7  (S5) lần ghi FD 02 đúng interval env sau mốc MK_WRITE_IDLE/PEND (b = 0xFFFF = không ghi được; cần
       MK_WRITE_DONE b = 1, b = 0xFFFE = tác vụ ghi hết hạn): trạng thái chip lúc ghi chứng minh được từ
       vết — bàn: 'rảnh' khi lần đọc có dữ liệu đầu sau ghi là gói kênh 2 mang 0xFC (TS-12); 'có gói chờ'
-      khi có cạnh INT trước ghi là INT CÓ GÓI (khoảng tới cạnh INT/giao dịch trước < 9 900 µs theo D3: INT
-      rỗng không thể sớm hơn) và INT còn thấp ngay trước CS (cờ INT_LOW); xe chỉ chứng minh được 'có gói
-      chờ' (TS-12: chip thật không có ca ghi lúc rảnh → MK_WRITE_IDLE phía xe là giới hạn). Lần 'rảnh' cần
+      khi có cạnh INT chưa phục vụ trước ghi, INT còn thấp ngay trước CS (cờ INT_LOW) và gói đầu sau ghi
+      không phải 0xFC (TS-12); xe chỉ chứng minh được 'có gói chờ' (TS-12: chip thật không có ca ghi
+      lúc rảnh → MK_WRITE_IDLE phía xe là giới hạn). Lần 'rảnh' cần
       phản hồi 0xFC 02 đủ dài theo advertisement là gói đầu; 'có gói chờ' cần 0xFC 02 đúng VÀ gói chờ còn
       giao đúng số thứ tự (kênh và report).
   S3  (khóa §3) mỗi lần đổi chu kỳ (MK_PERIOD, kỳ mới = b·100 µs) và mỗi loại: ghi FD đúng interval → 0xFC →
-      khoảng mới đầu rồi MỌI khoảng sau đều gần kỳ mới hơn kỳ cũ, và trung bình các khoảng sau khoảng mới đầu
-      khớp nhịp kỳ vọng trong 0,6 % (bàn kỳ mới × (1 + RATE_PPM·1e-6); xe accel theo D4, gyro/game RV kỳ mới;
-      S6T7-09); thời gian lệnh → chu kỳ mới chỉ báo.
+      khoảng mới đầu rồi MỌI khoảng sau đều 'mới' — khoảng 'mới' = đúng một chu kỳ kỳ vọng mới và gần kỳ
+      mới hơn kỳ cũ (bàn kỳ × (1 + RATE_PPM·1e-6); xe accel theo D4, gyro/game RV kỳ mới; S6T7-09); nhịp
+      mới xuất hiện giữa ghi FD và 0xFC → sai thứ tự; thời gian lệnh → chu kỳ mới chỉ báo.
   F8  (tiêu chí (b)) bàn S1 (20 Hz), S2 (100 Hz): chu kỳ trung bình 60 s mỗi loại so chu kỳ RA LỆNH =
       interval (payload[5:9]) của ghi FD <id> cuối trước cửa sổ; cửa sổ mở ở report đầu có lần đọc chan-3 có
       dữ liệu trước nó, chỉ chấm khi còn report của loại ở t ≥ t0 + 60 s; sai số ≤ 0,6 %; bất định =
@@ -60,7 +62,8 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
   F9 (bỏ lần đọc rỗng), F10, khoảng lớn nhất giữa hai report gyro so T_age = 2,5 chu kỳ: chỉ báo cạnh nhau.
   Kích thích L7-15 (thiếu → kịch bản không đủ điều kiện đo): S1/S2 có reset khởi tạo trước gói đầu, ≥ 257
   report liền mỗi loại và ≥ 257 gói liền kênh input (quay vòng 255 → 0), mỗi loại có đoạn report ĐỀU
-  (khoảng liền nhau ≤ T_age chu kỳ) trải ≥ 60 s sau MK_INIT_DONE cả hai phía, ít nhất một lượt khởi động
+  (mọi khoảng đúng một chu kỳ kỳ vọng theo chu kỳ host đặt = interval của ghi FD <id> cuối trước
+  MK_INIT_DONE) trải ≥ 60 s sau MK_INIT_DONE cả hai phía, ít nhất một lượt khởi động
   nguội mỗi phía (meta cold_boot ∧ reset 'none' ∧ rst '1'; bàn thêm host_uptime_ms ≤ up_ms + slack — Pi
   trong hộp khởi động cùng lần bật nguồn); S3 hai lần đổi chu kỳ; S4 reset chân RST và reset lệnh host đã
   xác nhận; S5 mọi lần đọc F_DELAYED có CS − cạnh INT đầu ≥ MK_HOST_DELAY·1000 µs, và các lần ghi lúc rảnh
@@ -68,14 +71,19 @@ Thiếu hay sai → lỗi đầu vào, mã 2. Mỗi kịch bản S1–S5 chấm 
   Quy tắc chip thật tự vi phạm luật bắt buộc (luật F4–F7, thứ tự S3, khởi tạo, chạy lại sau reset; Z13): không
   đạt, lý do "chip thật vi phạm luật bắt buộc (Z13)". Ba lượt xe không cùng hành vi và bàn khớp một kiểu: mã 3.
   Các khác biệt khai báo chấm theo khóa TS-13: D3 bàn INT rỗng mỗi 10 000 µs khi rảnh (S1 bàn phải có lần
-  đọc rỗng; khoảng min < 9 900 hay trung vị khoảng không-retry > 10 100 µs → không đạt), D3 xe đọc rỗng →
+  đọc rỗng; từng khoảng < 9 900 µs, hay khoảng không dò lại > 10 100 µs → không đạt), D3 xe đọc rỗng →
   không đạt (chip chỉ hạ INT khi có gói), D4 accel xe (đo trên đoạn report đều dài nhất ≥ 60 s) so tần số
-  khai báo 32,03/128,04 Hz ±0,6 % và D4 bàn
-  so kỳ vọng chu kỳ đặt × (1 + RATE_PPM·1e-6) với RATE_PPM −2240, D9 mọi gói input sau gói FC cuối của kịch
-  bản phải gom đủ 3 loại report.
+  khai báo 32,03/128,04 Hz ±0,6 % và D4 bàn so kỳ vọng chu kỳ đặt × (1 + RATE_PPM·1e-6) với RATE_PPM −2240
+  trong bất định F8 (không còn ngưỡng 0,6 %), D9 mọi gói input sau gói FC cuối của kịch bản phải gom đủ 3
+  loại report.
   Mất dữ liệu vết (thiếu kịch bản, thiếu TRACE END/DONE, STAT thiếu trường hay lệch chỉ số bản ghi, lost/
   bytes_lost/out_err > 0, drained ≠ 1, chỉ số bản ghi hở hay trùng, dòng hỏng, gói thiếu byte) ở bất kỳ phía
   nào: mọi kịch bản của lượt đó mã 1 (spec §4.3 điều 6, Z19).
+
+Giới hạn: (S6T7-06) chép tay một frames.npz khác vào đường dẫn collector đang chờ trước khi collector băm
+  là thao tác ngoài quy trình (frames.npz do run_hil.py --frame-log trên Pi ghi), công cụ không phát hiện;
+  (S6T7-13) phía xe, bấm EN thay cho tắt/bật công tắc nguồn cũng báo rst=1 (POWERON) nên được đếm là lượt
+  nguội; quy trình T7 xe chỉ dùng công tắc nguồn.
 
 Usage:
   python tools/s06_t7_check.py --xe <lượt xe> ... --ban <lượt bàn> ... [--trace-cost cost.json] --out <thư mục>
@@ -138,7 +146,7 @@ RATE_PPM = -2240                 # khóa D4 TS-13: tốc độ nhịp H7 (bno_em
 D3_EMPTY_US, D3_TOL_US = 10000, 100   # khóa D3 TS-13: bàn hạ INT rỗng mỗi 10 000 µs, ngưỡng ±100
 DECL_ACCEL_HZ_BY_SET = {50000: 32.03, 10000: 128.04}   # khóa D4 cột chip: accel xe theo chu kỳ đặt
 WRITE_TIMEOUT = 0xFFFE           # MK_WRITE_DONE: tác vụ ghi chưa xong trong hạn (S6T7-16)
-COLD_UPTIME_SLACK_MS = 2000      # S6T7-13: slack host_uptime_ms so up_ms (ngưỡng công cụ, CẦN QUYẾT)
+COLD_UPTIME_SLACK_MS = 2000      # S6T7-13: slack host_uptime_ms so up_ms (ngưỡng công cụ, giữ, Sol vòng 3: hợp lý)
 T_AGE_PERIODS = 2.5              # imu_fusion.h:24 (spec dòng 125, chỉ báo)
 G0 = 9.81                        # khóa F3: |a| / 9,81 m/s²
 NORM_LO, NORM_HI = 1.0 / math.sqrt(2.0), math.sqrt(2.0)
@@ -779,15 +787,17 @@ class Analysis:
         sub = pl[1] if typ == GET_FEATURE_RESP and len(pl) > 1 else None
         return [('C', CH_CONTROL, typ, sub)]
 
-    def control_signature(self, phase):
+    def control_signature(self, phase, skip=frozenset()):
         """Chữ ký điều khiển của kịch bản: tuple các đoạn (cắt tại mọi sự kiện reset), mỗi đoạn là tuple các
         phần tử theo thứ tự vết: ('H', kênh, loại, mục) ghi của host kênh ≤ 2; ('RST', kind) reset chân;
         ('RST_HOST',) lệnh reset host; ('H','TMO'); ('C', kênh, loại, mục) gói chip kênh ≤ 2 không nối tiếp
-        (mục = id cảm biến cho 0xFC)."""
+        (mục = id cảm biến cho 0xFC). skip = chỉ số bản ghi bỏ khỏi chữ ký (R3-1)."""
         kind_of = {e['k']: e['kind'] for e in self.resets}
         segs, cur = [], []
         for r in self.run.recs:
             if r['phase'] != phase:
+                continue
+            if r['k'] in skip:
                 continue
             if r['type'] == T_RST:
                 segs.append(cur)
@@ -840,12 +850,27 @@ def init_info(run, A, phase):
     return rc, ms
 
 
-def deu_segment(ts, lim):
-    """Đoạn report liền nhau dài nhất (theo độ trải) mà mọi khoảng giữa hai report liền nhau ≤ lim (S6T7-04);
-    trả danh sách thời điểm của đoạn ([] khi < 2 report)."""
+def exp_period(side, kind, set_us):
+    # bàn: H7 chip_period (bno_emu.c:78–82, khóa D4 TS-13: 50 000 → 49 888, 10 000 → 9 978 µs);
+    # xe accel: 1e6 / tần số khai báo D4; xe gyro/game RV: chu kỳ đặt; None khi không có khai báo
+    if side == 'ban':
+        return set_us + int(set_us * RATE_PPM / 1e6)
+    if kind == 'accel':
+        hz = DECL_ACCEL_HZ_BY_SET.get(set_us)
+        return 1e6 / hz if hz else None
+    return float(set_us)
+
+
+def one_period(dt, exp):
+    return 0.5 * exp <= dt < 1.5 * exp   # khoảng làm tròn về đúng một chu kỳ kỳ vọng
+
+
+def deu_segment(ts, exp):
+    """Đoạn report liền nhau dài nhất (theo độ trải) mà mọi khoảng đúng một chu kỳ kỳ vọng theo chu kỳ host
+    đặt (S6T7-04); trả danh sách thời điểm của đoạn ([] khi < 2 report)."""
     best, start = [], 0
     for i in range(1, len(ts) + 1):
-        if i == len(ts) or ts[i] - ts[i - 1] > lim:
+        if i == len(ts) or not one_period(ts[i] - ts[i - 1], exp):
             seg = ts[start:i]
             if len(seg) >= 2 and (not best or seg[-1] - seg[0] > best[-1] - best[0]):
                 best = seg
@@ -866,11 +891,22 @@ def stimuli(run, A, phase, f4c, f5c, ws=None):
         m = A.phase_marks(phase, MK_INIT_DONE)
         k0 = m[0]['k'] if m else -1
         # G0 §7: mỗi loại report phải có đoạn chạy ĐỀU trải đủ 60 s sau MK_INIT_DONE (cả hai phía, khóa
-        # §4 TS-7); ngưỡng 'đều' = T_age (spec dòng 125, imu_fusion.h:24), CẦN QUYẾT
-        s['thoi_luong_60s'] = all(
-            (seg := deu_segment([r['t'] for r in A.reports if r['phase'] == phase and r['kind'] == kind
-                                 and r['k'] > k0], T_AGE_PERIODS * run.period_us))
-            and seg[-1] - seg[0] >= B_WINDOW_US for kind in KIND_ID)
+        # §4 TS-7); 'đều' = mọi khoảng đúng một chu kỳ kỳ vọng theo chu kỳ host đặt = interval của ghi
+        # FD <id> cuối trước MK_INIT_DONE (S6T7-04)
+        ok_deu = True
+        for rid, (kind, _, _) in RPT.items():
+            wrs = [w for w in A.writes if w['phase'] == phase and w['k'] < k0
+                   and w['chan'] == CH_CONTROL and not w['fail']
+                   and w['payload'][:2] == bytes([SET_FEATURE, rid]) and len(w['payload']) >= 9]
+            set_us = u32le(wrs[-1]['payload'], 5) if wrs else 0
+            exp = exp_period(run.side, kind, set_us) if set_us else None
+            if exp is None:
+                ok_deu = False
+                continue
+            seg = deu_segment([r['t'] for r in A.reports if r['phase'] == phase and r['kind'] == kind
+                               and r['k'] > k0], exp)
+            ok_deu = ok_deu and bool(seg) and seg[-1] - seg[0] >= B_WINDOW_US
+        s['thoi_luong_60s'] = ok_deu
     elif phase == 'S3':
         s['doi_chu_ky_2_lan'] = len(A.phase_marks(phase, MK_PERIOD)) >= 2
     elif phase == 'S4':
@@ -969,17 +1005,18 @@ def fc_ok(A, pk, rid):
 
 
 def write_stimuli(A, phase, side):
-    """S5 (S6T7-02, TS-12 + D3): mỗi mốc ghi (MK_WRITE_IDLE 8 / MK_WRITE_PEND 9; b = 0xFFFF = không ghi
+    """S5 (S6T7-02, TS-12): mỗi mốc ghi (MK_WRITE_IDLE 8 / MK_WRITE_PEND 9; b = 0xFFFF = không ghi
     được): lần ghi FD 02 có interval == chu kỳ env sau mốc và trước mốc MK_WRITE_DONE (phải b == 1,
     b = 0xFFFE = tác vụ ghi hết hạn), trạng thái chip lúc ghi CHỨNG MINH ĐƯỢC từ vết — bàn: 'rảnh' khi
-    lần đọc có dữ liệu đầu sau ghi là gói kênh 2 mang 0xFC; 'có gói chờ' khi cạnh INT trước ghi là INT
-    CÓ GÓI (khoảng tới cạnh INT/giao dịch trước < 9 900 µs) còn thấp ngay trước CS — xe: chỉ 'có gói
-    chờ' (MK_WRITE_IDLE là giới hạn); phản hồi FC 02 và gói chờ còn đến đúng thứ tự (F7)."""
+    lần đọc có dữ liệu đầu sau ghi là gói kênh 2 mang 0xFC; 'có gói chờ' khi có cạnh INT trước ghi và
+    INT còn thấp ngay trước CS — xe: chỉ 'có gói chờ' (MK_WRITE_IDLE là giới hạn); phản hồi FC 02 và
+    gói chờ còn đến đúng thứ tự (F7). wr_k/resp_k = chỉ số bản ghi của lần ghi và phản hồi (R3-1:
+    bỏ khỏi chữ ký F1 của ca rảnh)."""
     out = []
     marks = [m for m in A.marks if m['phase'] == phase and m['a'] in (MK_WRITE_IDLE, MK_WRITE_PEND)]
     for m in marks:
         ent = dict(code=m['a'], k=m['k'], attempted=False, proven=None, resp_ok=False, delivered=None,
-                   fault=False, reason='')
+                   fault=False, reason='', wr_k=None, resp_k=None)
         out.append(ent)
         if m['b'] == HOLD_FAILED:
             ent['reason'] = 'mốc b=0xFFFF: lần ghi không được thực hiện'
@@ -992,6 +1029,11 @@ def write_stimuli(A, phase, side):
         if wr is None:
             ent['reason'] = 'không tìm được lần ghi FD 02 đúng interval sau mốc'
             continue
+        next_wr_k = next((w['k'] for w in A.writes if w['k'] > wr['k']), math.inf)
+        resp = next((p for p in A.packets if wr['k'] < p['k'] < next_wr_k and p['chan'] == CH_CONTROL
+                     and not p['cont'] and not p['fail']), None)
+        ent['wr_k'] = wr['k']
+        ent['resp_k'] = resp['k'] if resp is not None else None
         done = next((x for x in A.marks if x['k'] > wr['k'] and x['a'] == MK_WRITE_DONE), None)
         if done is not None and done['b'] == WRITE_TIMEOUT:
             ent['reason'] = 'lần ghi hết hạn (0xFFFE: tác vụ ghi chưa xong, S6T7-16)'
@@ -1003,16 +1045,6 @@ def write_stimuli(A, phase, side):
         last_end = next((x['t'] + x['a'] for x in reversed(A.trans) if x['k'] < wr['k']), -math.inf)
         e_w = next((x for x in reversed(A.ints) if x['k'] < wr['k'] and x['t'] <= wr['t'] and x['t'] > last_end),
                    None)
-        # gap_w = cạnh INT trước ghi − max(cạnh INT liền trước nó, CS giao dịch trước): theo D3 cạnh sớm
-        # hơn 9 900 µs không thể là INT rỗng ⇒ là INT có gói
-        gap_w = None
-        if e_w is not None:
-            prev_int = max((x['t'] for x in A.ints if x['k'] < e_w['k']), default=-math.inf)
-            prev_cs = next((x['t'] for x in reversed(A.trans) if x['k'] < wr['k']), -math.inf)
-            gap_w = e_w['t'] - max(prev_int, prev_cs)
-        next_wr_k = next((w['k'] for w in A.writes if w['k'] > wr['k']), math.inf)
-        resp = next((p for p in A.packets if wr['k'] < p['k'] < next_wr_k and p['chan'] == CH_CONTROL
-                     and not p['cont'] and not p['fail']), None)
         resp_ok = fc_ok(A, resp, 0x02)
         first_pkt = next((r for r in A.trans if wr['k'] < r['k'] < next_wr_k and r['type'] == T_RD
                           and (r['b'] & 0x7FFF) > 0 and not (r['flags'] & F_FAIL)), None)
@@ -1043,15 +1075,12 @@ def write_stimuli(A, phase, side):
         if side == 'ban':
             if idle_read:
                 ent['proven'] = 'ranh'            # TS-12: gói đầu sau ghi là phản hồi
-            elif e_w is not None and wr['flags'] & F_INT_LOW and gap_w is not None \
-                    and gap_w < D3_EMPTY_US - D3_TOL_US:
-                ent['proven'] = 'co_goi_cho'      # TS-12 + D3: INT có gói còn thấp ngay trước CS
+            elif e_w is not None and wr['flags'] & F_INT_LOW:
+                ent['proven'] = 'co_goi_cho'      # TS-12: cạnh INT chưa phục vụ + INT còn thấp trước CS
             else:
                 ent['proven'] = 'khong_chung_minh'
             if e_w is None:
                 reasons.append('thiếu cạnh INT trước lần ghi')
-            elif gap_w is not None and gap_w >= D3_EMPTY_US - D3_TOL_US:
-                reasons.append('cạnh INT trước lần ghi là INT rỗng (≥ 9 900 µs, D3)')
             if not (wr['flags'] & F_INT_LOW):
                 reasons.append('ghi không có cờ INT_LOW')
             if first_pkt is None:
@@ -1092,12 +1121,13 @@ def trace_cost_frac(tc, env):
 
 def s3_order(run, A):
     """S3 (S6T7-09): mỗi mốc đổi chu kỳ (MK_PERIOD, kỳ mới = b·100 µs) và mỗi loại: WR = ghi FD <id> không FAIL
-    có interval == kỳ mới trong (m.k, hết đổi kế); FC = gói FC <id> đầu sau WR (fc_ok: đủ dài advertisement);
-    các khoảng giữa hai report liền nhau của loại sau FC xếp 'mới' khi gần kỳ mới hơn kỳ cũ. Nhịp kỳ vọng:
-    bàn new·(1+RATE_PPM·1e-6); xe accel 1e6/tần số khai báo D4 của kỳ (không có khóa → ok False); xe
-    gyro/game_rv new. mean_new = trung bình các khoảng SAU khoảng mới đầu (khoảng chuyển tiếp) tới hết, dung
-    sai B_LIMIT = 0,6 % như F8/D4 (ngưỡng công cụ, ghi CẦN QUYẾT). OK khi có WR, FC, ít nhất
-    một khoảng mới, MỌI khoảng sau đều mới và |mean_new/exp_new − 1| ≤ B_LIMIT. t_cmd_to_new_ms chỉ để báo."""
+    có interval == kỳ mới trong (m.k, hết đổi kế); FC = gói FC <id> đầu sau WR (fc_ok: đủ dài advertisement).
+    Khoảng giữa hai report liền nhau của loại xếp 'mới' khi đúng một chu kỳ kỳ vọng mới (one_period) và gần
+    kỳ mới hơn kỳ cũ; nhịp kỳ vọng = exp_period (bàn new·(1+RATE_PPM·1e-6); xe accel 1e6/tần số khai báo D4
+    của kỳ — không có khóa → ok False; xe gyro/game_rv new). Nhịp mới xuất hiện TRƯỚC FC (khoảng có đầu cuối
+    trong (WR, FC)) → sai thứ tự FD → FC → report nhịp mới. OK khi có WR, FC, exp_new, không có nhịp mới
+    sớm, ít nhất một khoảng mới sau FC và MỌI khoảng sau đều mới. mean_new (trung bình các khoảng sau khoảng
+    mới đầu, bỏ khoảng chuyển tiếp), exp_new và t_cmd_to_new_ms chỉ để báo."""
     out = []
     marks = A.phase_marks('S3', MK_PERIOD)
     old = run.period_us
@@ -1105,6 +1135,13 @@ def s3_order(run, A):
         new = m['b'] * 100
         end_k = marks[j + 1]['k'] if j + 1 < len(marks) else math.inf
         for rid, (kind, _, _) in RPT.items():
+            exp_new = exp_period(run.side, kind, new)
+            exp_old = exp_period(run.side, kind, old)
+
+            def is_new(dt, _n=exp_new, _o=exp_old):
+                return _n is not None and one_period(dt, _n) \
+                    and (_o is None or abs(dt - _n) < abs(dt - _o))
+
             wr = next((w for w in A.writes if m['k'] < w['k'] < end_k and w['chan'] == CH_CONTROL
                        and not w['fail'] and w['payload'][:2] == bytes([SET_FEATURE, rid])
                        and len(w['payload']) >= 9 and u32le(w['payload'], 5) == new), None)
@@ -1112,37 +1149,30 @@ def s3_order(run, A):
                 (p for p in A.packets if wr['k'] < p['k'] < end_k and p['chan'] == CH_CONTROL
                  and not p['cont'] and not p['fail'] and fc_ok(A, p, rid)), None)
             ds, dts, reps_after = [], [], []
+            early = False
             if fc is not None:
                 reps = [r for r in A.reports if r['kind'] == kind and r['phase'] == 'S3'
                         and r['k'] < end_k]
+                early = any(is_new(b['t'] - a['t']) for a, b in zip(reps, reps[1:])
+                            if wr['k'] < b['k'] < fc['k'])
                 for a, b in zip(reps, reps[1:]):
                     if b['k'] > fc['k']:
-                        ds.append(abs(b['t'] - a['t'] - new) < abs(b['t'] - a['t'] - old))
+                        ds.append(is_new(b['t'] - a['t']))
                         dts.append(b['t'] - a['t'])
                         reps_after.append(b)
             first_new = next((i for i, x in enumerate(ds) if x), None)
             # khoảng mới đầu là khoảng chuyển tiếp (lịch đặt lại giữa chừng) → không vào trung bình
             steady = dts[first_new + 1:] if first_new is not None else []
             mean_new = sum(steady) / len(steady) if steady else None
-            if run.side == 'ban':
-                exp_new = new * (1.0 + RATE_PPM * 1e-6)
-                exp_note = ''
-            elif kind == 'accel':
-                hz = DECL_ACCEL_HZ_BY_SET.get(new)
-                exp_new = 1e6 / hz if hz else None
-                exp_note = '' if hz else 'không có tần số khai báo D4'
-            else:
-                exp_new = float(new)
-                exp_note = ''
-            ok = wr is not None and fc is not None and first_new is not None and all(ds[first_new:]) \
-                and exp_new is not None and mean_new is not None \
-                and abs(mean_new / exp_new - 1.0) <= B_LIMIT
+            ok = wr is not None and fc is not None and exp_new is not None and not early \
+                and first_new is not None and all(ds[first_new:])
             t_ms = round((reps_after[first_new]['t'] - wr['t']) / 1000.0, 3) \
                 if wr is not None and first_new is not None else None
             out.append(dict(change=j, kind=kind, old_us=old, new_us=new, write=wr is not None, fc=fc is not None,
-                            new_period=first_new is not None, ok=ok, t_cmd_to_new_ms=t_ms,
+                            early=early, new_period=first_new is not None, ok=ok, t_cmd_to_new_ms=t_ms,
                             mean_new_us=round(mean_new, 3) if mean_new is not None else None,
-                            exp_new_us=round(exp_new, 3) if exp_new is not None else None, note=exp_note))
+                            exp_new_us=round(exp_new, 3) if exp_new is not None else None,
+                            note='' if exp_new is not None else 'không có tần số khai báo D4'))
         old = new
     return out
 
@@ -1214,7 +1244,7 @@ def period_b(run, A, phase, cost=None):
                         u = (w0 + w1) / span + (cost or 0.0)
                         err = mean / row['set_us'] - 1.0
                         row.update(span_s=round(span / 1e6, 3), mean_us=round(mean, 3),
-                                   err_pct=round(100 * err, 4), u_pct=round(100 * u, 4))
+                                   err_pct=round(100 * err, 4), u_pct=round(100 * u, 4), u_frac=u)
                         if cost is None:
                             row['verdict'] = 'thieu_bang_chung'
                             row['note'] = 'chưa có hiệu chuẩn chi phí ghi vết (§4.1, TS-14)'
@@ -1278,8 +1308,8 @@ def h7_source(path):
 
 def f3_bench(A, phase, src, offset):
     """Giá trị report bàn so với frame nguồn (s06_t4_values: expected, errors, TOL). Trả (hàng, tóm tắt);
-    tóm tắt có zero_axes_bad = số report có |gx|, |gy| > TOL['gyro'] hay |qi|, |qj| > TOL['game_rv']/2
-    (trục frame không mang phải bằng 0, TS-11)."""
+    tóm tắt có zero_axes_bad = số report có raw gx, gy hay qi, qj khác 0 (trục frame không mang phải
+    bằng 0 nguyên raw, không dung sai, TS-11)."""
     import s06_t4_values as t4v
     from protocol import decode_imu
     rows, bad, unmatched, cover, srcs, zero_axes_bad = [], 0, 0, defaultdict(set), [], 0
@@ -1320,10 +1350,7 @@ def f3_bench(A, phase, src, offset):
     for r in A.reports:
         if r['phase'] != phase:
             continue
-        if r['kind'] == 'gyro' and (abs(r['v'][0]) > t4v.TOL['gyro'] or abs(r['v'][1]) > t4v.TOL['gyro']):
-            zero_axes_bad += 1
-        elif r['kind'] == 'game_rv' and (abs(r['v'][0]) > t4v.TOL['game_rv'] / 2.0
-                                       or abs(r['v'][1]) > t4v.TOL['game_rv'] / 2.0):
+        if r['kind'] in ('gyro', 'game_rv') and (r['raw'][0] != 0 or r['raw'][1] != 0):
             zero_axes_bad += 1
     missing = {k: sorted(t4v.required_points(k) - cover[k]) for k in t4v.TOL if t4v.required_points(k) - cover[k]}
     n_chk, n_diff, first = t4v.stimulus_check(src['t_send_ns'] / 1e3, src['mosi'], None, srcs, period_us)
@@ -1405,7 +1432,10 @@ def check(runs, out_dir=None, trace_cost=None):
                 src['rang_buoc'] = 'dat' if ts[0] <= lo and ts[-1] >= hi else 'khong_dat'
             else:
                 src['rang_buoc'] = None
-            src['pi_us'] = (lo / 1e3, hi / 1e3)
+            # mất TRACE DONE → khung neo tới frame cuối (report sau READY vẫn neo được)
+            hi_anchor = run.meta['pi_mono_ns_done'] if run.meta['pi_mono_ns_done'] is not None \
+                else (ts[-1] if ts is not None and len(ts) else math.inf)
+            src['pi_us'] = (lo / 1e3, hi_anchor / 1e3)
             sources[run.label()] = src
     scen = {}
     for name in SCENARIOS:
@@ -1462,9 +1492,9 @@ def check(runs, out_dir=None, trace_cost=None):
                 f6, delays = A.f6_f9(name)
                 side_rule(sc, side, run.name, 'F6', not f6, f'{len(f6)} lần đọc có dữ liệu không có INT trước')
                 f['f9'] = stats(delays)
-                # D3 (S6T7-10, TS-13): bàn hạ INT rỗng mỗi 10 ms khi rảnh — khoảng từ cạnh INT của lần đọc
-                # rỗng tới cạnh INT/CS-low trước đó phải ≈ 10 000 µs (trung vị các lần KHÔNG dò lại, CẦN
-                # QUYẾT), không được < 9 900 µs; S1 bắt buộc có lần đọc rỗng. Xe: chip chỉ hạ INT khi có gói.
+                # D3 (S6T7-10, TS-13): bàn hạ INT rỗng mỗi 10 ms khi rảnh — từng khoảng từ cạnh INT của
+                # lần đọc rỗng tới cạnh INT/CS-low trước đó phải nằm trong 10 000 ± 100 µs (khoảng có dò
+                # lại không áp mức trên); S1 bắt buộc có lần đọc rỗng. Xe: chip chỉ hạ INT khi có gói.
                 n_d3, pairs_d3 = A.d3_empty(name)
                 if side == 'ban':
                     if n_d3 == 0:
@@ -1477,17 +1507,13 @@ def check(runs, out_dir=None, trace_cost=None):
                         sc.add(side, run.name, 'D3_INT_rong', 'khong_du_dieu_kien',
                                f'{n_d3} lần đọc rỗng, không ghép được cạnh INT')
                     else:
-                        gs = [g for g, _ in pairs_d3]
-                        g_nr = [g for g, r_ in pairs_d3 if not r_]
-                        med = statistics.median(g_nr) if g_nr else None
-                        if min(gs) < D3_EMPTY_US - D3_TOL_US:
+                        bad = [g for g, r_ in pairs_d3
+                               if g < D3_EMPTY_US - D3_TOL_US or (not r_ and g > D3_EMPTY_US + D3_TOL_US)]
+                        if bad:
                             sc.add(side, run.name, 'D3_INT_rong', 'khong_dat',
-                                   f'{n_d3} lần đọc rỗng, cạnh INT sớm nhất {min(gs)} µs < '
-                                   f'{D3_EMPTY_US - D3_TOL_US} µs (khai báo {D3_EMPTY_US} µs, D3 TS-13)')
-                        elif med is not None and med > D3_EMPTY_US + D3_TOL_US:
-                            sc.add(side, run.name, 'D3_INT_rong', 'khong_dat',
-                                   f'{n_d3} lần đọc rỗng, trung vị khoảng INT rỗng {med:.0f} µs > '
-                                   f'{D3_EMPTY_US + D3_TOL_US} µs (khai báo mỗi {D3_EMPTY_US} µs, D3 TS-13)')
+                                   f'{n_d3} lần đọc rỗng, {len(bad)} khoảng INT rỗng ngoài '
+                                   f'{D3_EMPTY_US - D3_TOL_US}..{D3_EMPTY_US + D3_TOL_US} µs, đầu tiên '
+                                   f'{bad[0]} µs (khai báo mỗi {D3_EMPTY_US} µs, D3 TS-13)')
                         else:
                             sc.add(side, run.name, 'D3_INT_rong', 'dat',
                                    f'{n_d3} lần đọc rỗng, khoảng INT rỗng ≈ {D3_EMPTY_US} µs (D3 TS-13)')
@@ -1496,7 +1522,14 @@ def check(runs, out_dir=None, trace_cost=None):
                 else:
                     sc.add(side, run.name, 'D3_chip_doc_rong', 'khong_dat',
                            f'{n_d3} lần đọc rỗng: khác khai báo D3 "chip chỉ hạ INT khi có gói" (TS-13)')
-                f['ctrl'] = A.control_signature(name)
+                # R3-1 (S6T7-02): S5 bỏ khỏi chữ ký lần ghi lúc rảnh (mốc MK_WRITE_IDLE: ghi FD 02 và
+                # phản hồi) — ca rảnh chỉ áp cho bàn, xe không có chuỗi đó (TS-12)
+                if name == 'S5':
+                    skip = {k for x in ws if x['code'] == MK_WRITE_IDLE
+                            for k in (x['wr_k'], x['resp_k']) if k is not None}
+                    f['ctrl'] = A.control_signature(name, skip)
+                else:
+                    f['ctrl'] = A.control_signature(name)
                 # F2
                 f2 = [x for x in A.f2_bad if x[0] == name]
                 side_rule(sc, side, run.name, 'F2_tach_goi', not f2, f'{len(f2)} gói tách sai' +
@@ -1538,7 +1571,7 @@ def check(runs, out_dir=None, trace_cost=None):
                         # đo trên đoạn report đều dài nhất (S6T7-04): khoảng ngừng không kéo tần số xuống
                         seg = deu_segment([r['t'] for r in A.reports if r['phase'] == name
                                            and r['kind'] == 'accel' and r['k'] > k0],
-                                          T_AGE_PERIODS * run.period_us)
+                                          1e6 / decl) if decl else []
                         if decl and seg and seg[-1] - seg[0] >= B_WINDOW_US:
                             f_hz = (len(seg) - 1) / (seg[-1] - seg[0]) * 1e6
                             sc.add(side, run.name, 'D4_accel_xe',
@@ -1550,15 +1583,22 @@ def check(runs, out_dir=None, trace_cost=None):
                                    f'không có tần số khai báo D4 cho chu kỳ {run.period_us}')
                     else:
                         pr_a = next((x for x in pr if x['report'] == 'accel'), None)
-                        if pr_a is not None and pr_a['mean_us'] is not None and pr_a['set_us']:
-                            exp = pr_a['set_us'] * (1.0 + RATE_PPM * 1e-6)
-                            sc.add(side, run.name, 'D4_accel_ban',
-                                   'dat' if abs(pr_a['mean_us'] / exp - 1.0) <= B_LIMIT else 'khong_dat',
-                                   f'trung bình {pr_a["mean_us"]} µs so kỳ vọng {exp:.1f} µs '
-                                   f'(đặt {pr_a["set_us"]} × (1{RATE_PPM:+d}e-6), TS-13)')
-                        else:
+                        if pr_a is None or pr_a['mean_us'] is None or not pr_a['set_us']:
                             sc.add(side, run.name, 'D4_accel_ban', 'khong_du_dieu_kien',
                                    'thiếu chu kỳ đo được (F8 accel)')
+                        elif trace_cost is None:
+                            sc.add(side, run.name, 'D4_accel_ban', 'thieu_bang_chung',
+                                   'chưa có hiệu chuẩn chi phí ghi vết (TS-14): chưa có bất định F8')
+                        else:
+                            exp = exp_period('ban', 'accel', pr_a['set_us'])
+                            err = pr_a['mean_us'] / exp - 1.0
+                            u = pr_a['u_frac']
+                            sc.add(side, run.name, 'D4_accel_ban',
+                                   'dat' if abs(err) <= u else 'khong_dat',
+                                   f'trung bình {pr_a["mean_us"]} µs so kỳ vọng {exp:.1f} µs, '
+                                   f'sai số {100 * err:.3f} %, bất định {100 * u:.3f} % '
+                                   f'(đặt {pr_a["set_us"]} × (1{RATE_PPM:+d}e-6), D4 TS-13, '
+                                   f'bất định F8 TS-14)')
                         # D9 (S6T7-10, TS-13): sau gói FC cuối của kịch bản, mọi gói input phải mang đủ 3
                         # loại (cảm biến cùng chu kỳ đi chung một gói)
                         k_en = max((p['k'] for p in A.packets if p['phase'] == name
@@ -1605,15 +1645,17 @@ def check(runs, out_dir=None, trace_cost=None):
                 if side == 'xe':
                     bad_q, bad_a = f3_car(A, name)
                     # S6T7-14: quaternion luôn kiểm; accel chỉ kết luận khi meta car_stationary
-                    if bad_q or (bad_a and run.meta.get('car_stationary') is True):
+                    stationary = run.meta.get('car_stationary') is True
+                    if bad_q or (stationary and bad_a):
                         bad = bad_q + bad_a
                         sc.add(side, run.name, 'F3', 'khong_dat',
                                f'{len(bad)} report ngoài [1/√2; √2]' +
                                (f', đầu tiên {bad[0]}' if bad else ''))
-                    elif bad_a:
+                    elif not stationary:
                         sc.add(side, run.name, 'F3', 'khong_du_dieu_kien',
-                               f'{len(bad_a)} report accel ngoài [1/√2; √2] g nhưng thiếu bằng chứng xe '
-                               'đứng yên (meta car_stationary)')
+                               'thiếu bằng chứng xe đứng yên (meta car_stationary, --stationary): '
+                               '|a|/9,81 chưa kết luận' +
+                               (f' ({len(bad_a)} report accel ngoài [1/√2; √2] g)' if bad_a else ''))
                     else:
                         sc.add(side, run.name, 'F3', 'dat', '')
                 else:
@@ -1739,9 +1781,12 @@ def check(runs, out_dir=None, trace_cost=None):
         'TS-11: gx, gy, qi, qj chỉ kiểm bằng 0, bàn không bắt hoán đổi gx↔gy, qi↔qj (giới hạn H7, '
         'bno_emu_port.c:111–118)',
         'TS-12: ca ghi lúc rảnh chỉ áp cho bàn, chip thật không có ca này (giới hạn)',
+        'TS-12: phía bàn, report H7 dựng trong lúc CS của lần ghi đang thấp (sau cạnh INT rỗng) không '
+        'phân biệt được với gói chờ có trước CS từ vết ESP32; theo định nghĩa TS-12 tính là có gói chờ',
         "S6T7-13: phía xe, khởi động nguội chỉ dựa trên cờ người đo + reset 'none' + rst=1 (EN và bật "
         'nguồn cùng báo POWERON)',
-        'neo epoch F3 chỉ trong khung lượt [pi_mono_ns_ready, done] và bắt buộc frames.npz phủ lượt (S6T7-06)',
+        'neo epoch F3 chỉ trong khung lượt [pi_mono_ns_ready, done] (mất TRACE DONE: tới frame cuối, R2-1) '
+        'và bắt buộc frames.npz phủ lượt (S6T7-06)',
     ]
     if trace_cost is None:
         gioi_han.append('chưa có hiệu chuẩn chi phí ghi vết (§4.1, TS-14): F8 thiếu bằng chứng')

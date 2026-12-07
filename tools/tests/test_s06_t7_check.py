@@ -58,11 +58,14 @@ class Trace:
         self.phase_recs = 0
         self.first = None
         self.next_due = {}
+        self.last_cs = 0
 
     def rec(self, typ, t, a=0, b=0, flags=0, data=b''):
         d = (data + bytes(12))[:12] if typ in (2, 3) else b''
         if len(data) > 12:
             flags |= 4
+        if typ in (2, 3):
+            self.last_cs = t
         self.lines.append(f'R,{self.i},{typ},{t & 0xFFFFFFFF},{a},{b},{flags},{d.hex().upper()}')
         if len(data) > 12:
             self.lines.append(f'B,{self.i},{len(data)},{data.hex().upper()}')
@@ -125,10 +128,11 @@ class Trace:
         self.chip(3, pl, delay=self.o.get('delay_us', 20000) if delayed else 0,
                   flags=1 | (8 if delayed else 0))
 
-    def run_reports(self, dur_us, period=None, delayed_n=0, adiv=None):
+    def run_reports(self, dur_us, period=None, delayed_n=0, adiv=None, gp=None):
         """Report trong dur_us. Bàn: 3 report một gói mỗi chu kỳ (lịch chung, chu kỳ × (1 + lệch)).
         Xe: gyro + game RV một gói mỗi chu kỳ, accel riêng ở tỷ số tần số khai báo (D4: 1,6015 / 1,2804);
-        adiv thay tỷ số đó cho một đoạn (S6T7-10: accel xe lệch số khai báo)."""
+        adiv thay tỷ số đó cho một đoạn (S6T7-10: accel xe lệch số khai báo); gp thay chu kỳ gyro+RV
+        (S6T7-04 vòng 4: nhịp xe không đều theo chu kỳ đặt)."""
         P = period or self.cur_period
         t_end = self.t + dur_us
         if self.side == 'ban':
@@ -157,16 +161,18 @@ class Trace:
                     self.t = max(self.t, int(tg))
                     self.input_packet((0x02, 0x08), delayed=delayed_n > 0)
                     delayed_n -= 1
-                    tg += P
+                    tg += gp or P
         self.t = max(self.t, int(t_end))
 
     def idle(self, t_next):
         step = self.o.get('idle_us', 10000)
-        while self.t + step < t_next:
-            self.t += step
+        st = self.o.pop('idle_first_us', None) or step          # S6T7-10 vòng 4: một khoảng INT rỗng chậm
+        while self.last_cs + st < t_next:
+            self.t = self.last_cs + st
             self.rec(1, self.t)
             self.rec(2, self.t + 30, 10, 0, 1 | 2, bytes(4))           # độ dài 0: lần đọc rỗng (cờ FAIL)
             self.t += 50
+            st = step
 
     def begin(self, ph):
         self.cur, self.n_pk = ph, 0
@@ -237,6 +243,9 @@ def make_run(side, env, opt=None, cold=False, j=0):
         tr.run_reports(20e6)
         tr.t += 20_000_000
         tr.run_reports(21e6)
+    elif opt.get('boot_gyro_us'):
+        # S6T7-04 vòng 4: gyro+RV xe chạy nhịp khác chu kỳ đặt → đoạn không đều
+        tr.run_reports(opt.get('boot_s', 61.5) * 1e6, adiv=opt.get('accel_div'), gp=opt['boot_gyro_us'])
     else:
         tr.run_reports(opt.get('boot_s', 61.5) * 1e6, adiv=opt.get('accel_div'))
     tr.end(boot)
@@ -247,7 +256,19 @@ def make_run(side, env, opt=None, cold=False, j=0):
     alt = 10000 if P == 50000 else 50000
     tr.mark(3, alt // 100)
     tr.cur_period = alt
-    tr.enable_all(alt)
+    if opt.get('s3_early'):
+        # S6T7-09 vòng 4: report nhịp mới xuất hiện giữa ghi FD và 0xFC → sai thứ tự FD → FC → report;
+        # khoảng giữa hai đợt < 30 000 µs (giữa 10 000 và 50 000) để bản base cũng xếp chúng 'mới'
+        fd_us = opt.get('fd_period', alt)
+        for rid in RIDS:
+            fd = bytes([0xFD, rid, 0, 0, 0]) + struct.pack('<I', fd_us) + bytes(8)
+            tr.write(2, fd)
+            tr.run_reports(200_000)
+            fc = bytes([0xFC, rid]) + (fd[2:] if side == 'ban' else bytes(15))
+            tr.chip(2, fc)
+            tr.t += 5000
+    else:
+        tr.enable_all(alt)
     if opt.get('s3_gap') and alt < P:
         tr.run_reports(1e6)
         tr.t += P                                # một khoảng theo chu kỳ cũ sau khoảng mới đầu (S6T7-09)
@@ -308,10 +329,11 @@ def make_run(side, env, opt=None, cold=False, j=0):
         tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)
         tr.t += 1000
         hold_fail = opt.get('wr_hold_fail')                          # R2-3: mọi mốc ghi b = 0xFFFF
-        tr.mark(8, 0xFFFF if hold_fail else 0)                        # rảnh: không INT sau lần đọc cuối
+        no_idle = opt.get('no_idle_write')                           # R3-1: xe không có ca ghi lúc rảnh
+        tr.mark(8, 0xFFFF if (hold_fail or no_idle) else 0)           # rảnh: không INT sau lần đọc cuối
         fd = bytes([0xFD, 0x02, 0, 0, 0]) + struct.pack('<I', P) + bytes(8)
         fc2 = bytes([0xFC, 0x02]) + (b'' if opt.get('fc_short') else bytes(15))
-        if not hold_fail:
+        if not (hold_fail or no_idle):
             tr.write(2, fd)
             tr.chip(2, fc2)
             tr.mark(13, 1)
@@ -335,7 +357,8 @@ def make_run(side, env, opt=None, cold=False, j=0):
     L.append('TRACE DONE')
     meta = dict(board=t7.BOARD[side], cold_boot=cold, expect_env=env, trace_format='v2',
                 ready_fw='abc123def456', firmware_bin_sha256='bin' + '0' * 60,
-                firmware_bin_elf_sha256=ELF, firmware_bin_matches_ready=True, reset='none')
+                firmware_bin_elf_sha256=ELF, firmware_bin_matches_ready=True, reset='none',
+                car_stationary=True if side == 'xe' else None)       # S6T7-14 vòng 4: xe đứng yên
     if side == 'ban':
         meta.update(h7_firmware='h7abc123', pi_mono_ns_ready=0, pi_mono_ns_done=10**15,
                     frames_sha256=None, host_uptime_ms=1000)
@@ -493,9 +516,10 @@ def test_mean_period_off_0_7_percent_fails(tmp_path, base, f3_ok, capsys):
 
 
 def test_mean_period_off_0_3_percent_passes(tmp_path, base, f3_ok, capsys):
+    # lệch −0,3 % so chu kỳ đặt: vòng 4 D4 bàn so −0,224 % khai báo trong bất định F8 → vẫn đạt
     def ch(side, env, j):
         if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(period_err=0.003), cold=True, j=j)
+            return make_run(side, env, dict(period_err=-0.003), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 0, text
 
@@ -588,10 +612,10 @@ def _bench_frames(tmp_path):
 
 
 def _bench_trace_from_frames(mosi, nrep, gyro_scale=1.0, swap_xy_accel=False, rv_zero=False,
-                             gx_nonzero=False):
+                             gx_nonzero=False, qi_raw=0):
     """Một kịch bản S2 phía bàn: report thứ n của mỗi loại dựng từ frame 30 + 10 n − 3 (build()),
     mã hóa Q8/Q9/Q14 như bno_emu.c build_report (gx = gy = 0, quaternion (0, 0, sin ψ/2, cos ψ/2)).
-    gx_nonzero: gyro raw x = 50 ở n == 0 (TS-11)."""
+    gx_nonzero: gyro raw x = 50 ở n == 0; qi_raw: quaternion raw i ở n == 0 (TS-11)."""
     from protocol import decode_imu
     tr = Trace('ban', 10000, {})
     tr.cur_period = 10000
@@ -609,7 +633,8 @@ def _bench_trace_from_frames(mosi, nrep, gyro_scale=1.0, swap_xy_accel=False, rv
             ax, ay = ay, ax
         acc = tuple(round(v * 256) for v in (ax, ay, az))
         gyr = (50 if gx_nonzero and n == 0 else 0, 0, round(gz * gyro_scale * 512))
-        q = (0, 0, round(math.sin(yaw / 2) * 16384), round(math.cos(yaw / 2) * 16384))
+        q = (qi_raw if n == 0 else 0, 0,
+             round(math.sin(yaw / 2) * 16384), round(math.cos(yaw / 2) * 16384))
         if rv_zero and n == 0:
             q = (0, 0, 0, 0)                                             # frame yaw ≈ 0: kỳ vọng (0,0,0,1)
         pl = b'\xFB' + bytes(4)
@@ -678,16 +703,6 @@ def test_s6t7_01_ts11_gx_khac_0_bi_bat(tmp_path):
     (tmp_path / 'ok').mkdir()
     _, s0, _, _, _ = _f3(tmp_path / 'ok')
     assert s0['zero_axes_bad'] == 0
-
-
-def test_s6t7_02_int_rong_kich_hoat_ghi_khong_la_co_goi_cho(tmp_path, base, f3_ok, capsys):
-    # cạnh INT trước lần ghi PEND là INT rỗng (≥ 9 900 µs, D3) → không chứng minh được 'có gói chờ'
-    def ch(side, env, j):
-        if side == 'ban' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(pend_empty_int=True), cold=True, j=j)
-    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
-    assert code == 3
-    assert any('ghi_luc_co_goi_cho' in x for x in s['scenarios']['S5']['chua_du'])
 
 
 def test_s6t7_02_fc_hai_byte_la_loi(tmp_path, base, f3_ok, capsys):
@@ -1146,11 +1161,14 @@ def test_s6t7_13_ban_bam_en_khong_la_nguoi(tmp_path, base, f3_ok, capsys):
 
 
 def test_s6t7_14_xe_khong_dung_yen_khong_la_loi_F3(tmp_path, base, f3_ok, capsys):
-    # |a| ≈ 2 g nhưng không có bằng chứng xe đứng yên → F3 không đủ điều kiện (không phải không đạt);
-    # có meta car_stationary → không đạt (Z13)
+    # |a| ≈ 2 g nhưng không có bằng chứng xe đứng yên (bỏ car_stationary, mặc định True từ vòng 4) →
+    # F3 không đủ điều kiện (không phải không đạt); có meta car_stationary → không đạt (Z13)
     def ch(side, env, j):
         if side == 'xe' and env == 'imu_trace_20' and j == 0:
-            return make_run(side, env, dict(accel_scale=2.0), cold=True, j=j)
+            lines, meta = make_run(side, env, dict(accel_scale=2.0), cold=True, j=j)
+            meta = dict(meta)
+            meta.pop('car_stationary')
+            return lines, meta
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
     assert code == 3
     assert not any(' F3:' in x for x in s['scenarios']['S1']['khong_dat'])
@@ -1222,3 +1240,114 @@ def test_r2_3_s5_chi_0xffff_khong_so_F1(tmp_path, base, f3_ok, capsys):
     assert s['scenarios']['S5']['ma'] == 3, text
     assert not any('F1_chuoi_kenh_0_2' in x for x in s['scenarios']['S5']['khong_dat'])
     assert any('ghi_luc_ranh' in x for x in s['scenarios']['S5']['chua_du'])
+
+
+# ── test vòng 4 (Sol vòng 3; mọi test phải sai trên bản base_v3) ──
+
+def test_v4_s6t7_01_qi_1_raw_bi_bat(tmp_path):
+    # quaternion raw i ≠ 0 (frame chỉ mang yaw): bắt nguyên raw, không qua dung sai
+    _, s, _, _, _ = _f3(tmp_path, qi_raw=1)
+    assert s['zero_axes_bad'] >= 1
+
+
+def test_v4_s6t7_02_int_rong_roi_goi_cho_van_la_co_goi_cho(tmp_path, base, f3_ok, capsys):
+    # cạnh INT trước lần ghi PEND đứng sau khoảng INT rỗng (10,5 ms) vẫn chứng minh 'có gói chờ' (TS-12)
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(pend_empty_int=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
+    kiem = list(csv.DictReader(open(tmp_path / 'out' / 'T7_kiem.csv', encoding='utf-8')))
+    rows = [r for r in kiem if r['scenario'] == 'S5' and r['field'] == 'kich_thich'
+            and r['run'].endswith('ban_imu_trace_20_0')]
+    assert rows and all(r['status'] == 'dat' for r in rows), rows
+
+
+def test_v4_s6t7_04_s2_50hz_khong_deu(tmp_path, base, f3_ok, capsys):
+    # gyro+RV xe chạy nhịp 20 ms khi đặt 10 ms → không có đoạn đều 60 s theo chu kỳ host đặt
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_100' and j == 0:
+            return make_run(side, env, dict(boot_gyro_us=20000), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    assert any('thoi_luong_60s' in x for x in s['scenarios']['S2']['chua_du'])
+
+
+def test_v4_s6t7_09_nhip_moi_truoc_fc(tmp_path, base, f3_ok, capsys):
+    # report nhịp mới xuất hiện giữa ghi FD và 0xFC → sai thứ tự FD → FC → report nhịp mới
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_early=True), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('S3_thu_tu' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_v4_s6t7_09_lech_1pct_khong_truot_s3(tmp_path, base, f3_ok, capsys):
+    # report chạy lệch 1 % so lệnh (10,1 ms / 50,5 ms): vòng 4 không còn so trung bình 0,6 % → đạt
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(s3_actual=(10100, 50500)), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
+
+
+def test_v4_s6t7_10_d4_ban_50000_khong_dat(tmp_path, base, f3_ok, capsys):
+    # bàn chạy đúng chu kỳ đặt (thiếu −2240 ppm của H7) → sai số +0,224 % lớn hơn bất định F8
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(period_err=0.0), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('D4_accel_ban' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_v4_s6t7_10_d3_mot_khoang_cham(tmp_path, base, f3_ok, capsys):
+    # một khoảng INT rỗng 15 ms (không dò lại): từng khoảng phải nằm trong 10 000 ± 100 µs
+    def ch(side, env, j):
+        if side == 'ban' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(idle_first_us=15000), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('D3_INT_rong' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_v4_s6t7_14_xe_thieu_stationary_khong_du(tmp_path, base, f3_ok, capsys):
+    # thiếu meta car_stationary → |a|/9,81 không kết luận được → F3 không đủ điều kiện, không đạt
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            lines, meta = make_run(side, env, cold=True, j=j)
+            meta = dict(meta)
+            meta.pop('car_stationary')
+            return lines, meta
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    assert any(' F3:' in x for x in s['scenarios']['S1']['chua_du'])
+    assert not any(' F3:' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_v4_r2_1_mat_done_van_neo_epoch(tmp_path, base, monkeypatch, capsys):
+    # mất TRACE DONE → khung neo epoch tới frame cuối của frames.npz (epoch vết 1,2,3 khớp nguồn)
+    monkeypatch.setattr(t7, 'h7_source', lambda p: dict(
+        reports={(e, 'accel', 0): dict(epoch=e, kind='accel', n=0, t_pi_us=5000.0 + e)
+                 for e in (1, 2, 3)},
+        manifest=dict(imu_source='t4'), problems=[], t_send_ns=[0, 10**15]))
+    monkeypatch.setattr(t7, 'f3_bench', lambda A, ph, src, off: ([], dict(
+        bad=0, unmatched=0, coverage_missing={}, frames_checked=0, frames_differ=0, first_differ=None,
+        zero_axes_bad=0)))
+    def ch(side, env, j):
+        lines, meta = base[1][(side, env, j)]
+        if side == 'ban' and env == 'imu_trace_20' and j == 1:
+            return [l for l in lines if l != 'TRACE DONE'], dict(meta, pi_mono_ns_done=None)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1        # mất TRACE DONE = mất dữ liệu; nhưng epoch vẫn neo được
+    assert not any('không neo được epoch' in x for sc in s['scenarios'].values() for x in sc['khong_dat'])
+
+
+def test_v4_r3_1_ca_ranh_rieng_ban_khong_vao_F1(tmp_path, base, f3_ok, capsys):
+    # xe không có ca ghi lúc rảnh (mốc 0xFFFF, không ghi): ca rảnh của bàn bỏ khỏi chữ ký F1 → khớp
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20':
+            return make_run(side, env, dict(no_idle_write=True), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
