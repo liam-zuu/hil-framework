@@ -54,3 +54,10 @@ def test_check_fingerprint_scripts_only(capsys):
     assert ch == [('fwsim/s04_ga.py', '1', '9')]
     with pytest.raises(SystemExit):                       # a DLL change is never allowed
         s4.check_fingerprint(dict(fingerprint=old, s03_nguon_khac=True), dict(new, dll_sha256='b'), 'main')
+
+
+def test_check_fingerprint_data_file_refused():
+    old = dict(scripts={'fwsim/s04_ga.py': '1', 'rpi5/data/imu_noise_replay_20hz.csv': 'a'})
+    new = dict(scripts={'fwsim/s04_ga.py': '1', 'rpi5/data/imu_noise_replay_20hz.csv': 'b'})
+    with pytest.raises(SystemExit):
+        s4.check_fingerprint(dict(fingerprint=old, s03_nguon_khac=True), new, 'main')

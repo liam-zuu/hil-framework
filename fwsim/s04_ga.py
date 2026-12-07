@@ -2399,9 +2399,13 @@ def retry_hil(a):
         with open(os.path.join(stage, 'phases.json'), 'w', encoding='utf-8') as f:
             json.dump(phases, f, indent=1)
         os.rename(stage, os.path.join(out, '_hil_pending'))
-    publish_pending_retry(out)
-    with open(os.path.join(out, 'lock.yaml'), 'w', encoding='utf-8') as f:    # s03_nguon_khac for later phases
+    # SOL-LE2-1: the lock (s03_nguon_khac for post / sens_after) is replaced atomically BEFORE the attempt is
+    # published, so a published attempt always has the flag in the lock
+    tmp = os.path.join(out, 'lock.yaml.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(lock, f, indent=1, default=str)
+    os.replace(tmp, os.path.join(out, 'lock.yaml'))
+    publish_pending_retry(out)
     write_root_meta(out, a.dll, lock)
     print(f'[{ctrl}] lan_thu {attempt} (G5 margin {margin} deg, band from the start f1): {ch["hill_note"]}')
     return 0
@@ -3355,6 +3359,9 @@ def check_fingerprint(common, fp, phase):
     if diff == ['scripts'] and common.get('s03_nguon_khac'):
         o, n = old.get('scripts') or {}, fp.get('scripts') or {}
         changed = [(k, o.get(k), n.get(k)) for k in sorted(set(o) | set(n)) if o.get(k) != n.get(k)]
+        data = [c[0] for c in changed if not c[0].endswith('.py')]
+        if data:                               # SOL-LE2-2: data files (IMU noise replay CSVs) never
+            sys.exit(f'{phase}: data files {data} differ from lock.yaml (S04 7; s03_nguon_khac allows code only)')
         print(f'WARNING ({phase}, s03_nguon_khac): scripts differ from lock.yaml: {[c[0] for c in changed]}')
         return changed
     if diff:
