@@ -26,7 +26,13 @@ Schedule file (CSV, UTF-8):
                  file (fractions.Fraction) and the product is rounded exactly (Codex FI1-1); s has at
                  most S_PLACES = 9 decimal places (its exact value is a multiple of 1e-9; 0.30, 3e-1 and
                  0.300000000 are the same s) and an exponent of at most 2 digits (Codex FI2-1)
-    Overlap on the IMU: delay (picks the source frame), then the gyro scale, then the loss bit.
+      gyro_bias  target gz, b_dps (decimal number, deg/s, not 0, |b_dps| <= BIAS_DPS_MAX): int16 gz += the
+                 whole count of b_dps (bias_counts: round half away of b_dps * pi / 180 / IMU_RANGES[0] * 32767,
+                 one step of the gz field is 2000 / 32767 = 0.061 deg/s), clamped to +-32767, after the IMU noise;
+                 a constant gyro bias as measured on the floor (CODE 09/12, Liam "lam san huong 2"); only gz,
+                 the yaw field is not changed (as the fwsim gyro hook of quet_lech_gyro)
+    Overlap on the IMU: delay (picks the source frame), then the gyro scale, then the gyro bias, then the
+    loss bit.
   * Faults of batch 2, plant faults (design 03_CODE/docs/2026-11-15_Thiet_ke_bom_loi_dot2_v1.md, Liam 15/11
     CODE_FAULT2 "Duyet, code"): they change the plant itself, not the frame (rpi5/fault_plant.py applies
     them; the frame sent stays the true frame of the faulty plant):
@@ -75,7 +81,9 @@ import struct
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
-from protocol import (CMD_IBUS_OFF, FRAME_SIZE, OFS_FAULT, OFS_IMU_ACC, OFS_IMU_GZ, OFS_IMU_YAW)
+import math
+
+from protocol import (CMD_IBUS_OFF, FRAME_SIZE, IMU_RANGES, OFS_FAULT, OFS_IMU_ACC, OFS_IMU_GZ, OFS_IMU_YAW)
 
 MAGIC = '# hil-fault-schedule v1'
 COLUMNS = ('id', 'fault', 'target', 'start_ms', 'end_ms', 'params')
@@ -92,6 +100,7 @@ FAULTS = {
     'imu_loss':   (('imu',), {}, 'imu_loss'),
     'imu_delay':  (('imu',), {'d_ms': int}, 'imu_delay'),
     'gyro_scale': (('gz',), {'s': Fraction}, 'gyro_scale'),
+    'gyro_bias':  (('gz',), {'b_dps': Fraction}, 'gyro_bias'),     # CODE 09/12 (Liam "lam san huong 2")
     # batch 2, plant faults (design 2026-11-15 section 3)
     'wheel_jam':  ('wheels', {'b': Fraction, 'tc': Fraction}, 'jam'),
     'batt_sag':   (('batt',), {'v1': Fraction, 'ramp_ms': int}, 'batt'),
@@ -106,7 +115,8 @@ FAULTS = {
                                'dir_deg': Fraction}, 'load_dist'),
 }
 DEFAULTS = {'wheel_jam': {'b': Fraction(0), 'tc': Fraction(0)}}   # parameters that may be left out
-IMU_FAULTS = ('imu_loss', 'imu_delay', 'gyro_scale')
+IMU_FAULTS = ('imu_loss', 'imu_delay', 'gyro_scale', 'gyro_bias')
+BIAS_DPS_MAX = 100                           # gyro_bias |b_dps| limit (floor biases are below 1 deg/s)
 FRAME_FAULTS = ('enc_loss',) + IMU_FAULTS + ('ibus_loss',)   # change bytes of the frame (FramePatcher)
 BODY_FAULTS = ('body_drag', 'load_dist')                  # a force on the body, f_ext of _traction_step (s14)
 PLANT_FAULTS = ('wheel_jam', 'batt_sag', 'mu_time', 'mu_zone') + BODY_FAULTS   # change the plant (fault_plant.py)
@@ -276,6 +286,12 @@ def check(rows: Sequence[Row], run_ms: Optional[int], imu_source: Optional[str],
             s = r.p('s')
             if not (-1.0 <= s <= 1.0) or s == 0.0:
                 raise ScheduleError(f'{where}: s must be in [-1, 1], not 0')
+        if r.fault == 'gyro_bias':
+            b = r.p('b_dps')
+            if b == 0 or abs(b) > BIAS_DPS_MAX:
+                raise ScheduleError(f'{where}: b_dps must be in [-{BIAS_DPS_MAX}, {BIAS_DPS_MAX}], not 0')
+            if bias_counts(b) == 0:
+                raise ScheduleError(f'{where}: b_dps={float(b)} is below half a step of the gz field (0.061 deg/s)')
         if r.fault in PLANT_FAULTS:
             if plant != 'traction':
                 raise ScheduleError(f'{where}: {r.fault} needs the dynamic plant on the ground with ground model '
@@ -365,6 +381,19 @@ def scale_raw(raw: int, s) -> int:
     return scale_raw_pq(raw, *scale_pq(s))
 
 
+def bias_counts(b_dps) -> int:
+    """gyro_bias: whole counts of the int16 gz field for b_dps deg/s, round half away from zero of
+    b_dps * pi / 180 / IMU_RANGES[0] * 32767 (protocol._to_int16 scale; float, the same on every run)."""
+    v = float(b_dps) * math.pi / 180.0 / IMU_RANGES[0] * 32767.0
+    n = math.floor(abs(v) + 0.5)
+    return n if v >= 0 else -n
+
+
+def bias_raw(raw: int, counts: int) -> int:
+    """gyro_bias on the int16 of the frame: raw + counts, clamped to the int16 range of protocol._to_int16."""
+    return max(-32767, min(32767, raw + counts))
+
+
 class ActiveSet:
     """Which rows are on at relative step k. advance(k) with k rising; one integer compare per step when
     nothing changes. Used by the Pi patcher and by fwsim/fault_run.py."""
@@ -386,6 +415,7 @@ class ActiveSet:
         self.delay = 0
         self.scale: Optional[Fraction] = None
         self.scale_pq: Optional[Tuple[int, int]] = None
+        self.bias = 0                                # gyro_bias counts on gz (0 = no bias row on)
         self.ibus = False                            # an ibus_loss row is on (batch 2)
         self.any = False                             # a frame (signal) row is on
         self.plant_on: Tuple[int, ...] = ()          # indices of the plant rows on, in row order (batch 2)
@@ -420,6 +450,7 @@ class ActiveSet:
 
     def _derive(self) -> None:
         self.enc_mask, self.loss, self.delay, self.scale, self.scale_pq = 0, False, 0, None, None
+        self.bias = 0
         self.ibus = False
         for i in self.on:
             r = self.rows[i]
@@ -433,6 +464,8 @@ class ActiveSet:
             elif r.fault == 'gyro_scale':
                 self.scale = r.p('s')
                 self.scale_pq = scale_pq(self.scale)
+            elif r.fault == 'gyro_bias':
+                self.bias = bias_counts(r.p('b_dps'))
             elif r.fault == 'ibus_loss':
                 self.ibus = True
         # batch 2: plant rows do not change the frame; fault_plant reads plant_on
@@ -504,6 +537,9 @@ class FramePatcher:
         if a.scale is not None:
             raw = struct.unpack_from('>h', b, OFS_IMU_GZ)[0]
             struct.pack_into('>h', b, OFS_IMU_GZ, scale_raw_pq(raw, *a.scale_pq))
+        if a.bias:
+            raw = struct.unpack_from('>h', b, OFS_IMU_GZ)[0]
+            struct.pack_into('>h', b, OFS_IMU_GZ, bias_raw(raw, a.bias))
         if a.loss:
             b[OFS_FAULT] |= FAULT_IMU_LOSS
         if a.ibus:

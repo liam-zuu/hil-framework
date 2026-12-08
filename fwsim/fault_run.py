@@ -58,6 +58,7 @@ TAIL_S = 1.0                     # setpoint 0 after the task, as s02_groupA_sim.
 # fault_tick / fault_imu mask bits: wheels 0..3, then loss, delay, scale
 M_LOSS, M_DELAY, M_SCALE = 16, 32, 64
 BENCH_ONLY = ('ibus_loss',)      # batch 2: fwsim has no RC model (design 2026-11-15 section 6, Liam 15/11 Q2)
+NOT_IN_FWSIM = ('gyro_bias',)    # CODE 09/12: bench only for now (fwsim: the gyro hook of quet_lech_gyro)
 
 
 def refuse_bench_only(rows) -> None:
@@ -65,6 +66,8 @@ def refuse_bench_only(rows) -> None:
     for r in rows:
         if r.fault in BENCH_ONLY:
             raise ScheduleError(f'{r.id!r}: {r.fault} runs on the HIL bench only (fwsim has no RC / iBUS model)')
+        if r.fault in NOT_IN_FWSIM:
+            raise ScheduleError(f'{r.id!r}: {r.fault} is not modelled in fault_run (use an imu hook in fwsim)')
 
 
 class _FwProxy:

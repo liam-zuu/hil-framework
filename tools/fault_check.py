@@ -120,6 +120,15 @@ def ref_scale(raw: int, s) -> int:
     return max(-32767, min(32767, r))
 
 
+def ref_bias(raw: int, b_dps) -> int:
+    """Reference for gyro_bias, apart from fault_schedule.bias_counts / bias_raw: the count of b_dps on the gz
+    field (Decimal ROUND_HALF_UP on the magnitude of the float value b * pi / 180 / range * 32767), added to
+    raw, int16 clamp."""
+    v = float(b_dps) * math.pi / 180.0 / IMU_RANGES[0] * 32767.0
+    m = int(Decimal(repr(abs(v))).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    return max(-32767, min(32767, raw + (m if v >= 0 else -m)))
+
+
 def window_on(row, k, t0, stop) -> bool:
     """Row injects at absolute frame k: from t0 on, before the stop step, inside [start, end) from t0."""
     if t0 is None or k < t0 or (stop is not None and k >= stop):
@@ -129,7 +138,7 @@ def window_on(row, k, t0, stop) -> bool:
 
 def expected_sent(rows, k, t0, stop, true_frames) -> bytes:
     """The frame k must be: true frame k, then enc_loss, delay (IMU bytes of true frame k - d), gyro scale,
-    loss bit, in this order; batch 2: the iBUS-off bit (protocol.CMD_IBUS_OFF, byte 20 bit 4) of an
+    gyro bias, loss bit, in this order; batch 2: the iBUS-off bit (protocol.CMD_IBUS_OFF, byte 20 bit 4) of an
     ibus_loss row, the other bits of byte 20 (SWA, IMU loss) kept."""
     b = bytearray(bytes(true_frames[k]))
     on = [r for r in rows if window_on(r, k, t0, stop)]
@@ -147,6 +156,10 @@ def expected_sent(rows, k, t0, stop, true_frames) -> bytes:
         if r.fault == 'gyro_scale':
             raw = int.from_bytes(b[OFS_IMU_GZ:OFS_IMU_GZ + 2], 'big', signed=True)
             b[OFS_IMU_GZ:OFS_IMU_GZ + 2] = ref_scale(raw, r.p('s')).to_bytes(2, 'big', signed=True)
+    for r in on:
+        if r.fault == 'gyro_bias':
+            raw = int.from_bytes(b[OFS_IMU_GZ:OFS_IMU_GZ + 2], 'big', signed=True)
+            b[OFS_IMU_GZ:OFS_IMU_GZ + 2] = ref_bias(raw, r.p('b_dps')).to_bytes(2, 'big', signed=True)
     for r in on:
         if r.fault == 'imu_loss':
             b[OFS_FAULT] |= FAULT_IMU_LOSS
