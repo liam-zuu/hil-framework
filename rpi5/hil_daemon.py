@@ -424,7 +424,7 @@ class HilDaemon:
         self.run_dir: Optional[str] = None
         self._t_stop: Optional[float] = None
         self._stop_pending = False
-        self._seen_phase = False
+        self._seen_phase: Optional[str] = None
         self._reader: Optional[threading.Thread] = None
         self._meta: dict = {}
         self._probing = False               # a probe run_hil.py is running: START is BUSY
@@ -476,29 +476,30 @@ class HilDaemon:
         one side's result with the other side's run)."""
         with self._lock:
             res = self._start_locked(index, source)
-            if res == pp.RES_BUSY:
-                # S06 T9 TS-15 (THESIS 07/12): the refused START / RESET DUT while a PC run holds the bench is
-                # the controlled error of the T2 run with the panel; this line (daemon log) is its evidence
-                name = self.tests[index][0] if 0 <= index < len(self.tests) else str(index)
-                print(f"#start_refused,wall={_dt.datetime.now().astimezone().isoformat(timespec='seconds')},"
-                      f"t_mono_us={time.monotonic_ns() // 1000},index={index},name={name},source={source},"
-                      f"reason={self._busy_reason() or 'state ' + str(self.state)}", flush=True)
             return res, self.run_no
+
+    def _refuse_start(self, index: int, source: str, reason: str) -> int:
+        # TS-15: log the decision under the lock, without polling the bench again.
+        name = self.tests[index][0] if 0 <= index < len(self.tests) else str(index)
+        print(f"#start_refused,wall={_dt.datetime.now().astimezone().isoformat(timespec='seconds')},"
+              f"t_mono_us={time.monotonic_ns() // 1000},index={index},name={name},source={source},"
+              f"reason={reason}", flush=True)
+        return pp.RES_BUSY
 
     def _start_locked(self, index: int, source: str) -> int:
         if not 0 <= index < len(self.tests):
-            return pp.RES_BUSY if self.state in pp.ST_ACTIVE else pp.RES_BAD_PROFILE
+            return self._refuse_start(index, source, 'run') if self.state in pp.ST_ACTIVE else pp.RES_BAD_PROFILE
         reason = self._busy_reason()
         if reason:
             if index == self.reset_index:
                 self.note = 'DUT reset skipped: ' + reason
                 self._note_at = self.clock()
-            return pp.RES_BUSY
+            return self._refuse_start(index, source, reason)
         if index == self.reset_index:
             self._note_at = self.clock()
             return self._reset_dut()
         if source == 'web' and not self.h7_ok:
-            return pp.RES_BUSY                     # Sol WEB-2: as the panel, START of a test needs the H7
+            return self._refuse_start(index, source, 'H7')
         try:
             run_no = pp.next_run_no(self.run_no)
         except OverflowError:                  # no number left: refuse, change nothing
@@ -507,7 +508,7 @@ class HilDaemon:
             # One bounded exchange in START so its ACK can report a refusal before spawning.
             self._apply_ack(_query_dut(self.dut_ip))
             if self.busy_check(None):          # a PC run could have started during the exchange
-                return pp.RES_BUSY
+                return self._refuse_start(index, source, 'PC')
         if self.sha_state in (pp.SHA_DIRTY, pp.SHA_MISMATCH):
             return pp.RES_BAD_PROFILE          # panel: START: BAD TEST, firmware reason in EXTRA
         name, args = self.tests[index]
@@ -523,7 +524,7 @@ class HilDaemon:
         # it carried no information
         self.quality = 0
         self.loop_us = self.overruns = None
-        self._t_stop, self._stop_pending, self._seen_phase = None, False, False
+        self._t_stop, self._stop_pending, self._seen_phase = None, False, None
         self._fw_error = self.note = ''
         self._fault_rows, self._run_ns = (), None
         self.run_dir, self._meta = None, {}
@@ -722,7 +723,9 @@ class HilDaemon:
         if self._t_stop is not None:
             return pp.RES_OK                       # STOP again: the existing timer escalates
         self._t_stop = self.clock()
-        self._send_stop_udp(source or self.run_source or 'panel')
+        if self.stop_udp and 'stop_request_us' not in self._meta:
+            self._meta.update(stop_request_us=time.monotonic_ns() // 1000,
+                              stop_reason=source or self.run_source or 'panel', stop_udp=[])
         try:
             threading.Thread(target=self._escalate, args=(self.proc,), name='stop-escalate', daemon=True).start()
         except RuntimeError:                       # Sol WEB-4: no thread left: still send STOP now,
@@ -980,8 +983,7 @@ class HilDaemon:
         return pp.RES_OK
 
     def _send_stop_udp(self, reason: str) -> None:
-        """Lock held, first STOP of a run: 'STOP <reason>' to --stop-udp, the first copy now (before the SIGINT),
-        the others from a thread; each recorded in meta.json 'stop_udp' (t_mono_us before sendto, sent, err)."""
+        """Lock held. The plant has published STOPPING after its first zero transfer."""
         if self.stop_udp is None:
             return
         text = f'STOP {reason}'
@@ -1011,9 +1013,11 @@ class HilDaemon:
         for _ in range(STOP_UDP_COPIES - 1):
             time.sleep(STOP_UDP_GAP_S)
             with self._lock:
+                if (self._meta.get('stop_udp') is not rec or self._seen_phase != 'STOPPING'
+                        or self.proc is None or self.proc.poll() is not None):
+                    return
                 self._udp_copy(text, rec)
-                if self.run_dir is not None and self._meta.get('stop_udp') is rec:
-                    self._write_meta()
+                self._write_meta()
 
     def _escalate(self, proc) -> None:
         """Timer thread from the first STOP (PPI-1): soft STOP may not end the run (child hung,
@@ -1140,11 +1144,18 @@ class HilDaemon:
         snapshot or acc (summary, miso, last). The single parser used by the reader and the tests."""
         m = _RE_PHASE.search(line)
         if m:
-            self._seen_phase = True
+            self._seen_phase = m.group(1)
             if self._stop_pending:
                 self._stop_pending = False
                 self._signal(self.proc, 0)
             st = _PHASE_ST[m.group(1)]
+            if m.group(1) == 'STOPPING' and 'stop_request_us' in self._meta and 'plant_zero_us' not in self._meta:
+                # hil_node.rt_poll publishes the previous step's phase: the first STOPPING
+                # SPI transfer (VALID|NEW, setpoint zero) has completed before this report.
+                zero_us = int(m.group(2)) // 1000
+                if self._meta['stop_request_us'] <= zero_us and self.proc.poll() is None:
+                    self._meta['plant_zero_us'] = zero_us
+                    self._send_stop_udp(self._meta['stop_reason'])
             self._run_ns = int(m.group(2)) if st == pp.ST_RUN else None
             if st != self.state:
                 self._enter(st)

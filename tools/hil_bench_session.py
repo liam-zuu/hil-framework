@@ -83,6 +83,11 @@ cần `--esp32-ip`, `--expect-esp32`, không `--no-logger`. Mọi lượt có lo
 (|az| > 15 m/s², |gz| > 6 rad/s) làm lượt không sạch (run05 c9c: 147 dòng mà trước đây vẫn báo SẠCH; 64 phiên
 CLOSED_LOOP sạch tới 01/12: |gz| lớn nhất 2,8 rad/s, |az| 9,81).
 
+Không cổng H7 (Liam 08/12 ở CODE_S06: "gọi devin sửa đi"; S6T9-R3-1, S6HD-R3-4): --h7-port none cho lượt CB5 gộp
+T2 có panel (H7 nguồn buck, đã rút ST-Link): không mở cổng H7, không có h7_*.txt; --expect-h7 không kiểm được
+trong phiên nên không chờ #fw; session.json ghi h7_port null và h7_check "H7 kiểm trước lượt: …", không ghi h7_fw
+(không giả đạt); lượt không chấm dòng H7. Mặc định (COM3) như cũ.
+
 Usage:
   python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --esp-port none --boot \
       --esp32-ip 192.168.1.181 --expect-esp32 f8bd538 --run k1='--test A-K1'
@@ -126,6 +131,7 @@ ESP_BAD = ('POWERON', 'IMU_INIT_FAIL', 'IMU FAIL STATE')
 # hit by an SPI4 1-bit slip, on the box 5 V 0 / 15 873). --esp-port none: no COM port, the DUT is reset by the Pi
 # GPIO27 wire (W32, open drain, hil_daemon.reset_panel), its id and state come from the WiFi log of each run
 NO_PORT = 'none'
+H7_BEFORE = 'H7 kiểm trước lượt'
 DUT_RESET_GPIO = 27                  # W32: Pi GPIO27 -> DUT EN (CODE_S06 run04 c2b, c2c, c8: 10/10 resets)
 DUT_RESET_LOW_S = 0.2                # as run04 c2b, c2c, c8
 DUT_RESET_OK = 'gpio27_reset done'
@@ -577,7 +583,7 @@ def logger_info(summary):
 
 
 class NoSerial:
-    """--esp-port none: no ESP32 port is opened; no lines."""
+    """--esp-port none / --h7-port none: no serial port is opened; no lines."""
     port = None
 
     def start(self):
@@ -1117,6 +1123,7 @@ def bench(a):
         print(ex)
         return 2, []
     no_port = str(a.esp_port).lower() == NO_PORT
+    no_h7 = str(a.h7_port).lower() == NO_PORT
     if no_port and not (a.esp32_ip and a.expect_esp32 and not a.no_logger):
         # without the port the ESP32 is seen only through its WiFi log: the logger source, the firmware id and
         # the state checks (imu_init, motor_on) all need it
@@ -1126,6 +1133,9 @@ def bench(a):
     os.makedirs(os.path.join(a.out, 'frames'), exist_ok=True)
     sess = dict(started=datetime.datetime.now().isoformat(timespec='seconds'), host=a.host, pi_dir=a.pi_dir,
                 runs=[], argv=sys.argv, esp_port=None if no_port else a.esp_port)
+    if no_h7:
+        sess.update(h7_port=None, h7_check=f'{H7_BEFORE}: không mở cổng H7 (--h7-port none), phiên này không đọc #fw H7'
+                    + (f'; --expect-h7 {a.expect_h7} không kiểm ở đây' if a.expect_h7 else ''))
     rc, txt = ssh(a.host, 'cd ~/hil-framework && git status -sb | head -1 && git log -1 --format=%H', 30)
     if rc != 0:
         print(f'SSH tới Pi lỗi: {txt.strip()}')
@@ -1136,7 +1146,7 @@ def bench(a):
         print('DỪNG: trên Pi còn tiến trình của lần trước, dừng tay rồi chạy lại:\n  ' + '\n  '.join(left))
         return 2, []
     try:
-        h7 = SerialLog(a.h7_port, os.path.join(a.out, f'h7_{a.h7_port}.txt'))
+        h7 = NoSerial() if no_h7 else SerialLog(a.h7_port, os.path.join(a.out, f'h7_{a.h7_port}.txt'))
         esp = NoSerial() if no_port else SerialLog(a.esp_port, os.path.join(a.out, f'esp32_{a.esp_port}.txt'))
     except Exception as ex:                          # serial.SerialException, OSError
         print(f'không mở được cổng serial: {ex}')
@@ -1198,7 +1208,7 @@ def bench(a):
                 # has no I8 (or the Pi sent SWA on): stop before any run
                 print('DỪNG: ESP32 bật motor lúc --boot (H7 chưa có I8, hoặc Pi gửi SWA bật)')
                 return 2, []
-        if a.expect_h7:
+        if a.expect_h7 and not no_h7:
             # #fw H7 (Liam 09/11, CODE): the H7 prints its id at boot and every 10 s; wait for one line
             # before the first run, then the same rules as --expect-esp32
             t_w = time.time()
@@ -1210,6 +1220,8 @@ def bench(a):
             if bad:
                 print('DỪNG: ' + bad.replace('ESP32', 'H7'))
                 return 2, []
+        elif no_h7:
+            print(sess['h7_check'])
         for name, args, stop in plan:
             stop_rec = dict(kind=stop[0], after_s=stop[1]) if stop else None
             timer = _stop_later(a, name, stop[0], stop[1], stop_rec) if stop else None
@@ -1338,7 +1350,8 @@ def bench(a):
                 if code == 2:
                     break
                 continue
-            r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), None if no_port else esp.since(t0, t1 + 1.0),
+            r = analyze_run(a.out, name, None if no_h7 else h7.since(t0, t1 + 1.0),
+                            None if no_port else esp.since(t0, t1 + 1.0),
                             s06=name in s06, wifi_esp=no_port,
                             **({'logger_first': True} if s06.get(name, {}).get('logger_first') else {}))
             r['ssh_exit'] = rc
@@ -1475,7 +1488,9 @@ def main(argv=None):
     ap.add_argument('--out', required=True, help='thư mục lượt, ví dụ 05_DATA/results/CLOSED_LOOP/<ngày>_runNN')
     ap.add_argument('--host', default='liam-zuu@192.168.1.76')
     ap.add_argument('--pi-dir', default='~/bench', help="thư mục trên Pi (để trong nháy đơn: '~/run14')")
-    ap.add_argument('--h7-port', default='COM3')
+    ap.add_argument('--h7-port', default='COM3',
+                    help=f'cổng H7; "{NO_PORT}": không mở cổng H7 (CB5: H7 nguồn buck, đã rút ST-Link); '
+                         '--expect-h7 khi đó không kiểm trong phiên, session.json ghi h7_check "H7 kiểm trước lượt"')
     ap.add_argument('--esp-port', default='COM5',
                     help=f'cổng ESP32 DUT; "{NO_PORT}": không mở cổng (DUT nguồn 5V vỏ, không USB; reset bằng Pi '
                          f'GPIO{DUT_RESET_GPIO}, kiểm #fw/imu_init/motor_on qua log WiFi), cần --esp32-ip, --expect-esp32')

@@ -1,12 +1,16 @@
 """step_log.py (S06 T2 per-step timestamps, shared ring) and its use in hil_node.py."""
+import hashlib
 import multiprocessing as mp
+import os
+import sys
 import time
 
 import numpy as np
 
-from hil_node import HILConfig, HILNode
-from plant_interface import MockPlant
-from step_log import StepLog, StepLogCSV, READ_LAG, N_HEAD, SLOT, C_COMMIT
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from hil_node import HILConfig, HILNode                    # noqa: E402
+from plant_interface import MockPlant                      # noqa: E402
+from step_log import StepLog, StepLogCSV, READ_LAG, N_HEAD, SLOT, C_COMMIT  # noqa: E402
 
 
 def _fill(log, steps):
@@ -70,6 +74,15 @@ def test_across_processes(tmp_path):
     assert meta['rows'] == 3000 and meta['overflow'] == 0 and meta['lost_or_torn'] == 0
     a = np.genfromtxt(tmp_path / 's.csv', delimiter=',', names=True)
     assert list(a['step'].astype(int)) == list(range(3000))
+
+
+def test_r3_2_close_records_the_sha256_of_the_csv(tmp_path):
+    # S6T9-R3-2: the digest in the run meta binds the CSV bytes run_hil.py wrote.
+    log = StepLog(n_slots=64)
+    _fill(log, range(10))
+    meta = StepLogCSV(log, str(tmp_path / 's.csv')).close()
+    assert meta['csv_sha256'] == hashlib.sha256((tmp_path / 's.csv').read_bytes()).hexdigest()
+    assert meta['rows'] == 10
 
 
 def test_hil_node_logs_every_step_and_schedules_from_run(tmp_path):

@@ -1,11 +1,12 @@
 """S06 T9 (spec S06 line 135, Z17; CODE 04/12 local_6051a2db): hil_daemon --stop-udp sends 'STOP <reason>' to the
-DUT (s06_load, port 5011) at the first STOP of a run, before the SIGINT to run_hil.py, and records every copy in
+DUT (s06_load, port 5011) after run_hil.py reports STOPPING, and records every copy in
 meta.json 'stop_udp' (t_mono_us = time.monotonic_ns() // 1000 before sendto, the clock of tools/s06_logger.py).
 run_hil.py is tests/fake_run_hil.py as in test_hil_daemon.py."""
 import json
 import os
 import socket
 import sys
+import threading
 import time
 
 import pytest
@@ -50,7 +51,8 @@ def run_env(monkeypatch):
     monkeypatch.setenv('FAKE_RUN_S', '30')
 
 
-def test_first_stop_sends_udp_before_the_sigint_and_records_every_copy(tmp_path, run_env):
+def test_s6t9_2_stop_waits_for_plant_zero_and_records_every_copy(tmp_path, run_env, monkeypatch):
+    monkeypatch.setattr(hd, 'STOP_UDP_GAP_S', 0.005)  # the fake plant spends only 50 ms in STOPPING
     calls = []
     d = make(tmp_path, calls, stop_udp='10.0.0.2', udp_sendto=lambda b, a: calls.append(('udp', b, a)))
     d.start(0)
@@ -59,13 +61,17 @@ def test_first_stop_sends_udp_before_the_sigint_and_records_every_copy(tmp_path,
     assert d.stop() == pp.RES_OK and d.stop() == pp.RES_OK               # STOP again: no new copies
     wait_state(d, (pp.ST_END,))
     time.sleep(hd.STOP_UDP_GAP_S * hd.STOP_UDP_COPIES + 0.2)
-    assert calls[0] == ('udp', b'STOP panel', ('10.0.0.2', hd.S06_CMD_PORT)) and calls[1] == ('signal', 0)
-    assert sum(1 for c in calls if c[0] == 'udp') == hd.STOP_UDP_COPIES
+    assert calls[0] == ('signal', 0) and calls[1] == ('udp', b'STOP panel', ('10.0.0.2', hd.S06_CMD_PORT))
     rec = meta(d)['stop_udp']
-    assert [r['text'] for r in rec] == ['STOP panel'] * hd.STOP_UDP_COPIES
+    assert 1 <= len(rec) <= hd.STOP_UDP_COPIES
+    assert len(rec) == sum(1 for c in calls if c[0] == 'udp')
+    assert [r['text'] for r in rec] == ['STOP panel'] * len(rec)
     assert all(r['sent'] is True and r['to'] == '10.0.0.2:5011' for r in rec)
     t = [r['t_mono_us'] for r in rec]
-    assert t_before <= t[0] and t == sorted(t) and t[1] - t[0] >= hd.STOP_UDP_GAP_S * 1e6 * 0.9
+    log = (tmp_path / meta(d)['run_id'] / 'run_hil.log').read_text(encoding='utf-8')
+    zero_us = int(log.split('#phase,STOPPING,t_ns=')[1].splitlines()[0]) // 1000
+    assert t_before <= meta(d)['stop_request_us'] <= zero_us == meta(d)['plant_zero_us'] <= t[0]
+    assert t == sorted(t)
     assert meta(d)['outcome'] == 'user_stop'
 
 
@@ -119,7 +125,42 @@ def test_shutdown_stop_says_shutdown(tmp_path, run_env):
     d.start(0)
     wait_state(d, (pp.ST_RUN,))
     assert d.shutdown()
-    assert calls[0] == ('udp', b'STOP shutdown', ('10.0.0.2', hd.S06_CMD_PORT))
+    assert ('udp', b'STOP shutdown', ('10.0.0.2', hd.S06_CMD_PORT)) in calls
+
+
+@pytest.mark.parametrize('next_run', [False, True])
+def test_s6t9_8_retry_wakes_after_run_closed_or_replaced(tmp_path, run_env, monkeypatch, next_run):
+    calls = []
+    d = make(tmp_path, calls, stop_udp='10.0.0.2', udp_sendto=lambda b, a: calls.append(('udp', b)))
+    asleep, wake, finished = threading.Event(), threading.Event(), threading.Event()
+    retry = d._udp_more
+
+    def delayed(text, rec):
+        asleep.set()
+        wake.wait(10)
+        try:
+            retry(text, rec)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(d, '_udp_more', delayed)
+    try:
+        assert d.start(0) == pp.RES_OK
+        wait_state(d, (pp.ST_RUN,))
+        assert d.stop() == pp.RES_OK and asleep.wait(5)
+        wait_state(d, (pp.ST_END,))
+        if next_run:
+            deadline = time.monotonic() + 5
+            while d.snapshot().check_code == pp.CHK_RUNNING and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert d.start(0) == pp.RES_OK
+            wait_state(d, (pp.ST_RUN,))
+        wake.set()
+        assert finished.wait(5)
+        assert [c for c in calls if c[0] == 'udp'] == [('udp', b'STOP panel')]
+    finally:
+        wake.set()
+        d.shutdown()
 
 
 @pytest.mark.parametrize('text, want', [('10.0.0.2', ('10.0.0.2', 5011)), ('192.168.1.181:6000', ('192.168.1.181', 6000))])
