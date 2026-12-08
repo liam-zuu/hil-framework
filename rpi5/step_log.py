@@ -22,6 +22,7 @@ READ_LAG ms after its commit.
 """
 from __future__ import annotations
 
+import hashlib
 import multiprocessing as mp
 import time
 from typing import List, Optional, Tuple
@@ -101,10 +102,11 @@ def format_row(row, period_ns: int = 1_000_000) -> str:
 
 
 class StepLogCSV:
-    """Reader side: drain the ring into a CSV file and keep the counts for the run meta."""
+    """Reader side: drain the ring into a CSV file and keep the counts for the run meta.
+    close() also records the SHA-256 of the CSV it wrote (S6T9-R3-2)."""
 
     def __init__(self, log: StepLog, path: str, period_ns: int = 1_000_000):
-        self.log, self.period_ns = log, period_ns
+        self.log, self.path, self.period_ns = log, path, period_ns
         self.f = open(path, 'w', newline='\n')
         self.f.write(CSV_HEADER + '\n')
         self.rows = 0
@@ -123,9 +125,13 @@ class StepLogCSV:
     def close(self) -> dict:
         self.drain(final=True)
         self.f.close()
+        h = hashlib.sha256()
+        with open(self.path, 'rb') as f:
+            for b in iter(lambda: f.read(1 << 20), b''):
+                h.update(b)
         c = self.log.counters()
         info = time.get_clock_info('monotonic')
         return dict(rows=self.rows, lost_or_torn=self.lost, overflow=c['overflow'],
                     steps_written=c['written_next'], first_step=self.first_step,
                     monotonic_resolution_s=info.resolution, monotonic_impl=info.implementation,
-                    ring_slots=self.log.n, read_lag_steps=READ_LAG)
+                    ring_slots=self.log.n, read_lag_steps=READ_LAG, csv_sha256=h.hexdigest())

@@ -40,8 +40,8 @@ Two commands, exit codes 0 pass, 1 fail, 2 input error, 3 inconclusive (CB1/CB2)
       [t_rx(#run_start) + 10 s, t_rx(#run_start) + 610 s] (wall time mapped to the Pi clock by capture.yaml
       started_wall / t0_rx_us, accounting for the resolution of both wall times). A refusal uses its daemon
       monotonic time. For a PC copy, keep pi/<run>_esp and session.json in the bench session layout, and the
-      step CSV with its run_hil.py .json. H2 uses the same start and extends to the first Pi STOP + 1 s,
-      including when the logger reports no_run_end. START precedes H2.
+      step CSV with its run_hil.py .json carrying a csv_sha256 that matches the CSV. H2 uses the same start and
+      extends to the first Pi STOP + 1 s, including when the logger reports no_run_end. START precedes H2.
       Output DIR/t9_bang.json.
 
 Limit (V10): the T2 part shows only "no missed deadline seen in 10 minutes with the panel" (spec line 135).
@@ -324,7 +324,11 @@ def t2_capture(capture):
 
 def check_step_identity(path, capture):
     """Match the run_hil outputs to the named logger capture, on the Pi or in a copied bench session."""
-    argv = _load_json(path + '.json').get('argv')
+    meta = _load_json(path + '.json')
+    if meta.get('csv_sha256') != t2.file_sha256(path):
+        raise InputError(f'{path}: content differs from csv_sha256 of {path}.json (CSV of another run, or a '
+                         'step log written before run_hil.py recorded the digest)')
+    argv = meta.get('argv')
     if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv)
             or PurePosixPath(argv[0]).name != 'run_hil.py'):
         raise InputError(f'{path}.json: expected run_hil.py argv')
@@ -366,19 +370,29 @@ def check_step_identity(path, capture):
         raise InputError(f'{path}: run_hil.py outputs differ from bench run {name} in {capture}')
 
 
-def esp_coverage(capture, marks):
+def esp_coverage(capture, marks, stop):
     """§4.3(3): use source time for DATA coverage and Pi receive time for the 610 s duration."""
     path = os.path.join(capture, 'esp32_data.txt')
     data, _, malformed, _ = esp.parse_data(read_events(path))
-    rs, end = marks['run_start'], marks['run_end']
-    lo, hi = int(rs['kv']['first_data_seq']), int(end['kv']['last_data_seq'])
-    ts = [int(rs['kv']['timestamp_us']), *(r['ts'] for r in data if lo <= r['seq'] <= hi),
-          int(end['kv']['timestamp_us'])]
+    rs = marks['run_start']
+    lo = int(rs['kv']['first_data_seq'])
+    if 'run_end' in marks:
+        end = marks['run_end']
+        hi = int(end['kv']['last_data_seq'])
+        ts = [int(rs['kv']['timestamp_us']), *(r['ts'] for r in data if lo <= r['seq'] <= hi),
+              int(end['kv']['timestamp_us'])]
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        duration = end['t_rx'] - rs['t_rx']
+        return dict(duration_rx_us=duration, max_gap_us=max(gaps), data_rows=len(ts) - 2,
+                    ok=(not malformed and len(ts) > 2 and min(gaps) >= 0 and max(gaps) <= esp.DATA_GAP_US
+                        and 610_000_000 <= duration <= 610_000_000 + esp.T9_ACK_US))
+    # S6T9-R3-3: without #run_end the coverage law reaches the Pi STOP command (§4.3 V2-1); a loss already
+    # seen there stays a failure, only a clean partial prefix is inconclusive.
+    ts = [int(rs['kv']['timestamp_us']), *(r['ts'] for r in data if r['seq'] >= lo and r['t_rx'] <= stop)]
     gaps = [b - a for a, b in zip(ts, ts[1:])]
-    duration = end['t_rx'] - rs['t_rx']
-    return dict(duration_rx_us=duration, max_gap_us=max(gaps), data_rows=len(ts) - 2,
-                ok=(not malformed and len(ts) > 2 and min(gaps) >= 0 and max(gaps) <= esp.DATA_GAP_US
-                    and 610_000_000 <= duration <= 610_000_000 + esp.T9_ACK_US))
+    bad = bool(malformed) or any(g < 0 or g > esp.DATA_GAP_US for g in gaps)
+    return dict(max_gap_us=max(gaps) if gaps else None, data_rows=len(ts) - 1,
+                ok=False if bad else None, why='missing #run_end (§4.3)')
 
 
 def view_counts(rows, cap, window):
@@ -430,12 +444,13 @@ def score_t2(rows, cap, marks, window, stop, args):
     h2_window = (window[0], stop + 1_000_000)
     check_step_identity(args.steps_t2, args.capture_t2)
     h2 = t2.check_run(args.steps_t2, window_us=h2_window)
-    if 'run_end' in marks:
-        cover = esp_coverage(args.capture_t2, marks)
-        if not cover['ok']:
-            failures.append('T2: ESP32 duration or DATA coverage (§4.3)')
-    else:
-        cover = dict(ok=None, why='missing #run_end (§4.3)')
+    cover = esp_coverage(args.capture_t2, marks, stop)
+    cover['loss_counters'] = lost = marks['_losses']      # #run_end / #run_stats counters > 0 (s06_stream.run_marks)
+    if cover['ok'] is False:
+        failures.append('T2: ESP32 duration or DATA coverage (§4.3)')
+    if lost:
+        failures.append('T2: ESP32 loss counters (Z19): ' + ', '.join(lost))
+    if cover['ok'] is None:
         uncertain.append('khong_du_dieu_kien')
     if h2['status'] in ('fail', 'fail_data_loss'):
         failures.append('T2 H2: ' + h2['status'])

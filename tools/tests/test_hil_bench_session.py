@@ -1218,6 +1218,75 @@ def test_no_port_boot_resets_by_gpio27_and_opens_no_esp32_port(tmp_path, monkeyp
     assert opened == ['COM3', 'COM3'] and 'reset_panel(gpio=27, low_s=0.2)' in cmds[0] and 'wait $P' in cmds[0]
 
 
+def test_r3_1_h7_port_none_t2p_session_is_what_t9_reads(tmp_path, monkeypatch):
+    # S6T9-R3-1: the T2 panel run after the ST-Link is unplugged still goes through bench(), and the files it
+    # leaves are the files the T9 scorer ties together.
+    import hashlib
+    import json
+    import shlex
+
+    opened = []
+
+    class Ports(_FakeSerial):
+        def __init__(self, port, path):
+            opened.append(port)
+            super().__init__(port, path)
+
+    pi = '/home/liam-zuu/s06_x/T2p'
+    args = (f'--load-schedule /home/liam-zuu/s06_x/S06_load.csv --step-log {pi}/steps.csv --steps 625000 '
+            '--enc-ripple off')
+    reply = lambda c: (0, '## HEAD\nabc') if 'git' in c else (0, 'logger_exit=0')  # noqa: E731
+    a, calls, _ = _bench_env(monkeypatch, tmp_path, reply, out='T2p', pi_dir=pi, host='liam-zuu@pi',
+                             h7_port='none', esp_port='none', esp32_ip='192.168.1.181', expect_esp32='4b63f13',
+                             expect_h7='5ccbd4a', no_logger=False, run=[f'T2p={args}'],
+                             s06=['T2p=heavy,610,no-auto-end'], s06_serial='/dev/ttyX', gain_query=False)
+    monkeypatch.setattr(hb, 'SerialLog', Ports)
+    monkeypatch.setattr(hb, 'scp', lambda *x, **k: 0)
+    hb.bench(a)
+
+    assert opened == []
+    run_cmds = [c for c in calls if 'run_hil.py' in c and 's06_logger.py' in c]
+    assert len(run_cmds) == 1
+    run = run_cmds[0]
+    assert '--no-auto-end' in run and '--serial /dev/ttyX' in run
+    s = json.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
+    assert s['h7_port'] is None
+    assert s['h7_check'].startswith('H7 kiểm trước lượt') and '5ccbd4a' in s['h7_check']
+    assert 'h7_fw' not in s and s['h7_fw_all'] == []
+    assert not [p for p in os.listdir(a.out) if p.startswith('h7_') and p.endswith('.txt')]
+
+    import s06_t9_check as t9
+    argv = ['run_hil.py', *shlex.split(run.split('python3 run_hil.py ', 1)[1].split(' & H=$!', 1)[0])]
+    cap_dir = os.path.join(a.out, 'pi', 'T2p_esp')
+    os.makedirs(cap_dir, exist_ok=True)
+    steps_csv = os.path.join(a.out, 'pi', 'steps.csv')
+    csv_bytes = b'step,t_sched_us,t_start_us,t_done_us,t_end_us,miss\n0,1000,1001,1100,1101,0\n'
+    with open(steps_csv, 'wb') as f:
+        f.write(csv_bytes)
+    with open(steps_csv + '.json', 'w', encoding='utf-8') as f:
+        json.dump(dict(argv=argv, csv_sha256=hashlib.sha256(csv_bytes).hexdigest()), f)
+    t9.check_step_identity(str(steps_csv), str(cap_dir))
+
+
+def test_h7_port_default_still_opens_com_and_checks_fw(tmp_path, monkeypatch):
+    import json
+    opened = []
+
+    class Ports(_FakeSerial):
+        def __init__(self, port, path):
+            opened.append(port)
+            super().__init__(port, path)
+
+    a, _, _ = _bench_env(monkeypatch, tmp_path, run=['x=--test A-L1'], expect_h7='45ec4cd')
+    monkeypatch.setattr(hb, 'SerialLog', Ports)
+    _FakeSerial.lines = {'COM3': [(50.0, H7_FW)]}
+    hb.bench(a)
+    assert opened[0] == 'COM3'
+    s = json.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
+    assert 'h7_port' not in s and 'h7_check' not in s
+    assert s['h7_fw'] == [dict(sha='45ec4cd0aaaa', dirty=0, env='Debug')]
+
+
 def test_no_port_session_judged_again_from_the_wifi_log(tmp_path, monkeypatch):
     import json as _j
     out = tmp_path / 'o'

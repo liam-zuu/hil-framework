@@ -3,6 +3,7 @@ capture S06/2026-12-03_thu_T6b (s06_load 4b63f13: '#run_start,run=1,...', '#run_
 Run: python -m pytest tools/tests/test_s06_t9_check.py -q"""
 import csv
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 import sys
@@ -201,7 +202,8 @@ def _step_log(path, late_us=(), last_us=STOP+1_001_000, pi_dir=PI_DIR):
     argv = ['run_hil.py', '--step-log', f'{pi_dir}/{path.name}', '--steps', '625000',
             '--marker', '10hz', '--frame-log', f'{pi_dir}/T2p_frames.npz']
     path.with_suffix('.csv.json').write_text(json.dumps(dict(rows=n, first_step=0, steps_written=n,
-                                                             overflow=0, lost_or_torn=0, argv=argv)))
+                                                             overflow=0, lost_or_torn=0, argv=argv,
+                                                             csv_sha256=hashlib.sha256(path.read_bytes()).hexdigest())))
     return path
 
 
@@ -265,6 +267,24 @@ def test_r2_1_step_log_from_another_session_with_same_uptime(tmp_path, steps, ca
     assert '#ket_qua' not in capsys.readouterr().out
 
 
+def test_r3_2_csv_of_another_run_beside_this_runs_json(tmp_path, steps, capsys):
+    # S6T9-R3-2: a clean CSV of another run beside this run's .json is a mix-up (input error), not a scored run.
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    own = _step_log(tmp_path / 'pi/steps.csv', (STOP + 500_000,))
+    own_bytes = own.read_bytes()
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', own) == 1
+    capsys.readouterr()
+    own.write_bytes(steps.read_bytes())            # the clean CSV of another run, this run's .json unchanged
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', own, out='swapped') == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+    own.write_bytes(own_bytes)
+    meta_path = own.with_suffix('.csv.json')
+    meta = json.loads(meta_path.read_text())
+    del meta['csv_sha256']                         # a step log written before run_hil.py recorded the digest
+    meta_path.write_text(json.dumps(meta))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', own, out='no_digest') == 2
+
+
 @pytest.mark.parametrize('miss, code', [(False, 3), (True, 1)])
 def test_r2_2_no_run_end_still_scores_h2(tmp_path, steps, miss, code, capsys):
     rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
@@ -279,6 +299,38 @@ def test_r2_2_no_run_end_still_scores_h2(tmp_path, steps, miss, code, capsys):
     assert res['t2']['h2']['misses'] == int(miss)
     expected = '#ket_qua,ma=1' if miss else '#ket_qua,ma=3,ly_do=khong_du_dieu_kien'
     assert capsys.readouterr().out.splitlines()[-1] == expected
+
+
+@pytest.mark.parametrize('gap, stats', [(True, False), (False, True), (True, True)])
+def test_r3_3_no_run_end_keeps_the_loss_seen(tmp_path, steps, gap, stats, capsys):
+    # S6T9-R3-3: without #run_end a loss already observed before the Pi STOP stays a failure (Z19).
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    path = cap / 'capture.yaml'
+    y = yaml.safe_load(path.read_text())
+    y.update(result='no_run_end', run_end=dict(t_rx_us=None, line=''))
+    path.write_text(yaml.safe_dump(y))
+    events = f"{RS_RX}\t{y['run_start']['line']}\n"
+    if stats:
+        events += (f"{STOP + 900_000}\t#run_stats,run=7,enc_reads_run=610000,log_send_err_run=2,"
+                   "qseq=50000\n")
+    (cap / 'esp32_events.txt').write_text(events)
+    if gap:
+        data = cap / 'esp32_data.txt'
+        lines = data.read_text().splitlines(keepends=True)
+        del lines[30_001:30_003]                   # two adjacent 10 ms DATA rows: a 30 ms hole
+        data.write_text(''.join(lines))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
+    res = json.loads((tmp_path / 'out/t9_bang.json').read_text(encoding='utf-8'))
+    assert res['t2']['h2']['misses'] == 0
+    assert capsys.readouterr().out.splitlines()[-1] == '#ket_qua,ma=1'
+
+
+def test_r3_3_loss_counter_fails_with_run_end_too(tmp_path, steps):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    ev = cap / 'esp32_events.txt'
+    ev.write_text(ev.read_text() + (f"{STOP + 900_000}\t#run_stats,run=7,enc_reads_run=610000,"
+                                    "log_send_err_run=2,qseq=50000\n"))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
 
 
 def test_r2_3_stop_retry_after_run_end_rx(tmp_path, steps):
