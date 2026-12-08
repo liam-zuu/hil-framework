@@ -80,6 +80,31 @@ DEMO_NAMES = ('DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO', 'DEMO-IBUS'
 DEMO_NEEDS_IBUS_H7 = ('DEMO-IBUS',)
 # run_hil.py --mock refuses the others (IMU source, traction plant needed: Sol PDS-10, 28/11)
 DEMO_MOCK = ('DEMO-ENC',)
+# The fault cases of spec S07 v6 on the panel (Liam 08/12 at CODE: "mấy cái lỗi mới, mở lại phiên PANEL để nó
+# đưa hết lên PANEL luôn nhé"): the schedule files of S07 byte for byte (panel_faults/s07/, sources and
+# SHA-256 in its README.md), on the S07 task and with the run_hil.py options of the S07 bench runs (luật chung 7,
+# repeat j = 0: --seed 0). A panel run stays a demo run (L79): no thesis numbers; campaign or P2 build is
+# whatever is flashed on the DUT.
+S07_OPTS = ('--seed', '0', '--imu-noise', '20', '--ground', 'traction', '--mu', '0.436', '--swa', 'arm')
+_S07_SPEEDS = ('F02', 'F05', 'F08')
+S07_TESTS = (                                    # (name on the panel, task, schedule file in panel_faults/s07/)
+    ('S07-P1-ENC-FL', 'A-W1', 'p1_enc_FL.csv'),                  # P1: A-W1, window [3000, 5000) ms
+    ('S07-P1-IMU-LOSS', 'A-W1', 'p1_imu_loss.csv'),
+    ('S07-P1-IMU-D100', 'A-W1', 'p1_imu_delay100.csv'),
+    ('S07-P1-GYRO-005', 'A-W1', 'p1_gyro_s005.csv'),
+    ('S07-P1-GYRO-03', 'A-W1', 'p1_gyro_s03.csv'),
+    ('S07-P4-RC-LOSS', 'A-W1', 'p4_ibus_loss.csv'),              # P4: A-W1, iBUS off [3000, 7000) ms
+    *((f'S07-P2-{w}-{v}', f'O1-{v}', f'p2_enc_{w}_{v}.csv')      # P2: one encoder lost from 5000 ms to the end
+      for v in _S07_SPEEDS for w in ('FL', 'FR', 'RL', 'RR')),
+    *((f'S07-P3-{short}-{v}', f'O1-{v}', f'p3_{fault}.csv')     # P3: IMU faults [5000, 7000) ms
+      for v in _S07_SPEEDS for short, fault in (('IMU', 'imu_loss'), ('DLY', 'imu_delay'), ('GYRO', 'gyro_scale'))),
+)
+S07_NEEDS_IBUS_H7 = ('S07-P4-RC-LOSS',)
+
+
+def s07_args(task: str, schedule: str) -> List[str]:
+    where = ['--test', task] if task == 'A-W1' else ['--o1', task]
+    return [*where, *S07_OPTS, '--faults', os.path.join(HERE, 'panel_faults', 's07', schedule)]
 # RUN banner text, English like the panel screens (Liam 28/11 at CODE_PANEL: "dùng tiếng anh full nhé")
 FAULT_NAMES = {'enc_loss': 'ENC LOSS', 'imu_loss': 'IMU LOSS', 'imu_delay': 'IMU DELAY', 'gyro_scale': 'GYRO SCALE',
                'ibus_loss': 'RC LOSS', 'wheel_jam': 'WHEEL JAM', 'mu_time': 'LOW GRIP', 'mu_zone': 'SLIP ZONE',
@@ -137,8 +162,9 @@ _RE_WHOLE = re.compile(r'whole run .*?p99=([0-9.]+|None) us .*?max=([0-9.]+) us 
 
 
 def panel_tests(mock: bool = False) -> List[Tuple[str, List[str]]]:
-    """(name shown on the panel, run_hil.py arguments) of every test, fixed order. --mock: only
-    the fault demos run_hil.py --mock accepts (DEMO_MOCK)."""
+    """(name shown on the panel, run_hil.py arguments) of every test, fixed order: S02 group A, O1,
+    the fault demos, the S07 cases, RESET DUT. --mock: only the fault demos run_hil.py --mock
+    accepts (DEMO_MOCK), no S07 case (IMU sources, traction plant)."""
     from trajectory_pub import GROUP_A
     tests = [(tid, ['--test', tid]) for tid in GROUP_A]
     tests += [(tid, ['--o1', tid]) for tid in O1_PANEL]
@@ -146,6 +172,9 @@ def panel_tests(mock: bool = False) -> List[Tuple[str, List[str]]]:
                                          if fault_schedule.IBUS_LOSS_H7 or n not in DEMO_NEEDS_IBUS_H7)
     tests += [(name, ['--o1', DEMO_BASE, '--faults', os.path.join(HERE, 'panel_faults', name + '.csv')])
               for name in names]
+    if not mock:
+        tests += [(name, s07_args(task, schedule)) for name, task, schedule in S07_TESTS
+                  if fault_schedule.IBUS_LOSS_H7 or name not in S07_NEEDS_IBUS_H7]
     tests.append((RESET_DUT, []))
     return tests
 

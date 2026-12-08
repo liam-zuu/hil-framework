@@ -64,8 +64,8 @@ def test_mock_lists_only_the_demos_run_hil_mock_accepts(monkeypatch, tmp_path):
     # Sol PDS-10: --mock refuses DEMO-IMU, DEMO-GYRO (IMU source) and DEMO-JAM (traction plant)
     mock_names = [name for name, _ in hd.panel_tests(mock=True)]
     assert [n for n in mock_names if n.startswith('DEMO-')] == list(hd.DEMO_MOCK) == ['DEMO-ENC']
-    assert [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')] == [
-        n for n in hd.DEMO_NAMES if n not in hd.DEMO_NEEDS_IBUS_H7]
+    assert [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')] == list(hd.DEMO_NAMES)   # IBUS_LOSS_H7 True
+    assert not [n for n in mock_names if n.startswith('S07-')]
     args = dict(hd.panel_tests(mock=True))['DEMO-ENC']
     monkeypatch.setattr(sys, 'argv', ['run_hil.py', *args, '--finite-run', '--mock', '--frame-log', 'frames.npz',
                                      '--step-log', 'steps.csv'])
@@ -628,8 +628,9 @@ def test_banner_fits_for_every_fault():
 
 
 def test_ibus_demo_listed_only_with_the_h7_part(monkeypatch):
-    assert fault_schedule.IBUS_LOSS_H7 is False
-    assert 'DEMO-IBUS' not in dict(hd.panel_tests())
+    assert fault_schedule.IBUS_LOSS_H7 is True                     # a993f22 (H7 iBUS loss part merged)
+    monkeypatch.setattr(fault_schedule, 'IBUS_LOSS_H7', False)
+    assert not {'DEMO-IBUS', 'S07-P4-RC-LOSS'} & set(dict(hd.panel_tests()))
     monkeypatch.setattr(fault_schedule, 'IBUS_LOSS_H7', True)
     args = dict(hd.panel_tests())['DEMO-IBUS']
     names = [n for n, _ in hd.panel_tests() if n.startswith('DEMO-')]

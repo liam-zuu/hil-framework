@@ -1,0 +1,3 @@
+# hil-fault-schedule v1
+id,fault,target,start_ms,end_ms,params
+ENC-RR,enc_loss,RR,5000,13651,

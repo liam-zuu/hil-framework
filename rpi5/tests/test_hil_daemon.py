@@ -14,6 +14,7 @@ import pytest
 
 import panel_proto as pp
 import run_hil
+import hil_daemon as hd
 from hil_daemon import E_NO_SUMMARY, E_RUN, O1_PANEL, HilDaemon, panel_tests
 
 STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fake_run_hil.py')
@@ -56,9 +57,11 @@ def test_panel_profiles_keep_group_a_and_o1_indices_then_demos_and_reset():
     tests = panel_tests()
     names = [n for n, _ in tests]
     normal = list(GROUP_A) + list(O1_PANEL)
-    # DEMO-IBUS only once the H7 part of the iBUS loss is merged (fault_schedule.IBUS_LOSS_H7)
-    assert names == normal + ['DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO', 'DEMO-JAM', 'DEMO-SLIP',
-                              'DEMO-SLIP-ZONE', 'DEMO-BATT', 'DEMO-DRAG', 'DEMO-LOAD', 'RESET DUT']
+    # DEMO-IBUS once the H7 part of the iBUS loss is merged (fault_schedule.IBUS_LOSS_H7, True from a993f22);
+    # the S07 cases after the demos (Liam 08/12), RESET DUT last
+    assert names == normal + ['DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO', 'DEMO-IBUS', 'DEMO-JAM',
+                              'DEMO-SLIP', 'DEMO-SLIP-ZONE', 'DEMO-BATT', 'DEMO-DRAG', 'DEMO-LOAD',
+                              *[n for n, _, _ in hd.S07_TESTS], 'RESET DUT']
     assert not any('K1' in n and n.startswith('O1') or n == 'O1-K2' for n in names)
     assert all(len(n) <= pp.NAME_LEN and n.isascii() for n in names)
     assert all(a[0] in ('--test', '--o1') and a[1] == n for n, a in tests[:len(normal)])
