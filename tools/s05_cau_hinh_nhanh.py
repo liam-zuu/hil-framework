@@ -43,6 +43,10 @@ RUN_ID = re.compile(r'^(?P<cd>[AB]-(?:PID|LADRC))_G\d{2}_(?P<task>O1-F\d{2})_\d+
 FINAL_ID = re.compile(r'^(?P<cd>(?:[AB]|RQ2-INIT)-(?:PID|LADRC))_[A-Za-z0-9][\w.-]*_'
                       r'(?P<task>O1-(?:F02|F05|F08|K1|K2))_\d+(?:_lai\d+)?$')
 LOCKED_ROLES = ('a6', 'xoay', 'truc_xe')
+# H4 (CODE_KIEMCUOI 08/12; CODE "lam dung nhu chuoi day du", Liam "Sua di"): the car axis of a K2 run is the locked
+# 'truc_xe K2' source, as the full chain (05_DATA/results/C8/_quy_trinh/chay_c8.py _sc: K1 none, K2 truc_xe_K2, F goc);
+# written to the config as truc_xe_K2, for an O1-K2 run only
+K2_ROLE = 'truc_xe K2'
 
 
 class Refused(Exception):
@@ -75,8 +79,9 @@ def need_file(path, what) -> str:
     return str(p.resolve())
 
 
-def locked_inputs(gate_path):
-    """(levels, gate sha256, {khoa_gop, a6, xoay, truc_xe: absolute path}) from the locked C8 gate."""
+def locked_inputs(gate_path, task=None):
+    """(levels, gate sha256, {khoa_gop, a6, xoay, truc_xe[, truc_xe_K2 for O1-K2]: absolute path}) from the locked C8
+    gate."""
     try:
         gf = gate_c8.read_gate_c8(str(gate_path))
     except gate_c8.GateFileError as exc:
@@ -93,20 +98,22 @@ def locked_inputs(gate_path):
     nguon = read_json(khoa, 'khoa_gop').get('khoa_truoc', {}).get('nguon')
     if not isinstance(nguon, list):
         raise Refused(f'{khoa}: no khoa_truoc.nguon')
-    return list(gf.levels), gf.sha256, dict(khoa_gop=str(khoa), **check_sources(nguon, str(khoa)))
+    roles = LOCKED_ROLES + ((K2_ROLE,) if task == 'O1-K2' else ())
+    return list(gf.levels), gf.sha256, dict(khoa_gop=str(khoa), **check_sources(nguon, str(khoa), roles))
 
 
-def check_sources(nguon, what) -> dict:
-    """{a6, xoay, truc_xe: absolute path}: the single source of each role in the lock, rehashed against the lock."""
+def check_sources(nguon, what, roles=LOCKED_ROLES) -> dict:
+    """{a6, xoay, truc_xe[, truc_xe_K2]: absolute path}: the single source of each role in the lock, rehashed against
+    the lock (a role with a space is written with '_': 'truc_xe K2' -> truc_xe_K2)."""
     out = {}
-    for role in LOCKED_ROLES:
+    for role in roles:
         hits = [e for e in nguon if isinstance(e, dict) and e.get('vai') == role]
         if len(hits) != 1 or not isinstance(hits[0].get('duong_dan'), str):
             raise Refused(f'{what}: expected one source {role!r} with duong_dan, found {len(hits)}')
         p = Path(hits[0]['duong_dan'])
         if not p.is_file() or sha256(p) != hits[0].get('sha256'):
             raise Refused(f'{role} of the lock: {p} missing or sha256 differs from khoa_gop')
-        out[role] = str(p.resolve())
+        out[role.replace(' ', '_')] = str(p.resolve())
     return out
 
 
@@ -120,7 +127,7 @@ def build(a) -> dict:
         raise Refused(f'run id {rid!r}: expected <A-PID|A-LADRC|B-PID|B-LADRC>_G<nn>_<task>_<n>[_lai<k>]')
     if m['task'] != a.task:
         raise Refused(f'run id {rid!r} names task {m["task"]}, --task is {a.task}')
-    levels, gate_sha, locked = locked_inputs(a.gate_file)
+    levels, gate_sha, locked = locked_inputs(a.gate_file, a.task)
     if not a.final and a.task not in levels:
         raise Refused(f'--task {a.task}: not a level of the C8 gate {levels}')
     esp32 = need_file(luot_dir / f'{rid}.csv', 'ESP32 log')
@@ -143,6 +150,7 @@ def build(a) -> dict:
     cfg = dict(task=a.task, luot_id=rid, esp32=esp32, sender=sender, clip=clip, session=session,
                f8=dict(neo=NEO_RONG, mau_n=MAU_N, tam_id=TAM_ID, mau_clip=mau),
                hang_so=hang_so, a6=locked['a6'], xoay=locked['xoay'], truc_xe=locked['truc_xe'],
+               **({'truc_xe_K2': locked['truc_xe_K2']} if 'truc_xe_K2' in locked else {}),
                khoa_gop=locked['khoa_gop'], so_do=so_do,
                nguon=dict(cong=dict(duong_dan=str(Path(a.gate_file).resolve()), sha256=gate_sha),
                           sha256={k: sha256(cfg_path) for k, cfg_path in

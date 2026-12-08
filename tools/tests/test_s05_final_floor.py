@@ -597,8 +597,8 @@ def test_final_config_six_owners_and_k_clock(tmp_path, monkeypatch):
     session.write_text(json.dumps(dict(kind='c7_session', video_sha256=cfg.sha256(h))))
     gate = SimpleNamespace(sha256='a' * 64, run_so_do=lambda *args: ())
     monkeypatch.setattr(cfg.gate_c8, 'read_gate_c8', lambda _: gate)
-    monkeypatch.setattr(cfg, 'locked_inputs', lambda _: (list(R.FIG8), gate.sha256,
-                        {k: str(p) for k in ('a6', 'xoay', 'truc_xe', 'khoa_gop')}))
+    monkeypatch.setattr(cfg, 'locked_inputs', lambda _, task=None: (list(R.FIG8), gate.sha256, {
+        k: str(p) for k in ('a6', 'xoay', 'truc_xe', 'khoa_gop') + (('truc_xe_K2',) if task == 'O1-K2' else ())}))
     for owner in plan.OWNERS:
         for task in ('O1-K1', 'O1-K2', 'O1-F08'):
             rid = f'{owner}_G01_{task}_1_lai1'
@@ -609,12 +609,15 @@ def test_final_config_six_owners_and_k_clock(tmp_path, monkeypatch):
             args = ['--luot-dir', str(d), '--task', task, '--gate-file', str(p), '--hang-so', str(p),
                     '--clip', str(p), '--session', str(session), '--mau-clip', str(h)]
             assert cfg.main(args + ['--final']) == 0
+            made = json.loads((d / 'cau_hinh.json').read_text(encoding='utf-8'))
+            assert ('truc_xe_K2' in made) == (task == 'O1-K2')                # H4: the K2 axis, for K2 only
             if task == 'O1-K1':
                 (d / 'cau_hinh.json').unlink()
                 assert cfg.main(args) == 2
     # Stop after the actual node argv has been assembled. No camera, firmware or hardware.
     c = config(tmp_path)
     c['task'] = 'O1-K2'
+    c['truc_xe_K2'] = c['truc_xe']                                      # H4: a K2 config carries the K2 axis
     conf, frames = tmp_path / 'config.json', tmp_path / 'frames.csv'
     fast.write_json(conf, c)
     track_fixture(frames, tmp_path / 'dets_nhanh.npz', tmp_path)
