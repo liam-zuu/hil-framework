@@ -31,6 +31,12 @@ the first tick: the position loop resets before t = 0; declared difference, meta
 writes raw/<run_id>_plant.csv: the plant state at each firmware tick, same timestamp_us as the log line
 (fwsim runs plant and firmware on one clock): x, y, theta, world and body velocity, wz, wheel speeds
 w1..w4 in the plant order (rpi5/plant_step.py state 6..9).
+
+Plant part 4 (Liam 03/12 at THESIS "kêu nó làm đi"; CODE local_e0f35cf9 gave it to CODE_KIEMCLIP):
+--imu-motor-noise gives the A-K tests (LIFTED_TESTS) the gyro z noise of the motors turning
+(rpi5/imu_model_motor.MotorImuNoise: |setpoint| > 0 plus STOP_TAIL_S, replay of CAR_LIFTED; same
+seed as the static replay); the floor tests keep imu_model.ImuNoise. Off by default (old behaviour,
+bit for bit). Per-run intervals and start rows: imu_motor_noise.json; meta.yaml imu_motor_noise.
 """
 import argparse
 import csv
@@ -49,8 +55,22 @@ from trajectory_pub import GROUP_A, LIFTED_TESTS, get_body_velocity   # noqa: E4
 from agv_logger import COLUMNS                          # noqa: E402
 import s02_metrics                                      # noqa: E402
 from s02_sender import PREP_S_DEFAULT, prep_spec        # noqa: E402
+from imu_model_motor import MotorImuNoise, motor_intervals   # noqa: E402  (rpi5/, on sys.path via fwsim)
 
 STOP_TAIL_S = 1.0
+# P2-SIM 02/12 (CODE local_7242d478 giao, Liam "Lam hom nay"; spec S02 P2-2 "Binary bai ke banh", P2-6 "File"):
+# the env each run stands for, as the car's runs.csv (S02/2026-11-30_run01 env column). The SIM has one DLL for
+# both conditions: the lifted mode goes in at run time (fwsim_set_run -> vel_ctrl_in.wheels_lifted, the only effect
+# of RUN_WHEELS_LIFTED in AGV main.c / imu_fusion.c), so env here names the binary the run is compared with.
+ENV = {('PID', 'lifted'): 'wheels_lifted', ('PID', 'floor'): 'esp32-s3-devkitc-1',
+       ('ADRC', 'lifted'): 'ladrc_wheels_lifted', ('ADRC', 'floor'): 'ladrc'}
+
+
+def condition_of(test_id):
+    """'lifted' for the A-K tests (plant wheels-lifted mode), else 'floor' (runs.csv condition, as the car's)."""
+    return 'lifted' if test_id in LIFTED_TESTS else 'floor'
+
+
 PLANT_COLUMNS = ['timestamp_us', 'x', 'y', 'theta', 'vx_w', 'vy_w', 'vx_b', 'vy_b', 'wz', 'w1', 'w2', 'w3', 'w4']
 
 
@@ -73,6 +93,16 @@ def rep_imu(imu, rep):
     if not imu or imu.get('noise') != 'replay':
         return imu
     return dict(imu, noise_seed=int(rep))
+
+
+def lifted_motor_imu(imu_r, sp, duration):
+    """Plant part 4: imu_r with noise = MotorImuNoise over the motors-turning stretches of setpoint
+    function sp (|setpoint| > 0 plus STOP_TAIL_S), seed = the repetition's noise_seed. imu_r itself
+    stays JSON (not changed)."""
+    if not imu_r or imu_r.get('noise') != 'replay':
+        raise ValueError('--imu-motor-noise needs the IMU noise replay (--imu-noise replay)')
+    iv = motor_intervals(sp, duration, STOP_TAIL_S)
+    return dict(imu_r, noise=MotorImuNoise(imu_r.get('rate_hz', 20.0), int(imu_r['noise_seed']), iv))
 
 # Logger column (agv_logger.COLUMNS after the 37 S02 columns) -> (fwsim.IMU_COLS name, format).
 # None = not available in fwsim (left empty).
@@ -102,6 +132,22 @@ WS_LOG_COLS = {
     'ws_res': ('ws_res', '.0f'), 'ws_th': ('ws_th', '.1f'), 'ws_flag': ('ws_flag', 'd'),
     'ws_on_count': ('ws_on_count', 'd'), 'ws_eval': ('ws_eval', 'd'),
 }
+
+
+MOTOR_FILE_LINE = ('\n  - imu_motor_noise.json: "per A-K run: MotorImuNoise.describe() (static replay seed and start row, '
+                   'motor replay file, SHA-256, start row, motors-turning intervals [s])"')
+
+
+def motor_meta(motor_runs, on):
+    """meta.yaml imu_motor_noise: None when the flag is off, else the shared part of the A-K runs."""
+    if not on:
+        return None
+    m = next(iter(motor_runs.values()))['motor'] if motor_runs else {}
+    return dict(on=True, tests=list(LIFTED_TESTS), model='rpi5/imu_model_motor.MotorImuNoise',
+                file=m.get('file'), file_sha256=m.get('file_sha256'), n_rows=m.get('n_rows'),
+                start_rule=m.get('start_rule'), tail_s=STOP_TAIL_S,
+                rule='|setpoint| > 0 on some axis (50 Hz hold) plus tail_s; gz only, yaw/accel from ImuNoise',
+                n_runs=len(motor_runs), per_run='imu_motor_noise.json')
 
 
 def _fmt(v, spec):
@@ -143,12 +189,17 @@ def main():
     ap.add_argument('--prep-s', type=float, default=PREP_S_DEFAULT,
                     help='setpoint 0 before k = 0 of every test [s], multiple of 0.02 (S02 P2-2: 3; 0 = none, '
                          'as before CODE_S02)')
+    ap.add_argument('--imu-motor-noise', action='store_true',
+                    help='plant part 4: A-K tests get the gyro z noise of the motors turning '
+                         '(rpi5/imu_model_motor.py, 20 Hz only); default off = noise as before')
     fwsim.add_plant_imu_args(ap)
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     imu = fwsim.imu_config(a)
     if imu and imu.get('noise') == 'replay' and a.imu_noise_seed != 0:
         sys.exit('--imu-noise-seed: S02 sets the noise seed to the repetition number (rep_imu)')
+    if a.imu_motor_noise and not (imu and imu.get('noise') == 'replay'):
+        sys.exit('--imu-motor-noise needs the IMU noise replay (--imu-noise replay, not --no-imu)')
     if os.path.isdir(a.out) and os.listdir(a.out):
         sys.exit(f'{a.out} already holds data: use a new folder.')
     os.makedirs(os.path.join(a.out, 'raw'), exist_ok=True)
@@ -158,18 +209,23 @@ def main():
         print('WARNING: fwsim.dll was built from a dirty firmware tree; not usable as a main result')
     order_rng = np.random.default_rng(a.order_seed)
     runs, t_start = [], time.time()
+    motor_runs = {}
     for rep in range(1, a.reps + 1):
         order = list(GROUP_A)
         order_rng.shuffle(order)
-        for test_id in order:
+        for k_in_block, test_id in enumerate(order, 1):
             spec = GROUP_A[test_id]
             params = fwsim.plant_params(a, wheels_lifted=test_id in LIFTED_TESTS)
             run_spec = prep_spec(spec, a.prep_s, tail_s=0.0) if a.prep_s > 0 else spec
             sp = (lambda s: lambda t: get_body_velocity(t, s) if t < s.duration else (0.0, 0.0, 0.0))(run_spec)
             imu_r = rep_imu(imu, rep)
-            log = fwsim.simulate(fw, sp, run_spec.duration + STOP_TAIL_S, params, seed=rep, mode=a.controller,
-                                 imu=imu_r)
             run_id = f'{test_id}_{a.controller}_r{rep}'
+            imu_sim = imu_r
+            if a.imu_motor_noise and test_id in LIFTED_TESTS:
+                imu_sim = lifted_motor_imu(imu_r, sp, run_spec.duration + STOP_TAIL_S)
+                motor_runs[run_id] = imu_sim['noise'].describe()
+            log = fwsim.simulate(fw, sp, run_spec.duration + STOP_TAIL_S, params, seed=rep, mode=a.controller,
+                                 imu=imu_sim)
             path = os.path.join('raw', f'{run_id}.csv')
             with open(os.path.join(a.out, path), 'w', newline='') as f:
                 w = csv.writer(f)
@@ -179,7 +235,10 @@ def main():
                 w = csv.writer(f)
                 w.writerow(PLANT_COLUMNS)
                 w.writerows(plant_rows(log))
-            runs.append(dict(run_id=run_id, platform='sim', controller=a.controller, test_id=test_id,
+            cond = condition_of(test_id)
+            runs.append(dict(run_id=run_id, block=rep, order_in_block=k_in_block, platform='sim',
+                             controller=a.controller, condition=cond, env=ENV[(a.controller, cond)],
+                             ground_model=params.ground_model, test_id=test_id,
                              speed_mps=spec.v, rep=rep, seed=rep,
                              noise_seed=(imu_r or {}).get('noise_seed', ''), v_batt_start='', v_batt_end='',
                              file=path, aborted=0, reason='ok', missing_pct=0, prep_s=a.prep_s,
@@ -188,6 +247,10 @@ def main():
         w = csv.DictWriter(f, fieldnames=list(runs[0]))
         w.writeheader()
         w.writerows(runs)
+    if motor_runs:
+        with open(os.path.join(a.out, 'imu_motor_noise.json'), 'w', encoding='utf-8') as f:
+            json.dump(motor_runs, f, indent=1)
+            f.write('\n')
     s02_metrics.run_dir_metrics(a.out)
 
     b = fw.build_info
@@ -207,7 +270,10 @@ part: groupA
 date: {time.strftime('%Y-%m-%d')}
 setup: sim                     # fwsim: ESP32 firmware C code (DLL) + rpi5/plant_step.py, NOT hardware
 operator: Claude (phiên CODE)
-controller: {a.controller}
+controller: {a.controller}{'               # = LADRC (adrc.c); tools/s02_compare.py CONTROLLER_ALIAS' if a.controller == 'ADRC' else ''}
+env: {json.dumps({c: ENV[(a.controller, c)] for c in ('lifted', 'floor')})}   # the car binary each condition stands for; one DLL, lifted mode at run time (fwsim_set_run, AGV RUN_WHEELS_LIFTED: bias estimation off only); runs.csv env per run
+dll_sha256: {b.get('dll_sha256')}
+blocks: "block = repetition (all 11 tests of one repetition in one shuffled order, both conditions; SIM keeps its order, S02 P2-2 'Thu tu'); runs.csv block, order_in_block, condition, env"
 gains: {json.dumps(gains)}
 pos_loop: {json.dumps(pos_loop)}     # pos_ctrl.c + standstill hold read back (on by default since 04/11); null = DLL without pos_ctrl.c
 firmware:
@@ -220,6 +286,7 @@ firmware:
 plant: {fwsim.plant_meta(p0)}
 plant_extra: {{motor_polarity: {p0.motor_polarity.tolist()}, lifted_tests: {list(LIFTED_TESTS)}}}
 imu: {json.dumps(imu)}             # null = no IMU reports (--no-imu, only for pre-28/10 re-runs); noise_seed is set per repetition (seeds)
+imu_motor_noise: {json.dumps(motor_meta(motor_runs, a.imu_motor_noise))}   # plant part 4 (--imu-motor-noise); null = off (A-K tests with the static replay, as before)
 reps: {a.reps}
 seeds: "plant seed = rep (1..{a.reps}); IMU noise replay seed = rep (rep_imu, runs.csv noise_seed); the HIL run of the same repetition uses the same seed"
 order_seed: {a.order_seed}
@@ -230,8 +297,8 @@ elapsed_s: {time.time() - t_start:.0f}
 files:
   - raw/<run_id>.csv: "ESP32 logger format (tools/agv_logger.py COLUMNS, 86), 100 Hz; IMU fusion / heading columns from the firmware (empty with --no-imu); pos_* and ws_* from the firmware (empty with a DLL without pos_ctrl.c / wheel_slip.c); raw chip columns ax..roll and gyro_n, rv_n, reset_n, and traj_age_ms empty (not in fwsim)"
   - raw/<run_id>_plant.csv: "plant state at each firmware tick, same timestamp_us as the log (PLANT_COLUMNS: x, y, theta, world and body velocity, wz, wheel speeds w1..w4 in the plant order)"
-  - runs.csv: "spec P2-6 columns + test_id, prep_s, plant_file"
-  - metrics.csv: "tools/s02_metrics.py, one line per run"
+  - runs.csv: "spec P2-6 columns + block, order_in_block, condition, env, ground_model, test_id, prep_s, plant_file"
+  - metrics.csv: "tools/s02_metrics.py, one line per run"{MOTOR_FILE_LINE if motor_runs else ''}
 notes: "{NOTE_NOISE if imu and imu.get('noise') == 'replay' else NOTE_NO_NOISE}"
 """)
     print(f'{len(runs)} runs in {time.time() - t_start:.0f} s -> {a.out}')

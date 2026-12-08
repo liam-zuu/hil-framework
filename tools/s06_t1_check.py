@@ -70,7 +70,7 @@ AGE_MAX_US = 1000
 ANSWER_LAG = dec.ANSWER_LAG
 F_NOMINAL_MHZ = 480.0             # SystemCoreClock the H7 divides by (main.c:271)
 F_FIT_REL = 1e-4                  # [ĐỀ XUẤT CODE] relative bracket kept around the fitted H7 rate
-F_UNKNOWN_MHZ = (478.0, 486.0)    # [ĐỀ XUẤT CODE] H7 rate bracket without a clock fit (measured 483.1, 27/10)
+F_UNKNOWN_MHZ = dec.F_K12_MHZ     # K12 (S6K-11): H7 rate band without a clock fit (480 MHz ± 100 ppm)
 # MOSI fields (rpi5/protocol.py, frame v3): name -> byte offsets
 FIELDS = [(f'w{i + 1}', (2 * i, 2 * i + 1)) for i in range(4)] + [
     ('x', (8, 9)), ('y', (10, 11)), ('theta', (12, 13)), ('vx', (14, 15)), ('vy', (16, 17)), ('wz', (18, 19)),
@@ -95,23 +95,29 @@ def change_masks(mosi: np.ndarray) -> np.ndarray:
     return m
 
 
-def age_verdict(age_max_us, f_mhz):
+def age_verdict(age_max_us, f_mhz, age_lo_max_us=None):
     """S12: H7 prints the state age as CYCCNT / (SystemCoreClock / 10⁶) truncated (main.c:313), i.e. in
     nominal µs of 480 MHz. True age ∈ [age, age + 1) × 480 / f_true; f_true from the H7 → RPi5 clock
-    fit, or, if there is none, the bracket F_UNKNOWN_MHZ. Three-state rule against 1 000 µs."""
+    fit, or, if there is none, the bracket F_UNKNOWN_MHZ. Three-state rule against 1 000 µs.
+    S6K-22: MISO v5 only bounds the apply time to [pre_us, pre_us + 4 dur4]; the upper end (age_max_us) bounds
+    'pass', the largest lower end (age_lo_max_us, pre_us) bounds 'fail'. None: the same value (v4 frames)."""
     lo_f, hi_f = (f_mhz * (1 - F_FIT_REL), f_mhz * (1 + F_FIT_REL)) if f_mhz else F_UNKNOWN_MHZ
-    lo = age_max_us * F_NOMINAL_MHZ / hi_f
+    lo = (age_max_us if age_lo_max_us is None else age_lo_max_us) * F_NOMINAL_MHZ / hi_f
     hi = (age_max_us + 1) * F_NOMINAL_MHZ / lo_f
     v = 'pass' if hi <= AGE_MAX_US else ('fail' if lo > AGE_MAX_US else 'inconclusive')
-    return dict(age_max_nominal_us=age_max_us, age_true_lo_us=lo, age_true_hi_us=hi, f_mhz=f_mhz, verdict=v)
+    return dict(age_max_nominal_us=age_max_us, age_lo_max_nominal_us=age_lo_max_us, age_true_lo_us=lo,
+                age_true_hi_us=hi, f_mhz=f_mhz, verdict=v)
+
+
+X17 = 'X17 [C2-1]: không có --clock-affine (chân đánh dấu, s06_clock_sync): cửa sổ lượt theo giờ nhận UDP, mã 0 chỉ là chỉ báo, không dùng làm số chính'
 
 
 def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0.0, window_s=10.0,
           min_s=600.0, clock_res_us=0.001, answer_lag=ANSWER_LAG, cal=None, startup_empty=None,
-          manifest=None) -> dict:
+          manifest=None, clock_affine=None) -> dict:
     mosi = np.asarray(mosi, dtype=np.uint8)
     t_us = np.asarray(t_send_ns, dtype=np.float64) / 1000.0
-    res = dec.decode(t_send_ns, mosi, miso, esp32_events, cal)
+    res = dec.decode(t_send_ns, mosi, miso, esp32_events, cal, clock_affine=clock_affine)
     rows = res.pop('_frames_rows')
     # C1-9, X4b, X16: T1 scores the whole run, #run_start..#run_end (Pi clock), not the frames logged around
     # it; without run marks (no events file, marks missing: mã 3 below) the whole log
@@ -151,7 +157,7 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
     wins = {}
     steps_crc_h7 = {}
     tot = dict(frames_rx=0, pi_answered=0, seq_gaps=0, miso_seq_bad=0, mixed=0, miso_crc_bad=0,
-               age_max_us=0, n_age_unknown=0, unanswered=0)
+               age_max_us=0, age_lo_max_us=0, n_age_unknown=0, unanswered=0)
     prev = None
     first_ok = last_ok = None
     for r in good:
@@ -184,6 +190,9 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
         if not sat:
             W['max_state_age_us'] = max(W['max_state_age_us'], r['age_us'])
             tot['age_max_us'] = max(tot['age_max_us'], r['age_us'])
+            # S6K-22: lower end of the apply window (v5: pre_us; v4: the age itself)
+            tot['age_lo_max_us'] = max(tot['age_lo_max_us'],
+                                       r['apply_pre_us'] if r.get('miso_v5') else r['age_us'])
         if not r['mosi_crc_ok']:
             W['mixed_frames'] += 1
             tot['mixed'] += 1
@@ -232,12 +241,16 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
     if serial_events is not None:
         serial = ser.link_stats(serial_events, ser.run_span(serial_events))
     segs = res['clock']['segments']
-    f_fit = float(np.median([s['f_h7_mhz'] for s in segs if s['n'] >= 2])) if any(s['n'] >= 2 for s in segs) else None
-    age = age_verdict(tot['age_max_us'], f_fit)
+    f_fit = dec.h7_rate_mhz(segs)          # K12 (S6K-11): longest matched segment, not the median of the segments
+    age = age_verdict(tot['age_max_us'], f_fit, tot['age_lo_max_us'])
+    k12_bad = f_fit is not None and not dec.in_k12(f_fit)
     # Codex T1A-R1 note: this verdict is on the known ages only; frames of unknown age fail T1 apart (below)
     age.update(scope='known ages only (MISO v5: saturated apply windows excluded, see n_age_unknown)',
                n_age_unknown=tot['n_age_unknown'])
     fails: List[str] = []
+    if k12_bad:
+        fails.append(f'tần số H7 {f_fit:.4f} MHz (đoạn khớp dài nhất) ngoài dải K12 '
+                     f'[{dec.F_K12_MHZ[0]:.3f}; {dec.F_K12_MHZ[1]:.3f}] MHz: phần thử không đạt')
     incomplete: List[str] = []         # cannot conclude: missing evidence the spec needs (mã 3)
     if not h1['ok']:
         fails.append(f"H1: chu kỳ trung bình {slope} µs (sai số chuẩn {se}) lệch 1 ms hơn {clock_res_us} µs")
@@ -335,9 +348,12 @@ def check(t_send_ns, mosi, miso, esp32_events=None, serial_events=None, skip_s=0
               (['thieu_bang_chung'] if len(incomplete) > n_cond + n_open else [])
     out = dict(h1=h1, frames=tot, answer_lag_expected=answer_lag, answer_lag_hist=lag_hist,
                coverage_pct=coverage, imu=imu, stream=stream, serial=serial, state_age=age,
-               clock=dict(calibrated=res['clock']['calibrated'], f_h7_mhz=f_fit),
+               clock=dict(calibrated=res['clock']['calibrated'], f_h7_mhz=f_fit, k12_band_mhz=dec.F_K12_MHZ,
+                          k12_ok=None if f_fit is None else not k12_bad),
                scored_s=scored_s, enough=scored_s >= min_s, fails=fails, incomplete=incomplete,
-               verdict=verdict, reasons=reasons)
+               verdict=verdict, reasons=reasons,
+               window_source=(m or {}).get('window_source'),
+               x17_note=X17 if (m or {}).get('window_source') == 'udp' else '')
     out['_windows'], out['_steps'], out['_reports'] = windows, steps, reps
     return out
 
@@ -372,14 +388,22 @@ def main(argv=None) -> int:
     ap.add_argument('--answer-lag', type=int, default=ANSWER_LAG)
     ap.add_argument('--startup-empty', type=int, default=None,
                     help='số frame đầu log được phép MISO toàn 0 (mặc định = --answer-lag)')
+    ap.add_argument('--clock-affine', nargs=2, type=float, default=None, metavar=('OFFSET_US', 'RATE'),
+                    help='S6K-21 (X17): t_pi = OFFSET + RATE * t_esp của tools/s06_clock_sync.py; đặt cửa sổ '
+                         'lượt lên giờ Pi qua chân đánh dấu; thiếu thì mã 0 chỉ là chỉ báo')
     dec.add_cal_args(ap)
+    ap.add_argument('--clock-json', default=None, help=dec.stm.CLOCK_JSON_HELP)
     a = ap.parse_args(argv)
+    err = dec.stm.apply_clock_json(a, a.frames, a.esp32_events)
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     try:
         z = np.load(a.frames)
         serial = ser.read_log(a.h7_serial) if a.h7_serial else None
         out = check(z['t_send_ns'], z['mosi'], z['miso'], a.esp32_events, serial, a.skip_s, a.window_s,
                     a.min_s, a.clock_res_us, a.answer_lag, dec.load_cal(z, a), a.startup_empty,
-                    dec.load_manifest(z))
+                    dec.load_manifest(z), a.clock_affine)
     except dec.stm.RunProblem as exc:
         return dec.stm.report_run_problem(exc)
     except (OSError, KeyError, ValueError) as exc:

@@ -32,6 +32,44 @@ typedef struct {
 static Wheel_t _w[ENC_NUM_WHEELS];
 static EncoderGen_EventHook_t _hook;
 
+/* ── S06 T3 (i) debug pin PF3 (Liam 15/11, CODE_S06 "Duyệt, code luôn", "Mọi build") ──
+ * PF3 (ZIO CN7-20 D8, Morpho CN12-58; not in the .ioc, docs/2026-10-29_Thiet_ke_H7_S06.md §4)
+ * toggles once in _retime, right after the new CCR1/CCR2 are written and still with
+ * interrupts off: the mark "H7 has re-timed the edges for the new omega" of S06 T3 (i).
+ * The ESP32 (env s06_load, GPIO36) takes both edges. Every build, no flag: one GPIO read
+ * and one BSRR write.
+ * PF3-1 (Codex 15/11; Liam 'Sua ca 4 + vong 2'): the toggle logic (write the opposite of the
+ * level read) and the init sequence stay here; the PC test (pc_tests/encgen, ENCGEN_SIM_MARKS)
+ * replaces only the HAL GPIO calls and the two raw register accesses ENC_RETIME_ODR_LOAD (read
+ * GPIOF->ODR) / ENC_RETIME_BSRR_STORE (write GPIOF->BSRR) with a model of those registers, so a
+ * wrong level, a missing toggle, a wrong mask, a wrong SET/RESET half or a wrong init shows up.
+ * PF3-1 round 2 (Codex 16/11; Liam 'Sua ca 4 + vong 3'): the choice of the BSRR word (bit 3 of
+ * ODR set -> reset half, PF3 << 16; else set half, PF3) is in ENC_RETIME_MARK, not in a macro the
+ * PC test replaces.
+ * PF3-4: EncoderGen_Init drives PF3 low, so it is called once at boot (main.c), before any
+ * S06 T3 run; a later Init would add an edge outside _retime. The S06 T3 tools drop every PF3
+ * edge before the #run_start of the first run (the H7 may boot while the ESP32 already listens). */
+#ifndef ENC_RETIME_ODR_LOAD
+#define ENC_RETIME_ODR_LOAD()     (GPIOF->ODR)
+#define ENC_RETIME_BSRR_STORE(w)  (GPIOF->BSRR = (w))
+#endif
+#ifndef ENC_RETIME_PIN_INIT
+#define ENC_RETIME_PIN_INIT() do {                                            \
+        GPIO_InitTypeDef g = {0};                                             \
+        __HAL_RCC_GPIOF_CLK_ENABLE();                                         \
+        HAL_GPIO_WritePin(GPIOF, GPIO_PIN_3, GPIO_PIN_RESET);                 \
+        g.Pin = GPIO_PIN_3; g.Mode = GPIO_MODE_OUTPUT_PP;                     \
+        g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;                  \
+        HAL_GPIO_Init(GPIOF, &g);                                             \
+    } while (0)
+#endif
+/* toggle PF3 only: BSRR low half sets, high half resets, the other pins of GPIOF are not touched */
+#define ENC_RETIME_MARK(i) ENC_RETIME_BSRR_STORE((ENC_RETIME_ODR_LOAD() & (uint32_t)GPIO_PIN_3) \
+                                                 ? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)
+static uint32_t _n_retime_mark;   /* PF3 toggles so far (EncoderGen_RetimeMarks) */
+
+uint32_t EncoderGen_RetimeMarks(void) { return _n_retime_mark; }
+
 void EncoderGen_SetEventHook(EncoderGen_EventHook_t hook) { _hook = hook; }
 
 /* ── half_period from |omega| ───────────────────────────────────────────── */
@@ -170,6 +208,8 @@ static void _retime(uint8_t i, uint32_t hp)
     t->CCR1 = a_first ? n_at : f_at;
     t->CCR2 = a_first ? f_at : n_at;
     if (sr) t->SR = ~sr;               /* rc_w0: drop only the flags handled here */
+    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */
+    _n_retime_mark++;
     _w[i].half_period  = hp;
     _w[i].ch1_has_last = 0;            /* the next CH1 interval is not one half period */
 
@@ -184,6 +224,8 @@ void EncoderGen_Init(TIM_HandleTypeDef *ht1,
                      TIM_HandleTypeDef *ht4)
 {
     memset(_w, 0, sizeof(_w));
+    _n_retime_mark = 0;
+    ENC_RETIME_PIN_INIT();             /* PF3 output, low (S06 T3 (i)) */
     _w[0].htim = ht1;
     _w[1].htim = ht2;
     _w[2].htim = ht3;

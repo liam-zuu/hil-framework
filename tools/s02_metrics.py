@@ -52,14 +52,17 @@ bo phat (Recommended)", "Duyet, code sau gop (Recommended)"); spec S02 v1.13 P2-
     (spec line 155, Liam 17/11 "0,5 s truoc t = 0", "Tinh tren khung camera"; no frame or a gap over t_miss there ->
     no_rest_pose); a window line with cam_lost = 1 -> no family R, r_reason camera_lost (P2-5: measuring system
     failed); the json must match the log, plant and camera files by SHA-256 (else video_mismatch (what)). The car
-    on stands (A-K) has no family R (real_lifted).
+    on stands (A-K) has no family R (real_lifted). With the vehicle pose of s02_video_metrics --truc-xe/--xoay/--a6,
+    a window line with a6_lost = 1 -> no family R, r_reason a6_ngoai_mien; r_reason no_truc_xe / truc_xe_sai_cho /
+    no_tu_the_xe comes from the json. r_nhan, a_k_deg, truc_xe_trang_thai and truc_xe_sha256 are labels of that
+    conversion; chan_doan means the F7 is not khoa and the family R is for the appendix only.
   Loss (P2-5): missing_pct over the motor-on tick stream (1 - distinct ticks / tick span), gen_pause_n (lines one
     tick apart but > 2 ticks apart on the DUT clock), missing_over (> 1 %); missing_seq_pct the older log_seq
     number. Runs not completed (runs.csv aborted != 0, result aborted, broken or replaced, block_status
-    battery_rerun): one metrics.csv line with status and status_reason, no metric, the log is not read.
+    battery_rerun or interrupted (S02 v1.24)): one metrics.csv line with status and status_reason, no metric, the log is not read.
     A completed run with missing_over = 1 or run_bad = 1 is broken too (S2M1-1): status broken, no metric, its loss
     and reset columns kept. Other completed runs have status ok. The printed cell line is ok / 5 (P2-4) with
-    broken, aborted, and the history rows (replaced, battery_rerun) apart. Next to metrics.csv: metrics_columns.json (unit, family, source per column).
+    broken, aborted, and the history rows (replaced, battery_rerun, interrupted) apart. Next to metrics.csv: metrics_columns.json (unit, family, source per column).
   age_pre_a_ms, age_pre_b_ms: largest traj_age_ms in the 100 ms before each kept anchor line (design 25, THESIS
     15/11 hint); flags age_pre_a_over / age_pre_b_over past AGE_PRE_MAX_MS [ĐỀ XUẤT 40 ms]: a lost first
     non-zero packet (anchor a) or lost first tail zeros (anchor b) make the DUT hold the older packet longer.
@@ -101,7 +104,8 @@ vx and vy by r/4 * Q_W = 0.0058 m/s and wz by r/(4 L) * Q_W = 0.024 rad/s.
   Metrics near qrms are measurement resolution, not control error. No pass/fail
   flag: deciding how close is "near" is left to the analysis.
 
-  python tools/s02_metrics.py <run_dir> [out_name]   # reads runs.csv, writes metrics.csv (or out_name) and
+  python tools/s02_metrics.py <run_dir> [out_name] [--den-khoi N]   # --den-khoi: after one session, rows without a
+  #   result are chua_chay / chua_dien, not scored (default out_name metrics_den_khoi<N>.csv); reads runs.csv, writes metrics.csv (or out_name) and
                                                      # <out_name stem>_columns.json
 """
 import csv
@@ -470,7 +474,18 @@ NAN = float('nan')
 E_METRICS = ('e_vx', 'e_vy', 'e_wz', 'rms_w_err', 'e_yaw_imu', 'pwm_tv', 'sat_pct')
 R_FLOOR = ('e_vx_true', 'e_vy_true', 'e_wz_true', 'e_p_rms', 'e_p_max', 'e_psi_rms', 'e_psi_max',
            'e_est_p_rms', 'e_est_p_max', 'e_est_psi_rms', 'e_est_psi_max')
+R_THEO_A = ('e_p_rms', 'e_p_max', 'e_est_p_rms', 'e_est_p_max')   # family R numbers that depend on a
 R_LIFTED = ('rms_w_err_true',)
+# spec S02 v1.23 P2-3 (Liam 29/11 at CODE, "Cat 2,45 m di"): the family R of A-L1, A-L2 is taken on the fixed window
+# t in [WINDOW_SKIP_S, t_cat], t_cat = when the nominal path is 5 cm inside the A6 disc (x ~ 0.956 m); SIM, HIL and the
+# car alike; after t_cat only family E. Numbers: CODE_HIEUCHUAN ee43d31ed, 03_CODE/docs/2026-11-30_S02_P2_REAL_lenh/
+# tu_the_v123_ket_qua.txt (repo luan van).
+R_T_CAT_S = {'A-L1': 12.280, 'A-L2': 4.915}
+
+
+def r_t_end(test_id):
+    """End of the family R window [s from t = 0]: t_cat of A-L1, A-L2 (R_T_CAT_S), else T_cmd."""
+    return R_T_CAT_S.get(test_id, s02_ref.t_cmd(test_id))
 
 
 def tick_loss(log):
@@ -640,10 +655,19 @@ def _family_r(log, test_id, t, win, plant, prep_flags, platform='', t0_us=NAN):
     m['e_est_reason'] = ''
     real = platform == 'real'
     if real:
+        tx = plant.get('_truc_xe') or {}
+        m['r_nhan'] = str(tx.get('r_nhan') or '')
+        v = tx.get('a_k_deg')
+        m['a_k_deg'] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else NAN
+        m['truc_xe_trang_thai'] = str(tx.get('truc_xe_trang_thai') or '')
+        m['truc_xe_sha256'] = str(tx.get('truc_xe_sha256') or '')
         # the car: pose only (spec P2-3 table); a window line in a camera gap longer than t_miss: the measuring
         # system failed (P2-5), no family R
         if np.any(_plant_series(plant, prow, 'cam_lost')[win] == 1):
             m['e_est_reason'] = m['r_reason'] = 'camera_lost'
+            return m
+        if np.any(_plant_series(plant, prow, 'a6_lost')[win] == 1):
+            m['e_est_reason'] = m['r_reason'] = 'a6_ngoai_mien'
             return m
     else:
         V = _plant_cols(plant, prow, ['vx_b', 'vy_b', 'wz'], win)
@@ -763,6 +787,11 @@ def score_run(log, test_id, platform='', prep_s=None, us_cut=None, plant=None, p
     t = (ts - t0) * 1e-6
     T = s02_ref.t_cmd(test_id)
     win = (t >= WINDOW_SKIP_S - WINDOW_EPS_S) & (t <= T + WINDOW_EPS_S)
+    if np.nanmax(t) < T - 2 * TICK_S:              # SC1-2 (Sol 02/12): the log stops before T_cmd, no metric
+        m['metric_reason'] = 'log_ngan'
+        if r_family:
+            m['r_reason'] = 'log_ngan'
+        return m
     if np.count_nonzero(win) < 2:
         m['metric_reason'] = 'no_window_rows'
         if r_family:
@@ -801,10 +830,19 @@ def score_run(log, test_id, platform='', prep_s=None, us_cut=None, plant=None, p
         seg = (t >= -WINDOW_EPS_S) & (t < T - WINDOW_EPS_S)
         m.update(s02_ref.step_quantities(t[seg], log['vx'][seg], test_id))
     if r_family:
+        win_r = win
+        if test_id in R_T_CAT_S:                       # S02 v1.23 P2-3: family R window cut at t_cat (A-L)
+            t_cat = R_T_CAT_S[test_id]
+            win_r = win & (t <= t_cat + WINDOW_EPS_S)
+            ends = s02_ref.pose_ref(test_id, [0.0, t_cat])  # spec: path length from t = 0 to t_cat
+            m['r_t_cat_s'] = t_cat
+            m['r_doan_m'] = float(np.hypot(*(ends[1, :2] - ends[0, :2])))
         if plant is None:
             m['r_reason'] = plant_reason or 'no_plant_file'
+        elif np.count_nonzero(win_r) < 2:
+            m['r_reason'] = 'no_window_rows'
         else:
-            m.update(_family_r(log, test_id, t, win, plant, cmd['prep_flags'], platform, t0))
+            m.update(_family_r(log, test_id, t, win_r, plant, cmd['prep_flags'], platform, t0))
     return m
 
 
@@ -812,8 +850,11 @@ def run_status(r):
     """(status, reason) of a runs.csv row: ok, or a run that is not completed (module docstring)."""
     res = (r.get('result') or '').strip().lower()
     why = (r.get('reason') or '').strip()
-    if (r.get('block_status') or '').strip() == 'battery_rerun':
-        return 'battery_rerun', why
+    hs = (r.get('block_status') or '').strip()
+    if hs == 'interrupted' and not res:                 # S2C3-3 (Sol round 3): a run not started, not history
+        return 'chua_chay', 'interrupted block, run not started'
+    if hs in ('battery_rerun', 'interrupted'):         # S02 v1.24: an interrupted block is history too (P2-5)
+        return hs, why
     if res == 'replaced':
         return 'replaced', why
     if (r.get('aborted') or '').strip() not in ('', '0') or res == 'aborted':
@@ -841,6 +882,13 @@ COLUMN_INFO = {
     'e_est_psi_rms': ('R', 'rad', 'RMS wrap(firmware heading - plant heading)'),
     'e_est_psi_max': ('R', 'rad', 'max of the same'),
     'rms_w_err_true': ('R', 'rad/s', 'mean over wheels of RMS IK(r) - plant wheel speed (A-K)'),
+    'r_nhan': ('info', '', 'vehicle-pose label of s02_video_metrics (chan_doan: the F7 is not khoa)'),
+    'a_k_deg': ('info', 'deg', 'tag-to-body angle a of the F7 truc_xe_v1 used for the vehicle pose'),
+    'truc_xe_trang_thai': ('info', '', 'trang_thai of the F7 truc_xe_v1'),
+    'truc_xe_sha256': ('info', '', 'SHA-256 of the F7 truc_xe_v1 file'),
+    'r_t_cat_s': ('info', 's', 'end of the family R window of A-L1, A-L2 (spec S02 v1.23 P2-3: path 5 cm inside A6)'),
+    'r_doan_m': ('info', 'm', 'nominal path length of A-L from t = 0 to t_cat (spec S02 v1.23 P2-3: 2.456 m); '
+                               'the metric window itself starts at WINDOW_SKIP_S'),
     'cmd_age_max_ms': ('cmd', 'ms', 'largest traj_age_ms in the schedule window: LOWER BOUND, not the absolute delay, '
                                     'loss, duplicates or reordering of packets (P2-2b)'),
     'cmd_gap_n': ('cmd', 'count', 'runs of lines with traj_age_ms > 200 ms: LOWER BOUND (P2-2b)'),
@@ -918,6 +966,8 @@ def _plant_inputs(d, r, path, platform):
         cam = load_plant(cp)
         cam['t_miss_s'] = float(vi['t_miss_s'])
         plant['_cam'] = cam
+        tx = vi.get('tu_the_xe')
+        plant['_truc_xe'] = tx if isinstance(tx, dict) else None
         return plant, preason, sender, sreason
     if not os.path.isfile(pp):
         return None, 'no_plant_file', sender, sreason
@@ -932,13 +982,61 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def run_dir_metrics(d, out_name='metrics.csv'):
-    """metrics.csv (one line per runs.csv row) and <stem>_columns.json of a run folder (module docstring)."""
+NOT_RUN = ('chua_chay', 'chua_dien', 'ngoai_plan')   # --den-khoi: a row not run yet (block after N), a row of 1..N
+#                                                     not filled in, a later block with a key outside the plan
+
+
+class ScopeError(Exception):
+    """--den-khoi cannot read the scope of the score (no s02_plan.json, a manifest or runs.csv it cannot read;
+    S2C2-6): reported, the command exits non-zero."""
+
+
+def not_run_status(r, den_khoi, scope=None):
+    """(status, reason) of a row in a score after one session (den_khoi = N; CODE 29/11, Devin S02 (c) CAN QUYET 1),
+    or None (score the row as before). scope: s02_plan.pham_vi of the row (S2C-2, the same scope as check
+    --den-khoi): a planned block after N, or a later block with the key of one, is chua_chay whatever is filled in
+    (its log is not read); a later block with the key of no planned block is ngoai_plan, not scored (S2C2-5, check
+    reports it); in scope, a row without a result is chua_dien, a battery_rerun history row too (S2C2-1: check
+    reports it, S2C-1)."""
+    if den_khoi is None:
+        return None
+    b = str(r.get('block') or '').strip()
+    if scope in ('sau', 'sau_khoa'):
+        return 'chua_chay', f'block {b} after --den-khoi {den_khoi}'
+    if scope == 'ngoai_plan':
+        return 'ngoai_plan', f'block {b}: key not in s02_plan.json'
+    if (r.get('result') or '').strip() or (r.get('block_status') or '').strip() == 'interrupted':
+        return None                                    # v1.24: a run not started of an interrupted block is history
+    return 'chua_dien', 'no result'
+
+
+def run_dir_metrics(d, out_name='metrics.csv', den_khoi=None):
+    """metrics.csv (one line per runs.csv row) and <stem>_columns.json of a run folder (module docstring).
+    den_khoi: a score after one session, rows without a result get not_run_status and no metric (their log is not
+    read); None: every row is scored as before."""
     with open(os.path.join(d, 'runs.csv'), newline='') as f:
         runs = list(csv.DictReader(f))
+    scope = [None] * len(runs)
+    if den_khoi is not None:
+        # S2C-2: the scope of s02_plan.py check --den-khoi (planned blocks 1..N and their later blocks)
+        import json as _json
+        import s02_plan
+        js = os.path.join(d, 's02_plan.json')
+        if not os.path.isfile(js):                    # S2C2-6: reported, not raised
+            raise ScopeError(f'--den-khoi needs s02_plan.json in {d} (the planned blocks)')
+        try:
+            with open(js, encoding='utf-8') as f:
+                scope = s02_plan.pham_vi(runs, _json.load(f)['blocks'], den_khoi)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ScopeError(f'--den-khoi: the scope cannot be read from s02_plan.json ({type(exc).__name__}: '
+                             f'{exc})') from exc
     out = []
-    for r in runs:
+    for r, sc in zip(runs, scope):
         ids = {k: r.get(k, '') for k in ID_FIELDS}
+        nr = not_run_status(r, den_khoi, sc)
+        if nr is not None:
+            out.append(dict(ids, status=nr[0], status_reason=nr[1]))
+            continue
         st, why = run_status(r)
         if st != 'ok':
             out.append(dict(ids, status=st, status_reason=why))       # P2-5: never dropped silently
@@ -994,7 +1092,7 @@ def cell_counts(out):
     return cells
 
 
-HISTORY = ('replaced', 'battery_rerun')     # kept in the history, outside the 5 runs of the cell (P2-4, P2-5)
+HISTORY = ('replaced', 'battery_rerun', 'interrupted')     # kept in the history, outside the 5 runs of the cell (P2-4, P2-5)
 
 
 def map_refused_reason(o):
@@ -1026,10 +1124,12 @@ def cell_map_refused(out):
 def cell_line(key, c, refused=None):
     """Printed line of one cell (S2M1-9, Codex round 1 of v3): completed runs over the fixed N_REP (P2-4, P2-5:
     'n_hoan_tat / 5'), the broken and aborted runs, the ok HIL runs whose map was refused, per reason (refused:
-    {reason: n} of cell_map_refused; spec v1.16 S8), then the history rows (replaced, battery_rerun) apart."""
+    {reason: n} of cell_map_refused; spec v1.16 S8), then the history rows (replaced, battery_rerun, interrupted)
+    apart."""
     tid, plat, ctrl = key
-    in_cell = [k for k in sorted(c) if k not in HISTORY and k != 'ok']
+    in_cell = [k for k in sorted(c) if k not in HISTORY and k not in NOT_RUN and k != 'ok']
     hist = [k for k in HISTORY if c.get(k)]
+    later = [k for k in NOT_RUN if c.get(k)]
     s = f'  {tid} {plat} {ctrl}: ok {c.get("ok", 0)} / {N_REP}'
     if refused:
         s += (f' (map refused {sum(refused.values())}: '
@@ -1037,18 +1137,34 @@ def cell_line(key, c, refused=None):
     s += ''.join(f', {k} {c[k]}' for k in in_cell)
     if hist:
         s += '; history: ' + ', '.join(f'{k} {c[k]}' for k in hist)
+    if later:
+        s += '; not scored: ' + ', '.join(f'{k} {c[k]}' for k in later)
     return s
 
 
 if __name__ == '__main__':
-    if len(sys.argv) not in (2, 3):
+    args = sys.argv[1:]
+    den_khoi = None
+    if '--den-khoi' in args:                  # a score after one session (CODE 29/11): blocks 1..N only
+        k = args.index('--den-khoi')
+        try:
+            den_khoi = int(args[k + 1])
+        except (IndexError, ValueError):
+            sys.exit('--den-khoi needs a block number')
+        del args[k:k + 2]
+    if len(args) not in (1, 2):
         sys.exit(__doc__)
-    name = sys.argv[2] if len(sys.argv) == 3 else 'metrics.csv'
+    name = args[1] if len(args) == 2 else ('metrics.csv' if den_khoi is None else f'metrics_den_khoi{den_khoi}.csv')
     for nm in (name, os.path.splitext(name)[0] + '_columns.json'):
-        if os.path.exists(os.path.join(sys.argv[1], nm)):
-            sys.exit(f'{nm} already exists in {sys.argv[1]}: choose a new name (outputs are not overwritten).')
-    res = run_dir_metrics(sys.argv[1], name)
-    print(f'{len(res)} runs -> {os.path.join(sys.argv[1], name)}')
+        if os.path.exists(os.path.join(args[0], nm)):
+            sys.exit(f'{nm} already exists in {args[0]}: choose a new name (outputs are not overwritten).')
+    try:
+        res = run_dir_metrics(args[0], name, den_khoi)
+    except ScopeError as exc:                         # S2C2-6: reported, exit code 1, nothing written
+        sys.exit(str(exc))
+    if den_khoi is not None:
+        print(f'#den_khoi={den_khoi}: blocks 1..{den_khoi} scored, a provisional score (the final score has no flag)')
+    print(f'{len(res)} runs -> {os.path.join(args[0], name)}')
     refused = cell_map_refused(res)
     for key, c in sorted(cell_counts(res).items()):
         print(cell_line(key, c, refused.get(key)))

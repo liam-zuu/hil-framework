@@ -51,11 +51,13 @@ from params import PARAMS
 from rt_monitor import RTMonitor
 from s06_load_schedule import HeavyBlock
 from step_log import StepLog
-from run_lifecycle import ControlBox, LifecycleConfig, RunLifecycle, StepIn, END, RUN, STOPPING
+from run_lifecycle import ControlBox, LifecycleConfig, RunLifecycle, StepIn, END, RUN, STOPPING, ARM
 
 # I8 (Liam 09/11, "Duyet ca 5"): who holds the RC switch SWA of the iBUS frames the H7 sends.
 # 'phase' = on in RUN and STOPPING of --finite-run (needs cfg.lifecycle), 'on' / 'off' = fixed.
-SWA_MODES = ('off', 'on', 'phase')
+# 'arm' (CODE_SWA 06/12, Liam "Duyet", probe only) = on from ARM as on the car; needs a lifecycle without ARM
+# zero setpoints (arm_zero False), so the first RUN command packet, not the SWA bit, starts run_active.
+SWA_MODES = ('off', 'on', 'phase', 'arm')
 SWA_PHASES_ON = (RUN, STOPPING)   # STOPPING only after the run reached RUN (I8-1)
 # I8-5: frames sent after the lifecycle reached END (SWA off, setpoint 0, no publisher), so the H7
 # surely gets the off command and the frame log shows the H7 status follow it (filter 3 frames +
@@ -151,6 +153,9 @@ class HILConfig:
     # IMU values every frame; None = noise-free plant values. Not applied to
     # imu_static / imu_profile (those are locked test sequences).
     imu_noise:         Optional[object] = None
+    # enc_ripple.EncoderRipple (travel-indexed replay of the measured encoder
+    # ripple) applied to the wheel speeds sent to the H7 every frame; None = off
+    enc_ripple:        Optional[object] = None
     # Timing of the 1 kHz loop: lock memory, stop the cyclic GC and touch the
     # frame log before the loop. False = the run without them, to compare
     rt_tune:           bool  = True
@@ -239,6 +244,8 @@ class HILNode:
             raise ValueError(f'swa_mode {self.cfg.swa_mode!r} not in {SWA_MODES}')
         if self.cfg.swa_mode == 'phase' and self._lc is None:
             raise ValueError("swa_mode 'phase' needs cfg.lifecycle (--finite-run)")
+        if self.cfg.swa_mode == 'arm' and (self._lc is None or self.cfg.lifecycle.arm_zero):
+            raise ValueError("swa_mode 'arm' needs cfg.lifecycle with arm_zero False (--finite-run --swa arm)")
         self._faults = None
         if self.cfg.faults is not None:
             if not self.cfg.frame_log:
@@ -304,6 +311,10 @@ class HILNode:
         self._step      = 0
         self._imu_seq   = 0
         self._prev_state: Optional[list] = None
+        # IMU delay of the plant (params imu_delay_ms, 07/12): (state, prev_state) of the last d + 1 frames,
+        # the IMU sample is made from the oldest (the body state d frames back), as fwsim.simulate does
+        self._imu_delay_ms = int(getattr(PARAMS, 'imu_delay_ms', 0) or 0)
+        self._imu_hist: list = []
         # MecanumPlant keeps its own state order; MockPlant (--fixed-omega)
         # already uses the frame order
         self._mecanum   = isinstance(plant, MecanumPlant)
@@ -450,6 +461,12 @@ class HILNode:
         # O1 v11.15 3.5 (B81-15): the plant state as it comes, before the IMU sample (which may raise on it) and
         # the S06 heavy block (which may overwrite omega), then the frame as encoded (Codex B8C-R1-2)
         self._check_state(frame_state, 'plant')
+        if self.cfg.enc_ripple is not None:
+            # frame order omega first; copy for non-mecanum plants (frame_state is
+            # then the list get_state returned) so the plant's own state is never touched
+            frame_state = frame_state if self._mecanum else list(frame_state)
+            frame_state[0:4] = self.cfg.enc_ripple.omega_out(frame_state[0:4],
+                                                           self.cfg.period_us / 1e6).tolist()
         imu, imu_seq = self._imu_sample(state)
         if self._heavy is not None:
             self._heavy.apply(self._step, frame_state)   # S06 Z8: omega to the H7 only, the plant goes on
@@ -582,9 +599,9 @@ class HILNode:
         m = self.cfg.swa_mode
         if m == 'on':
             return 1
-        if m == 'phase':
+        if m in ('phase', 'arm'):
             ph = self._lc.phase
-            if ph == RUN:
+            if ph == RUN or (m == 'arm' and ph == ARM):
                 return 1
             # I8-1: STOP or an error in ARM goes straight to STOPPING; the motors stay off then
             return 1 if (ph == STOPPING and self._run_seen) else 0
@@ -621,8 +638,10 @@ class HILNode:
         elif self.cfg.imu_profile == 't4':
             imu = t4_imu_profile.sample(self._step * self.cfg.period_us / 1e6)
         elif self._mecanum:
-            imu = imu_from_plant(state, self._prev_state,
-                                 self.cfg.period_us / 1e6, PARAMS.g)
+            self._imu_hist.append((state, self._prev_state))
+            del self._imu_hist[:-(self._imu_delay_ms + 1)]
+            st, prev = self._imu_hist[0]
+            imu = imu_from_plant(st, prev, self.cfg.period_us / 1e6, PARAMS.g)
             self._prev_state = state
             if self.cfg.imu_noise is not None:
                 # replay row by frame time // report period, held over the report period;
@@ -651,8 +670,11 @@ class HILNode:
         manifest = dict(step_first=0, step_last=n - 1, steps=n, period_us=self.cfg.period_us,
                         max_steps=self.cfg.max_steps, stop_reason=self._stop_reason,
                         imu_source=imu_source, imu_profile=self.cfg.imu_profile, imu_static=self.cfg.imu_static,
+                        imu_delay_ms=(self._imu_delay_ms if imu_source == 'plant' else None),
                         imu_noise=(None if self.cfg.imu_noise is None or imu_source != 'plant' else
                                    self.cfg.imu_noise.describe()),
+                        enc_ripple=(None if self.cfg.enc_ripple is None else
+                                    self.cfg.enc_ripple.describe()),
                         plant=type(self.plant).__name__, plant_src=self._plant_src,     # L34
                         heavy_block=self.cfg.heavy_block, faults=self.fault_summary(),    # L82
                         load_schedule=self.cfg.load_schedule, rt=self._rt, uname=' '.join(platform.uname()),     # X8: the kernel the run ran on

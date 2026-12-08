@@ -42,9 +42,24 @@ def build(tmp, src_c, defines=()):
     return exe
 
 
+PRE_PF3_REV = 'b907d98'      # int/h7v6-rs4, encoder_gen.c before the S06 T3 (i) PF3 mark (15/11)
+
+
 @pytest.fixture(scope='module')
 def sim_new(tmp_path_factory):
-    return build(tmp_path_factory.mktemp('encgen_new'), os.path.join(H7, 'Core', 'Src', 'encoder_gen.c'))
+    return build(tmp_path_factory.mktemp('encgen_new'), os.path.join(H7, 'Core', 'Src', 'encoder_gen.c'),
+                 ['-DENCGEN_SIM_MARKS'])
+
+
+@pytest.fixture(scope='module')
+def sim_pre_pf3(tmp_path_factory):
+    d = tmp_path_factory.mktemp('encgen_pre_pf3')
+    src = subprocess.run(['git', 'show', f'{PRE_PF3_REV}:stm32h7/Core/Src/encoder_gen.c'], cwd=ROOT,
+                         capture_output=True, text=True, check=True).stdout
+    p = os.path.join(d, 'encoder_gen_pre_pf3.c')
+    with open(p, 'w', newline='\n') as f:
+        f.write(src)
+    return build(d, p, ['-DENCGEN_SIM_MARKS'])
 
 
 @pytest.fixture(scope='module')
@@ -124,3 +139,64 @@ def test_start_stop_events_reach_hook(sim_new):
     for w in range(4):
         kinds = ''.join(e[2] for e in ev if e[1] == str(w))
         assert kinds == 'SPSPSPS', kinds       # start, flip (stop + start), stop, start, stop, start
+
+
+def test_retime_toggles_pf3_once(sim_new):
+    """S06 T3 (i) (Liam 15/11, CODE_S06 "Duyệt, code luôn", "Mọi build"): PF3 toggles exactly once per
+    same-direction speed change (_retime), inside the interrupts-off section and after the CCR writes;
+    never on a start, stop, reverse or an unchanged omega (encgen_sim_main.c 'marks')."""
+    r = subprocess.run([sim_new, 'marks', '1'], capture_output=True, text=True)
+    assert r.returncode == 0 and 'MARKS ok' in r.stdout, r.stdout
+    assert 'M 20' in r.stdout.splitlines()          # 5 edges per wheel x 4 wheels
+    val = {ln.split()[0]: int(ln.split()[1]) for ln in r.stdout.splitlines() if ln.startswith('MD')}
+    # PF3-2 round 2: a CCR changed at every mark, and each CCR at most marks, so each write is seen before it
+    assert val['MD'] == 20 and val['MD1'] >= 15 and val['MD2'] >= 15, r.stdout
+
+
+def test_pre_pf3_code_has_no_mark(sim_pre_pf3):
+    """The same check fails on encoder_gen.c before the change (b907d98): no PF3 toggle at all."""
+    r = subprocess.run([sim_pre_pf3, 'marks', '1'], capture_output=True, text=True)
+    assert r.returncode == 1 and 'MARKS FAIL' in r.stdout and 'M 0' in r.stdout.splitlines(), r.stdout
+
+
+@pytest.mark.parametrize('name, old, new', [
+    # PF3-1 (Codex 15/11, 16/11; Liam 'Sua ca 4 + vong 2', 'Sua ca 4 + vong 3'): the ODR/BSRR model sees
+    # the BSRR word the H7 code itself builds (round 2: a9c9f15 replaced that choice in the PC test)
+    ('always_set', '? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)', '? (uint32_t)GPIO_PIN_3 : (uint32_t)GPIO_PIN_3)'),
+    ('always_reset', '? ((uint32_t)GPIO_PIN_3 << 16) : (uint32_t)GPIO_PIN_3)',
+     '? ((uint32_t)GPIO_PIN_3 << 16) : ((uint32_t)GPIO_PIN_3 << 16))'),
+    ('read_wrong_bit', '(ENC_RETIME_ODR_LOAD() & (uint32_t)GPIO_PIN_3)', '(ENC_RETIME_ODR_LOAD() & 0x4u)'),
+    ('reset_wrong_half', '? ((uint32_t)GPIO_PIN_3 << 16) :', '? ((uint32_t)GPIO_PIN_3 << 15) :'),
+    ('no_low_at_init', 'HAL_GPIO_WritePin(GPIOF, GPIO_PIN_3, GPIO_PIN_RESET);', ';'),
+    ('pull_up', 'g.Pull = GPIO_NOPULL;', 'g.Pull = 1u;'),
+    # PF3-2: the toggle moved before the CCR writes
+    ('mark_before_ccr', '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n',
+     ''),
+    # PF3-2 round 2: PRIMASK set to 0 in place of the value read on entry; restored before the toggle
+    ('primask_zero', '__set_PRIMASK(primask);', '__set_PRIMASK(primask & 0u);'),
+    ('mark_between_ccr', '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n',
+     ''),
+    ('restore_before_mark', '    __set_PRIMASK(primask);\n', ''),
+])
+def test_pf3_mutants_fail(tmp_path, name, old, new):
+    """Each mutant of encoder_gen.c must fail the 'marks' check (fails nothing on the code as it is)."""
+    src = open(os.path.join(H7, 'Core', 'Src', 'encoder_gen.c'), encoding='utf-8').read()
+    assert src.count(old) == 1, name
+    src = src.replace(old, new)
+    if name == 'mark_before_ccr':
+        anchor = '    t->CCR1 = a_first ? n_at : f_at;\n'
+        assert src.count(anchor) == 1
+        src = src.replace(anchor, '    ENC_RETIME_MARK(i);\n' + anchor)
+    if name == 'mark_between_ccr':
+        anchor = '    t->CCR2 = a_first ? f_at : n_at;\n'
+        assert src.count(anchor) == 1
+        src = src.replace(anchor, '    ENC_RETIME_MARK(i);\n' + anchor)
+    if name == 'restore_before_mark':
+        anchor = '    ENC_RETIME_MARK(i);                /* S06 T3 (i): after the CCR writes, interrupts still off */\n'
+        assert src.count(anchor) == 1
+        src = src.replace(anchor, '    __set_PRIMASK(primask);\n' + anchor)
+    p = tmp_path / 'encoder_gen_mut.c'
+    p.write_text(src, encoding='utf-8')
+    exe = build(str(tmp_path), str(p), ['-DENCGEN_SIM_MARKS'])
+    r = subprocess.run([exe, 'marks', '1'], capture_output=True, text=True)
+    assert r.returncode == 1 and 'MARKS FAIL' in r.stdout, (name, r.stdout)

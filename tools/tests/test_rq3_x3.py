@@ -32,13 +32,42 @@ def test_x3_1_c9h_phase_totals_and_s3(tmp_path):
     summary = {r['campaign']: r for r in rl.demo(ds)}
     rows = rl.read_rows(str(Path(ds) / rl.TUNING))
     grouped = {(r['script_run_id'], r['campaign'], r['controller']): r for r in rows if r['script_run_id']}
-    assert len(grouped) == 6
-    assert sum(float(r['t_machine_s']) for k, r in grouped.items() if k[0] == 'FAKE-S03') == pytest.approx(10801)
+    assert len(grouped) == 14                     # S03 4, S3 2, S04 8 (C9 (i))
+    assert sum(float(r['t_machine_s']) for k, r in grouped.items() if k[0] == 'FAKE-S03') == pytest.approx(11221)
     assert sum(float(r['t_machine_s']) for k, r in grouped.items() if k[0] == 'FAKE-S3') == 1800
     assert all(k[1] == 'RQ2' for k in grouped if k[0] == 'FAKE-S3')
     assert summary['B-chung']['N_SIM_diagnostic'] == '7'
     with pytest.raises(rl.LogError, match='controller/account'):
         rl.machine_phases(ds, 'S3', 'bad-S3', 'r', [P1])
+
+
+def test_c9_i_v3_51_phases_levels_hill_each_once(tmp_path):
+    """S05 v3.51 8.1 C9 (i): the demo has the new S03 phases (sweep, W, screening into B; main design into
+    RQ2), two GA budget levels and one hill climb; the summary adds every phase exactly once."""
+    ds = str(tmp_path / 'demo')
+    summary = {r['campaign']: r for r in rl.demo(ds)}
+    rows = [r for r in rl.read_rows(str(Path(ds) / rl.TUNING)) if r['script_run_id']]
+    s03 = {(r['campaign'], r['controller']): r for r in rows if r['script_run_id'] == 'FAKE-S03'}
+    w = '2026-11-20T09:26:37..2026-11-20T09:31:37 PID 60/0 LADRC 60/0'          # the W phase
+    design = '2026-11-20T10:22:38..2026-11-20T11:52:38 PID 2313/0 LADRC 2313/0'  # centre and two boxes
+    for ctrl in ('PID', 'LADRC'):
+        assert w in s03['B-chung', ctrl]['notes'] and w not in s03['RQ2', ctrl]['notes']
+        assert design in s03['RQ2', ctrl]['notes'] and design not in s03['B-chung', ctrl]['notes']
+    s04 = [r for r in rows if r['script_kind'] == 'S04']
+    assert sorted((r['campaign'], r['script_run_id']) for r in s04) == sorted(
+        (f'B-{c}', f'FAKE-S04:{p}') for c in ('PID', 'LADRC') for p in ('trial', 'muc1', 'muc2', 'leo_doi'))
+    n = {(r['campaign'], r['script_run_id']): int(r['n_sim_evals']) for r in s04}
+    assert all(n[f'B-{c}', 'FAKE-S04:muc2'] == 2 * n[f'B-{c}', 'FAKE-S04:muc1'] for c in ('PID', 'LADRC'))
+    # each phase once: the machine seconds of every account add up to the whole fake machine time
+    total = sum(float(summary[c]['T_machine_h']) for c in ('B-PID', 'B-LADRC', 'RQ2')) * 3600
+    assert total == pytest.approx(23221, abs=2)
+    for c in ('PID', 'LADRC'):
+        mine = [r for r in rows if r['controller'] == c and r['campaign'] in ('B-chung', f'B-{c}')]
+        assert int(summary[f'B-{c}']['N_SIM']) == sum(int(r['n_sim_evals']) for r in mine)
+    assert int(summary['B-chung']['N_SIM']) == sum(int(r['n_sim_evals']) for r in s03.values()
+                                                   if r['campaign'] == 'B-chung')
+    rq2 = [r for r in rows if r['campaign'] == 'RQ2']
+    assert int(summary['RQ2']['N_SIM']) == sum(int(r['n_sim_evals']) for r in rq2) == 7498
 
 
 P1 = ('B-chung', '2026-11-20T09:00:00', '2026-11-20T09:10:00', '100', '200', '1', '2',
@@ -226,7 +255,18 @@ def test_x3_11_k_speed_and_n3_share_condition_key(tmp_path):
     rl._check_replacements([rows[0], dict(rows[3], replaces_run_uid=rows[0]['run_uid'])])
 
 
-def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
+def _old_slip(tmp_path, uid):
+    """The clock columns of a counted kiem_gio_c8b row. M2 direction (i) (Liam 29/11): a count is recomputed from a
+    real capture (test_x3_m2r); these tests check the rerun-stop rule only, with the count stubbed (_stub_count)."""
+    return dict(fail_cause=rl.C8B_GIO_FAIL, dem_truot_kiem_gio='true', c8b_gio_sha256='3' * 64)
+
+
+def _stub_count(monkeypatch):
+    monkeypatch.setattr(rl, '_clock_slip', lambda r, ds: r.get('fail_cause') == rl.C8B_GIO_FAIL)
+
+
+def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     # enough kiem_gio_c8b refusals to stop the level (> C8B_RERUNS_MAX), but each set only after frozen_at (screen)
     # or in explore: neither is history of the block; the same refusals before frozen_at in screen do stop it
     ds = str(tmp_path)
@@ -238,8 +278,8 @@ def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
         rl.append_row(str(tmp_path / rl.SO_H), rl.SO_H_COLS, dict(run_uid=r['run_uid'], ghi_luc='2026-11-20T09:10:00'))
 
     def refused(stage, hour, tag):
-        return [dict(common, stage=stage, run_uid=f'{tag}:{i}', run_outcome='hong_he_do', fail_cause=rl.C8B_GIO_FAIL,
-                     wall_end=f'2026-11-20T{hour:02d}:{i:02d}:00') for i in range(n)]
+        return [dict(common, stage=stage, run_uid=f'{tag}:{i}', run_outcome='hong_he_do',
+                     wall_end=f'2026-11-20T{hour:02d}:{i:02d}:00', **_old_slip(tmp_path, f'{tag}:{i}')) for i in range(n)]
 
     frz = '2026-11-20T10:00:00'
     for extra in (refused('screen', 11, 'S'), refused('explore', 8, 'E')):
@@ -248,7 +288,8 @@ def test_x3_13_over_the_rerun_limit_only_post_freeze_or_explore(tmp_path):
     assert why and 'stopped after' in why
 
 
-def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path):
+def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     ds = str(tmp_path)
     common = dict(campaign='A-PID', platform='HW', trajectory='O1-F05', speed_mps='0.5', gain_set_id='A-PID/G')
     runs = [dict(common, stage='confirm', block_id='B', run_uid=f'B:{i}', run_outcome='dat',
@@ -256,7 +297,7 @@ def test_x3_13_confirm_ignores_post_freeze_and_explore(tmp_path):
     for r in runs:
         rl.append_row(str(tmp_path / rl.SO_H), rl.SO_H_COLS, dict(run_uid=r['run_uid'], ghi_luc='2026-11-20T09:10:00'))
     runs += [dict(common, stage='explore' if i < 2 else 'screen', run_uid=f'E:{i}', run_outcome='hong_he_do',
-                  fail_cause=rl.C8B_GIO_FAIL, wall_end=f'2026-11-20T{9 if i < 2 else 11:02d}:00:00') for i in range(4)]
+                  wall_end=f'2026-11-20T{9 if i < 2 else 11:02d}:00:00', **_old_slip(tmp_path, f'E:{i}')) for i in range(4)]
     assert rl.confirm_block_problem(runs, ds, 'A-PID', 'A-PID/G', '2026-11-20T10:00:00', ['O1-F05']) is None
 
 
@@ -304,7 +345,7 @@ def test_x3_18_so_h_requires_h1_for_heading_or_missing_quantity(tmp_path, headin
     d = json.loads(path.read_text(encoding='utf-8'))
     cd = d['calib_drift']
     del cd['version']  # historical gop omitted both version and heading evidence
-    cd.update(D_H_mm=.5, s0_session_sha256='0' * 64, s1_session_sha256='1' * 64)
+    cd['D_H_mm'] = .5
     path.write_text(json.dumps(d), encoding='utf-8')
     drift = {k: cd[k] for k in ('s0_session_sha256', 's1_session_sha256', 'D_H_mm', 'eps_H_mm', 'thieu_H1', 'vuot')}
     drift.update(kind='c7_calib_drift', version='c7_calib_drift_v2', tasks=['O1-F08'], tag_offset=[0, 0, 0],
@@ -961,23 +1002,55 @@ def test_x3v4_2_round5_session_paths(tmp_path, layout, name, task):
     (d / 'gain_ack.txt').rename(d / ack_name)
     write_gain_file(tmp_path / 'gain_init_PID.json')
     _begin_final(ds, row)
+    gf, gate_kw = None, {}
     args = ['--dataset', ds, 'end', '--outcome', 'dat', '--gate-json', str(d / 'score.json'),
             '--results-dir', str(d), '--esp32-log', csv_name, '--query-before', row['query_before_file'],
             '--query-after', row['query_after_file']]
+    if plat == 'HW':
+        import s05_kiem_cuoi_plan as kc
+        import gate_c8
+        from test_s05_final_floor import fast_nut, so_file, so_inputs
+        owner = row['campaign']
+        sets = {o: dict(gain_set_id=o + '/G1', gain_file='gain_init_PID.json', gain_sha256='')
+                for o in kc.OWNERS}
+        seed = next(n for n in range(1000) if kc.order_cells(n, 'khoi_con')[0][2:] == (owner, task))
+        kc.write_plan(ds, 'real', sets, seed, {}, 'khoi_con', True)
+        # The route record is checked against real-like files (KC1-6/7/9): a campaign run scored with the C8
+        # gate file, and a fast route output (the node its ket_luan names) under the run's results_dir.
+        gp = str(d / 'gate_c8.json')
+        gate_c8.write_gate(gp, gate_c8.fake_gate(tuple(rl.FIG8)))
+        gf = rl.read_gate_file(gp, allow_fake=True)
+        gate_kw = dict(gate_file=gp, gate_file_fake=True)
+        score = d / 'score.json'
+        score.write_text(json.dumps(dict(json.loads(score.read_text()),
+                                         gate_v3=rl.floor_gate(rl.fake_gate(gate_file=gf, level=task)))))
+        nut = fast_nut(d, task)
+        args += ['--gate-file', gp, '--gate-file-fake', '--plan-dir', ds]
+        if layout == 'floor':
+            args += ['--duong-cham', 'nhanh', '--ly-do', 'F']
+            args[args.index('--gate-json') + 1] = str(nut)
+        else:
+            # A K run of block 1 judged doi_chung_K: the full chain, its fast node and the comparison file.
+            pair = d / 'so.json'
+            so_file(pair, dau_vao=so_inputs(d))
+            args += ['--duong-cham', 'day_du', '--ly-do', 'doi_chung_K', '--file-so', str(pair),
+                     '--diem-nhanh', str(nut)]
     assert rl.main(args) == 2
     assert rl.main(args + ['--gain-ack', ack_name]) == 0
     saved, = rl.read_rows(str(tmp_path / rl.TUNING))
     assert (saved['esp32_log'], saved['gain_ack_file']) == (csv_name, ack_name)
     if plat == 'HW':
-        rl.so_h(ds, saved['run_uid'], rl.fake_score_final(str(d), .5))
-    assert rl.summary(ds)
-    assert LR(ds)[0][0]['values']['tv_duty'] is not None
+        rl.so_h(ds, saved['run_uid'], rl.fake_score_final(str(d), .5, h0_name=(
+            'nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json')))
+    assert rl.summary(ds, gate_file=gf)
+    assert LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json',
+              **gate_kw)[0][0]['values']['tv_duty'] is not None
     # The successful default copy cannot replace the missing ACK actually logged for the run.
     (d / ack_name).rename(d / 'gain_ack.txt')
     with pytest.raises(rl.LogError, match=name + '_gain_ack'):
-        rl.summary(ds)
+        rl.summary(ds, gate_file=gf)
     with pytest.raises(ValueError, match=name + '_gain_ack'):
-        LR(ds)
+        LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json', **gate_kw)
 
 
 def test_x3v4_2_round5_legacy_names(tmp_path):
@@ -1051,9 +1124,15 @@ def test_x3v5_2_round6_session_ack(tmp_path, borrow):
 def test_x3v4_3_round5_lost_after_so_h(tmp_path):
     ds = str(tmp_path)
     row = write_run(tmp_path, 'r', 'HW', 'final', 'PID', 'O1-F05', 'RQ2-INIT-PID/G1', 'dat', .03)
-    rl._write_all(str(tmp_path / rl.TUNING), rl.TUNING_COLS, [row])
     d = Path(row['results_dir'])
-    rl.so_h(ds, 'r', rl.fake_score_final(str(d), 3., h1=dict(outcome='hong_he_do')))
+    score = d / 'score.json'
+    h0 = json.loads(score.read_bytes())
+    h0['khung_tuong_doi_v1'] = rl.fake_h_score_block(d, 'H0', row['trajectory'])
+    score.write_text(json.dumps(h0), encoding='utf-8')
+    row['gate_json_sha256'] = rl.sha256_file(score)
+    rl._write_all(str(tmp_path / rl.TUNING), rl.TUNING_COLS, [row])
+    h1 = dict(outcome='hong_he_do', khung_tuong_doi_v1=rl.fake_h_score_block(d, 'H1', row['trajectory']))
+    rl.so_h(ds, 'r', rl.fake_score_final(str(d), 3., h1=h1))
     for name in ('gain_ack.txt', 'esp32.csv', 'esp32.csv.events.txt'):
         (d / name).unlink()
     assert LR(ds, init_gain={})[0][0]['outcome'] == 'hong_he_do'

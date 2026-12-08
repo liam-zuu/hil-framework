@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import fwsim  # noqa: E402
+import ideal_params  # noqa: E402  (rpi5/, on the path through fwsim)
 import o1_feasibility as o1  # noqa: E402
 
 _DLL = os.path.join(fwsim.HERE, 'build', 'fwsim.dll')
@@ -32,8 +33,8 @@ def fw():
     return f
 
 
-def plant(mu=0.5):
-    p = fwsim.MecanumParams()
+def plant(mu=0.5, ideal=False):
+    p = ideal_params.ideal_params() if ideal else fwsim.MecanumParams()
     p.ground_model = 'traction'
     p.mu_hd = np.asarray(mu, dtype=float) if np.ndim(mu) else np.full(4, float(mu))
     return p
@@ -56,14 +57,38 @@ def test_no_flag_on_figure8_with_even_grip(fw, ctrl, mu):
     flag never turns on.
     09/11: the bound was |res| <= 4 (pure count quantization, wheel_slip.h) at M 4.0, mu 0.5, b0
     5.9; with the weighed M and b0 5.85 / 10.3, ADRC reaches 5 on 1-2 samples (slight real slip
-    during the figure 8, probe 09/11), PID stays <= 4."""
-    p = plant(mu)
+    during the figure 8, probe 09/11), PID stays <= 4.
+    03/12 (Liam at CODE local_e0f35cf9: "Cho sửa (Recommended)"): bound 7 for PID and ADRC (was 4 / 5).
+    The plant's dead zone differs per wheel and direction below |duty| 0.21, so the wheels start
+    unevenly; probe 03/12 max |res| PID 4-5, ADRC 5-7, the flag never on. The bound is 1 count under
+    n_min 8.
+    03/12 (L194 follow-up, Liam at CODE): IDEAL plant (rpi5/ideal_params.py: four identical wheels, no dead zone by
+    direction, lxy_eff 0.24, no floor load), bound 7 kept. Before: the default plant; with the floor load ADRC at mu
+    0.413 / 0.436 reaches 8 (= n_min), flag still off. Real plant: test_figure8_real_plant_recorded."""
+    p = plant(mu, ideal=True)
     assert p.M == pytest.approx(4.12)
     sch = o1.Schedule(0.8)
     log = fwsim.simulate(fw, sch.setpoint, sch.Tcmd + 2.0, p, seed=1, mode=ctrl, imu=IMU)
     ev = ws(log, 'ws_eval') == 1
     assert ev.mean() > 0.5
-    assert np.abs(ws(log, 'ws_res')[ev]).max() <= (4 if ctrl == 'PID' else 5)
+    assert np.abs(ws(log, 'ws_res')[ev]).max() <= 7
+    assert ws(log, 'ws_on_count')[-1] == 0
+
+
+@pytest.mark.parametrize('ctrl', ['PID', 'ADRC'])
+@pytest.mark.parametrize('mu', [0.413, 0.436, 0.473, 0.5])
+def test_figure8_real_plant_recorded(fw, ctrl, mu):
+    """DEFAULT (measured) plant in the scenario of test_no_flag_on_figure8_with_even_grip, the residual printed. Wide
+    check that keeps the meaning of the test: with the same mu on all wheels the slip flag never turns on (the
+    firmware needs |res| above th = max(n_min 8, k_rel sum|d_i|) for t_hold 200 ms, AGV wheel_slip.h). 03/12 on f169b17:
+    max |res| PID 5-6, ADRC 7-8."""
+    p = plant(mu)
+    sch = o1.Schedule(0.8)
+    log = fwsim.simulate(fw, sch.setpoint, sch.Tcmd + 2.0, p, seed=1, mode=ctrl, imu=IMU)
+    ev = ws(log, 'ws_eval') == 1
+    print(f'real plant figure 8 {ctrl} mu {mu}: max |ws_res| {np.abs(ws(log, "ws_res")[ev]).max():.0f}, '
+          f'flag on count {ws(log, "ws_on_count")[-1]:.0f}')
+    assert ev.mean() > 0.5
     assert ws(log, 'ws_on_count')[-1] == 0
 
 

@@ -132,6 +132,14 @@ typedef struct {
 } ibus_swa_filter_t;
 void ibus_swa_filter_reset(ibus_swa_filter_t *f);
 int  ibus_swa_filter_step(ibus_swa_filter_t *f, int bit);
+/* Fault injection batch 2, iBUS loss (CODE_FAULT2, design 2026-11-15 section 5):
+ * the main loop feeds MOSI byte 20 bit 4 (HIL_CMD_IBUS_OFF) of every applied
+ * frame through its own filter of the same kind as SWA (3 frames in a row,
+ * reset at the same places) and returns the gate of the iBUS port: 1 = frames
+ * may start, 0 = port off. A reset filter gives 1, so a link that comes up
+ * again never carries an old off command. A frame already on the wire still
+ * finishes (ibus_gen_tick), so the DUT sees whole frames, then none. */
+int  ibus_off_gate(ibus_swa_filter_t *f, int bit);
 /* Copy of the last closed window; returns 0 if the tick kept rewriting it */
 int  ibus_gen_read_window(const ibus_gen_t *g, ibus_gen_window_t *out);
 

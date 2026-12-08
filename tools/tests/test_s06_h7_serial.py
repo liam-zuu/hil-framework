@@ -77,7 +77,7 @@ def test_t10_blocks_inside_run_drop_first():
     assert w['meas_cost_us'] == pytest.approx(420_000 * 24 / 480.0)
     spi = [r for r in irq if r['irq'] == 'SPI1'][0]
     assert spi['max_us'] == 35.5
-    assert (spi['max_us_real_lo'], spi['max_us_real_hi']) == pytest.approx((35.5 * 480 / 486, 35.5 * 480 / 478))   # X22
+    assert (spi['max_us_real_lo'], spi['max_us_real_hi']) == pytest.approx((35.5 / 1.0001, 35.5 / 0.9999))   # K12 band
     one = [r for r in ser.t10_rows(blocks, 483.1)[1] if r['irq'] == 'SPI1'][0]          # frequency of the run itself
     assert one['max_us_real_lo'] == one['max_us_real_hi'] == pytest.approx(35.5 * 480 / 483.1)
     assert spi['pct'] == pytest.approx(3.0) and spi['gross_us'] == ''
@@ -821,3 +821,53 @@ def test_t3t_3_rearm_not_computable_is_missing():
     st = ser.link_stats(ev, ser.run_span(ev))
     assert st['rearm'] is None and ser.link_fails(st) == []
     assert any('không tính được rearm' in m for m in ser.link_missing(st))
+
+
+def _to_wall(lines, start_s=23 * 3600 + 59 * 60 + 30):
+    """`<t_pc_us>\t<line>` → `HH:MM:SS.mmm > <line>` as hil_bench_session SerialLog writes h7_COM3.txt; the log
+    starts 30 s before midnight so the clock wraps inside the run."""
+    out = []
+    for raw in lines:
+        ts, _, line = raw.partition('\t')
+        t = start_s + (int(ts) - 1e9) / 1e6
+        ms = int(round(t * 1000)) % 86_400_000
+        out.append(f'{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d} > {line}')
+    return out
+
+
+def test_s6k20_bench_log_time_splits_the_heavy_block(tmp_path):
+    # S6K-20: the H7 log of hil_bench_session (HH:MM:SS.mmm > ) gave no PC time, so with --load-schedule the heavy
+    # block / group A columns stayed empty (code 3); now the same split as the h7_serial_capture log
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    ref = t10_with_schedule(tmp_path / 'a')
+    code, s, rows = t10_with_schedule(tmp_path / 'b', edit=_to_wall)
+    assert code == ref[0] == 0
+    assert s['segments']['heavy']['windows'] == 4 and s['segments']['nhom_a']['windows'] == 2
+    ev = ser.parse_lines(_to_wall(make_log()))
+    t = [e['t_pc_us'] for e in ev]
+    assert all(x is not None for x in t) and all(b >= a for a, b in zip(t, t[1:]))      # across midnight
+
+
+def test_s6k11_f_real_outside_k12_band_is_refused(tmp_path):
+    # S6K-11 / K12: a rate outside 480 MHz ± 100 ppm fails the trial part; T10 is not scored on it
+    log = tmp_path / 'h7.log'
+    log.write_text(chr(10).join(make_log()) + chr(10))
+    assert ser.main([str(log), '--out', str(tmp_path / 'a'), '--f-real-mhz', '483.1']) == 2
+    assert ser.main([str(log), '--out', str(tmp_path / 'b'), '--f-real-mhz', '480.0007']) == 0
+
+
+def test_f_real_from_the_frames_summary_of_the_run(tmp_path, capsys):
+    # K12: T10 takes the rate of the longest matched segment from the decoder summary of the same run
+    log = tmp_path / 'h7.log'
+    log.write_text(chr(10).join(make_log()) + chr(10))
+    fs = tmp_path / 'frames_summary.json'
+    fs.write_text(json.dumps(dict(clock=dict(segments=[dict(n=50, f_h7_mhz=480.9), dict(n=9000, f_h7_mhz=480.0007),
+                                                       dict(n=1, f_h7_mhz=470.0)]))))
+    assert ser.main([str(log), '--out', str(tmp_path / 'a'), '--frames-summary', str(fs)]) == 0
+    assert 'f_real_mhz = 480.000700' in capsys.readouterr().out
+    fs.write_text(json.dumps(dict(clock=dict(segments=[dict(n=9000, f_h7_mhz=483.1)]))))
+    assert ser.main([str(log), '--out', str(tmp_path / 'b'), '--frames-summary', str(fs)]) == 2      # outside K12
+    fs.write_text(json.dumps(dict(clock=dict(segments=[dict(n=1, f_h7_mhz=480.0)]))))
+    assert ser.main([str(log), '--out', str(tmp_path / 'c'), '--frames-summary', str(fs)]) == 2      # no segment
+    assert ser.main([str(log), '--out', str(tmp_path / 'd'), '--frames-summary', str(fs), '--f-real-mhz', '480']) == 2

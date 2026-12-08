@@ -227,16 +227,17 @@ ACK = ('# send 1.2.3.4:5014 #gain_set,v=1,tx=<new each try>,id=7,ctrl=ADRC\n'
 def test_gain_set_saved_and_ack_read(tmp_path):
     calls = []
     p = str(tmp_path / 'r1_gain_ack.txt')
-    ack = B.gain_set('1.2.3.4', 'g.json', p, run=fake_run(ACK, calls))
+    src = dict(source=('tay', 'thu'))
+    ack = B.gain_set('1.2.3.4', 'g.json', p, run=fake_run(ACK, calls), **src)
     assert ack['boot'] == '4753dc47' and ack['id'] == '7'
-    assert calls[0][1:] == [B.GAIN_SEND, '--ip', '1.2.3.4', '--file', 'g.json']
+    assert calls[0][1:] == [B.GAIN_SEND, '--ip', '1.2.3.4', '--file', 'g.json', '--nguon-gain-tay', 'thu']
     assert open(p, encoding='utf-8').read() == ACK
     with pytest.raises(FileExistsError):
-        B.gain_set('1.2.3.4', 'g.json', p, run=fake_run(ACK, calls))
+        B.gain_set('1.2.3.4', 'g.json', p, run=fake_run(ACK, calls), **src)
     for i, bad in enumerate(('# rejected: err=motor_on\n#ket_qua,ma=2\n', ACK.replace('ok=1', 'ok=0'),
                              ACK + '#ket_qua,ma=4\n')):
-        assert B.gain_set('1.2.3.4', 'g.json', str(tmp_path / f'b{i}.txt'), run=fake_run(bad, [])) is None
-    assert B.gain_set(None, 'g.json', str(tmp_path / 'c.txt'), run=fake_run(ACK, [])) is None
+        assert B.gain_set('1.2.3.4', 'g.json', str(tmp_path / f'b{i}.txt'), run=fake_run(bad, []), **src) is None
+    assert B.gain_set(None, 'g.json', str(tmp_path / 'c.txt'), run=fake_run(ACK, []), **src) is None
 
 
 QUERY_ID = ['7']                     # the running id the fake question before answers (R134C5-4)
@@ -253,7 +254,7 @@ def _gain_bench(monkeypatch, tmp_path, ack_text):
     a, calls, timers = _bench_env(monkeypatch, tmp_path, reply, run=['r=--test A-L1', 's=--test A-L1'],
                                   gain_query=True, gain_file='g.json', esp32_ip='1.2.3.4')
 
-    def fake_set(ip, gain_file, path, run=None):
+    def fake_set(ip, gain_file, path, run=None, *, source):
         import gain_line_check as glc
         order.append('set')
         with open(path, 'x', encoding='utf-8') as f:
@@ -350,3 +351,15 @@ def test_c6_2_bench_stops_when_ack_and_question_have_no_id(tmp_path, monkeypatch
     assert code == 2 and order == ['set', 'q_before'], order
     s = json.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
     assert 'khong so duoc bo gain' in s['runs'][0]['gain_ack']['problem']
+
+
+def test_x5s3_bench_refuses_a_gain_without_a_source(tmp_path, monkeypatch):
+    """X5S-3 (Written by Claude, X5 sua gom): --gain-file without --gain-s04-run / --gain-nguon-tay /
+    --gain-nguon-per-run stops before any gain is set (gain_send would refuse it at the board anyway)."""
+    a, calls, timers = _bench_env(monkeypatch, tmp_path, lambda c: (0, '## HEAD\nabc'), run=['r=--test A-L1'],
+                                  gain_query=True, gain_file='g.json', esp32_ip='1.2.3.4', gain_nguon_tay=None)
+    sets = []
+    monkeypatch.setattr(B, 'gain_set', lambda *x, **k: sets.append(x) or None)
+    monkeypatch.setattr(B, 'gain_query', lambda *x, **k: None)
+    code, _ = B.bench(a)
+    assert code == 2 and sets == []

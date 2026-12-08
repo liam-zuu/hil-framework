@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -163,6 +164,7 @@ def node_from_files(score_path, rows_path):
             return dict(out, ok=False, kind='loi', why=f'rows file: t_cam_s {r["t_cam_s"]!r} not finite or repeated')
         rows[k] = dict(mien_chung=r['mien_chung'] == '1', **{c: _f(r[f'lo_{c}']) for c in MEASURED})
     out['rows'] = rows
+    out['khung_tuong_doi_v1'] = sc.get('khung_tuong_doi_v1')
     return out
 
 
@@ -533,6 +535,157 @@ def node_sources(gio, out_dir):
     return src, kinds
 
 
+def campaign_grid(nodes, res, out_dir, masked, gate_file):
+    """Build the grid domain from retained F13 nodes, their adjacent cells and the reference window W."""
+    import rq3_log
+    from gate_c8 import sha256_ids
+    kept = [(k, nodes[k].get('khung_tuong_doi_v1') or {}) for k, ok in enumerate(res['nodes_ok']) if ok]
+    if not any('nguon_chien_dich' in b for _, b in kept):
+        return None
+    first = kept[0][1]
+    keys = ('luot', 'cau_hinh_cham_sha256', 'nguon_chien_dich', 'car_pose')
+    ids = set()
+    indices = []
+    for k, b in kept:
+        if any(key not in b or b[key] != first.get(key) for key in keys) or b.get('gio_sha256') != res['gio_sha256']:
+            raise LuoiError(f'node {k}: campaign identity inputs disagree')
+        dom = b['mien_phai_phu']
+        if (type(dom['nut']) is not int or dom['nut'] != k or dom['D_s'] != res['nodes_s'][k]
+                or not isinstance(dom['id_khung'], list) or not dom['id_khung']
+                or sha256_ids(dom['id_khung']) != dom['id_khung_sha256']):
+            raise LuoiError(f'node {k}: wrong campaign grid domain')
+        indices.append(k)
+        ids.update(dom['id_khung'])
+    refs = list(first['nguon_chien_dich'])
+    tc = {r['vai_tro']: r for r in refs}['tham_chieu']
+    with open(tc['duong_dan'], 'rb') as f:
+        raw = f.read()
+    if hashlib.sha256(raw).hexdigest() != tc['sha256']:
+        raise LuoiError('campaign reference changed since node scoring')
+    reference = json.loads(raw)
+    if (not isinstance(reference, dict) or not isinstance(reference.get('ids'), list) or not reference['ids']
+            or sha256_ids(reference['ids']) != reference.get('ids_sha256')):
+        raise LuoiError('campaign reference needs a nonempty frame ID list matching ids_sha256')
+    ids.update(reference['ids'])
+    data = rq3_log._canonical_json(sorted(ids))
+    digest = hashlib.sha256(data).hexdigest()
+    path = os.path.abspath(os.path.join(out_dir, f'id_khung_{digest}.json'))
+    refs.append(dict(vai_tro='id_khung', pham_vi='luot', duong_dan=path, sha256=digest))
+    if masked:
+        refs.append(dict(vai_tro='mat_na_d2', pham_vi='luot', **_file_ref(masked)))
+    if gate_file:
+        refs.append(dict(vai_tro='cong', pham_vi='hieu_chuan', duong_dan=os.path.abspath(gate_file),
+                         sha256=res['gate_file_sha256']))
+    domain = dict(nut=indices, o_luoi=[[a, b] for a, b in zip(indices, indices[1:]) if b == a + 1], id_khung=digest)
+    block = dict(schema='khung_tuong_doi_v1', luot=first['luot'], nguon=refs, car_pose=first['car_pose'],
+                 cau_hinh_cham_sha256=first['cau_hinh_cham_sha256'], mien_phai_phu=domain)
+    block['lan_cham_id'] = rq3_log._scoring_id(block)
+    if not block['lan_cham_id'] or block['luot']['task'] != res['task']:
+        raise LuoiError('incomplete campaign grid identity')
+    try:
+        with open(path, 'xb') as f:
+            f.write(data)
+    except FileExistsError:
+        if cu.sha256(path) != digest:
+            raise LuoiError(f'campaign frame ID file changed: {path}')
+    return block
+
+
+def clock_loss_identity(a, gio, gio_sha):
+    """Identify the H1 run from the failed clock, logged start edge and planned closing calibration."""
+    import c7_score as cs
+    import c7_kiem_cheo as kc
+    import rq3_log
+    if (not isinstance(gio, dict) or gio.get('format') != 'c8b_gio_v1'
+            or gio.get('ok') is not False or gio.get('ket_luan') != 'hong_he_do'
+            or gio.get('task') != a.task or a.lan_cham != 'H1' or a.cung_buoi_12b not in ('true', 'false')
+            or not a.luot_id or not a.doan_buoi or not a.u_so):
+        raise ValueError('H1 clock loss needs the failed time file and planned campaign scoring inputs')
+    # M2R-6 (X3V4-1; Liam 29/11, direction (i)): the loss is recomputed from the H1 frames and the run's capture
+    # (c8b_gio.kiem_lai_luot), the ok / ket_luan of the time file compared, never taken
+    import c8b_gio
+    frames_sha = cu.sha256(a.frames)
+
+    def find_input(sha):
+        if sha == frames_sha:
+            return a.frames
+        raise c8b_gio.GioError(f'input {sha!r} is not the H1 frames given')
+
+    try:
+        res = c8b_gio.kiem_lai_luot(gio, a.esp32, None, find_input)
+        c8b_gio.doi_chieu(gio, res)
+    except (c8b_gio.GioError, cu.InputError, OSError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError(f'H1 clock loss: recomputed from its frames and capture: {exc}') from exc
+    if res['out'].get('ok') is not False or res['out'].get('ket_luan') != 'hong_he_do':
+        raise ValueError('H1 clock loss: recomputed from its frames and capture, the H1 scoring is not lost')
+    track_path = os.path.join(os.path.dirname(a.frames), 'track.json')
+    track, track_sha = kc.load_json_sha(track_path)
+    if not isinstance(track, dict) or not isinstance(gio.get('sha256'), dict):
+        raise ValueError('H1 clock loss needs a track and time-file input hashes')
+    if 'session_sha256' in gio and gio['session_sha256'] != track['session_sha256']:
+        raise ValueError('H1 time file differs from the tracked session')
+    rows, _, _, _ = cs.read_esp32(a.esp32)
+    edge, _, problems = cs.ocp.find_edge(rows)
+    if edge is None:
+        raise ValueError(f'H1 clock loss needs the start edge of the ESP32 log: {problems}')
+    t0 = rows[edge]['_t']
+    if 't0_log_s' in gio and (type(gio['t0_log_s']) not in (int, float)
+                              or not math.isclose(gio['t0_log_s'], t0 / 1e6, rel_tol=0, abs_tol=1e-9)):
+        raise ValueError('H1 time file differs from the logged start edge')
+    hs = cs.load_hang_so(a.hang_so)
+    events = a.events or (a.esp32 + '.events.txt')
+    inputs = dict(task=a.task, version=cs.VERSION, outcome='hong_he_do', offset_s=None, t0_log_us=t0,
+                  hang_so={k: hs[k] for k in ('file', 'sha256', 'trang_thai', 'nguon')},
+                  thresholds={k: hs[k] for k in cs.THRESH_KEYS},
+                  k_start=list(cs.Fig8Task(a.task).start) if a.task in cs.FIG8 else [0., 0., 0.],
+                  frames_sha256=gio['sha256']['frames'], esp32_sha256=gio['sha256']['esp32'],
+                  sender_sha256=cu.sha256(a.sender) if a.sender else None, events_sha256=cu.sha256(events))
+    block = dict(nguon={}, gio_sha256=gio_sha)
+    # campaign_node checks the named source files, the plan's track and the closing session without using any node.
+    try:
+        cs.campaign_node(a, dict(inputs, khung_tuong_doi_v1=block), track, events, track_sha)
+    except kc.KCError as exc:
+        raise ValueError(str(exc)) from exc
+    block['nguon'] = block.pop('nguon_chien_dich')
+    block['luot']['luot_id'] = a.luot_id
+    block.update(schema='khung_tuong_doi_v1',
+                 mien_phai_phu=dict(nut=[], o_luoi=[], id_khung=rq3_log.canonical_sha256([])))
+    block['lan_cham_id'] = rq3_log._scoring_id(block)
+    if not block['lan_cham_id']:
+        raise ValueError('incomplete H1 clock-loss identity')
+    return block, inputs, track
+
+
+def checked_clock_loss(grid, base):
+    """Rebuild the zero-node identity from its files for gop and the ledger."""
+    import c7_kiem_cheo as kc
+    import rq3_log
+    block = grid['khung_tuong_doi_v1']
+    run = block['luot']
+    if (not rq3_log.written_scoring_id(block) or grid.get('nguon_nut') != [] or grid.get('nodes_ok') != []
+            or grid.get('n_nodes') != 0 or grid.get('nut_tam') is not None
+            or rq3_log.check_luoi_dict(grid, 'H1 clock loss') != 'hong_he_do'):
+        raise ValueError('H1 clock loss needs an identified lost grid without scored nodes')
+    refs = [dict(r, duong_dan=os.path.abspath(os.path.join(base, r['duong_dan'])))
+            for r in sorted(block['nguon'], key=lambda r: r['vai_tro'])]
+    paths = {r['vai_tro']: r['duong_dan'] for r in refs}
+    gio, digest = kc.load_json_sha(paths['gio'])
+    a = argparse.Namespace(task=grid['task'], lan_cham='H1', gio_c8b=paths['gio'], frames=paths['frames'],
+                           esp32=paths['esp32'], sender=paths.get('sender'), events=paths['esp32_events'],
+                           hang_so=paths['cau_hinh_cham'], u_so=paths['u_so'], tap_moc=paths['tap_moc'],
+                           luot_id=run['luot_id'], cung_buoi_12b='true' if run['cung_buoi_12b'] else 'false',
+                           doan_buoi=(paths['kiem_cheo'], paths['tung_khung']))
+    expected, inputs, track = clock_loss_identity(a, gio, digest)
+    if (grid['gio_sha256'] != digest or grid.get('nodes_s') != gio.get('nodes_s', [])
+            or dict(block, nguon=refs) != expected):
+        raise ValueError('H1 clock-loss identity differs from its source files')
+    rq3_log._check_run_fields(run, grid, 'H1 clock loss')
+    clip = grid.get('clip')
+    if clip is not None and (not isinstance(clip, dict) or clip.get('clip_sha256') != track['video_sha256']):
+        raise ValueError('H1 clock-loss clip differs from its track')
+    return inputs, track
+
+
 def gio_loai_hong(gio):
     """Lost-run kinds the clock file itself gives: thao_tac (truoc_boot.thao_tac, from the scorer's score.json, one
     source). A clock not bounded with a measurement-system loss gives he_do through the run outcome (main)."""
@@ -587,7 +740,9 @@ def so_do_of(gate_file, task):
     if not gate_file:
         return j, (J_V6_SHA256 if j else None)
     g = gate_c8.read_gate_c8(gate_file)
-    return j | frozenset(g.so_do(task) if task in g.levels else ()), g.sha256
+    # L197 (Liam 04/12): the floor mask is gate_c8 run_so_do 'HW' (G2-G5 at a gate level and F08), not the 2b list of
+    # the locked file; stage and campaign do not matter on the floor
+    return j | frozenset(g.run_so_do(task, 'HW', '', '') if task in g.levels or task == 'O1-F08' else ()), g.sha256
 
 
 J_V6_SHA256 = '98767aa41ac176363795ca87d37f8a7efb4944e6d8d2925d4da293ceafd29d00'   # = c7_score.J_V6_SHA256 (tested)
@@ -603,7 +758,8 @@ def main(argv=None):
     ap.add_argument('--task')
     ap.add_argument('--hang-so')
     ap.add_argument('--gate-file', default=None)
-    ap.add_argument('--scorer-arg', action='append', help='extra argument passed to c7_score (repeat)')
+    ap.add_argument('--scorer-arg', action='append', help='argument passed to c7_score (repeat). For a relative campaign '
+                    'grid also pass --lan-cham=H0 or H1, --cung-buoi-12b=true or false and --u-so=PATH this way')
     ap.add_argument('--gop-only', action='store_true', help='combine the node files already in --out-dir')
     ap.add_argument('--scorer', default=None, help='scorer script (default tools/c7_score.py; tests)')
     # F19 (CODE 19/11): the cell chain GATE builds from the luoi.json of every run and thu_tu_clip
@@ -620,8 +776,10 @@ def main(argv=None):
     try:
         for p in (a.gio, a.out_dir):
             cu.check_path(p)
-        with open(a.gio, encoding='utf-8') as f:
-            gio = json.load(f)
+        with open(a.gio, 'rb') as f:
+            raw_gio = f.read()
+        gio = json.loads(raw_gio.decode('utf-8'))
+        gio_sha = hashlib.sha256(raw_gio).hexdigest()
         if gio.get('format') != 'c8b_gio_v1':
             raise LuoiError(f'{a.gio}: not a c8b_gio_v1 file')
         task = a.task or gio['task']
@@ -660,7 +818,7 @@ def main(argv=None):
                     khong_che = _clean(dict(states=r0['states'], nodes_ok=r0['nodes_ok']))
                     nodes, mn_d2 = md2.ap_dung(nodes, a.out_dir, md2.doc_mat_na(a.mat_na_d2, a.luot),
                                                _state_from_numbers, KEY_DEC)
-            prov = node_provenance(gio, cu.sha256(a.gio), a.out_dir)
+            prov = node_provenance(gio, gio_sha, a.out_dir)
             commits = {x.get('commit') for x in prov}
             prov_scorer = dict(commit=commits.pop() if len(commits) == 1 else '',
                                dirty=not (len({x.get('commit') for x in prov}) == 1
@@ -687,7 +845,7 @@ def main(argv=None):
                 if bad:
                     raise LuoiError(f'combined numbers do not give the grid state for {bad} (C8BS-9): not written')
                 res['trang_thai_luot'] = 'cham'
-                res['gate_v3'] = gate_block(nodes, res, gio, cu.sha256(a.gio), task, gsha)
+                res['gate_v3'] = gate_block(nodes, res, gio, gio_sha, task, gsha)
         import c8b_gio
         ut = [x for x in res.get('u_t_nodes') or [] if isinstance(x, (int, float)) and not isinstance(x, bool)]
         # F17 (GATE v6_C8 section 6): the largest node U_t (rule 2b takes h_s of the clock file + u_max_s)
@@ -703,8 +861,24 @@ def main(argv=None):
         res.update(chain_files(a))
         if a.mat_na_d2:
             res['mat_na_d2'] = mn_d2                     # None when the clock file is not bounded (no node used)
-        res.update(version=VERSION, task=task, nodes_s=gio.get('nodes_s', []), gio_sha256=cu.sha256(a.gio),
+        res.update(version=VERSION, task=task, nodes_s=gio.get('nodes_s', []), gio_sha256=gio_sha,
                    gate_file_sha256=gsha, script=c8b_gio.repo_state(), scorer=prov_scorer)
+        if res.get('n_nut_cham'):
+            block = campaign_grid(nodes, res, a.out_dir, a.mat_na_d2, a.gate_file)
+            if block is not None:
+                res['khung_tuong_doi_v1'] = block
+        elif (not gio.get('ok') and res['outcome'] == 'hong_he_do'
+              and any(v.split('=')[0] == '--lan-cham' for v in a.scorer_arg or [])):
+            import c7_score
+            if not all((a.frames, a.esp32, a.hang_so)):
+                raise LuoiError('campaign clock loss needs --frames, --esp32 and --hang-so')
+            args = c7_score.scoring_parser().parse_args(
+                ['--frames', a.frames, '--esp32', a.esp32, '--task', task, '--hang-so', a.hang_so,
+                 '--gio-c8b', a.gio, *(['--sender', a.sender] if a.sender else []), *a.scorer_arg])
+            if args.lan_cham == 'H1' and not args.khung_nhieu:
+                if not args.tuong_doi or args.k_start or args.gio_c8b != a.gio:
+                    raise LuoiError('H1 campaign clock loss needs relative scoring with this time file')
+                res['khung_tuong_doi_v1'], _, _ = clock_loss_identity(args, gio, res['gio_sha256'])
         if a.mat_na_d2:
             # Codex D2-1, D2-2 (C8B 24/11 khuya): the masked grid against luoi.json of the same folder: the same chain
             # fields, and no conclusion made by the mask; luoi.json named with its sha
@@ -713,8 +887,15 @@ def main(argv=None):
             res['luoi_goc'] = goc
         os.makedirs(a.out_dir, exist_ok=True)
         out = os.path.join(a.out_dir, 'luoi_d2.json' if a.mat_na_d2 else 'luoi.json')
-        with open(out, 'x', encoding='utf-8') as f:
-            f.write(json.dumps(_clean(res), indent=1, ensure_ascii=False, allow_nan=False))
+        result = _clean(res)
+        if (res.get('khung_tuong_doi_v1') or {}).get('luot', {}).get('lan_cham') == 'H1':
+            # The C8 manifest also identifies its standalone scoring by file bytes.
+            from rq3_log import _canonical_json
+            with open(out, 'xb') as f:
+                f.write(_canonical_json(result))
+        else:
+            with open(out, 'x', encoding='utf-8') as f:
+                f.write(json.dumps(result, indent=1, ensure_ascii=False, allow_nan=False))
     except (LuoiError, cu.InputError, OSError, ValueError, KeyError) as exc:     # MatNaError is a ValueError
         print(f'c8b_luoi: {exc}', file=sys.stderr)
         print('#ket_qua,ma=2')

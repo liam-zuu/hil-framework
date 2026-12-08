@@ -20,10 +20,10 @@ lần ghi compare; dòng E cho đồng hồ).
   * Mỗi đoạn ESP32 giữ duty của một bánh (giữa hai lần ghi compare ĐỔI duty của bánh đó): bỏ 100 frame
     đầu từ t_mốc = t_trước của lệnh ghi (V3-7), chấm đúng 200 frame kế tiếp theo chỉ số (S2); d =
     duty_MISO − duty_chuẩn. Đoạn không đủ 300 frame → `short`. Mục 4 với bất định chuẩn `--u-duty`
-    (logic analyzer, Z11): max|d| + u ≤ 0,006 đạt; max|d| − u > 0,006 không đạt; còn lại chưa kết luận.
+    (logic analyzer, Z11): max|d| + u ≤ 0,0055 đạt; max|d| − u > 0,0055 không đạt; còn lại chưa kết luận.
   * Đủ mức: mỗi bánh có mọi mức của spec ở cả hai chiều và duty 0 (`LEVELS`); thiếu → mã 3.
-  * Chỉ báo theo kịp (không ngưỡng; Y8): từ t_mốc tới frame đầu tiên MISO trong ±0,006 quanh mức mới
-    và giữ 100 frame liền (`follow_ms`), và tới frame đầu tiên rời ±0,006 quanh mức cũ (`leave_ms`);
+  * Chỉ báo theo kịp (không ngưỡng; Y8): từ t_mốc tới frame đầu tiên MISO trong ±0,0055 quanh mức mới
+    và giữ 100 frame liền (`follow_ms`), và tới frame đầu tiên rời ±0,0055 quanh mức cũ (`leave_ms`);
     chưa ổn định trước lần đổi kế → `settled` false ("> khoảng giữ"), vẫn ghi. Thành phần mốc
     [0; t_sau − t_trước + 50 µs] ghi ở cột `t_mark_span_us`. Báo lớn nhất và trung vị theo cặp mức.
 
@@ -80,7 +80,7 @@ import s06_stream as stm  # noqa: E402
 import s06_t5_score as t5s  # noqa: E402
 from protocol import decode_torques  # noqa: E402
 
-LIMIT = 0.006
+LIMIT = 0.0055                # spec S06 v3.5 câu 6 (Liam 22/11), thay 0,006; Claude CODE_S06 29/11
 SKIP, SCORE, HOLD_OK = 100, 200, 100
 PWM_PERIOD_US = 50.0
 CLOCK_BIN_US = 1e6            # lượt T6 chỉ ~31 s: bin chặn dưới 1 s (T5 dùng 10 s cho lượt 20 phút)
@@ -307,6 +307,27 @@ def write_csv(path, rows, cols):
         w.writerows(rows)
 
 
+def la_duty_from_json(a):
+    """S6K5-14 (Sol vòng 5, P3): --la-duty fills a.u_duty from la_duty.json of the same run (s06_la_duty.py writes
+    the absolute esp32_events path, and u_duty only with code 0). Returns an input error text or None."""
+    if not a.la_duty:
+        return None
+    if a.u_duty is not None:
+        return '--la-duty và --u-duty: chỉ dùng một'
+    try:
+        with open(a.la_duty, encoding='utf-8') as f:
+            s = json.load(f)
+        same = os.path.samefile(s.get('esp32_events') or '', a.esp32_events)
+    except (OSError, ValueError) as ex:
+        return f'{a.la_duty}: {ex}'
+    if not same:
+        return f'{a.la_duty}: esp32_events = {s.get("esp32_events")}, không phải file của lệnh này (S6K5-14)'
+    if s.get('u_duty') is None:
+        return f'{a.la_duty}: không có u_duty (s06_la_duty mã {s.get("exit_code")}): T6 chưa có bất định duty'
+    a.u_duty = float(s['u_duty'])
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Chấm T6 (spec S06 v3.4)')
     ap.add_argument('frames')
@@ -318,7 +339,15 @@ def main(argv=None) -> int:
                     help='t_pi_us = OFFSET + RATE * t_esp_us (chân đánh dấu); bỏ trống = chặn dưới UDP')
     ap.add_argument('--u-duty', type=float, default=None,
                     help='bất định duty chuẩn (logic analyzer, Z11); bỏ trống = chưa có, kết luận tối đa mã 3')
+    ap.add_argument('--la-duty', default=None,
+                    help='la_duty.json của tools/s06_la_duty.py cho chính lượt T6, thay --u-duty nhập tay (S6K5-14): '
+                         'u_duty lấy từ file, kiểm esp32_events trong file trùng file của lệnh')
+    ap.add_argument('--clock-json', default=None, help=stm.CLOCK_JSON_HELP)
     a = ap.parse_args(argv)
+    err = stm.apply_clock_json(a, a.frames, a.esp32_events) or la_duty_from_json(a)
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     try:
         if a.u_duty is not None and not (np.isfinite(a.u_duty) and a.u_duty >= 0):
             raise ValueError(f'--u-duty phải hữu hạn, ≥ 0: {a.u_duty}')

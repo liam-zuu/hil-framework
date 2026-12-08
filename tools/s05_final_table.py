@@ -68,7 +68,9 @@ Comparison table (4.7 (2)): from m7_tuning_log.csv rows of stage 'final' (car, p
 'final_hil' (HIL); gain set from the prefix of gain_set_id (RQ2-INIT-<ctrl> = khoi_dau, A-<ctrl> = A,
 B-<ctrl> = B); condition from 'trajectory' (O1-F02, O1-F05, O1-F08, O1-K1, O1-K2); valid = run_outcome
 dat / khong_dat / chua_ket_luan (hong_he_do out). Per run, from <results_dir>/<--score-name> (the JSON of
-hil_o1_score.py, or of the camera scorer with the same keys) and the run's logged ESP32 CSV (older rows: <results_dir>/<--esp32-name>):
+hil_o1_score.py, or of the camera scorer with the same keys; a floor final run, whose primary number comes from the
+fast path or the full chain (S05 v3.67), from the file under its results_dir with the row's gate_json_sha256,
+rq3_log.h0_file) and the run's logged ESP32 CSV (older rows: <results_dir>/<--esp32-name>):
   e_perp_max                         e_perp_max
   e_theta_lane_max_deg               figure 8 only (K1, K2 compare the command heading only, O1 3.7)
   e_theta_cmd_max_deg                figure 8: e_theta_cmd_max_deg; K1, K2: e_theta_start_max_deg
@@ -464,20 +466,31 @@ def read_run_score(row, dataset, score_name):
     if (row.get('platform') == 'HIL' and row.get('run_outcome') == 'hong_he_do'
             and not rl._same_file(p, row.get('gate_json_sha256'))):
         p = rl.h0_file(row, dataset)
+    # S05 v3.67 4.3 (1)-(5), 6.3: a floor final run takes its primary number from the fast path (nhanh/cham/mot_nut/
+    # nut.json) or the full chain (another file), so one --score-name cannot name both. The file of a floor final run
+    # is the one under its results_dir whose SHA-256 is gate_json_sha256 of the row (rq3_log.h0_file, C9D-1).
+    if (row.get('platform') == 'HW' and row.get('stage') == 'final'
+            and not rl._same_file(p, row.get('gate_json_sha256'))):
+        try:
+            p = rl.h0_file(row, dataset)
+        except rl.LogError as exc:
+            raise ValueError(f'{uid}: {p} SHA-256 differs from gate_json_sha256 and the search by SHA failed: {exc}')
     score, sha = rl.read_json_sha(p, f'{uid}: score')
     if sha != row.get('gate_json_sha256'):
         raise ValueError(f'{uid}: {p} SHA-256 differs from gate_json_sha256')
     if not isinstance(score, dict):
         raise ValueError(f'{uid}: score file must contain a JSON object')
     if row.get('platform') == 'HW' and 'trang_thai_luot' in score:
-        if score['trang_thai_luot'] == rl.KHONG_NUT:
+        if score['trang_thai_luot'] in (rl.KHONG_NUT, 'hong_he_do'):   # BK1-5: no node scored, no values
             return {}
         node = (score.get('gate_v3', {}).get('luoi') or {}).get('nut_tam')
         ref = next((s for s in score.get('nguon_nut', []) if s.get('nut') == node), None)
         if ref is None or not ref.get('duong_dan'):
             raise ValueError(f'{uid}: luoi score lacks the bound camera score for nut_tam')
         np = ref['duong_dan']
-        if not os.path.isabs(np) or not os.path.isfile(np):
+        if not os.path.isabs(np):                    # BK1-4: a relative path is relative to the grid file
+            np = os.path.join(os.path.dirname(p), np)
+        elif not os.path.isfile(np):                 # an absolute path of another machine: the file beside the grid
             np = os.path.join(os.path.dirname(p), os.path.basename(np))
         if not rl._inside(np, d):
             raise ValueError(f'{uid}: camera score of nut_tam must be under results_dir')
@@ -498,7 +511,12 @@ def score_window(score, platform):
 
 
 def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', init_gain=None, gate_file=None,
-              gate_file_fake=False, query_before_name=None, query_after_name=None):
+              gate_file_fake=False, query_before_name=None, query_after_name=None, plan_dir=None):
+    import rq3_log as rl
+    try:
+        rl.require_scored(dataset)
+    except rl.LogError as exc:
+        raise ValueError(str(exc)) from exc
     path = os.path.join(dataset, 'm7_tuning_log.csv')
     with open(path, newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
@@ -506,7 +524,6 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
     # recomputed, the camera gate of a judged car run, both boots of a judged car / final_hil run, the HIL
     # mapping rules); any error stops the table. A final row outside the campaigns is not tabled (reported).
     # R134C5-2: rows outside the campaigns (historic) are set apart first, so they cannot stop the table.
-    import rq3_log as rl
     live = rl.live_rows(rows)
     rows = [r for r in live if r.get('campaign') in rl.CAMPAIGNS]
     problems = [f"run {r.get('run_uid')}: campaign {r.get('campaign')!r} ngoai cac chien dich, khong vao bang "
@@ -525,13 +542,30 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
                               + ', '.join(r.get('run_uid', '') for r in miss) + ' (C9D-2)')
         rl.check_final_ack_files(rows, dataset, gain_ack_name)
         rows = rl.apply_after(rows, dataset)    # S05 v3.37 4.3 clip H comparison, then C8b v3 §5 (rq3_log.apply_moc)
-        stopped = rl.check_finals(rows)
+        stopped = rl.check_finals(rows, rl.floor_pending(dataset))
         frozen = rl.freeze_rows(dataset, defer_gain_errors=True)
         for r in rows:
             if r.get('stage') in ('final', 'final_hil'):
                 rl.check_task(r.get('trajectory', ''), r.get('speed_mps', ''))
     except rl.LogError as e:
         raise ValueError(f'm7_tuning_log.csv: {e}')
+    floor = [r for r in rows if rl.floor_final(r)]
+    if floor:
+        import s05_kiem_cuoi_plan as kc
+        if plan_dir is None and os.path.isfile(os.path.join(dataset, kc.PLAN_CSV)):
+            plan_dir = dataset
+        if plan_dir:
+            info, plan = kc.load_plan(plan_dir)
+            if info['platform'] != 'real':
+                raise ValueError('--plan-dir needs the floor plan')
+            tun, attempts, logged = kc.final_rows(dataset, info)
+            _, errors, _, stopped_k, item_of = kc.replay_checked(plan, attempts, tun, info, logged)
+            errors += kc.route_problems(plan, attempts, item_of, dataset, stopped_k)
+            if errors:
+                raise ValueError('\n'.join(errors))
+        elif (os.path.exists(os.path.join(dataset, rl.FINAL_ROUTE))
+              or any(r['trajectory'].startswith('O1-K') for r in floor)):
+            raise ValueError('--plan-dir required: ke_hoach.csv of the floor final session')
     files = gain_files(dataset, init_gain, frozen)
     runs, bad = [], []
     for r in rows:
@@ -546,6 +580,9 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
         if r.get(rl.RETRO_FLAG):                             # S05 v3.38 4.3 (B8S2-2): not in the final table
             problems.append(f"run {r.get('run_uid')}: thu sau diem dung N = 3 lo ra khi so clip H "
                             f'({rl.RETRO_FLAG}), khong vao bang (S05 v3.38 4.3)')
+            continue
+        if r.get(rl.FLOOR_HISTORY):                          # S05 4.6 v3.59: after the sample of its item
+            problems.append(f"run {r.get('run_uid')}: lich su (sau luot mau cua muc, S05 4.6 v3.59), khong vao bang")
             continue
         ctrl = r.get('controller', '')
         _, _, gain_key, _, task, speed = rl.final_key(r)
@@ -918,6 +955,7 @@ def main(argv=None):
     a2 = sub.add_parser('table')
     a2.add_argument('--dataset', default=DEFAULT_DATASET)
     a2.add_argument('--out', required=True)
+    a2.add_argument('--plan-dir', help='folder containing ke_hoach.csv of the floor final session')
     a2.add_argument('--score-name', default='score.json')
     a2.add_argument('--esp32-name', default='esp32.csv')
     for when in ('before', 'after'):
@@ -945,7 +983,7 @@ def main(argv=None):
                     raise ValueError(f'--init-gain {x!r}: write CTRL=FILE, once per controller')
                 init[c] = f
             runs, problems = load_runs(a.dataset, a.score_name, a.esp32_name, a.gain_ack_name, init, a.gate_file or None,
-                                       a.gate_file_fake, a.query_before_name, a.query_after_name)
+                                       a.gate_file_fake, a.query_before_name, a.query_after_name, a.plan_dir)
             for p in problems:
                 print('CANH BAO:', p)
             write_table(runs, a.out)

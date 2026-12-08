@@ -265,7 +265,8 @@ def _score_final(ds, uid, d_h, o1=None, h1_gate=None, name='sf_test.json', edit=
     folder = folder or _row(ds, uid)['results_dir']
     h1 = None
     if o1 is not None:
-        h1 = dict(FAKE=True, outcome=o1)
+        task = _row(ds, uid)['trajectory']
+        h1 = dict(FAKE=True, outcome=o1, khung_tuong_doi_v1=rl.fake_h_score_block(folder, 'H1', task))
         if h1_gate is not None or o1 in GATES:
             h1['gate_v3'] = h1_gate if h1_gate is not None else GATES[o1](_gf(ds))
     p = rl.fake_score_final(folder, d_h, h1=h1, name=name)
@@ -341,8 +342,10 @@ def test_b8s2_1_end_refuses_a_score_final_file(demo_ds, tmp_path):
 def _judged_run(ds, d, campaign, ctrl, stage, outcome, gain_set, block_id='', platform='HW'):
     """A judged run with its folder and scorer file score.json (outcome, gate_v3) given to end with its sha256."""
     gain = fr.sample_gain(ctrl)
-    qs = tuple(T.glc.read_query(p) for p in fr.write_final_run(
-        d, platform, gain, score_extra=dict(outcome=outcome, gate_v3=GATES[outcome](_gf(ds)))))
+    score = dict(outcome=outcome, gate_v3=GATES[outcome](_gf(ds)))
+    if platform == 'HW':
+        score['khung_tuong_doi_v1'] = rl.fake_h_score_block(d, 'H0', 'O1-F05')
+    qs = tuple(T.glc.read_query(p) for p in fr.write_final_run(d, platform, gain, score_extra=score))
     trial = fr.write_gain_file(os.path.join(d, 'gain_trial.json'), gain)
     sp = os.path.join(d, 'score.json')
     rl.begin(ds, 'FAKE-' + stage, campaign, platform, ctrl, 'O1-F05', '0.5', stage, gain_set=gain_set,
@@ -451,7 +454,19 @@ def _confirm_block(ds, tmp_path, block, outcomes):
 
 def _freeze_ok(ds, tmp_path, at=''):
     return rl.freeze(ds, 'A-LADRC', 'khoi_xac_nhan_dat', 'A-LADRC/G01',
-                     fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC')), at=at)
+                     fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC')), at=at,
+                     gate_file=_gf(ds))                                   # KS-5: the gate file is required
+
+
+def _freeze_short(ds, tmp_path):
+    """KS-5: freeze refuses a block short of 2 x |G| (it reads the gate file); the freeze row is then written by hand
+    so the summary check (Q1) is still exercised on a row the log does not back."""
+    with pytest.raises(rl.LogError, match='not exactly 2 valid runs'):
+        _freeze_ok(ds, tmp_path)
+    gf = fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC'))
+    rl.append_row(os.path.join(ds, rl.FREEZE), rl.FREEZE_COLS, dict(
+        campaign='A-LADRC', frozen_at='2030-01-01T00:00:00', stop_reason='khoi_xac_nhan_dat', stop_cause='',
+        gain_set_id='A-LADRC/G01', gain_file=gf, gain_sha256=rl.sha256_file(gf), notes='FAKE: by hand'))
 
 
 def test_c9d4_freeze_needs_the_so_h_of_the_last_block(demo_ds, tmp_path, no_moc):
@@ -497,22 +512,31 @@ def test_c9d4_lost_runs_of_the_block_are_out_of_the_denominator(demo_ds, tmp_pat
     assert {r['campaign']: r for r in _summary(demo_ds)}['A-LADRC']['stop_reason_check'] == 'ok'
 
 
+def _stub_count(monkeypatch):
+    """M2 direction (i) (Liam 29/11): a kiem_gio_c8b count is recomputed from a real capture (test_x3_m2r); these
+    tests check the stop rule of the confirmation with FAKE captures, so the recount is stubbed: the time file is
+    read for its SHA and counted."""
+    monkeypatch.setattr(rl, '_read_clock_evidence',
+                        lambda path, task, rd, *, boot, row=None: (rl.sha256_file(path), not boot, None))
+    monkeypatch.setattr(rl, '_clock_slip', lambda r, ds: r.get('fail_cause') == rl.C8B_GIO_FAIL)
+
+
 def _fake_gio(folder, task, run):
-    """A FAKE c8b_gio_v1 file (ok false) and the two FAKE inputs it names, in the run folder (GT1-8)."""
-    sha = {}
-    for k in ('esp32', 'frames'):
-        q = os.path.join(folder, f'{k}.csv')
-        with open(q, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'FAKE,{k},{folder}\n')
-        sha[k] = rl.sha256_file(q)
-    p = os.path.join(folder, 'c8b_gio.json')
-    with open(p, 'w', encoding='utf-8') as f:
-        json.dump(dict(format='c8b_gio_v1', ok=False, ket_luan='hong_he_do', kiem_gio_d1=dict(trang_thai='truot'), dem_truot_kiem_gio=True, FAKE=True, run=run, task=task, sha256=sha),
-                  f)
-    return p
+    """Give each capture its own IMU lead so that its D1 lower bound exceeds its upper bound."""
+    import c8b_gio
+    from test_c8b import make_run
+
+    frames, log = make_run(folder, lam_g=-0.010 - run * 0.001, lam_r=-0.012)
+    score = os.path.join(folder, 'score.json')
+    with open(score, 'w', encoding='utf-8') as f:
+        json.dump(dict(FAKE=True, esp32_sha256=rl.sha256_file(log), thao_tac=[]), f)
+    clock = os.path.join(folder, 'c8b_gio.json')
+    assert c8b_gio.main(['--task', task, '--frames', frames, '--esp32', log, '--score', score, '--out', clock]) == 0
+    return clock
 
 
-def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path):
+def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, tmp_path, monkeypatch):
+    _stub_count(monkeypatch)
     # GT1-2 (Codex round 1 of CODE_GATE; Liam 17/11 at CODE_GATE "Sửa theo bảng (Recommended)"): two dat confirmed at
     # so-h, then four runs that failed the C8b time check at the same level: the level is chua_ket_luan (O1 3.5
     # v11.37), so neither freeze nor the summary takes khoi_xac_nhan_dat
@@ -526,7 +550,8 @@ def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, t
         rl.begin(demo_ds, 'FAKE-confirm', 'A-LADRC', 'HW', 'LADRC', 'O1-F05', '0.5', 'confirm',
                  gain_set='A-LADRC/G01', block_id='K1')
         rl.step(demo_ds, 'run')
-        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder)
+        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder,
+               queries=rl.fake_queries())                               # M2R-5
     with pytest.raises(rl.LogError, match='C8b time check'):
         _freeze_ok(demo_ds, tmp_path)
     gfile = fr.write_gain_file(str(tmp_path / 'FAKE_gain_L.json'), fr.sample_gain('LADRC'))
@@ -537,7 +562,9 @@ def test_gt1_2_a_level_stopped_by_the_c8b_time_check_is_not_confirmed(demo_ds, t
     assert s['stop_reason_check'] == 'mismatch' and s['san_gio_c8b_dung'] == 'A-LADRC/G01 O1-F05@0.5'
 
 
-def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirmation(demo_ds, tmp_path, no_moc):
+def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirmation(demo_ds, tmp_path, no_moc,
+                                                                                         monkeypatch):
+    _stub_count(monkeypatch)
     # GT2-2 (Codex round 2 of CODE_GATE; Liam 17/11 at CODE_GATE "Sửa 4 + Codex vòng 3 (Recommended)"): the gate of
     # the demo has O1-F05 only; O1-F08 of the set stopped in explore runs; the F05 block confirms
     for i in range(4):
@@ -546,7 +573,8 @@ def test_gt2_2_a_level_outside_the_block_and_the_gate_does_not_stop_the_confirma
         p = _fake_gio(folder, 'O1-F08', i)
         rl.begin(demo_ds, 'FAKE-explore', 'A-LADRC', 'HW', 'LADRC', 'O1-F08', '0.8', 'explore', gain_set='A-LADRC/G01')
         rl.step(demo_ds, 'run')
-        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder)
+        rl.end(demo_ds, 'hong_he_do', completed=1, fail_cause=rl.C8B_GIO_FAIL, c8b_gio=p, results_dir=folder,
+               queries=rl.fake_queries())                               # M2R-5
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     for u in uids:
         rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))
@@ -563,7 +591,20 @@ def test_gt3_2_levels_may_be_an_iterator(demo_ds, tmp_path):
     tun = rl.apply_so_h(rl.live_rows(rl.read_rows(os.path.join(demo_ds, rl.TUNING))), demo_ds)
     why = rl.confirm_block_problem(tun, demo_ds, 'A-LADRC', 'A-LADRC/G01', '2030-01-01T00:00:00',
                                    levels=iter(['O1-F05', 'O1-F08']))
-    assert why and 'fewer than 2' in why
+    assert why and 'not exactly 2' in why
+
+
+def test_ks2_14_a_block_with_an_extra_valid_run_at_a_level_is_refused(demo_ds, tmp_path):
+    # KS2-14 (Sol lock round 2; Liam 01/12 at CODE "Cho sua luon"): exactly 2 valid runs per gate level; three at
+    # one level is refused as well (it passed the 'at least 2' check before)
+    uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat', 'dat'))
+    for u in uids:
+        rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))
+    tun = rl.apply_so_h(rl.live_rows(rl.read_rows(os.path.join(demo_ds, rl.TUNING))), demo_ds)
+    traj = {r['trajectory'] for r in tun if r.get('run_uid') in uids}
+    assert len(traj) == 1
+    why = rl.confirm_block_problem(tun, demo_ds, 'A-LADRC', 'A-LADRC/G01', '2030-01-01T00:00:00', levels=list(traj))
+    assert why and 'not exactly 2' in why and f'{traj.pop()} 3' in why
 
 
 def test_c9d4_a_block_of_lost_runs_only_is_not_confirmed(demo_ds, tmp_path):
@@ -581,11 +622,11 @@ def _summary_with_levels(ds, tmp_path, levels):
 
 
 def test_q1_summary_needs_two_valid_runs_per_gate_level(demo_ds, tmp_path, no_moc):
-    # S05 v3.40 4.3 Q1 (Liam 17/11 at THESIS "Nhờ C13 thêm kiểm (Recommended)"): a block with one valid run per level
-    # froze (freeze has no gate file), the summary with the gate file says mismatch; two valid runs say ok
+    # S05 v3.40 4.3 Q1 (Liam 17/11 at THESIS "Nhờ C13 thêm kiểm (Recommended)"): a block with one valid run per level;
+    # KS-5: freeze (with the gate file) refuses it; a freeze row written by hand: the summary says mismatch
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat',))
     rl.so_h(demo_ds, uids[0], _score_final(demo_ds, uids[0], 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    _freeze_short(demo_ds, tmp_path)
     assert _summary_with_levels(demo_ds, tmp_path, ['O1-F05'])['A-LADRC']['stop_reason_check'] == 'mismatch'
     with pytest.raises(rl.LogError, match='not given here'):     # O1 v11.33: rows scored with the gate file need it
         rl.summary(demo_ds)
@@ -599,7 +640,10 @@ def test_q1_lost_runs_do_not_count_and_every_level_is_needed(tmp_path, levels, w
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     for u in uids:
         rl.so_h(demo_ds, u, _score_final(demo_ds, u, 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    if want == 'ok':
+        _freeze_ok(demo_ds, tmp_path)
+    else:                                                               # KS-5: refused at freeze
+        _freeze_short(demo_ds, tmp_path)
     s = _summary_with_levels(demo_ds, tmp_path, list(levels))['A-LADRC']    # no run at O1-F08
     assert s['stop_reason_check'] == want
 
@@ -609,7 +653,7 @@ def test_q1c1_a_run_lost_from_the_start_is_not_one_of_the_two(demo_ds, tmp_path,
     _lost_confirm(demo_ds, 'K1')
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat',))
     rl.so_h(demo_ds, uids[0], _score_final(demo_ds, uids[0], 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    _freeze_short(demo_ds, tmp_path)
     assert _summary_with_levels(demo_ds, tmp_path, ['O1-F05'])['A-LADRC']['stop_reason_check'] == 'mismatch'
 
 
@@ -618,7 +662,7 @@ def test_q1c1_a_run_lost_at_so_h_is_not_one_of_the_two(demo_ds, tmp_path, no_moc
     uids = _confirm_block(demo_ds, tmp_path, 'K1', ('dat', 'dat'))
     rl.so_h(demo_ds, uids[0], _score_final(demo_ds, uids[0], 3.0, 'hong_he_do'))
     rl.so_h(demo_ds, uids[1], _score_final(demo_ds, uids[1], 0.5))
-    _freeze_ok(demo_ds, tmp_path)
+    _freeze_short(demo_ds, tmp_path)
     assert _summary_with_levels(demo_ds, tmp_path, ['O1-F05'])['A-LADRC']['stop_reason_check'] == 'mismatch'
 
 
@@ -693,8 +737,10 @@ def test_c9d7_first_seq_near_the_wrap_in_the_events_is_evidence(tmp_path):
 # ── C9D2-1…6 (Codex C9 demo round 2; Liam 17/11 at CODE_C13 "Sửa cả 6 + vòng 3 (Recommended)") ─────────────────────
 def test_c9d2_1_lost_h1_with_a_null_gate(demo_ds):
     _drop_so_h(demo_ds, 'FAKE-A1:2')
-    p = _score_final(demo_ds, 'FAKE-A1:2', 3.0, 'hong_he_do',
-                     edit=lambda d: d['calib_drift']['h1_score'].update(gate_v3=None))
+    folder = _row(demo_ds, 'FAKE-A1:2')['results_dir']
+    block = rl.fake_h_score_block(folder, 'H1', 'O1-F05')
+    p = rl.fake_score_final(folder, 3.0, h1=dict(FAKE=True, outcome='hong_he_do', gate_v3=None,
+                                                khung_tuong_doi_v1=block), name='sf_test.json')
     r = rl.so_h(demo_ds, 'FAKE-A1:2', p)
     assert (r['outcome_sau'], r['flags']) == ('hong_he_do', 'calib_drift')
 
@@ -713,8 +759,12 @@ def _t1_gate(cat: bool, gf=None):
 
 
 def test_c9d2_2_h1_goes_through_the_floor_rule_of_t1(demo_ds):
-    g = _t1_gate(False, _gf(demo_ds))
-    assert rl.validate_gate(g, 'HW')['outcome_decide'] == 'dat'          # the gate alone still says dat
+    gf = _gf(demo_ds)
+    g = _t1_gate(False, gf)
+    # L197 (Liam 04/12, O1 v11.48 2b): the floor F05 run has so_do g2-g5 from the gate file, given to validate_gate
+    # (was none at F05 in the FAKE gate file, so the call had no so_do)
+    sd = gf.run_so_do('O1-F05', 'HW', 'final', 'A-PID')
+    assert rl.validate_gate(g, 'HW', sd)['outcome_decide'] == 'dat'      # the gate alone still says dat
     _drop_so_h(demo_ds, 'FAKE-A1:2')
     with pytest.raises(rl.LogError, match='C9D-5'):
         rl.so_h(demo_ds, 'FAKE-A1:2', _score_final(demo_ds, 'FAKE-A1:2', 3.0, 'dat', h1_gate=g))

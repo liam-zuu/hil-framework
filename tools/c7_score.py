@@ -148,6 +148,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -201,7 +202,7 @@ HS_DYN = {'goc_quay_deg': (0.0, 100000.0), 'wz_dps': (0.0, 5000.0), 'alpha_dps2'
 GIA_DINH = ('dung', 'khong_dung', 'chua_kiem')       # O1 3.3 position-suspect assumption checked at C8 (CS1-18)
 THRESH_KEYS = ('U_p_m', 'U_psi_deg', 'u_t_ghep_s', 'troi_ppm', 't_trong_s', 't_mat_s', 'bump_px', 'pred_m',
                'pred_half', 'pred_min', 'yaw_nghi_deg', 'v_d')      # the 'thresholds' block of every output
-SO_DO_OK = frozenset(('g2', 'g3', 'g5'))     # O1 3.9 rule 2b, by q since 23/11 (CODE, Liam): G1, G4 three branches
+SO_DO_OK = frozenset(gate_c8.SO_DO_OK)      # O1 3.9 rule 2b, by q since 23/11 (CODE, Liam); G4 too since L197 (Liam 04/12)
 NHANH_TICK = ('giu', 'bo')       # O1 v11.33 SC-12 (OG2-1, OG3-4): the tick part of U_t kept / dropped, locked before C8
 MAN_TRAP_NHANH = ('alpha', 'mot_khung')    # J v6 6: the shutter branch of a level (no row compensation, Liam 19/11)
 # J v6 (= appendix O1 v11.41, 06_SPECS/2026-11-19_Spec_O1_v11.41_Phu_luc_J_v6.md): the source of G5 of F08 in the mask
@@ -1031,16 +1032,15 @@ def yaw_bounds(t_log, psi_cam, wz, speed, t0, hs, level, log_path, t_end, mode='
 def certain_violations(lo, mask, so_do=frozenset(), q=None, hi=None):
     """Conditions G2-G5 with a violation on the frames of mask (R2V-4): a finite lo_k above the threshold; for a
     condition of so_do (rule 2b decided by the measured value, CODE 23/11, Liam "duyệt bảng luật mới"; report only and
-    not looked at before) q_k above it on a DEFINED frame (lo_k and hi_k finite: SD1-1, Codex 24/11; a frame that is
-    not defined keeps its q only as a diagnostic). q, hi: the per-frame q and hi of every condition, needed with
-    so_do."""
+    not looked at before) q_k above it on a DEFINED frame (O1 v11.49 rule 2b step 1, Liam 04/12: q_k finite; lo_k, hi_k
+    not finite are reported only. Before v11.49: lo_k and hi_k finite too, SD1-1, Codex 24/11). q, hi: the per-frame q
+    and hi of every condition, needed with so_do (hi is no longer read)."""
     if so_do and (q is None or hi is None):
         raise ValueError('certain_violations: so_do needs the per-frame q and hi')
     v = {}
     for c in o1_gate.MEASURED:
         if c in so_do:
-            qc = np.where(np.isfinite(lo[c]) & np.isfinite(hi[c]), q[c], np.nan)
-            v[c] = qc[mask]
+            v[c] = np.asarray(q[c], dtype=float)[mask]         # O1 v11.49 step 1: defined = q_k finite
         else:
             v[c] = lo[c][mask]
     return [c for c in o1_gate.MEASURED if bool(np.any(np.isfinite(v[c]) & (v[c] > o1_gate.THRESHOLDS[c])))]
@@ -1048,12 +1048,12 @@ def certain_violations(lo, mask, so_do=frozenset(), q=None, hi=None):
 
 def q_so_do_of(per, dom_common, dom_union, so_do) -> dict:
     """SD1-1 (Codex 24/11; CODE 23/11 point (4)): q_so_do {nut: null, q, q_chung} of each so_do condition, the
-    largest q on the DEFINED frames (q, lo, hi finite) of the union and of the common domain; null when no frame of
-    that domain is defined."""
+    largest q on the DEFINED frames of the union and of the common domain (O1 v11.49 rule 2b step 1, Liam 04/12: q
+    finite; before v11.49 q, lo, hi finite); null when no frame of that domain is defined."""
     out = {}
     for c in so_do:
         q, lo, hi = per[c]
-        ok = np.isfinite(q) & np.isfinite(lo) & np.isfinite(hi)
+        ok = np.isfinite(q)
 
         def top(m):
             v = q[m & ok]
@@ -1063,16 +1063,19 @@ def q_so_do_of(per, dom_common, dom_union, so_do) -> dict:
 
 
 # ---------------------------------------------------------------- gate
-def build_gate(per, dom_common, dom_union, lane, u_t, hs, g1, note):
+def build_gate(per, dom_common, dom_union, lane, u_t, hs, g1, note, so_do=frozenset()):
     """gate_v3 block in the B81-3 floor format (rq3_log.validate_gate 'HW'), every condition by its three branches
-    (gate_v3.2); the so_do conditions are applied on it by gate_c8.apply_so_do (score())."""
+    (gate_v3.2); the so_do conditions are applied on it by gate_c8.apply_so_do (score()). A condition of so_do takes
+    its numbers from gate_c8.aggregate_q (O1 v11.49 rule 2b step 1: n_undef counts the frames whose q is not finite;
+    its three-branch state is unchanged), the others from o1_gate.aggregate as before."""
     vmax, wzmax = lane.cmd_max
     g = dict(g1=g1)
     for c in o1_gate.MEASURED:
         q, lo, hi = per[c]
         thr = o1_gate.THRESHOLDS[c]
-        ac = o1_gate.aggregate(q[dom_common], lo[dom_common], hi[dom_common], thr)
-        au = o1_gate.aggregate(q[dom_union], lo[dom_union], hi[dom_union], thr)
+        agg = gate_c8.aggregate_q if c in so_do else o1_gate.aggregate
+        ac = agg(q[dom_common], lo[dom_common], hi[dom_common], thr)
+        au = agg(q[dom_union], lo[dom_union], hi[dom_union], thr)
         st = rq3_log.cond_state2(ac['lo'], au['lo'], au['hi'], au['n_undef'], thr)
         g[c] = dict({k: au[k] for k in ('q', 'lo', 'hi', 'n_undef', 'n_frames', 'ratio')}, threshold=thr, state=st,
                     chung={k: ac[k] for k in ('q', 'lo', 'hi', 'n_undef')})
@@ -1097,6 +1100,19 @@ def g1_block(t_done, t_deadline, t1, cat):
 
 
 # ---------------------------------------------------------------- scoring
+def e_bao_of(lane, x, y, psi, e_perp, head, w_lo, w_hi):
+    """G4 value q_k of a frame (e_bao). O1 v11.48 3.9 rule 2b (Liam 04/12 at THESIS, "Lấy lớn nhất"; L197): on the
+    floor figure 8 a tie of projection solutions takes the LARGEST g4_value over them, as fwsim/HIL
+    (o1_gate_eval.g4_frames): the grid solutions of o1_gate_eval.grid_projections in [w_lo, w_hi] within TIE_GRID of
+    e_perp, plus the heading of lane.project (the grid argmin, or a window end when strictly nearer). Before L197 only
+    the heading of lane.project (Path8.nearest argmin). K lanes: their one projection, unchanged."""
+    heads = [float(head)]
+    if isinstance(lane, Fig8Task):
+        idx, dist, _ = o1_gate_eval.grid_projections(lane.path, x, y, w_lo, w_hi)
+        heads += [float(lane.path.head[i]) for i, di in zip(idx, dist) if di <= e_perp + o1_gate_eval.TIE_GRID]
+    return max(o1_gate_eval.g4_value(e_perp, psi, h, *lane.nominal(h)) for h in heads)
+
+
 def _speeds(t, x, y, psi, idx):
     """(speed, wz) of the frames idx from the chain of those frames only, by the derivative of c7_measure (NaN
     elsewhere and with fewer than 5 frames)."""
@@ -1204,8 +1220,7 @@ def evaluate(t, x, y, psi, speed, wz, lane, hs, upsi_k, u_t, upk_add=None, rel_m
         s_c, px, py, hc = lane.command(float(tw[j]))
         e_trk = math.hypot(xw[j] - px, yw[j] - py)
         eth = float(lane.theta_err(pw[j], hc))
-        psi0, al, bl = lane.nominal(r['head'])
-        e_bao = o1_gate_eval.g4_value(r['e_perp'], pw[j], r['head'], psi0, al, bl)
+        e_bao = e_bao_of(lane, xw[j], yw[j], pw[j], r['e_perp'], r['head'], r['w_lo'], r['w_hi'])
         up, us = float(upk_p[j]), float(usw[j])
         q['g2'][j], q['g3'][j], q['g4'][j], q['g5'][j] = r['e_perp'], e_trk, e_bao, abs(math.degrees(eth))
         lo['g2'][j], hi['g2'][j] = r['e_perp'] - up - hg / 2.0, r['e_perp'] + up
@@ -2320,7 +2335,7 @@ def score(frames, esp32_path, task, hs, offset_s=None, offset_reason='', k_start
             reasons.append(f'loi theo doi tai t = {out["t_first_track_err"]:.3f} s')
     note = (('relative frame J v6 (CAM v5); ' if R is not None else '') + f'camera O1 v11.28; constants {hs["trang_thai"]} ({hs["file"]}); U_t = {u_t * 1e3:.1f} ms; '
             f'yaw check {"on" if yaw["compared"] else "off: " + yaw["reason"]}')
-    gate = build_gate(per, dom_c, dom_u, lane, u_t, hs, g1, note)
+    gate = build_gate(per, dom_c, dom_u, lane, u_t, hs, g1, note, frozenset(so_do) if sd_sha else frozenset())
     if sd_sha:
         gate = gate_c8.apply_so_do(gate, so_do, task, sd_sha, q_so_do=q_so_do_of(per, dom_c, dom_u, sorted(so_do)))
     # C8b v4 3 (CODE 17/11, interface 1): per frame its camera time (the key that joins a frame across the nodes of
@@ -2844,10 +2859,71 @@ def load_rel(a, frames, track, fsha, esha, task, hs, nhieu=False):
     return rel
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else list(argv)
-    if argv and argv[0] in ('cua-so', 'tham-chieu'):
-        return main_rel(argv)
+def campaign_node(a, score, track, events, track_sha):
+    """Record the scoring inputs needed by the campaign grid while the scorer has them."""
+    block = score['khung_tuong_doi_v1']
+    if not track or track.get('frames_sha256') != score['frames_sha256']:
+        raise ValueError('campaign scoring needs track.json of the scored frames')
+    src = block['nguon']
+    names = {'tham_chieu_v1': 'tham_chieu', 'cua_so_v1': 'cua_so', 'c8b_a6_v2': 'a6',
+             'xoay_v1': 'xoay_q', 'lan_lap_v1': 'lan_lap', 'truc_xe_v1': 'truc_xe', 'c8b_khoa_v5': 'khoa'}
+    refs = {names[k]: v for k, v in src.items()}
+    base = os.path.dirname(os.path.abspath(a.frames))
+    session = os.path.join(base, track['session'])
+    lich = os.path.join(base, track['lich_file'])
+    tap = a.tap_moc or os.path.join(os.path.dirname(lich), 'tap_moc.json')
+    refs['track'] = dict(duong_dan=os.path.join(base, 'track.json'), sha256=track_sha)
+    if a.sender:
+        refs['sender'] = dict(duong_dan=os.path.abspath(a.sender), sha256=score['sender_sha256'])
+    for role, path, expected in (
+            ('session', session, track['session_sha256']), ('lich_moc', lich, track['lich_file_sha256']),
+            ('u_so', a.u_so, track['u_so_sha256']), ('tap_moc', tap, ctd.read_json(lich)['tap_moc_file_sha256']),
+            ('frames', a.frames, score['frames_sha256']), ('esp32', a.esp32, score['esp32_sha256']),
+            ('esp32_events', events, score['events_sha256']), ('gio', a.gio_c8b, block['gio_sha256']),
+            ('cau_hinh_cham', a.hang_so, score['hang_so']['sha256'])):
+        if not path or cm.sha256(path) != expected:
+            raise ValueError(f'campaign source {role} differs from the scoring')
+        refs[role] = dict(duong_dan=os.path.abspath(path), sha256=expected)
+    ses = ctd.read_json(session)
+    t0 = score['t0_log_us']
+    if not float(t0).is_integer() or not _hex64(track.get('video_sha256')):
+        raise ValueError('campaign scoring needs an integral t0_log_us and the tracked video SHA')
+    calibration = {'a6', 'xoay_q', 'truc_xe', 'khoa', 'session', 'cau_hinh_cham'}
+    run = dict(task=a.task, lan_cham=a.lan_cham, cung_buoi_12b=a.cung_buoi_12b == 'true',
+               t0_log_us=int(t0), frames_sha256=score['frames_sha256'], esp32_sha256=score['esp32_sha256'],
+               video_sha256=track['video_sha256'])
+    if a.doan_buoi:
+        import c7_kiem_cheo as kc
+        kc_file, tk_file = a.doan_buoi
+        result, kc_sha = kc.load_json_sha(kc_file)
+        tk, tk_sha = kc.load_json_sha(tk_file)
+        if result.get('version') != kc.VERSION or result.get('thu') or tk.get('kiem_cheo_sha256') != kc_sha:
+            raise ValueError('--doan-buoi needs matching kiem_cheo and tung_khung results')
+        kc.check_ident(result, tk)
+        segment, opening, closing = kc.campaign_segment(result, kc.checked_plan(tk), a.luot_id)
+        checked = tk['luot'][a.luot_id]
+        base_track, base_sha = kc.load_json_sha(checked['duong_dan']['track'])
+        if (base_sha != checked['nguon']['track_sha256'] or base_track['video_sha256'] != run['video_sha256']
+                or track['u_so_sha256'] != tk['u_so_sha256'] or (a.lan_cham == 'H0' and base_sha != track_sha)):
+            raise ValueError('campaign track differs from the planned run')
+        session_sha, clip_sha = ((opening, segment['h_mo_sha256']) if a.lan_cham == 'H0'
+                                 else (closing, segment['h_dong_sha256']))
+        if track['session_sha256'] != session_sha or ses.get('video_sha256') != clip_sha:
+            raise ValueError('campaign session differs from the planned calibration clip')
+        run['doan_buoi'] = segment
+        for role, path, digest in (('kiem_cheo', kc_file, kc_sha), ('tung_khung', tk_file, tk_sha),
+                                   ('ke_hoach', tk['ke_hoach']['file'], tk['ke_hoach']['sha256'])):
+            refs[role] = dict(duong_dan=os.path.abspath(path), sha256=digest)
+            calibration.add(role)
+    block.update(luot=run,
+                 cau_hinh_cham_sha256=score['hang_so']['sha256'],
+                 nguon_chien_dich=[dict(vai_tro=r, pham_vi='hieu_chuan' if r in calibration else 'luot', **ref)
+                                   for r, ref in sorted(refs.items())],
+                 car_pose=dict(tag_offset=track['tag_offset'], side_m=ses['car_side_m'], h_m=ses['tag_h_m'],
+                               kappa=ses['kappa'], phien_ban=ses['car_pose_version']))
+
+
+def scoring_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--frames', required=True)
     ap.add_argument('--esp32', required=True, help='agv_logger CSV of the run (segments file beside it)')
@@ -2877,8 +2953,26 @@ def main(argv=None):
                     help='u_moc_khung.jsonl: score the frames moved to their worst refit (c7_u_moc manifest, '
                          'dependence check; never a scoring of the run: write it outside the C8 folder)')
     ap.add_argument('--khung-nhieu-loai', default=None, choices=('xy', 'psi'))
-    a = ap.parse_args(argv)
+    ap.add_argument('--lan-cham', choices=('H0', 'H1'), help='record the identity inputs of a campaign grid node')
+    ap.add_argument('--doan-buoi', nargs=2, metavar=('KIEM_CHEO', 'TUNG_KHUNG'),
+                    help='identify the calibration clips of --luot-id from the checked session plan (H0 and H1)')
+    ap.add_argument('--cung-buoi-12b', choices=('true', 'false'), help='whether 12b was in the session of the run')
+    ap.add_argument('--u-so', help='u_so.json used to track the campaign frames')
+    ap.add_argument('--tap-moc', help='defaults to tap_moc.json beside the final schedule')
+    return ap
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ('cua-so', 'tham-chieu'):
+        return main_rel(argv)
+    a = scoring_parser().parse_args(argv)
     try:
+        if a.doan_buoi and not a.luot_id:
+            raise ValueError('--doan-buoi needs --luot-id')
+        if any((a.lan_cham, a.cung_buoi_12b, a.u_so, a.tap_moc, a.doan_buoi)) and not all(
+                (a.lan_cham, a.cung_buoi_12b, a.u_so, a.gio_c8b, a.tuong_doi)):
+            raise ValueError('campaign nodes need --lan-cham, --cung-buoi-12b, --u-so, --gio-c8b and --tuong-doi')
         if (a.khung_nhieu or a.khung_nhieu_loai) and not (a.khung_nhieu and a.khung_nhieu_loai and a.tuong_doi):
             raise ValueError('--khung-nhieu and --khung-nhieu-loai go together, with --tuong-doi')
         for p in (a.out, a.rows):
@@ -2890,10 +2984,13 @@ def main(argv=None):
             x0, y0, h = cm._pair(a.k_start, 3, '--k-start')
             ks = (x0, y0, math.radians(h))
         tj = os.path.join(os.path.dirname(os.path.abspath(a.frames)), 'track.json')
-        track_info = None
+        track_info = track_sha = None
         if os.path.isfile(tj):
-            with open(tj, encoding='utf-8') as f:
-                track_info = json.load(f)
+            with open(tj, 'rb') as f:
+                track_bytes = f.read()
+            track_info = json.loads(track_bytes.decode('utf-8'))
+            if a.lan_cham:
+                track_sha = hashlib.sha256(track_bytes).hexdigest()
         fsha = cm.sha256(a.frames)
         if (a.gio_c8b is None) != (a.nut is None):
             raise ValueError('--gio-c8b and --nut go together')
@@ -2946,6 +3043,8 @@ def main(argv=None):
                    events_file=os.path.basename(evp) if evp else None, events_sha256=cm.sha256(evp) if evp else None)
         if nhieu is not None:
             out['khung_nhieu'] = nhieu
+        if a.lan_cham and not nhieu and (out.get('khung_tuong_doi_v1') or {}).get('mien_phai_phu'):
+            campaign_node(a, out, track_info, evp, track_sha)
     except Exception as exc:            # CS1-6: any error ends with exit 2, never a traceback without a verdict
         print(f'c7_score: {type(exc).__name__}: {exc}', file=sys.stderr)
         print('#ket_qua,ma=2')

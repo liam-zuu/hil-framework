@@ -383,6 +383,11 @@ def _pose_log(path, shared_state, control):
         thread.join()
 
 
+# --swa arm: ARM length with the DUT motors on before RUN. 3 s > the DUT standstill times at f8bd538 (vel_ctrl
+# STILL t_still 0.5 s, imu_fusion t_still 2 s); on the car the motors are on 17-32 s before the first packet
+SWA_ARM_LEAD_S = 3.0
+
+
 def _finite_run_config(args, spec):
     """--finite-run: (LifecycleConfig, ceiling in steps), or SystemExit on a bad combination."""
     from run_lifecycle import LifecycleConfig
@@ -401,6 +406,10 @@ def _finite_run_config(args, spec):
         lc = LifecycleConfig(run_s=spec.duration, stop_s=max(LifecycleConfig.stop_s, o1_tasks.O1_TAIL_S))
     else:
         lc = LifecycleConfig(run_s=spec.duration)
+    if getattr(args, 'swa', None) == 'arm':
+        # --swa arm (CODE_SWA 06/12, probe): SWA on from ARM, no ARM zero setpoints, ARM >= SWA_ARM_LEAD_S
+        import dataclasses
+        lc = dataclasses.replace(lc, arm_zero=False, arm_min_s=SWA_ARM_LEAD_S)
     # Ceiling only, the phases end first: it sizes the frame log, and a bug here cannot run forever
     return lc, int((lc.arm_timeout_s + lc.run_s + lc.run_grace_s + lc.stop_s + 2.0) * 1000)
 
@@ -426,6 +435,27 @@ def _run_traj(spec, port: str, simulate: bool, shared_ref: mp.Array, uart_direct
     pub = TrajectoryPublisher(spec=spec, port=port, simulate=simulate,
                               shared_ref=shared_ref, uart_direct=uart_direct, control=control)
     pub.run()
+
+
+def _traj_process(*args) -> None:
+    """Process 2 target: _run_traj, then _traj_exit once it returned (an error in it raises as before)."""
+    _run_traj(*args)
+    _traj_exit()
+
+
+def _traj_exit() -> None:
+    """S06 4f (CODE_S06 p12, Liam 05/12 'Duyệt sửa'): the publisher ended normally (run() returned, UART closed
+    in its finally). Leave at once with exit code 0, as before, without the usual multiprocessing exit of this
+    forked child: that exit slowed the plant on core 0 about twofold for ~30 ms right when the trajectory ends
+    (S06/2026-12-04_run34: t_done above 1 ms near the start of STOPPING; gone with this exit, mock and bench
+    05/12). Log handlers and the std streams are flushed first. An error in run() still raises as before."""
+    logging.shutdown()
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
+    os._exit(0)
 
 
 # ── Loopback test ─────────────────────────────────────────────────────────
@@ -536,6 +566,10 @@ def _parse_args() -> argparse.Namespace:
                    help='replay of the measured BNO085 noise on the plant IMU values (imu_model.ImuNoise, '
                         'L72): report rate of the DUT firmware (IMU_REPORT_PERIOD_US) or off; '
                         'seed = --seed (start row of the replay); not applied to --imu-static / --imu-profile')
+    p.add_argument('--enc-ripple',    default='replay', choices=['off', 'replay'],
+                   help='travel-indexed replay of the measured encoder ripple (enc_ripple.EncoderRipple) '
+                        'on the wheel speeds sent to the H7 (default, part of the plant from 03/12, L186); '
+                        'seed = --seed (start rows); off = only to re-run runs made before it')
     p.add_argument('--imu-profile',   default=None, choices=['t4'],
                    help='S06 T4 (4): send the locked IMU sequence of t4_imu_profile.py '
                         '(static levels then a 5 s ramp, 27 s cycle) instead of the plant values')
@@ -573,10 +607,13 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument('--no-rt-tune',    action='store_true',
                    help='Without mlockall, GC off and touching the frame log, to compare timing '
                         '(the frame log manifest says which run was which)')
-    p.add_argument('--swa',           choices=('auto', 'on', 'off'), default='auto',
+    p.add_argument('--swa',           choices=('auto', 'on', 'off', 'arm'), default='auto',
                    help='I8: RC switch SWA in the iBUS frames of the H7 (DUT motors). auto: with '
                         '--finite-run on in RUN and STOPPING only; without it on when a trajectory '
-                        'runs and no omega mode is set, off otherwise (diagnostics). on / off: fixed')
+                        'runs and no omega mode is set, off otherwise (diagnostics). on / off: fixed. '
+                        'arm (--finite-run only, probe CODE_SWA 06/12): on from ARM as on the car, no zero '
+                        f'setpoints in ARM, ARM at least {SWA_ARM_LEAD_S} s, so the first RUN command packet '
+                        'starts run_active of the DUT')
     p.add_argument('--marker',        choices=('t3', '10hz'), default=None,
                    help='S06 T3 marker pin (GPIO17, to the ESP32 GPIO38 under s06_load): rise right before the '
                         'transfer of a marked frame, fall after it, no sync pulse on the other frames. t3: '
@@ -637,6 +674,10 @@ def resolve_swa(swa: str, finite_run: bool, n_omega_modes: int, traj_kind: str, 
     """I8 (Liam 09/11, "Duyet ca 5", bang 2.4 of the proposal): --swa -> HILConfig.swa_mode."""
     if swa in ('on', 'off'):
         return swa
+    if swa == 'arm':
+        if not finite_run:
+            raise SystemExit('--swa arm needs --finite-run (SWA from the ARM phase)')
+        return 'arm'
     if swa != 'auto':
         raise ValueError(f'--swa {swa!r}')
     if finite_run:
@@ -669,6 +710,7 @@ def main() -> int:
     # ── Normal HIL run ───────────────────────────────────────────────────
     from hil_node import HILConfig
     from imu_model import parse_imu_static, ImuNoise
+    from enc_ripple import EncoderRipple
     from trajectory_pub import TrajectorySpec, GROUP_A, LIFTED_TESTS
 
     # S06 (Y3, V7): the omega modes keep the trajectory publisher running
@@ -714,6 +756,8 @@ def main() -> int:
         imu_profile  = args.imu_profile,
         imu_noise    = (None if args.imu_noise == 'off' else
                         ImuNoise(float(args.imu_noise), seed=args.seed)),
+        enc_ripple   = (None if args.enc_ripple == 'off' else
+                        EncoderRipple(seed=args.seed)),
         frame_log    = args.frame_log,
         rt_tune      = not args.no_rt_tune,
         heavy_block  = heavy_block,
@@ -722,6 +766,8 @@ def main() -> int:
     )
     log.info('IMU noise (L72): %s', 'off' if hil_cfg.imu_noise is None else
              hil_cfg.imu_noise.describe())
+    log.info('Encoder ripple: %s', 'off' if hil_cfg.enc_ripple is None else
+             hil_cfg.enc_ripple.describe())
     traj_spec = TrajectorySpec(
         kind     = args.traj,
         v        = args.speed,
@@ -811,7 +857,7 @@ def main() -> int:
 
     if not args.no_traj:
         p2 = mp.Process(
-            target=_run_traj,
+            target=_traj_process,
             args=(traj_spec, args.uart_port, args.mock, shared_ref, args.traj_uart_direct, control),
             name='HIL-TrajPub',
             daemon=True,

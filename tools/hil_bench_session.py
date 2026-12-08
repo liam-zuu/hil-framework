@@ -73,7 +73,19 @@ riêng (Recommended)"): lượt hồ sơ `t3` cần `--omega-schedule` (lịch `
 t3`; lượt khác `--marker 10hz` (chân đánh dấu cho đồng hồ ESP32 ↔ Pi); thiếu `--marker` thì công cụ tự thêm, khác thì
 từ chối.
 
+Không cổng ESP32 (Liam 02/12 ở CODE local_77ce588f: "Duyệt", rồi "làm luôn, vậy cũng tốt"; CODE_S06): mọi lượt HIL
+ESP32 DUT lấy nguồn 5V vỏ, không cắm USB (DUT nguồn USB laptop: 1,0–2,7 % dòng IMU trượt bit SPI4, nguồn vỏ 0 / 15 873;
+05_DATA/results/H7_IMU_RESET/2026-12-02_run04_chi_so, run05_cap_nap). `--esp-port none`: không mở cổng ESP32; `--boot`
+reset DUT bằng Pi GPIO27 (W32, `hil_daemon.reset_panel`, cực máng hở, 0,2 s) trong lúc Pi phát IMU tĩnh, đạt khi Pi in
+`gpio27_reset done` và mã 0 (không đọc dòng khởi động, không kiểm motor lúc boot); mỗi lượt chấm ESP32 từ log WiFi
+(`wifi_esp_window`: `motor_on` lên/xuống thay dòng Motor enabled/disabled, `imu_init` khác 0, hai boot id trong một lượt);
+cần `--esp32-ip`, `--expect-esp32`, không `--no-logger`. Mọi lượt có log WiFi (cả khi có cổng): dòng IMU không thể
+(|az| > 15 m/s², |gz| > 6 rad/s) làm lượt không sạch (run05 c9c: 147 dòng mà trước đây vẫn báo SẠCH; 64 phiên
+CLOSED_LOOP sạch tới 01/12: |gz| lớn nhất 2,8 rad/s, |az| 9,81).
+
 Usage:
+  python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --esp-port none --boot \
+      --esp32-ip 192.168.1.181 --expect-esp32 f8bd538 --run k1='--test A-K1'
   python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --boot \
       --run b2_AL1='--test A-L1' --run b3_AC1='--test A-C1' \
       --run b4_PCNT='--traj circle --speed 0.3 --radius 0.5 --duration 60'
@@ -109,6 +121,18 @@ from protocol import decode_state, decode_torques, decode_traj_ref  # noqa: E402
 BAD_ARG = re.compile(r'[;&|$`<>\\\n]')
 BOOT_NEED = ('BNO085 init OK', 'Controller:', 'Boot done')
 ESP_BAD = ('POWERON', 'IMU_INIT_FAIL', 'IMU FAIL STATE')
+# No ESP32 port (Liam 02/12 at CODE local_77ce588f: "Duyệt", then "làm luôn, vậy cũng tốt"): every HIL run has the
+# DUT on the box 5 V, no USB (H7_IMU_RESET/2026-12-02_run04_chi_so, run05_cap_nap: DUT on laptop USB 1,0-2,7 % IMU rows
+# hit by an SPI4 1-bit slip, on the box 5 V 0 / 15 873). --esp-port none: no COM port, the DUT is reset by the Pi
+# GPIO27 wire (W32, open drain, hil_daemon.reset_panel), its id and state come from the WiFi log of each run
+NO_PORT = 'none'
+DUT_RESET_GPIO = 27                  # W32: Pi GPIO27 -> DUT EN (CODE_S06 run04 c2b, c2c, c8: 10/10 resets)
+DUT_RESET_LOW_S = 0.2                # as run04 c2b, c2c, c8
+DUT_RESET_OK = 'gpio27_reset done'
+# An impossible IMU value in the WiFi log (CODE 02/12 indicator of the SPI4 1-bit slip): |az| > 15 m/s^2 or
+# |gz| > 6 rad/s; clean HIL runs 0 (CLOSED_LOOP/2026-12-01_run01, run02: 0 / 6201), slip runs 1-3 % of the rows
+IMU_AZ_MAX = 15.0
+IMU_GZ_MAX = 6.0
 
 
 # ── serial capture ──
@@ -210,18 +234,38 @@ def rpm_spikes(rows, skip_rows=100, win=5):
 
 
 _RE = dict(skipped=re.compile(r'Frame:.* skipped=(\d+)'), stuck=re.compile(r'SPIfix: stuck=(\d+)'),
-           loop=re.compile(r'Loop: max=([\d.]+) us .*over1ms=(\d+)'))
+           loop=re.compile(r'Loop: max=([\d.]+) us .*over1ms=(\d+)'),
+           offon=re.compile(r'Frame: .* ibusoff=(\d+)'))
 
 
 def h7_window(lines):
-    """H7 lines of one run: rise of the cumulative 'skipped' and 'stuck' counters, Loop: max and over1ms."""
+    """H7 lines of one run: rise of the cumulative 'skipped' and 'stuck' counters, Loop: max and over1ms.
+    Fault injection batch 2 (CODE_FAULT2, Codex FH1-5, FH2-3): when a 'Frame:' line has ibusoff (times MOSI bit 4
+    turned the iBUS port off, cumulative since boot; H7 of feat/fault-inj-2-h7, printed in every block, about
+    0.5 s apart), offon_rise = last - first of the run's samples, None with fewer than two (one sample shows no
+    rise; not 0). Only port-off edges between the first and the last sample count: the run's H7 window starts
+    before RUN and ends after it, and the schedule's windows lie inside RUN. Codex FH3-2: the samples must cover
+    the window, on the PC time of each line: offon_rise is None too when two samples in a row are more than
+    OFFON_GAP_S apart, or the first sample comes more than OFFON_GAP_S after the window's first H7 line, or the
+    last one more than OFFON_GAP_S before its last line (lost H7 lines; a log that lost the whole head of the
+    window, every kind of line, is not seen here). Without such a line the key is not there."""
     sk = [int(m[1]) for _, s in lines for m in [_RE['skipped'].search(s)] if m]
     st = [int(m[1]) for _, s in lines for m in [_RE['stuck'].search(s)] if m]
     lp = [(float(m[1]), int(m[2])) for _, s in lines for m in [_RE['loop'].search(s)] if m]
-    return dict(lines=len(sk), skipped_rise=(sk[-1] - sk[0]) if sk else None,
-                stuck_rise=(st[-1] - st[0]) if st else None,
-                loop_max_us=max(x[0] for x in lp) if lp else None,
-                loop_over1ms=sum(x[1] for x in lp) if lp else None)
+    oo = [(t, int(m[1])) for t, s in lines for m in [_RE['offon'].search(s)] if m]
+    out = dict(lines=len(sk), skipped_rise=(sk[-1] - sk[0]) if sk else None,
+               stuck_rise=(st[-1] - st[0]) if st else None,
+               loop_max_us=max(x[0] for x in lp) if lp else None,
+               loop_over1ms=sum(x[1] for x in lp) if lp else None)
+    if oo:
+        ts = [t for t, _ in oo]
+        covered = (len(oo) >= 2 and ts[0] - lines[0][0] <= OFFON_GAP_S and lines[-1][0] - ts[-1] <= OFFON_GAP_S
+                   and all(b - a <= OFFON_GAP_S for a, b in zip(ts, ts[1:])))
+        out['offon_rise'] = (oo[-1][1] - oo[0][1]) if covered else None
+    return out
+
+
+OFFON_GAP_S = 2.0           # FH3-2: largest gap between two Frame: samples (printed about 0.5 s apart)
 
 
 FW_RE = re.compile(r'#fw[ ,]sha=([0-9a-f]+|unknown)[ ,]dirty=([01])[ ,]env=([A-Za-z0-9_\-]+)')
@@ -234,6 +278,23 @@ def fw_lines(lines):
     out = []
     for s in lines:
         m = FW_RE.search(s)
+        if m:
+            d = dict(sha=m[1], dirty=int(m[2]), env=m[3])
+            if d not in out:
+                out.append(d)
+    return out
+
+
+RUN_START_FW_RE = re.compile(r'#run_start,.*?fw=([0-9a-f]+|unknown),dirty=([01]),env=([A-Za-z0-9_\-]+)')
+
+
+def run_start_fw(lines):
+    """S06 run: the ESP32 id from its `#run_start,…,fw=..,dirty=..,env=..` line (s06_load.c start_run). The `#fw` line of
+    s06_load goes out once at boot, before the logger of the run opens (UDP or UART), so an S06 run log never holds it
+    (lượt thử 02/12 run00_thu4, thu8: 'không thấy dòng #fw của ESP32' with a correct #run_start). Same shape as fw_lines."""
+    out = []
+    for s in lines:
+        m = RUN_START_FW_RE.search(s)
         if m:
             d = dict(sha=m[1], dirty=int(m[2]), env=m[3])
             if d not in out:
@@ -318,7 +379,32 @@ def gain_query(ip, path, run=subprocess.run):
     return glc.read_query(path)
 
 
-def gain_set(ip, gain_file, path, run=subprocess.run):
+def gain_source_args(source):
+    """X5S-3 (S05 4.5, 4.6, 4.7; gain_send C3-8): the gain_send source flags of one gain setting. source is
+    ('s04', <S04 run dir>) for a candidate from S04 (gain_send checks the S04 hand-over) or ('tay', <description>)
+    for a manual or frozen set (gain_send logs the declared source). Anything else is refused."""
+    if (isinstance(source, tuple) and len(source) == 4 and source[0] == 's04'      # X5V2-2: with Liam's reason
+            and all(isinstance(x, str) and x.strip() for x in source[1:])):     # X5V4-2: and its lan_thu
+        return ['--s04-run', source[1], '--liam-da-quyet', source[2], '--liam-da-quyet-lan', source[3]]
+    if isinstance(source, tuple) and len(source) == 2 and isinstance(source[1], str) and source[1].strip():
+        if source[0] == 's04':
+            return ['--s04-run', source[1]]
+        if source[0] == 'tay':
+            return ['--nguon-gain-tay', source[1]]
+    raise ValueError(f'gain source {source!r}: s04:<S04 run> or tay:<description> (X5S-3)')
+
+
+def parse_gain_source(spec):
+    """'s04:<dir>' or 'tay:<description>' -> the source tuple of gain_source_args."""
+    kind, sep, val = (spec or '').partition(':')
+    if not sep or kind not in ('s04', 'tay') or not val.strip():
+        raise ValueError(f'nguồn gain {spec!r}: cần s04:<thư mục S04> hay tay:<mô tả> (X5S-3)')
+    if kind == 's04' and not os.path.isdir(val):
+        raise ValueError(f'nguồn gain {spec!r}: không có thư mục S04 {val}')
+    return kind, val
+
+
+def gain_set(ip, gain_file, path, run=subprocess.run, *, source):
     """B8-1 B81-14 (S05 v3.20 4.7 (iv); Liam 14/11 CODE_R134 local_076fc0aa, hop chon "Cong cu tu dat va luu
     (Recommended)"): gain_send.py --file <gain_file> to the ESP32 just before the run's question 'before' (the
     ESP32 applies a set only with the motors off), its whole output to `path` (new file, never overwritten);
@@ -329,14 +415,83 @@ def gain_set(ip, gain_file, path, run=subprocess.run):
         txt = '# no ESP32 IP (--esp32-ip or a "Got IP:" line): gain not set\n#ket_qua,ma=1\n'
     else:
         try:
-            p = run([sys.executable, GAIN_SEND, '--ip', ip, '--file', gain_file], capture_output=True, text=True,
-                    timeout=GAIN_QUERY_TIMEOUT_S)
+            p = run([sys.executable, GAIN_SEND, '--ip', ip, '--file', gain_file] + gain_source_args(source),
+                    capture_output=True, text=True, timeout=GAIN_QUERY_TIMEOUT_S)
             txt = (p.stdout or '') + (p.stderr or '')
         except (OSError, subprocess.TimeoutExpired) as e:
             txt = f'# gain_send.py --file failed: {e}\n#ket_qua,ma=1\n'
     with open(path, 'x', encoding='utf-8') as f:
         f.write(txt)
     return glc.read_ack(path)
+
+
+def plan_gain_sources(a, plan, run_gains):
+    """X5S-3: {run name: source} for every run that sets a gain (--gain-per-run, else --gain-file). The source is
+    --gain-nguon-per-run TÊN=s04:<dir>|tay:<mô tả> of the run, else --gain-s04-run / --gain-nguon-tay of the session
+    (at most one of the two). A run that sets a gain without a source, a source for a run without a gain, or a
+    name that is not a --run stops before any step (ValueError)."""
+    names = [r[0] for r in plan]
+    sess = []
+    if getattr(a, 'gain_s04_run', None):
+        sess.append(parse_gain_source('s04:' + a.gain_s04_run))
+    if getattr(a, 'gain_nguon_tay', None):
+        sess.append(parse_gain_source('tay:' + a.gain_nguon_tay))
+    if len(sess) > 1:
+        raise ValueError('--gain-s04-run và --gain-nguon-tay: chọn một nguồn cho cả phiên (X5S-3)')
+    per = {}
+    for spec in getattr(a, 'gain_nguon_per_run', None) or []:
+        name, sep, src = spec.partition('=')
+        if not sep or name not in names:
+            raise ValueError(f'--gain-nguon-per-run {spec!r}: cần TÊN=s04:<dir>|tay:<mô tả>, TÊN là một --run')
+        if name in per:
+            raise ValueError(f'lượt {name!r} có hai --gain-nguon-per-run')
+        per[name] = parse_gain_source(src)
+    out = {}
+    for n in names:
+        has_gain = n in run_gains or bool(getattr(a, 'gain_file', None))
+        if n in per and not has_gain:
+            raise ValueError(f'--gain-nguon-per-run cho lượt {n!r} không đặt gain')
+        if has_gain:
+            src = per.get(n) or (sess[0] if sess else None)
+            if src is None:
+                raise ValueError(f'lượt {n!r} đặt gain mà không có nguồn: thêm --gain-s04-run, --gain-nguon-tay '
+                                 'hay --gain-nguon-per-run (gain_send cần một cờ nguồn, X5S-3)')
+            # X5V2-2: a candidate B file ("s04_run" in the file) goes only through the S04 hand-over of that run
+            why = candidate_problem(run_gains.get(n) or a.gain_file, src)
+            if why:
+                raise ValueError(f'lượt {n!r}: {why}')
+            out[n] = src
+    # X5V2-2, X5V3-3: Liam's reason for the open cho_liam items of the S04 hand-over of ONE run; it never
+    # reaches another run, even one with the same S04 folder. X5V4-2: TÊN=LẦN:LÝ_DO, LẦN the lan_thu Liam saw
+    # (gain_send refuses a hand-over of another lan_thu), so a command reused for the next attempt is refused
+    seen = set()
+    for spec in getattr(a, 'gain_liam_da_quyet_per_run', None) or []:
+        name, sep, rest = spec.partition('=')
+        lan, sep2, reason = rest.partition(':')
+        if not sep or not sep2 or name not in out or not reason.strip() or not lan.strip().isdigit() \
+                or int(lan) < 1:
+            raise ValueError(f'--gain-liam-da-quyet-per-run {spec!r}: cần TÊN=LẦN:LÝ_DO, TÊN là một lượt đặt gain, '
+                             'LẦN là lan_thu Liam đã xem (X5V3-3, X5V4-2)')
+        if name in seen:
+            raise ValueError(f'lượt {name!r} có hai --gain-liam-da-quyet-per-run')
+        if out[name][0] != 's04':
+            raise ValueError(f'--gain-liam-da-quyet-per-run cho lượt {name!r} có nguồn tay: lý do chỉ đi với s04: (X5V3-3)')
+        seen.add(name)
+        out[name] = out[name] + (reason, str(int(lan)))
+    return out
+
+
+def candidate_problem(gain_file, source):
+    """X5V2-2 (S05 4.5): None, or why the source of a run is refused for its gain file. A file with "s04_run"
+    is a candidate B set: only ('s04', that folder) may send it; a manual source, inherited from the session or
+    declared for the run, never does (gain_send refuses it too). An unreadable file: None here, gain_send
+    reports it at the run."""
+    import gain_send as gs
+    try:
+        mark = gs.gain_file_s04_run(gain_file)
+    except (gs.UsageError, OSError, ValueError):
+        return None
+    return gs.candidate_source_problem(mark, source[1] if source[0] == 's04' else None, source[0] == 'tay')
 
 
 def ack_of_run(out_dir, name):
@@ -421,6 +576,49 @@ def logger_info(summary):
                 seq_holes=sum(s.get('seq_holes', 0) for s in seg))
 
 
+class NoSerial:
+    """--esp-port none: no ESP32 port is opened; no lines."""
+    port = None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def since(self, t0, t1=None):
+        return []
+
+
+def wifi_esp_window(rows, event_lines):
+    """--esp-port none: esp_window() from the WiFi log of the run instead of the serial lines. motor_on rises and
+    falls of the CSV stand for `Motor enabled` / `Motor disabled` (as esp_window: every fall but the last is
+    inside the run); POWERON = more than one ESP32 boot id (`boot=` of the #us / #gain lines); IMU_INIT_FAIL = rows
+    with imu_init not 0 (empty or missing too, S6K5-07). Checked on CODE_S06 run05 c9c: same counts as the serial lines (1 on, off after it)."""
+    m = [int(float(r['motor_on'])) for r in rows if r.get('motor_on') not in (None, '')]
+    rises = [i for i in range(1, len(m)) if m[i - 1] == 0 and m[i] == 1]
+    falls = [i for i in range(1, len(m)) if m[i - 1] == 1 and m[i] == 0]
+    boots = {x[5:] for s in event_lines for x in s.replace(' ', ',').split(',') if x.startswith('boot=')}
+    # S6K5-07 (v3.7 K16 (d)): a positive init record is needed; an empty or missing imu_init is not an OK (the
+    # campaign binary writes imu_init = imu_init_status() in every row, main.c 294), so it counts as a failure too
+    init_bad = sum(1 for r in rows if r.get('imu_init') != '0')
+    return dict(motor_disabled_inside=max(len(falls) - 1, 0), motor_enabled=len(rises),
+                off_after_on=bool(rises and falls and falls[-1] > rises[-1]),
+                bad={'POWERON': max(len(boots) - 1, 0), 'IMU_INIT_FAIL': init_bad, 'IMU FAIL STATE': 0},
+                source='wifi_log')
+
+
+def imu_bad_rows(rows):
+    """Rows of the WiFi log with an impossible IMU value (IMU_AZ_MAX, IMU_GZ_MAX)."""
+    n = 0
+    for r in rows:
+        try:
+            n += abs(float(r['az'])) > IMU_AZ_MAX or abs(float(r['gz'])) > IMU_GZ_MAX
+        except (KeyError, TypeError, ValueError):
+            continue
+    return n
+
+
 def boot_motor_on(lines):
     """I8-10: `Motor enabled` lines of the ESP32 in the --boot step (texts)."""
     return sum(1 for s in lines if 'Motor enabled' in s)
@@ -447,10 +645,26 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     never when it did not. Logs from before I8 keep the older rules.
     I8-R2-3 (Codex round 2): an I8 run in swa_mode 'phase' whose END tail did not finish (manifest
     swa_tail_complete not true, also when the key is missing) is not clean: the off command may not have
-    been followed to the end."""
+    been followed to the end.
+    Fault injection batch 2 (CODE_FAULT2, Codex FH1-3, FH1-5; CODE 17/11): a run whose manifest faults have
+    n ibus_loss rows may hold up to n 'Motor disabled' lines inside the run, and (I8) one more 'Motor enabled'
+    for each; it is clean only if the H7 lines show offon_rise = n (the H7 turned its iBUS port off). A run
+    without such rows whose H7 shows offon_rise > 0 is not clean. Runs without ibus_loss rows and without an
+    offon field keep the rules above unchanged. Limit (Codex FH2-5, deferred): --analyze-only passes no H7 lines,
+    so it marks every ibus_loss run not clean ('H7 offon tăng None'); fault_c7_table reads the session's own
+    bench_summary.json."""
     why = list(dec_problems)
     man = man or {}
-    if i8 and man.get('swa_mode') == 'phase' and man.get('swa_tail_complete') is not True:
+    n_ibus = sum(1 for r in ((man.get('faults') or {}).get('rows') or []) if r.get('fault') == 'ibus_loss')
+    stops = min(esp['motor_disabled_inside'], n_ibus) if esp else 0          # stops the schedule allows
+    if n_ibus:
+        rise = (h7 or {}).get('offon_rise')
+        if rise != n_ibus:
+            why.append(f"H7 offon tăng {rise} (lịch có {n_ibus} dòng mất iBUS; không có log H7 hay H7 chưa có "
+                       f"phần mất iBUS thì là None)")
+    elif h7 and h7.get('offon_rise'):
+        why.append(f"H7 offon tăng {h7['offon_rise']} khi lịch không có mất iBUS")
+    if i8 and man.get('swa_mode') in ('phase', 'arm') and man.get('swa_tail_complete') is not True:
         why.append(f"đuôi END chưa xong (swa_tail_sent {man.get('swa_tail_sent')}, "
                    f"swa_tail_complete {man.get('swa_tail_complete')})")
     if h7 and h7.get('stuck_rise'):
@@ -458,8 +672,9 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     if h7 and h7.get('skipped_rise'):
         why.append(f"H7 Frame skipped tăng {h7['skipped_rise']}")
     if esp:
-        if esp['motor_disabled_inside']:
-            why.append(f"ESP32 Motor disabled giữa lượt {esp['motor_disabled_inside']} lần")
+        if esp['motor_disabled_inside'] > n_ibus:
+            why.append(f"ESP32 Motor disabled giữa lượt {esp['motor_disabled_inside']} lần"
+                       + (f" (lịch mất iBUS cho tối đa {n_ibus})" if n_ibus else ''))
         why += [f'ESP32 {k} {n} lần' for k, n in esp['bad'].items() if n]
     if i8 and swa:
         if swa.get('held_mismatch'):
@@ -468,7 +683,7 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
         if swa.get('unfollowed'):
             why.append(f"H7 không làm theo bit SWA ({swa['unfollowed']} lần đổi không thấy trong status)")
         if esp:
-            want = 1 if swa.get('cmd_on_frames') else 0
+            want = (1 + stops) if swa.get('cmd_on_frames') else 0           # + one back-on per allowed stop
             if esp['motor_enabled'] != want:
                 why.append(f"ESP32 Motor enabled {esp['motor_enabled']} lần (cần {want})")
             elif want and not esp['off_after_on']:
@@ -476,14 +691,20 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
     return (not why), why
 
 
-def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check'):
+def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check', wifi_esp=False,
+                logger_first=False):
     """s06: an S06 run (--s06): the decoder also matches the H7 reports with the ESP32 events of
-    pi/<name>_esp (match_esp32), and tools/s06_esp32_check.py judges that log; any code but 0 = not clean."""
+    pi/<name>_esp (match_esp32), and tools/s06_esp32_check.py judges that log; any code but 0 = not clean.
+    wifi_esp (--esp-port none): the ESP32 checks come from the WiFi log of the run (wifi_esp_window).
+    Every run with a WiFi CSV: a row with an impossible IMU value makes it not clean (imu_bad_rows).
+    logger_first (S6K-08): the run opened the logger before the plant (`--s06 TÊN=…,logger-first`): the decoder and
+    s06_esp32_check score it from the first Pi frame / IMU report (≤ 10 s after #run_start), as Z8."""
+    lf = {'logger_first': True} if logger_first else {}
     z = np.load(os.path.join(out, 'frames', f'{name}_frames.npz'))
     ev = os.path.join(out, 'pi', f'{name}_esp', 'esp32_events.txt')
     pre = []
     try:
-        res = dec.decode(z['t_send_ns'], z['mosi'], z['miso'], ev if s06 and os.path.exists(ev) else None)
+        res = dec.decode(z['t_send_ns'], z['mosi'], z['miso'], ev if s06 and os.path.exists(ev) else None, **lf)
     except dec.stm.RunProblem as ex:              # T3T-8: e.g. two #run_start in the events: judged, not raised
         pre = [f'không xác định được một lượt ở log ESP32 ({ex}): không ghép report']
         res = dec.decode(z['t_send_ns'], z['mosi'], z['miso'], None)
@@ -492,21 +713,34 @@ def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='
         probs += dec.conditions(res)              # T3T-6: missing evidence (±1 s pad, TICK) is not clean either
         if not os.path.exists(ev):
             probs.append(f'lượt S06 không có pi/{name}_esp/esp32_events.txt')
-        c = s06_check(out, name, check_sub) if check_sub else 0
+        c = s06_check(out, name, check_sub, **lf) if check_sub else 0
         if c != 0:
             probs.append(f's06_esp32_check mã {c} ({check_sub}/{name}/)')
     trk = tracking(z['t_send_ns'], z['mosi'], z['miso'])
     p = os.path.join(out, 'pi', f'{name}.csv')
-    rpm = rpm_spikes(list(csv.DictReader(open(p, encoding='utf-8')))) if os.path.exists(p) else None
+    rows = list(csv.DictReader(open(p, encoding='utf-8'))) if os.path.exists(p) else None
+    rpm = rpm_spikes(rows) if rows is not None else None
     h7 = h7_window(h7_lines) if h7_lines is not None else None
     esp = esp_window(esp_lines) if esp_lines is not None else None
+    if wifi_esp and not s06:
+        evp = p + '.events.txt'
+        evl = open(evp, encoding='utf-8', errors='replace').read().splitlines() if os.path.exists(evp) else []
+        if rows:
+            esp = wifi_esp_window(rows, evl)
+        else:
+            probs.append(f'--esp-port none: không có log WiFi pi/{name}.csv để kiểm ESP32')
     man = json.loads(str(z['manifest'])) if 'manifest' in z.files else {}
     ok, why = judge(probs, h7, esp, res.get('swa'), i8='swa_mode' in man, man=man)
+    nbad = imu_bad_rows(rows) if rows else None
+    if nbad:
+        ok = False
+        why.append(f'{nbad} dòng IMU không thể (|az| > {IMU_AZ_MAX:g} hay |gz| > {IMU_GZ_MAX:g}) trong log WiFi: '
+                   'nghi trượt bit SPI4 (DUT phải lấy nguồn 5V vỏ, không USB)')
     f = res['frames']
     return dict(name=name, clean=ok, why=why,
                 frames=dict(n=f['frames'], miso_crc_bad=f['miso_crc_bad'], empty_in_run=f['empty_in_run'],
                             unanswered=f['unanswered'], start_leftover=f.get('start_leftover')),
-                tracking=trk, rpm=rpm, h7=h7, esp32=esp, swa=res.get('swa'))
+                tracking=trk, rpm=rpm, h7=h7, esp32=esp, swa=res.get('swa'), imu_bad_rows=nbad)
 
 
 def summary_line(r):
@@ -643,13 +877,15 @@ def s06_timeout(run_timeout: float, s06: dict) -> float:
     return max(run_timeout, s06['steps'] / 1000.0 + S06_TIMEOUT_EXTRA_S)
 
 
-def s06_run_cmd(pi_dir, name, args, s06, esp_ip):
+def s06_run_cmd(pi_dir, name, args, s06, esp_ip, serial=None):
     """Pi command of one S06 run: run_hil.py (PID file <name>.pid as run_cmd, B) and tools/s06_logger.py (PID file
     <name>_logger.pid, T3T-5) into <pi_dir>/<name>_esp, in the order of `s06`; prints logger_exit=, exits with the
     run_hil.py code. T3T-1: no --finite-run (an S06 run ends by --steps; --finite-run excludes --steps,
     --load-schedule and the omega modes). T3T-4: exit 2 before starting anything when an output of this run name
-    is already in pi_dir (an earlier session with the same --pi-dir)."""
+    is already in pi_dir (an earlier session with the same --pi-dir). serial (--s06-serial, CODE 02/12 "A + C"): the
+    logger reads the ESP32 log on that Pi serial port (AGV fix/s06-log-uart) instead of UDP 5005/5007."""
     outs = ' '.join(f'{pi_dir}/{name}{s}' for s in ('_esp', '_logger.txt', '_frames.npz'))
+    ser = f' --serial {serial}' if serial else ''
     if s06.get('add_marker'):
         args = f'{args} --marker {s06["marker"]}'
     guard = (f'mkdir -p {pi_dir} || exit 2; for f in {outs}; do [ -e "$f" ] && {{ echo "s06_pi_exists=$f"; exit 2; }}; '
@@ -657,7 +893,7 @@ def s06_run_cmd(pi_dir, name, args, s06, esp_ip):
     hil = (f'cd ~/hil-framework/rpi5 || exit 2; python3 run_hil.py {args} '
            f'--frame-log {pi_dir}/{name}_frames.npz & H=$!; echo $H > {pi_dir}/{name}.pid')
     log = (f'cd ~/hil-framework || exit 2; python3 tools/s06_logger.py --esp32 {esp_ip} --profile {s06["profile"]} '
-           f'--duration {s06["duration"]} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
+           f'--duration {s06["duration"]}{ser} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
            f'echo $L > {pi_dir}/{name}_logger.pid')
     if s06['logger_first']:
         return (f'{guard}{log}; sleep {S06_PLANT_AFTER_S}; {hil}; wait $H; RC=$?; '
@@ -687,7 +923,7 @@ def s06_cleanup_cmd(pi_dir, name):
             + one.format(f=f'{pi_dir}/{name}_logger.pid', s='s06_logger.py') + 'true')
 
 
-def s06_check(out, name, sub='check'):
+def s06_check(out, name, sub='check', logger_first=False):
     """tools/s06_esp32_check.py on pi/<name>_esp, output in <sub>/<name> (not inside the raw folder, NOTES.md
     mục 5; --analyze-only: check_analyze/, the session's check/ is kept). Returns its exit code (2 when the
     folder is missing)."""
@@ -699,7 +935,7 @@ def s06_check(out, name, sub='check'):
     o = os.path.join(out, sub, name)
     os.makedirs(o, exist_ok=True)
     with open(os.path.join(o, 'stdout.txt'), 'w' if sub != 'check' else 'x', encoding='utf-8') as f, contextlib.redirect_stdout(f):
-        return sec.main([d, '--out', o])
+        return sec.main([d, '--out', o] + (['--logger-first'] if logger_first else []))
 
 
 def run_cmd(pi_dir, name, args, logger, src_ip=None):
@@ -868,13 +1104,20 @@ def bench(a):
         plan = plan_runs(a.run, a.pi_kill, a.pi_stop)
         s06 = plan_s06(getattr(a, 's06', None) or [], plan, getattr(a, 'gain_query', False))
         run_gains = plan_run_gains(getattr(a, 'gain_per_run', None), plan, getattr(a, 'gain_query', False))
+        run_sources = plan_gain_sources(a, plan, run_gains)          # X5S-3: a source for every run that sets a gain
     except ValueError as ex:
         print(ex)
+        return 2, []
+    no_port = str(a.esp_port).lower() == NO_PORT
+    if no_port and not (a.esp32_ip and a.expect_esp32 and not a.no_logger):
+        # without the port the ESP32 is seen only through its WiFi log: the logger source, the firmware id and
+        # the state checks (imu_init, motor_on) all need it
+        print('DỪNG: --esp-port none cần --esp32-ip, --expect-esp32 và log WiFi (không --no-logger)')
         return 2, []
     os.makedirs(os.path.join(a.out, 'pi'), exist_ok=True)
     os.makedirs(os.path.join(a.out, 'frames'), exist_ok=True)
     sess = dict(started=datetime.datetime.now().isoformat(timespec='seconds'), host=a.host, pi_dir=a.pi_dir,
-                runs=[], argv=sys.argv)
+                runs=[], argv=sys.argv, esp_port=None if no_port else a.esp_port)
     rc, txt = ssh(a.host, 'cd ~/hil-framework && git status -sb | head -1 && git log -1 --format=%H', 30)
     if rc != 0:
         print(f'SSH tới Pi lỗi: {txt.strip()}')
@@ -886,7 +1129,7 @@ def bench(a):
         return 2, []
     try:
         h7 = SerialLog(a.h7_port, os.path.join(a.out, f'h7_{a.h7_port}.txt'))
-        esp = SerialLog(a.esp_port, os.path.join(a.out, f'esp32_{a.esp_port}.txt'))
+        esp = NoSerial() if no_port else SerialLog(a.esp_port, os.path.join(a.out, f'esp32_{a.esp_port}.txt'))
     except Exception as ex:                          # serial.SerialException, OSError
         print(f'không mở được cổng serial: {ex}')
         return 2, []
@@ -894,7 +1137,28 @@ def bench(a):
     esp.start()
     results, code = [], 0
     try:
-        if a.boot:
+        if a.boot and no_port:
+            # the Pi streams a static IMU and, 4 s in, pulls GPIO27 (W32) to reset the DUT; no boot lines are read:
+            # #fw, imu_init and motor_on are judged from the WiFi log of every run (wifi_esp_window)
+            boot_cmd = (f'mkdir -p {a.pi_dir} && cd ~/hil-framework/rpi5 && {{ python3 run_hil.py --fixed-omega 0,0,0,0 '
+                        f'--imu-static 0,0,0,9.81,0 --steps 20000 --no-traj & P=$!; sleep 4; python3 -c '
+                        f'\'import hil_daemon as d; print("gpio27_reset", d.reset_panel(gpio={DUT_RESET_GPIO}, '
+                        f'low_s={DUT_RESET_LOW_S}))\'; wait $P; }}')
+            w0 = os.path.join(a.out, 'pi', 'w0_imustatic_pi.txt')
+            t_pi = time.time()
+            p = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', a.host, boot_cmd], stdout=open(w0, 'xb'),
+                                 stderr=subprocess.STDOUT)
+            boot_rc = p.wait(timeout=120)
+            txt = open(w0, encoding='utf-8', errors='replace').read() if os.path.exists(w0) else ''
+            reset = next((s.strip() for s in txt.splitlines() if s.startswith('gpio27_reset')), None)
+            sess['boot'] = dict(mode='gpio27', t_pi=t_pi, pi_exit=boot_rc, reset=reset,
+                                note='không cổng ESP32: dòng khởi động không đọc; #fw, imu_init, motor_on kiểm ở '
+                                     'log WiFi từng lượt')
+            print(f'khởi động ESP32 (GPIO{DUT_RESET_GPIO}, không cổng): {reset or "không có dòng reset"}, '
+                  f'Pi mã {boot_rc}')
+            if reset != DUT_RESET_OK or boot_rc != 0:
+                return 2, []
+        elif a.boot:
             boot_cmd = (f'mkdir -p {a.pi_dir} && cd ~/hil-framework/rpi5 && python3 run_hil.py --fixed-omega 0,0,0,0 '
                         f'--imu-static 0,0,0,9.81,0 --steps 20000 --no-traj')
             t_pi = time.time()           # I8-10 (Codex round 2): motor check from here, not from the reset
@@ -971,7 +1235,8 @@ def bench(a):
                         break
                     send = snap
                 if gfile:                                               # B81-14: set the gain first, keep its ack
-                    ack = gain_set(q_ip, send, os.path.join(a.out, 'pi', f'{name}_gain_ack.txt'))
+                    ack = gain_set(q_ip, send, os.path.join(a.out, 'pi', f'{name}_gain_ack.txt'),
+                                   source=run_sources[name])
                     if ack is None:
                         print(f'{name}: DỪNG: không đặt được gain {gfile} (pi/{name}_gain_ack.txt); '
                               'không chạy lượt này và các lượt sau')
@@ -995,7 +1260,8 @@ def bench(a):
                 timer.start()
             lim = s06_timeout(a.run_timeout, s06[name]) if name in s06 else a.run_timeout      # T3T-5
             try:
-                cmd = s06_run_cmd(a.pi_dir, name, args, s06[name], s_ip) if name in s06 else \
+                cmd = s06_run_cmd(a.pi_dir, name, args, s06[name], s_ip, getattr(a, 's06_serial', None)) \
+                    if name in s06 else \
                     run_cmd(a.pi_dir, name, args, not a.no_logger, src)
                 rc, txt = ssh(a.host, cmd, timeout=lim)
             except subprocess.TimeoutExpired:
@@ -1040,8 +1306,11 @@ def bench(a):
                 run_rec['logger_cmd'] = dict(strict=src is not None, src_ip=src, src_from=src_from)    # A5
             evs = [os.path.join(a.out, 'pi', f'{name}_esp', f) for f in ('esp32_data.txt', 'esp32_events.txt')] \
                 if name in s06 else [os.path.join(a.out, 'pi', f'{name}.csv.events.txt')]
-            run_fw = fw_lines([ln for ev in evs if os.path.exists(ev)
-                               for ln in open(ev, encoding='utf-8', errors='replace').read().splitlines()])
+            ev_lines = [ln for ev in evs if os.path.exists(ev)
+                        for ln in open(ev, encoding='utf-8', errors='replace').read().splitlines()]
+            run_fw = fw_lines(ev_lines)
+            if name in s06 and not run_fw:
+                run_fw = run_start_fw(ev_lines)          # S06: the id of the #run_start line
             run_rec['esp32_fw'] = run_fw                 # from the UDP log of this run (none with --no-logger)
             if stop_rec:
                 run_rec['pi_stop'] = stop_rec
@@ -1061,7 +1330,9 @@ def bench(a):
                 if code == 2:
                     break
                 continue
-            r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), esp.since(t0, t1 + 1.0), s06=name in s06)
+            r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), None if no_port else esp.since(t0, t1 + 1.0),
+                            s06=name in s06, wifi_esp=no_port,
+                            **({'logger_first': True} if s06.get(name, {}).get('logger_first') else {}))
             r['ssh_exit'] = rc
             r['esp32_fw'] = run_fw
             r['h7_fw'] = fw_lines([s for _, s in h7.since(t0, t1 + 1.0)])
@@ -1147,8 +1418,10 @@ def analyze_only(a):
     for n in names:
         # no PC time windows: serial logs not judged per run; an --s06 run: events matched again, s06_esp32_check
         # into chk_sub (the session's check/ kept), and the s06_logger exit code read again (T3T-7)
-        r = analyze_run(a.out, n, s06=True, check_sub=chk_sub) if 's06' in runs.get(n, {}) \
-            else analyze_run(a.out, n)
+        wifi = sess is not None and 'esp_port' in sess and sess['esp_port'] is None      # --esp-port none session
+        lf = {'logger_first': True} if (runs.get(n, {}).get('s06') or {}).get('logger_first') else {}
+        r = analyze_run(a.out, n, s06=True, check_sub=chk_sub, **lf) if 's06' in runs.get(n, {}) \
+            else analyze_run(a.out, n, **({'wifi_esp': True} if wifi else {}))
         if 'boot' in runs.get(n, {}):                # R134C-10: a session made with --gain-query, checked again
             qb, qa = queries_of_run(a.out, n)        # from the saved answers (older sessions: no such record)
             r['boot'] = runs[n]['boot']
@@ -1195,7 +1468,9 @@ def main(argv=None):
     ap.add_argument('--host', default='liam-zuu@192.168.1.76')
     ap.add_argument('--pi-dir', default='~/bench', help="thư mục trên Pi (để trong nháy đơn: '~/run14')")
     ap.add_argument('--h7-port', default='COM3')
-    ap.add_argument('--esp-port', default='COM5')
+    ap.add_argument('--esp-port', default='COM5',
+                    help=f'cổng ESP32 DUT; "{NO_PORT}": không mở cổng (DUT nguồn 5V vỏ, không USB; reset bằng Pi '
+                         f'GPIO{DUT_RESET_GPIO}, kiểm #fw/imu_init/motor_on qua log WiFi), cần --esp32-ip, --expect-esp32')
     ap.add_argument('--boot', action='store_true', help='--imu-static + reset ESP32 bằng RTS trước các lượt')
     ap.add_argument('--run', action='append', default=[], metavar='TÊN=ĐỐI_SỐ', help='đối số run_hil.py của một lượt')
     ap.add_argument('--no-logger', action='store_true', help='không chạy agv_logger trên Pi')
@@ -1203,6 +1478,9 @@ def main(argv=None):
                     help='lượt S06: chạy tools/s06_logger.py (--profile, --duration) thay agv_logger; mặc định plant '
                          f'trước, logger sau {S06_LOGGER_AFTER_S} s; logger-first: logger trước, plant sau '
                          f'{S06_PLANT_AFTER_S} s (T5); --steps của lượt ≥ (GIÂY + {S06_PLANT_MARGIN_S}) × 1000')
+    ap.add_argument('--s06-serial', metavar='CỔNG_PI', default=None,
+                    help='lượt S06: s06_logger đọc log ESP32 qua cổng serial này trên Pi (cáp CH343, firmware AGV '
+                         'fix/s06-log-uart) thay UDP 5005/5007 (CODE 02/12 "A + C")')
     ap.add_argument('--expect-h7', metavar='SHA',
                     help='commit H7 phải chạy (tiền tố SHA): chờ dòng #fw của H7 (tối đa 11 s) trước lượt đầu; '
                          'khác SHA, dirty=1 hay không có thì dừng mã 2; lượt có #fw H7 khác thì không sạch')
@@ -1237,6 +1515,21 @@ def main(argv=None):
                          'file được chép thành pi/<TÊN>_gain_src.json và bản chép đó được gửi; đường dẫn, tên bản '
                          'chép, sha256 ghi vào gain_ack của lượt; tên không phải --run, hai lần một lượt hay file '
                          'không có thì dừng trước mọi bước')
+    ap.add_argument('--gain-s04-run', metavar='DIR',
+                    help='X5S-3: mọi bộ gain của phiên là dòng gửi của lượt S04 DIR (gain_send.py --s04-run DIR, kiểm '
+                         'bàn giao S04 §6); không đi cùng --gain-nguon-tay')
+    ap.add_argument('--gain-nguon-tay', metavar='MÔ_TẢ',
+                    help='X5S-3: mọi bộ gain của phiên là gain tay hay gain đóng băng (gain_send.py --nguon-gain-tay '
+                         'MÔ_TẢ, ghi nguồn đã khai); không đi cùng --gain-s04-run')
+    ap.add_argument('--gain-liam-da-quyet-per-run', action='append', default=[], metavar='TÊN=LẦN:LÝ_DO',
+                    help='X5V2-2, X5V3-3, X5V4-2: lý do Liam cho các mục cho_liam được phép mở của bàn giao S04 của '
+                         'riêng lượt TÊN, ở lần thử LẦN (gain_send.py --liam-da-quyet, --liam-da-quyet-lan; bàn giao '
+                         'ở lần khác thì từ chối), lượt đó phải có nguồn s04:; không sang lượt khác; ba μ '
+                         '(three_mu) vẫn chặn cứng. File gain có "s04_run" là ứng viên B: chỉ gửi qua s04: của đúng '
+                         'thư mục đó, nguồn tay bị từ chối')
+    ap.add_argument('--gain-nguon-per-run', action='append', default=[], metavar='TÊN=s04:DIR|tay:MÔ_TẢ',
+                    help='X5S-3: nguồn bộ gain của riêng lượt TÊN (thay nguồn của phiên); lượt đặt gain không có nguồn '
+                         'thì dừng trước mọi bước')
     ap.add_argument('--analyze-only', action='store_true',
                     help='chỉ chấm thư mục đã có frames/ (không ghi gì vào thư mục, trừ khi --write-summary; '
                          'lượt --s06: s06_esp32_check ghi vào thư mục tạm, với --write-summary vào check_analyze*/ mới)')

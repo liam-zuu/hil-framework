@@ -58,6 +58,8 @@ typedef struct {
                                       periods -> stop reporting                */
     float    accel_range;          /* m/s^2, saturate (chip range)             */
     float    gyro_range;           /* rad/s, saturate (chip range)             */
+    int32_t  rate_ppm;             /* chip clock error: report period =
+                                      requested x (1 + rate_ppm / 1e6)        */
 } bno_emu_cfg_t;
 
 /* Last report the emulator built for a sensor (for tests and debug output). */

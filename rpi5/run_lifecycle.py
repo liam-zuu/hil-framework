@@ -72,6 +72,12 @@ class LifecycleConfig:
     heartbeat_max_s: float = 2.0      # [ĐỀ XUẤT] owner heartbeat age limit
     zero_every_steps: int = 20        # 50 Hz at 1 kHz
     need_dut_ready: bool = False      # ARM also waits for DUT READY
+    # SWA from ARM (--swa arm, CODE_SWA 06/12, Liam "Duyet", probe only): as on the car, the DUT motors are on
+    # well before the first command packet. arm_zero False = no zero setpoints in ARM (the H7 relays every
+    # VALID|NEW frame, which would make the DUT trajectory fresh, run_active 1, inside ARM); arm_min_s = ARM
+    # lasts at least this long (DUT standstill logic settles with the motors on before RUN)
+    arm_zero: bool = True
+    arm_min_s: float = 0.0
 
     def __post_init__(self):
         if self.run_s <= 0:
@@ -79,7 +85,7 @@ class LifecycleConfig:
         if self.zero_every_steps < 1:
             raise ValueError("zero_every_steps must be >= 1")
         for name in ('arm_h7_fresh_s', 'h7_gap_max_s', 'arm_timeout_s', 'run_grace_s',
-                     'stop_s', 'heartbeat_max_s'):
+                     'stop_s', 'heartbeat_max_s', 'arm_min_s'):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be >= 0")
 
@@ -154,7 +160,7 @@ class RunLifecycle:
         out = StepOut(phase=self.phase)
         if self.phase == ARM:
             out.hold_plant = True
-            out.send_zero = (n - self._phase_step()) % self.cfg.zero_every_steps == 0
+            out.send_zero = self.cfg.arm_zero and (n - self._phase_step()) % self.cfg.zero_every_steps == 0
         elif self.phase == RUN:
             out.publish = True
         elif self.phase == STOPPING:
@@ -224,7 +230,7 @@ class RunLifecycle:
         if s.dut_ready:
             self.dut_ready = 'yes'
         dut_ok = (not self.cfg.need_dut_ready) or bool(s.dut_ready)
-        if h7_ok and dut_ok:
+        if h7_ok and dut_ok and s.t - self._t_phase >= self.cfg.arm_min_s:
             self._enter(RUN, s.t)
         elif s.t - self._t_phase > self.cfg.arm_timeout_s:
             self._to_stopping(ERR_ARM_TIMEOUT, 'no_h7' if not h7_ok else 'dut_not_ready', s.t)

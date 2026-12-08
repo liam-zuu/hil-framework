@@ -8,6 +8,9 @@ python tools/c7_nhanh.py cham --cau-hinh C.json --frames DIR/frames.csv --out DI
 python tools/c7_nhanh.py so --nhanh DIR --day frames.csv --dets dets.npz --out so.json
     [--cham-nhanh ket_luan_nhanh.json --cham-day nut.json [--rows-day rows.csv]]
     (--day: frames.csv beside its track.json; --rows-day: the node's rows.csv, needed when the node has a t_done)
+
+cham writes the run identity into ket_luan_nhanh.json (luot: luot_id, task, session_video_sha256); so writes
+the sha256 of its inputs into the output (dau_vao), so a so file can be tied back to its run.
 """
 import argparse
 from bisect import bisect_left
@@ -379,6 +382,7 @@ def track(a):
 
 CONFIG_FILES = ('esp32', 'sender', 'clip', 'session', 'hang_so', 'a6', 'xoay', 'truc_xe', 'khoa_gop')
 GATES = ('g1', 'g2', 'g3', 'g4', 'g5')
+SO_DO_OK = ('g2', 'g3', 'g4', 'g5')      # = c7_score.SO_DO_OK (O1 3.9 rule 2b; G4 since L197, Liam 04/12; tested)
 
 
 def load_config(path):
@@ -414,6 +418,21 @@ def load_config(path):
     if not file.is_file():
         raise ValueError(f'f8.mau_clip: no input file {file}')
     f8['mau_clip'] = str(file)
+    # so_do (01/12, campaign A run-through of CODE_NHACTAM): a campaign run on the floor is scored with the so_do
+    # conditions of its level from the locked C8 gate file and that file's SHA-256 (S05 6.3 "Bản ghi mỗi lượt mang mức
+    # và SHA-256 của file cổng"; O1 v11.33 OG2-7; rq3_log.gate_file_problem refuses a node without them). Optional:
+    # the C8 runs of the validation (K2-K4) were scored without a gate file. Written by s05_cau_hinh_nhanh.py.
+    if 'so_do' in cfg:
+        sd = cfg['so_do']
+        if not isinstance(sd, dict) or set(sd) != {'dieu', 'sha256'}:
+            raise ValueError('cau_hinh.so_do: expected {"dieu": [...], "sha256": "<C8 gate file sha256>"}')
+        dieu = sd['dieu']
+        if (not isinstance(dieu, list) or len(set(dieu)) != len(dieu)
+                or any(c not in SO_DO_OK for c in dieu)):
+            raise ValueError(f'cau_hinh.so_do.dieu: a list of distinct conditions among {sorted(SO_DO_OK)}')
+        sha = sd['sha256']
+        if not isinstance(sha, str) or len(sha) != 64 or any(ch not in '0123456789abcdef' for ch in sha):
+            raise ValueError('cau_hinh.so_do.sha256: the SHA-256 of the C8 gate file, 64 lowercase hex digits')
     return cfg
 
 
@@ -440,6 +459,9 @@ def node_verdict(node):
 
 def cham(a):
     cfg = load_config(a.cau_hinh)
+    if a.luoi and cfg.get('so_do'):
+        # c8b_luoi takes the so_do of a level from its own --gate-file (so_do_of), not from scorer arguments
+        raise ValueError('--luoi with cau_hinh.so_do: score the grid with c8b_luoi --gate-file (full chain)')
     out = new_dir(a.out)
     frames = Path(a.frames).resolve()
     # --dets: only hashed by c7_score cua-so; given when scoring frames of the full chain (K3a, design 4.2)
@@ -451,12 +473,19 @@ def cham(a):
         p = Path(cfg['esp32'] + '.' + suffix)
         if p.is_file():
             inputs[suffix] = p
-    result = dict(nhan='duong_nhanh_v1', sha256={}, buoc={})
+    result = dict(nhan='duong_nhanh_v1', sha256={}, buoc={},
+                  luot=dict(luot_id=cfg['luot_id'], task=cfg['task']))
 
     def track_matches():
         # CNV3-1 (Codex 27/11): hashing runs inside the try too, so a missing frames, dets or track.json still leaves
         # ket_luan_nhanh.json with its error
         result['sha256'].update({k: cm.sha256(p) for k, p in inputs.items()})
+        # The video the session JSON names is the opening clip of the run's session segment (the h_mo side of
+        # the clip H comparison); kept for the H0/H1 identity check of rq3_log.
+        try:
+            result['luot']['session_video_sha256'] = read_json(cfg['session']).get('video_sha256')
+        except (OSError, ValueError, AttributeError):
+            result['luot']['session_video_sha256'] = None
         # CN-4 (Codex 27/11): the clip, session, frames and detections of the config must be those of the track
         # (track.json of either chain records all four); a wrong clip in the config would otherwise score silently.
         # Inside the try below (CNV2-1): a broken track.json still leaves ket_luan_nhanh.json with its error.
@@ -482,9 +511,22 @@ def cham(a):
     f8 = cfg['f8']
     sc = ['--tuong-doi', '--c8b-khoa', cfg['khoa_gop'], '--cua-so', cua, '--tham-chieu', ref,
           '--lan-lap', ll, *a6, *xoay, *tx, *run_id]
+    sd = cfg.get('so_do')
+    so_do = ['--so-do', ','.join(sd['dieu']), '--so-do-sha', sd['sha256']] if sd else []
+
+    clock_args = [part for path in a.u_tu_luot_F for part in ('--u-tu-luot-F', str(Path(path).resolve()))]
+    if cfg['task'] in ('O1-K1', 'O1-K2'):
+        sc.append('--allow-final-set')
+
+    clock_commands = {}
 
     def step(name, script, *args):
+        if script == 'c8b_gio':
+            args = (*args, *clock_args)
         cmd = [sys.executable, '-X', 'utf8', '-I', '-B', f'tools/{script}.py', *map(str, args)]
+        if script == 'c8b_gio':
+            # C15: record the exact argv passed to subprocess, including paths with spaces.
+            clock_commands[name] = cmd
         start = perf_counter()
         with (out / f'{name}.txt').open('xb') as stdout:
             rc = subprocess.run(cmd, cwd=HERE.parent, stdin=subprocess.DEVNULL, stdout=stdout,
@@ -522,7 +564,7 @@ def cham(a):
         if not 0 <= k < len(nodes):
             raise ValueError(f'--nut {k}: the preliminary time file has {len(nodes)} nodes')
         result['nut'] = k
-        step('6_mot_nut', 'c7_score', '--frames', frames, *task, *log, '--sender', cfg['sender'], *hs, *sc,
+        step('6_mot_nut', 'c7_score', '--frames', frames, *task, *log, '--sender', cfg['sender'], *hs, *sc, *so_do,
              '--gio-c8b', gio, '--nut', k, '--out', node, '--rows', node.with_name('rows.csv'))
         result.update(node_verdict(read_json(node)))
         if a.luoi:
@@ -540,6 +582,9 @@ def cham(a):
                           ('tham_chieu', ref), ('mot_nut', node), ('gio_cuoi', out / 'gio.json')):
             if path.is_file():
                 result['sha256'][key] = cm.sha256(path)
+        if clock_commands:
+            # JSON is a YAML mapping. This run owns its freshly created output directory.
+            write_json(out / 'meta.yaml', dict(c8b_gio=clock_commands))
         write_json(out / 'ket_luan_nhanh.json', result)
 
 
@@ -694,13 +739,16 @@ def so(a):
     info = read_json(folder / 'track.json')
     if not isinstance(info, dict):
         raise ValueError(f'{folder / "track.json"}: expected a JSON object')
+    dau_vao = {}
     for name, field in (('frames.csv', 'frames_sha256'), ('dets_nhanh.npz', 'dets_sha256')):   # CN-6 (Codex 27/11)
-        if info.get(field) != cm.sha256(folder / name):
+        dau_vao['nhanh_' + field] = cm.sha256(folder / name)
+        if info.get(field) != dau_vao['nhanh_' + field]:
             raise ValueError(f'{folder / name}: sha256 differs from track.json {field}')
     # CN-6 (Codex 27/11, round 2): the full-chain frames and detections are those its track.json records
     day_info = read_json(Path(a.day).with_name('track.json'))
     for path, field in ((a.day, 'frames_sha256'), (a.dets, 'dets_sha256')):
-        if not isinstance(day_info, dict) or day_info.get(field) != cm.sha256(path):
+        dau_vao['day_' + field] = cm.sha256(path)
+        if not isinstance(day_info, dict) or day_info.get(field) != dau_vao['day_' + field]:
             raise ValueError(f'{path}: sha256 differs from {Path(a.day).with_name("track.json")} {field}')
     fast = cm.read_frames(folder / 'frames.csv')
     ref = cm.read_frames(a.day)
@@ -714,7 +762,9 @@ def so(a):
     k3 = None
     if a.cham_day:
         k3 = compare_verdict(read_json(a.cham_nhanh), read_json(a.cham_day), a.rows_day)
-    write_json(a.out, dict(K2=k2, K3=k3, dat=k2['dat'] and (k3 is None or k3['dat'])))
+    dau_vao.update(cham_nhanh_sha256=cm.sha256(a.cham_nhanh) if a.cham_nhanh else None,
+                   cham_day_sha256=cm.sha256(a.cham_day) if a.cham_day else None)
+    write_json(a.out, dict(K2=k2, K3=k3, dat=k2['dat'] and (k3 is None or k3['dat']), dau_vao=dau_vao))
 
 
 class Parser(argparse.ArgumentParser):
@@ -740,6 +790,8 @@ def build_parser():
     for key in ('cau-hinh', 'frames', 'out'):
         p.add_argument('--' + key, required=True)
     p.add_argument('--luoi', action='store_true')
+    p.add_argument('--u-tu-luot-F', action='append', default=[], help='K clock bound: F clock file from the same '
+                   'controller and camera segment, repeat as for c8b_gio')
     p.add_argument('--nut', type=int)
     p.add_argument('--dets')
     p = sub.add_parser('so')

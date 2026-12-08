@@ -53,8 +53,20 @@ function x_new = plant_step(x, tau, params, dt, tau_ext)
         % --- DC motor model (spec S01): tau is the PWM duty u in [-1,1] ---
         u = max(-1, min(1, tau(:))) .* params.motor_polarity(:);
         m = params.motor;
-        u_eff = sign(u) .* max(abs(u) - m.u0, 0);
+        a = abs(u);                                  % low-duty knee, as rpi5/plant_step.effective_duty
+        uz = m.uz_neg;
+        pos = u .* params.motor_polarity(:) > 0;
+        uz(pos) = m.uz_pos(pos);
+        knee = max((m.knee_u - m.u0) .* (a - uz) ./ (m.knee_u - uz), 0);
+        lin = max(a - m.u0, 0);
+        u_eff = sign(u) .* knee;
+        u_eff(a >= m.knee_u) = sign(u(a >= m.knee_u)) .* lin(a >= m.knee_u);
         tau_m = m.K ./ m.R .* (params.V_batt * u_eff - m.K .* omega) * params.motor_enable;
+        if isfield(m, 'brake_B')     % duty 0, EN 1: static brake (rpi5/plant_step.py brake_torque)
+            brk = (u == 0);
+            tau_b = -m.brake_B .* omega ./ (1 + m.brake_c .* abs(omega)) * params.motor_enable;
+            tau_m(brk) = tau_b(brk);
+        end
         tau_m = tau_m + tau_ext(:);
         if ~lifted
             tau_m = apply_slip(tau_m, params);

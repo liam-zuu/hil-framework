@@ -323,3 +323,36 @@ def test_truth_labels_from_the_ideal_generator(small):
     assert x['obs_big'] and x['e_truth'] == 500
     assert all(y['obs_big'] is not None for y in rows_h)
     assert not any(y['obs_big'] for y in rows_h if y['wheel'] != r.wheel)
+
+
+def test_s6k05_uncalibrated_h7_clock_is_not_missing_evidence():
+    # S6K-05 (b): the T3b base run counts the H7 calls per window; no d_1w is not missing evidence any more
+    known, unknown = dict(known=True), dict(known=False)
+    assert sc.has_evidence({0: []}, dict(steps=1), known, 'pulse') is True
+    assert sc.has_evidence(None, dict(steps=1), known, 'pulse') is False   # no --h7-calls: still evidence missing
+    assert sc.has_evidence({0: []}, None, known, 'pulse') is False
+    assert sc.has_evidence({0: []}, dict(steps=1), unknown, 'pulse') is False
+
+
+def test_s6k5_04_call_times_need_the_sync_pulses():
+    # S6K5-04 (Sol round 5, v3.7 K25): call times on the send times alone (no t_pulse0/1_ns) are missing evidence
+    known = dict(known=True)
+    assert sc.has_evidence({0: []}, dict(steps=1), known, 'send') is False
+    assert sc.has_evidence({0: []}, dict(steps=1), known) is False
+
+
+def test_s6k5_04_call_near_a_window_edge_is_inconclusive(small):
+    # S6K5-04: a call within 0.1 ms of a window edge, put on the other side, changes the count: inconclusive
+    sched, t_send, w_d, tb, ta = small
+    r = _pick(sched, 'reverse_10_-10')
+    c = exact_counts(t_send, w_d, tb, ta)
+    run = sc.Run(t_send, w_d, tb, ta, c, calls={w: [] for w in range(4)})
+    x0 = {y['id']: y for y in sc.score_run(run, sched)}[r.id]
+    t_ev = t_send[r.t0_ms] + 400.0
+    for t_p, t_s, want in ((t_ev, t_ev, 'pass'),                                     # well inside
+                           (x0['window_start_us'] + 50.0, t_ev, 'inconclusive'),     # 50 µs after the start edge
+                           (x0['window_start_us'] - 50.0, t_ev, 'inconclusive')):    # 50 µs before it (outside)
+        calls = {w: [] for w in range(4)}
+        calls[r.wheel] = [('P', t_p, 0), ('S', t_s, 123)]
+        x = {y['id']: y for y in sc.score_run(sc.Run(t_send, w_d, tb, ta, c, calls=calls), sched)}[r.id]
+        assert x['verdict'] == want and x['calls_near_edge'] == (0 if want == 'pass' else 1), (t_p, x)

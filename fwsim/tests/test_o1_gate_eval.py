@@ -422,3 +422,17 @@ def test_evaluate_fig8_summary_and_version_unchanged_for_hil(args):
     assert E.EVAL_VERSION == 'o1_gate_eval_v2'
 
 
+
+
+def test_ks2_3_last_corner_of_k2_takes_the_incoming_side():
+    # KS2-3 (O1 v11.41 3.7 line 434, J 0 (f); Liam 01/12 at CODE): on the last corner of K2 (back at the start
+    # corner, s = S) G4 uses the incoming side (vy, a_l 0.145 along it, b_l 0.17 across), not side 0 (vx)
+    sch = L.KSchedule('O1-K2')
+    out, rows, fr = E.evaluate_k(k_log('O1-K2', yaw=D7), 'O1-K2')
+    hold = np.array([r['t'] for r in rows]) >= sch.Tcmd + 0.5            # standing on the last corner
+    incoming = 0.145 * math.sin(D7) + 0.17 * (math.cos(D7) - 1)          # 0.01747 m
+    side0 = 0.17 * math.sin(D7) + 0.145 * (math.cos(D7) - 1)             # 0.02095 m (the value before KS2-3)
+    assert hold.sum() > 10
+    assert np.allclose(fr['e_bao'][hold], incoming, atol=1e-6) and abs(incoming - side0) > 3e-3
+    poly = E.Polyline(L.k_corners('O1-K2'))                               # Polyline itself is unchanged: side 0
+    assert poly.head_at(len(poly.len) - 1, float(poly.cum[-1])) == pytest.approx(float(poly.head[0]))

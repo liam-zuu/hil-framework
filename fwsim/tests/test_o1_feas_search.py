@@ -205,7 +205,7 @@ def test_runner_level_passes_configuration(monkeypatch):
     monkeypatch.setattr(F.fwsim, 'run_validity', lambda log: dict(run_bad=0))
     monkeypatch.setattr(F.o1, 'A_R', 0.4)
     r = F.Runner.__new__(F.Runner)
-    r.fw, r.path, r._cmd = None, None, {}
+    r.fw, r.path, r._cmd, r.campaign = None, None, {}, False
     row, _ = r.level('PID', dict(kp_xy=1.0), 0.5, 0.413)
     sch = F.o1.Schedule(0.5)
     assert sch.Tr == pytest.approx(sch.vmax / 0.4)                    # --a-r reaches the schedule
@@ -224,10 +224,11 @@ def test_box_keeps_the_11_point_ends_not_the_v83_extension():
     for ctrl in F.CONTROLLERS:
         lo_b, hi_b = F.tune_ga.BOUNDS[ctrl]
         for d, lo, hi in zip(F.box_of(ctrl, DEFAULTS[ctrl]), lo_b, hi_b):
-            _, info = F.s3.sweep_grid_n(d['name'], d['default'], lo, hi)
-            assert (d['a'], d['b']) == (info['a'], info['b']), (ctrl, d['name'])
-            if info['K']:
-                assert d['b'] < info['b_n']
+            default = d['default']
+            a = min(default / 10, lo) if lo else default / 10
+            b = max(10 * default, hi)
+            assert (d['a'], d['b']) == (a, min(b, 48.) if d['name'].startswith('omega_o') else b)
+            assert F.c12_bounds(d['name'], default, lo, hi) == (d['a'], d['b'])
 
 
 def test_box_positive_log_and_default_inside():
@@ -238,7 +239,7 @@ def test_box_positive_log_and_default_inside():
             assert 0.0 < d['a'] <= d['default'] <= d['b']
             assert d['scale'] == ('log' if d['b'] / d['a'] >= 4.0 * (1 - 1e-14) else 'lin')
             if d['name'].startswith('omega_o'):
-                assert d['b'] <= F.s3.OMEGA_O_MAX
+                assert d['b'] <= 48.0
         X = F.first_population(box)
         assert X.shape == (F.POP, 7)
         assert F.decode(box, X[0]) == F.default_gains(box)                 # row 0 is the default, exactly
@@ -498,9 +499,18 @@ def _recheck(fake, src, out, levels, a_r='0.4'):
                   '--dll', str(fake), '--jobs', '1', '--expect-fw', FAKE_FW])
 
 
-def test_recheck_intersection_set_and_a_r(fake, tmp_path):
+def test_recheck_intersection_set_and_a_r(fake, tmp_path, monkeypatch):
     out = tmp_path / 'run'
     _search(fake, out)
+    # The recheck keeps only witnesses inside the campaign table. The fake search draws the PID witness in
+    # its own box, not in that table (bang_san cut its kp_wz 7.23 at 6.65), so here the PID ceilings are
+    # raised to the search box: the witness is inside whatever the campaign table is. The cut by the table
+    # is checked at the end of this test.
+    gt = F.s3.gain_table
+    box_b = {b['name']: b['b'] for b in F.box_of('PID', DEFAULTS['PID'])}
+    monkeypatch.setitem(gt.HI, 'PID', tuple(max(h, box_b[n]) for n, h in zip(gt.NAMES['PID'], gt.HI['PID'])))
+    wit = F.read_source(out)[0]['PID', F.SET_NAMES[0]]['gains']
+    assert gt.classify('PID', wit).trong_bang
     FakeRunner.calls = []
     code, text = _recheck(fake, out, tmp_path / 'rc', '0.8,0.2')        # an intersection set (C12-2)
     assert code == 0, text
@@ -510,9 +520,22 @@ def test_recheck_intersection_set_and_a_r(fake, tmp_path):
     assert {(c[0], c[1]) for c in FakeRunner.calls} == {(c, v) for c in F.CONTROLLERS for v in (0.2, 0.8)}
     meta = yaml.safe_load((tmp_path / 'rc' / 'meta.yaml').read_text(encoding='utf-8'))
     assert meta['a_r'] == 0.4 and meta['status'] == 'complete' and meta['levels'] == [0.2, 0.8]
+    import s03_w
+    anchors = s03_w.c12_starts(tmp_path / 'rc', [.2, .8], fake, F.CONTROLLERS)
+    original, _ = F.read_source(out)
+    assert anchors == {'PID': original['PID', F.SET_NAMES[0]]['gains'], 'ADRC': None}
     assert 'gain' not in text
     code, _ = _recheck(fake, out, tmp_path / 'rc2', '0.5')
     assert code == 0                                                    # {0.5}: T3, T2 hold it
+    # a table whose kp_wz ceiling is below the witness: the same runs pass the gate, but the witness is
+    # outside the table, so PID no longer holds
+    monkeypatch.setitem(gt.HI, 'PID', tuple(0.99 * wit['kp_wz'] if n == 'kp_wz' else h
+                                            for n, h in zip(gt.NAMES['PID'], gt.HI['PID'])))
+    assert not gt.classify('PID', wit).trong_bang
+    code, text = _recheck(fake, out, tmp_path / 'rc3', '0.8,0.2')
+    assert code == 0, text
+    res = {r['controller']: r['result'] for r in _csv(tmp_path / 'rc3' / 'labels_recheck.csv')}
+    assert res == {'PID': 'khong_con_dat', 'ADRC': 'khong_con_dat'}
 
 
 @pytest.mark.parametrize('levels', ['0.3', '0.2,0.2', '', '0.2,x'])
@@ -539,24 +562,217 @@ def test_recheck_refuses_tool_check_stopped_or_changed_source(fake, tmp_path):
     assert code not in (0, None)
 
 
+def _s03_levels(s03, lo=1e-9, hi=1e9):
+    """Write the sealed levels file of a v8.5 S03 run (S04 v6.7 9.6: inbox reads this, never the public
+    levels.csv)."""
+    (s03 / 'sealed').mkdir(parents=True, exist_ok=True)
+    with open(s03 / 'sealed' / 'levels_sangloc.csv', 'w', newline='', encoding='utf-8') as f:
+        w = csv.writer(f)
+        w.writerow(['controller', 'factor', 'L', 'H', 'centre', 'scale', 'default', 'rule_note',
+                    'L_src', 'H_src', 'L_kiem', 'H_kiem', 'nguon_mien', 'ly_do'])
+        for c in F.CONTROLLERS:
+            for n in F.s3.FACTORS[c]:
+                w.writerow([c, n, lo, hi, 1, 'log', 1, '', '', '', '', '', 'sang_loc', ''])
+
+
+def _s03_meta(s03, status='ran to the end', trial='false'):
+    """The public <s03>/meta.yaml the C3-43 inbox gate checks (before anything under sealed/ is read):
+    a finished main S03 run -> status 'ran to the end', the exact JSON bool trial: false."""
+    (s03 / 'meta.yaml').write_text(f'trial: {trial}\nstatus: "{status}"\n', encoding='utf-8')
+
+
 def test_inbox(fake, tmp_path):
     out = tmp_path / 'run'
     _search(fake, out)
     s03 = tmp_path / 'S03 run'                                         # a space and a backslash path below
     s03.mkdir()
+    _s03_meta(s03)
+    _s03_levels(s03)
+    # a public levels.csv with different numbers is ignored (S04 v6.7 9.6)
     with open(s03 / 'levels.csv', 'w', newline='', encoding='utf-8') as f:
-        w = csv.writer(f)
-        w.writerow(['controller', 'factor', 'L', 'H', 'centre', 'scale', 'default', 'rule_note'])
-        for c in F.CONTROLLERS:
-            for n in F.s3.FACTORS[c]:
-                w.writerow([c, n, 1e-9, 1e9, 1, 'log', 1, ''])
-    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03)])
+        f.write('controller,factor,L,H\nPID,pos_kp,-1e9,-1e-9\n')
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
     assert code == 0 and text.strip() == 'inbox written (sealed)'
     meta = yaml.safe_load((tmp_path / 'ib' / 'meta.yaml').read_text(encoding='utf-8'))   # Windows paths (C12-11)
     assert meta['s03_run'] == str(s03) and meta['source_run'] == str(out)
+    assert meta['s03_levels_file'] == 'sealed/levels_sangloc.csv'
+    assert 's03_levels_sha256' not in meta                             # C3-43: it is sealed, not public
+    assert meta['s03_unsealed'] is True
+    import hashlib
+    want = hashlib.sha256(open(s03 / 'sealed' / 'levels_sangloc.csv', 'rb').read()).hexdigest()
+    man = json.loads((tmp_path / 'ib' / 'sealed' / 'manifest.json').read_text(encoding='utf-8'))
+    assert man['s03_levels'] == dict(file='sealed/levels_sangloc.csv', sha256=want)
     assert set(meta['sealed_sha256']) == {'manifest.json'}
+    # C3-43: the sealed commitment stays inside sealed/: neither public file holds the hex string
+    assert want not in (tmp_path / 'ib' / 'meta.yaml').read_text(encoding='utf-8')
+    con = tmp_path / 'ib' / 'console.txt'
+    assert not con.exists() or want not in con.read_text(encoding='utf-8')
     rows = _csv(tmp_path / 'ib' / 'sealed' / 'inbox.csv')
     assert rows and all(r['inside'] == 'true' for r in rows)
+
+
+def test_inbox_missing_sealed_levels(fake, tmp_path):
+    """No sealed/levels_sangloc.csv (an S03 run before v8.5): FeasStop -> exit 2, nothing written."""
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    _s03_meta(s03)
+    with open(s03 / 'levels.csv', 'w', newline='', encoding='utf-8') as f:
+        f.write('controller,factor,L,H\nPID,pos_kp,1e-9,1e9\n')
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
+    assert code == 2 and 'levels_sangloc.csv' in text
+    assert not (tmp_path / 'ib' / 'meta.yaml').exists()
+
+
+def _c3_open_spy(monkeypatch, inodes=None):
+    """Record the resolved path and optionally the descriptor identity of each opened target."""
+    import builtins
+    seen = []
+    real_open, real_osopen = builtins.open, os.open
+
+    def record(f, fd):
+        try:
+            if isinstance(f, (str, bytes, os.PathLike)):
+                seen.append(os.path.normcase(os.path.realpath(f)))
+            if inodes is not None:
+                st = os.fstat(fd)
+                inodes.add((st.st_dev, st.st_ino))
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def spy(f, *a, **kw):
+        fh = real_open(f, *a, **kw)
+        record(f, fh.fileno())
+        return fh
+
+    def ospy(f, *a, **kw):
+        fd = real_osopen(f, *a, **kw)
+        record(f, fd)
+        return fd
+
+    monkeypatch.setattr(builtins, 'open', spy)
+    monkeypatch.setattr(os, 'open', ospy)
+    return seen
+
+
+def test_c3_43_inbox_needs_the_unsealed_flag(fake, tmp_path, monkeypatch):
+    """C3-43 (L56): inbox without --s03-unsealed exits 2 naming the flag, writes no output folder and
+    opens nothing under <s03>/sealed (spy on the opened targets, not the names)."""
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    _s03_meta(s03)
+    _s03_levels(s03)
+    seen = _c3_open_spy(monkeypatch)
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03)])
+    assert code == 2 and '--s03-unsealed' in text
+    assert not (tmp_path / 'ib').exists()
+    root = os.path.normcase(os.path.realpath(s03 / 'sealed'))
+    assert not any(p.startswith(root + os.sep) for p in seen)
+
+
+@pytest.mark.parametrize('meta_kw', (dict(status='running'), dict(trial='true'), dict(trial='1')))
+def test_c3_43_inbox_needs_the_finished_main_s03(fake, tmp_path, meta_kw):
+    """C3-43: with the flag but a running S03, a --trial S03 or a non-bool trial value -> exit 2."""
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    _s03_meta(s03, **meta_kw)
+    _s03_levels(s03)
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
+    assert code == 2 and 'C3-43' in text and not (tmp_path / 'ib').exists()   # the gate's own message
+
+
+def test_c3_43_inbox_needs_the_public_meta(fake, tmp_path):
+    """C3-43: no public meta.yaml at all -> exit 2, nothing written."""
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    _s03_levels(s03)
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
+    assert code == 2 and 'meta.yaml' in text and not (tmp_path / 'ib').exists()
+
+
+def test_c3_43_inbox_refuses_meta_without_trial(fake, tmp_path, monkeypatch):
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    (s03 / 'meta.yaml').write_text('status: "ran to the end"\n', encoding='utf-8')
+    _s03_levels(s03)
+    seen = _c3_open_spy(monkeypatch)
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
+    assert code == 2 and 'missing trial' in text and not (tmp_path / 'ib').exists()
+    levels = s03 / 'sealed' / 'levels_sangloc.csv'
+    assert os.path.normcase(os.path.realpath(levels)) not in seen
+
+
+@pytest.mark.parametrize('rel', ('meta.yaml', 'sealed/levels_sangloc.csv'))
+def test_c3_53_inbox_refuses_multi_name_files_before_opening(fake, tmp_path, monkeypatch, rel):
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    _s03_meta(s03)
+    _s03_levels(s03)
+    target = s03 / rel
+    st = target.stat()
+    target_name = os.path.normcase(str(target))
+    lstat = os.lstat
+
+    def lstat_with_second_link(path, *args, **kwargs):
+        current = lstat(path, *args, **kwargs)
+        if not isinstance(path, int) and os.path.normcase(os.fsdecode(path)) == target_name:
+            fields = list(current)
+            fields[3] = 2  # st_nlink of a hardlink
+            return os.stat_result(fields)
+        return current
+
+    monkeypatch.setattr(os, 'lstat', lstat_with_second_link)
+    inodes = set()
+    seen = _c3_open_spy(monkeypatch, inodes)
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
+    assert code == 2 and 'one name' in text and not (tmp_path / 'ib').exists()
+    assert (st.st_dev, st.st_ino) not in inodes
+    assert os.path.normcase(os.path.realpath(target)) not in seen
+
+
+def test_c3_53_inbox_rechecks_opened_levels_descriptor(fake, tmp_path, monkeypatch):
+    import builtins
+
+    out = tmp_path / 'run'
+    _search(fake, out)
+    s03 = tmp_path / 'S03'
+    s03.mkdir()
+    _s03_meta(s03)
+    _s03_levels(s03)
+    levels = s03 / 'sealed' / 'levels_sangloc.csv'
+    substitute = tmp_path / 'substitute.csv'
+    substitute.write_bytes(levels.read_bytes())
+    st = substitute.stat()
+    real_open = builtins.open
+
+    def swap(path, *args, **kwargs):
+        return real_open(substitute if path == str(levels) else path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', swap)
+    inodes = set()
+    _c3_open_spy(monkeypatch, inodes)
+    code, text = _main(['inbox', '--from', str(out), '--out', str(tmp_path / 'ib'), '--s03', str(s03),
+                        '--s03-unsealed'])
+    assert code == 2 and 'the file opened is not the plain single-name file' in text
+    assert (st.st_dev, st.st_ino) in inodes
+    assert not (tmp_path / 'ib').exists()
 
 
 def test_child_failure_prints_one_fixed_sentence(tmp_path):
@@ -689,3 +905,15 @@ def test_strict_yaml_reads_the_written_meta(fake, tmp_path):
     assert meta == yaml.safe_load((out / 'meta.yaml').read_text(encoding='utf-8'))
     code, _ = _recheck(fake, out, tmp_path / 'rc', '0.2')
     assert code == 0
+
+
+
+def test_v1143_repeat_search_intersects_original_box_and_table():
+    import gain_table
+    for c in F.CONTROLLERS:
+        old = F.box_of(c, DEFAULTS[c])
+        new = F.box_of(c, DEFAULTS[c], campaign=True)
+        for original, bounded in zip(old, new):
+            n = original['name']
+            assert bounded['a'] == max(original['a'], gain_table.lower(c, n))
+            assert bounded['b'] == min(original['b'], gain_table.upper(c, n))

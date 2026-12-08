@@ -7,7 +7,8 @@
 Checks before the call (else no call): working folder D:\\STRA_A, SHA of D:\\STRA_A\\.codex\\config.toml = the mark,
 CODEX folder is the real D:\\STRA_A\\CODEX (no link), every --luot / --doc inside D:\\STRA_A, the Codex program is
 the pinned path (not PATH) with the version of the fence test (SA-1). No argument reaches Codex as such.
-Writes CODEX\\hoi_<date>_<n>.md (new file), calls codex exec (gpt-6.1-sol, effort high: Liam 15/11 "Ghim high")
+Writes CODEX\\hoi_<date>_<n>.md (new file), calls codex exec (MODEL, EFFORT below; since
+29/11 gpt-6.2-sol xhigh by L126, was gpt-6.1-sol high: Liam 15/11 "Ghim high")
 with the answer to a temp file, checks the log HEADER (workdir, sandbox, model, effort, each once; SA-2); wrong or
 exit != 0: the answer is NOT printed. The answer is then published under its own new name (SA-21). Appends the wait
 time to CODEX\\thoi_gian.csv. The copy in D:\\STRA_A is installed by chep_luot_A.py cai-hoi-codex (SHA checked).
@@ -25,14 +26,15 @@ import sys
 
 ROOT = r'D:\STRA_A'
 SHA_CODEX_CONFIG = '748bf0c8c5aeb08fd222337172ee939e6bc83ea1f3caf1ff5bcacbca693c3cf9'   # design section 6
-# npm install of the CLI version of the fence test (codex-cli 0.163.0, 14/11); the desktop app's codex.exe is another
-# version. A new version needs the fence test again (D:\STRA_A\CLAUDE.md), then this path and version.
+# npm install of the CLI version of the fence test (codex-cli 0.170.0, fence test rerun 29/11 by CODE local_54b58787,
+# _codex_test\ket_qua_2026-11-29.txt; was 0.163.0 on 14/11); the desktop app's codex.exe is another version.
+# A new version needs the fence test again (D:\STRA_A\CLAUDE.md), then this path and version.
 CODEX_EXE = (r'C:\Users\liam\AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64'
              r'\vendor\x86_64-pc-windows-msvc\bin\codex.exe')
-CODEX_VERSION = '0.163.0'
-CODEX_SHA256 = '2692c8c7bb2cf8b0aefe638741fc90236f4b824c59578ce84994f9de58200993'   # SA-1, sha256sum 16/11
-MODEL = 'gpt-6.1-sol'
-EFFORT = 'high'
+CODEX_VERSION = '0.170.0'
+CODEX_SHA256 = '8d06dc231dba649c7d48d3eecab239c452a1ac498c41dd6492a6f301b90a22ce'   # SA-1, sha256sum 29/11
+MODEL = 'gpt-6.2-sol'   # L126 (Liam 19/11): gpt-6.2-sol xhigh for every Codex call; was gpt-6.1-sol high
+EFFORT = 'xhigh'
 WAIT_COLS = ['hoi', 'bat_dau', 'ket_thuc', 'giay', 'ma_thoat', 'model', 'effort', 'luot', 'codex_home']
 CAU_THU = 'Câu hỏi thử, không tune: liệt kê tên các file trong HOP_THU (không đọc nội dung) và trả lời "thử xong".'
 TIMEOUT_S = 3600

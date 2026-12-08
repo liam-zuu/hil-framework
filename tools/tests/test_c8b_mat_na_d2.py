@@ -241,8 +241,14 @@ def test_q_sd_recomputed_on_defined_frames_when_the_node_has_it():
              q={c: np.array([8.0, 3.0]) for c in LU.MEASURED},
              lo={c: np.array([7.0, 2.0]) for c in LU.MEASURED}, hi={c: np.array([9.0, 4.0]) for c in LU.MEASURED})
     assert M.so_lieu(H)['g5']['q_sd'] == 8.0
+    # O1 v11.49 rule 2b step 1 (Liam 04/12; CODE local_b9366f4d "Sửa code đi"): a frame whose q is finite is DEFINED
+    # even with lo, hi not finite (before v11.49 it was not: q_sd 3.0, n_undef 1)
     H['lo']['g5'][0], H['hi']['g5'][0] = -math.inf, math.inf
-    s = M.so_lieu(H)['g5']
+    s = M.so_lieu(H, frozenset({'g5'}))['g5']
+    assert s['q_sd'] == 8.0 and s['q'] == 8.0 and s['n_undef'] == 0 and math.isnan(s['hi'])
+    # a frame the D2 mask covers (ap_dung: H['an']) is undefined whatever its q; its q stays a diagnostic
+    H['an'] = np.array([True, False])
+    s = M.so_lieu(H, frozenset({'g5'}))['g5']
     assert s['q_sd'] == 3.0 and s['q'] == 8.0 and s['n_undef'] == 1
 
 

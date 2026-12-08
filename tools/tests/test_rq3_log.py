@@ -355,8 +355,8 @@ def test_c9_dry_run_recomputes_summary(tmp_path):
     assert a['A-PID']['N_HW'] == '6' and a['A-PID']['stop_reason'] == 'khong_du_luot_xac_nhan'
     assert a['A-PID']['stop_reason_check'] == 'khong_kiem_duoc' and a['A-PID']['gate_result'] == 'chua_ket_luan'
     assert a['A-PID']['final_O1-F05@0.5_n_valid'] == '2' and a['A-PID']['final_hil_O1-F05@0.5_pass'] == '2'
-    assert a['RQ2']['N_HIL'] == '2' and a['A-PID']['N_HIL'] == '0'
-    assert a['B-PID']['N_SIM'] == '2553' and a['B-PID']['N_HIL'] == '2' and a['B-PID']['N_hong'] == '1'
+    assert a['RQ2']['N_HIL'] == '3' and a['A-PID']['N_HIL'] == '0'      # C9 (f): one final HIL run lost, replaced
+    assert a['B-PID']['N_SIM'] == '3660' and a['B-PID']['N_HIL'] == '2' and a['B-PID']['N_hong'] == '1'
     assert a['B-PID']['hil_map_refused_n'] == '1' and a['B-PID']['hil_map_stopped'] == ''   # S05 v3.15 4.5 step 2
     assert a['A-PID']['hoc_nhap_tay_n'] == '0' and len(a['A-PID']['gate_sha256']) == 64
     assert float(a['A-PID']['T_operator_h']) - float(a['A-PID']['T_operator_no_hoc_h']) == pytest.approx(0.5)

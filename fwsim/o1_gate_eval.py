@@ -210,12 +210,17 @@ def evaluate_fig8(log, path, sch, lsum=0.24):
 
 
 def evaluate_k(log, task, lsum=0.24):
-    """o1_lanes.evaluate_k (unchanged) + G4 (exact sides, outgoing side at a corner) and the per-frame values."""
+    """o1_lanes.evaluate_k (unchanged) + G4 (exact sides, outgoing side at a corner) and the per-frame values.
+    KS2-3 (Sol lock round 2; O1 v11.41 3.7 line 434, J 0 (f); Liam 01/12 at CODE "Sua chung, gop truoc"): the last
+    corner of K2 (s = S of the closed lane) takes the INCOMING side, as tools/c7_score.KTask(end_incoming=True);
+    Polyline.head_at itself is unchanged (side 0 there), so the absolute camera mode keeps its rule."""
     corners = L.k_corners(task)
     lane, sch, poly = L.Lane(corners), L.KSchedule(task), Polyline(corners)
     out, rows = L.evaluate_k(log, task, lane, sch, lsum)
+    s_end = float(poly.cum[-1])
 
     def heads_of(px, py, lo, hi):
-        return [h for _, _, h in poly.solutions(px, py, lo, hi)]
+        return [float(poly.head[-1]) if poly.closed and s >= s_end - 1e-12 else h
+                for s, _, h in poly.solutions(px, py, lo, hi)]
     e_bao, n_sol = g4_frames(rows, lane, sch.vmax, heads_of, k_nominal)
     return _summary_g4(out, e_bao, n_sol), rows, _frames(rows, e_bao, 'e_theta_start')

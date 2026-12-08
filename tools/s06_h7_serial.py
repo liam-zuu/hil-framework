@@ -65,7 +65,7 @@ from typing import Dict, List, Optional
 import s06_stream as stm
 
 F_NOMINAL_MHZ = 480.0             # SystemCoreClock danh định (HSE 8 MHz, PLLN 120, PLLP 2): H7 chia cho số này
-F_BAND_MHZ = (478.0, 486.0)       # X22: dải tần số H7 khi chưa khớp đồng hồ của lượt
+F_BAND_MHZ = (480.0 * (1 - 1e-4), 480.0 * (1 + 1e-4))   # K12 (S6K-11, Liam 02/12 ở THESIS): 480 MHz ± 100 ppm
 WIN_MS_OK = (9_900, 10_100)
 T10_GAP_TOL_S = 0.5               # S24 [ĐỀ XUẤT CODE]: hai header T10 liên tiếp cách 10 s ± 0,5 s theo giờ PC
 # T10U-3 (Codex 15/11, Liam "Sửa cả 8 + vòng 2"): H7 chụp cửa sổ rồi mới in (main.c S06Load_Snapshot →
@@ -119,15 +119,29 @@ _FIELDS = {
 
 
 _PC_TIME = re.compile(r'^(\d+)\t')
+_WALL_TIME = re.compile(r'^(\d{2}):(\d{2}):(\d{2})\.(\d{3}) > ')    # hil_bench_session SerialLog (S6K-20)
 
 
 def parse_lines(lines) -> List[dict]:
     """Các dòng nhận ra được, theo thứ tự, mỗi dòng một dict có 'kind', 'line' (số dòng, từ 1) và
-    't_pc_us' (giờ PC đầu dòng của tools/h7_serial_capture.py; None nếu log không có, ví dụ PuTTY)."""
+    't_pc_us' (giờ PC đầu dòng của tools/h7_serial_capture.py; None nếu log không có, ví dụ PuTTY).
+    S6K-20 (Sol vòng 4 S06; Liam 02/12 ở CODE theo khuyến nghị): cũng nhận `HH:MM:SS.mmm > ` của
+    `hil_bench_session.py` (`h7_COM3.txt`, giờ tường laptop, 1 ms; qua nửa đêm cộng một ngày khi giờ lùi quá 12 h,
+    như `s06_z8_check.read_h7_lines`); trước đây dạng này cho `t_pc_us` = None nên T10 không tách khối tải nặng và
+    không kiểm mất khối theo giờ PC. Độ phân giải 1 ms nhỏ hơn nhiều `PRINT_DELAY_MAX_MS`, `T10_GAP_TOL_S`."""
     out = []
+    day, last = 0, None
     for no, raw in enumerate(lines, 1):
         mt = _PC_TIME.match(raw)
         t_pc = int(mt.group(1)) if mt else None
+        mw = _WALL_TIME.match(raw) if t_pc is None else None
+        if mw:
+            t_pc = ((int(mw.group(1)) * 60 + int(mw.group(2))) * 60 + int(mw.group(3))) * 1_000_000 \
+                + int(mw.group(4)) * 1000
+            if last is not None and t_pc + day * 86_400_000_000 < last - 43_200_000_000:
+                day += 1
+            t_pc += day * 86_400_000_000
+            last = t_pc
         for kind, rx in _RE.items():
             m = rx.search(raw)
             if not m:
@@ -716,11 +730,36 @@ def main(argv=None) -> int:
     ap.add_argument('log')
     ap.add_argument('--out', required=True)
     ap.add_argument('--f-real-mhz', type=float, default=None,
-                    help='tần số H7 đo được của chính lượt; bỏ trống = dải X22 [478; 486] MHz')
+                    help='tần số H7 của chính lượt (đoạn khớp dài nhất, frames_summary.json của s06_frames_decode); '
+                         'phải trong dải K12 480 MHz ± 100 ppm; bỏ trống = tính trên cả dải K12')
     ap.add_argument('--all-blocks', action='store_true', help='lấy mọi khối T10, không cắt theo link up/lost')
     ap.add_argument('--load-schedule', default=None,
                     help='file lịch của lượt (s06_load_schedule.py): báo riêng khối tải nặng và nhóm A (spec 2.2)')
+    ap.add_argument('--frames-summary', default=None,
+                    help='frames_summary.json của s06_frames_decode cho chính lượt: --f-real-mhz = tần số của đoạn '
+                         'khớp dài nhất (K12, như s06_t1_check), thay số chép tay')
     a = ap.parse_args(argv)
+    if a.frames_summary:
+        if a.f_real_mhz is not None:
+            print('lỗi đầu vào: --frames-summary và --f-real-mhz: chỉ dùng một', file=sys.stderr)
+            return 2
+        try:
+            with open(a.frames_summary, encoding='utf-8') as f:
+                segs = json.load(f)['clock']['segments']
+            segs = [s for s in segs if s.get('n', 0) >= 2]          # = s06_frames_decode.h7_rate_mhz
+            if not segs:
+                raise ValueError('không có đoạn khớp đồng hồ (n ≥ 2)')
+            a.f_real_mhz = float(max(segs, key=lambda s: s['n'])['f_h7_mhz'])
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(f'lỗi đầu vào: {a.frames_summary}: {exc}', file=sys.stderr)
+            return 2
+        print(f'f_real_mhz = {a.f_real_mhz:.6f} (đoạn khớp dài nhất, {a.frames_summary})')
+    if a.f_real_mhz is not None and not (F_BAND_MHZ[0] <= a.f_real_mhz <= F_BAND_MHZ[1]):
+        # K12 (S6K-11): the rate (longest matched segment of the trial part) outside 480 MHz ± 100 ppm fails the
+        # trial part; T10 is not scored on it
+        print(f'lỗi đầu vào: --f-real-mhz {a.f_real_mhz} ngoài dải K12 [{F_BAND_MHZ[0]:.3f}; {F_BAND_MHZ[1]:.3f}] MHz '
+              '(phần thử không đạt)', file=sys.stderr)
+        return 2
     try:
         ev = read_log(a.log)
         heavy_ms = read_heavy_ms(a.load_schedule) if a.load_schedule else None

@@ -145,6 +145,10 @@ def test_i8_r2_3_unfinished_end_tail_is_not_clean():
                 {k: v for k, v in done.items() if k != 'swa_tail_complete'}):   # key missing: not clean either
         ok, why = hb.judge([], None, e, sw, i8=True, man=man)
         assert not ok and 'đuôi END' in why[0]
+    # --swa arm (CODE_SWA 06/12) has the same END tail as 'phase'
+    ok, why = hb.judge([], None, e, sw, i8=True, man=dict(swa_mode='arm', swa_tail_sent=7, swa_tail_complete=False))
+    assert not ok and 'đuôi END' in why[0]
+    assert hb.judge([], None, e, sw, i8=True, man=dict(done, swa_mode='arm')) == (True, [])
     # 'on' / 'off' have no tail rule (no lifecycle tail), and neither has a run from before I8
     assert hb.judge([], None, e, sw, i8=True, man=dict(swa_mode='on', swa_tail_complete=None)) == (True, [])
     assert hb.judge([], None, e, sw, i8=False, man={}) == (True, [])
@@ -226,6 +230,9 @@ def _bench_env(monkeypatch, tmp_path, ssh_reply=None, out='s', **kw):
                         expect_esp32=None, esp32_ip=None, logger_loose=False, expect_h7=None)
     for k, v in kw.items():
         setattr(a, k, v)
+    if (kw.get('gain_file') or kw.get('gain_per_run')) and not any(
+            k in kw for k in ('gain_s04_run', 'gain_nguon_tay', 'gain_nguon_per_run')):
+        a.gain_nguon_tay = 'gain thu (test)'        # X5S-3: a gain set needs a declared source
     return a, calls, timers
 
 
@@ -1024,3 +1031,209 @@ def test_t3t_10_analyze_only_writes_nothing_without_write_summary(tmp_path, monk
     hb.analyze_only(SimpleNamespace(out=str(out), write_summary=True))
     hb.analyze_only(SimpleNamespace(out=str(out), write_summary=True))
     assert (out / 'check_analyze' / 't2').is_dir() and (out / 'check_analyze_2' / 't2').is_dir()
+
+
+# ── fault injection batch 2, iBUS loss (CODE_FAULT2, Codex FH1-3, FH1-5; CODE 17/11: judge and IBUS offon only) ──
+IBUS_LINE = ('IBUS: win=5 on=5 frames=700 P=7.00..7.01 ms n=700 late=0 tgap=10 us en=1 total=7000 swa=700/700 chg=0 '
+             'now=1 off={} offon={} offcyc=60..120')
+MAN_I = dict(faults=dict(rows=[dict(id='I1', fault='ibus_loss', target='ibus', start_ms=5000, end_ms=6000)]))
+ONE_STOP = [(0, 'I (1) MOTOR: Motor enabled'), (1, 'I (2) MOTOR: Motor disabled'), (2, 'I (3) MOTOR: Motor enabled'),
+            (3, 'I (4) MOTOR: Motor disabled')]
+SW = dict(cmd_on_frames=100, held_mismatch=0, unfollowed=0, unobserved=0, settle_frames=20)
+
+
+FRAME_LINE = 'Frame: unread=0  new seen=5 taken=5 repl=0 drop=0  applied=9000 skipped=0 age_max=952us ibusoff={}'
+
+
+def test_h7_window_offon_rise_from_the_frame_lines():
+    """FH2-3: the samples are the Frame: lines' ibusoff (every block, about 0.5 s); the 10 s IBUS: line is not
+    used; fewer than two samples give None, not 0; an H7 without the field gives no key."""
+    L = [(0, FRAME_LINE.format(2)), (1, FRAME_LINE.format(2)), (2, FRAME_LINE.format(3)), (3, FRAME_LINE.format(3))]
+    assert hb.h7_window(L)['offon_rise'] == 1
+    assert hb.h7_window(L[:1])['offon_rise'] is None
+    assert hb.h7_window(L + [(4, IBUS_LINE.format(1000, 9))])['offon_rise'] == 1
+    assert 'offon_rise' not in hb.h7_window([(0, IBUS_LINE.format(1000, 3)), (1, IBUS_LINE.format(1000, 4))])
+    assert 'offon_rise' not in hb.h7_window([(0, FRAME_LINE.split(' ibusoff=')[0])])   # H7 without the part
+    h = hb.h7_window([(0, FRAME_LINE.format(0))] * 2)
+    assert h['skipped_rise'] == 0 and h['lines'] == 2                    # the old fields still read
+
+
+def test_judge_ibus_loss_stop_allowed_with_h7_evidence():
+    e = hb.esp_window(ONE_STOP)
+    for i8, sw in ((False, None), (True, SW)):
+        assert hb.judge([], dict(offon_rise=1), e, sw, i8=i8, man=MAN_I) == (True, [])
+        ok, why = hb.judge([], None, e, sw, i8=i8, man=MAN_I)                    # no H7 log
+        assert not ok and 'H7 offon tăng None' in why[0]
+        ok, why = hb.judge([], dict(offon_rise=0), e, sw, i8=i8, man=MAN_I)      # H7 ignored bit 4
+        assert not ok and 'H7 offon tăng 0' in why[0]
+        two = hb.esp_window(ONE_STOP[:2] + ONE_STOP)                              # 2 stops, schedule allows 1
+        ok, why = hb.judge([], dict(offon_rise=1), two, sw, i8=i8, man=MAN_I)
+        assert not ok and 'Motor disabled giữa lượt 2 lần (lịch mất iBUS cho tối đa 1)' in why[0]
+    # I8: one Motor enabled more than the stops allow
+    ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[:1] + ONE_STOP), SW, i8=True, man=MAN_I)
+    assert not ok and 'Motor enabled 3 lần (cần 2)' in why[0]
+
+
+def test_judge_without_ibus_loss_unchanged():
+    e = hb.esp_window(ONE_STOP)
+    for h7 in (None, dict(stuck_rise=0, skipped_rise=0), dict(offon_rise=0)):
+        ok, why = hb.judge([], h7, e, man={})
+        assert why == ['ESP32 Motor disabled giữa lượt 1 lần']
+        assert hb.judge([], h7, hb.esp_window(ONE_STOP[2:]), SW, i8=True, man={}) == (True, [])
+    ok, why = hb.judge([], dict(offon_rise=1), hb.esp_window(ONE_STOP[2:]), man={})
+    assert not ok and why == ['H7 offon tăng 1 khi lịch không có mất iBUS']
+
+
+def test_h7_window_offon_samples_must_cover_the_window():
+    """FH3-2: a gap of more than OFFON_GAP_S between samples, or a window whose first / last H7 line is more than
+    OFFON_GAP_S from the first / last sample, gives None (lost lines), not a rise counted on part of the run."""
+    loop = 'Loop: max=400.0 us prn_max=400.0 us over500us=0 over1ms=0 passes=10'
+    ok = [(0.0, loop)] + [(0.5 * k, FRAME_LINE.format(7 if k < 12 else 8)) for k in range(1, 20)] + [(10.0, loop)]
+    assert hb.h7_window(ok)['offon_rise'] == 1
+    head_lost = [(0.0, loop)] + [x for x in ok[1:] if x[0] >= 6.5]           # Codex's case: samples after the edge
+    assert hb.h7_window(head_lost)['offon_rise'] is None
+    tail_lost = [x for x in ok[:-1] if x[0] <= 5.0] + [(10.0, loop)]
+    assert hb.h7_window(tail_lost)['offon_rise'] is None
+    hole = [x for x in ok if not 3.0 < x[0] < 6.0]
+    assert hb.h7_window(hole)['offon_rise'] is None
+
+
+# ── --esp-port none (Liam 02/12 at CODE local_77ce588f: "Duyệt", "làm luôn, vậy cũng tốt") ──
+
+def _wifi_rows(n=50, on=(10, 40), imu_init='0', bad=()):
+    rows = []
+    for k in range(n):
+        rows.append(dict(motor_on=str(int(on[0] <= k < on[1])), imu_init=imu_init,
+                         az='40.0' if k in bad else '9.809', gz='0.0'))
+    return rows
+
+
+def test_wifi_esp_window_counts_like_the_serial_lines():
+    ev = ['2026-12-02T14:43:50 #us,ev=start,boot=eef60a25,on=0', '2026-12-02T14:44:23 #us_end,boot=eef60a25,on=0']
+    w = hb.wifi_esp_window(_wifi_rows(), ev)
+    assert (w['motor_enabled'], w['motor_disabled_inside'], w['off_after_on']) == (1, 0, True)
+    assert w['bad'] == {'POWERON': 0, 'IMU_INIT_FAIL': 0, 'IMU FAIL STATE': 0}
+    w = hb.wifi_esp_window(_wifi_rows(imu_init='2'), ev + ['x #gain,id=0,boot=11111111'])
+    assert w['bad']['IMU_INIT_FAIL'] == 50 and w['bad']['POWERON'] == 1          # a reboot inside the run
+    assert hb.wifi_esp_window(_wifi_rows(on=(10, 50)), ev)['off_after_on'] is False
+    assert hb.imu_bad_rows(_wifi_rows(bad={3, 7})) == 2 and hb.imu_bad_rows(_wifi_rows()) == 0
+
+
+@pytest.mark.parametrize('val', ['', None])
+def test_s6k5_07_empty_imu_init_is_not_an_ok(val):
+    # S6K5-07 (Sol round 5, v3.7 K16 (d)): only a positive init record (imu_init = 0) passes
+    ev = ['2026-12-02T14:43:50 #us,ev=start,boot=eef60a25,on=0']
+    rows = _wifi_rows(imu_init=val)
+    if val is None:
+        rows = [{k: v for k, v in r.items() if k != 'imu_init'} for r in rows]
+    assert hb.wifi_esp_window(rows, ev)['bad']['IMU_INIT_FAIL'] == 50
+
+
+def _analyze_env(tmp_path, monkeypatch, rows, events=''):
+    import csv as _csv
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'pi').mkdir()
+    t, mosi, miso = frames(n=10)
+    np.savez(out / 'frames' / 'k1_frames.npz', t_send_ns=t, mosi=mosi, miso=miso)
+    with open(out / 'pi' / 'k1.csv', 'w', newline='', encoding='utf-8') as f:
+        w = _csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    (out / 'pi' / 'k1.csv.events.txt').write_text(events, encoding='utf-8')
+    monkeypatch.setattr(hb.dec, 'decode', lambda *x, **k: dict(frames=dict(frames=10, miso_crc_bad=0, empty_in_run=0,
+                                                                            unanswered=0)))
+    monkeypatch.setattr(hb.dec, 'problems', lambda res: [])
+    monkeypatch.setattr(hb, 'tracking', lambda *x: {})
+    monkeypatch.setattr(hb, 'rpm_spikes', lambda rows: None)
+    return str(out)
+
+
+def test_imu_bad_rows_make_any_run_not_clean(tmp_path, monkeypatch):
+    # run05_cap_nap c9c: 147 / 6570 rows hit by the SPI4 slip and both runs were reported SẠCH
+    out = _analyze_env(tmp_path, monkeypatch, _wifi_rows(bad={5}))
+    r = hb.analyze_run(out, 'k1')
+    assert not r['clean'] and r['imu_bad_rows'] == 1 and any('IMU không thể' in w for w in r['why'])
+    out2 = _analyze_env(tmp_path / 'b', monkeypatch, _wifi_rows())
+    assert hb.analyze_run(out2, 'k1')['clean']
+
+
+def test_wifi_esp_checks_the_imu_init_of_the_run(tmp_path, monkeypatch):
+    out = _analyze_env(tmp_path, monkeypatch, _wifi_rows(imu_init='3'))
+    assert hb.analyze_run(out, 'k1')['clean']                           # serial mode: no ESP32 lines given
+    r = hb.analyze_run(out, 'k1', wifi_esp=True)
+    assert not r['clean'] and r['esp32']['source'] == 'wifi_log' and any('IMU_INIT_FAIL' in w for w in r['why'])
+
+
+def test_no_port_needs_ip_expect_and_logger(tmp_path, monkeypatch):
+    for i, kw in enumerate((dict(esp32_ip=None, expect_esp32='58b08be', no_logger=False),
+                            dict(esp32_ip='10.0.0.9', expect_esp32=None, no_logger=False),
+                            dict(esp32_ip='10.0.0.9', expect_esp32='58b08be', no_logger=True))):
+        a, calls, _ = _bench_env(monkeypatch, tmp_path, out=f'n{i}',
+                                 esp_port='none', run=['k1=--test A-K1'], **kw)
+        assert hb.bench(a) == (2, []) and calls == []
+
+
+def test_no_port_boot_resets_by_gpio27_and_opens_no_esp32_port(tmp_path, monkeypatch):
+    opened, cmds = [], []
+
+    class Ports(_FakeSerial):
+        def __init__(self, port, path):
+            opened.append(port)
+            super().__init__(port, path)
+    for reply, code in (('gpio27_reset done\n', 0), ('gpio27_reset skipped: lgpio not installed\n', 2)):
+        a, calls, _ = _bench_env(monkeypatch, tmp_path, out=f'g{code}', esp_port='none', boot=True,
+                                 esp32_ip='10.0.0.9', expect_esp32='58b08be', no_logger=False)
+        monkeypatch.setattr(hb, 'SerialLog', Ports)
+
+        def popen(argv, stdout=None, stderr=None, reply=reply):
+            cmds.append(argv[-1])
+            stdout.write(reply.encode())
+            stdout.close()
+            return SimpleNamespace(wait=lambda timeout=None: 0)
+        monkeypatch.setattr(hb.subprocess, 'Popen', popen)
+        assert hb.bench(a)[0] == code
+        import json as _j
+        s = _j.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
+        assert s['esp_port'] is None and s['boot']['mode'] == 'gpio27'
+    assert opened == ['COM3', 'COM3'] and 'reset_panel(gpio=27, low_s=0.2)' in cmds[0] and 'wait $P' in cmds[0]
+
+
+def test_no_port_session_judged_again_from_the_wifi_log(tmp_path, monkeypatch):
+    import json as _j
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'frames' / 'k1_frames.npz').write_bytes(b'')
+    (out / 'session.json').write_text(_j.dumps(dict(esp_port=None, runs=[dict(name='k1')])), encoding='utf-8')
+    seen = {}
+    monkeypatch.setattr(hb, 'analyze_run', lambda o, n, *x, **kw: seen.setdefault(n, kw) and
+                        dict(name=n, clean=True, why=[]) or dict(name=n, clean=True, why=[]))
+    monkeypatch.setattr(hb, 'summary_line', lambda r: r['name'])
+    hb.analyze_only(SimpleNamespace(out=str(out)))
+    assert seen['k1'] == {'wifi_esp': True}
+
+
+def test_s6k08_logger_first_reaches_the_decoder_and_esp32_check(tmp_path, monkeypatch):
+    # S6K-08: a --s06 TÊN=…,logger-first run is scored from the first Pi frame by the decoder and s06_esp32_check
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'pi' / 't5_esp').mkdir(parents=True)
+    (out / 'pi' / 't5_esp' / 'esp32_events.txt').write_text('')
+    t, mosi, miso = frames(n=10)
+    np.savez(out / 'frames' / 't5_frames.npz', t_send_ns=t, mosi=mosi, miso=miso)
+    seen = {}
+
+    def fake_decode(ts, mo, mi, ev=None, **kw):
+        seen['dec'] = kw
+        return dict(frames=dict(frames=10, miso_crc_bad=0, empty_in_run=0, unanswered=0))
+    monkeypatch.setattr(hb.dec, 'decode', fake_decode)
+    monkeypatch.setattr(hb.dec, 'problems', lambda res: [])
+    monkeypatch.setattr(hb.dec, 'conditions', lambda res: [])
+    monkeypatch.setattr(hb, 'tracking', lambda *x: {})
+    import s06_esp32_check as sec
+    monkeypatch.setattr(sec, 'main', lambda argv: seen.setdefault('argv', argv) and 0)
+    assert hb.analyze_run(str(out), 't5', s06=True, logger_first=True)['clean']
+    assert seen['dec'] == {'logger_first': True} and seen['argv'][-1] == '--logger-first'
+    seen.clear()
+    hb.analyze_run(str(out), 't5', s06=True, check_sub='check2')
+    assert seen['dec'] == {} and '--logger-first' not in seen['argv']

@@ -484,6 +484,10 @@ def test_summary_recomputes_gate_rows(ds, edit, match):
     rows[-1].update(edit)
     rows[-1].update({k + '_chung': v for k, v in edit.items() if k[:3] in ('g2_', 'g3_', 'g4_', 'g5_')
                      and k[3:] in rl.DOMAIN_FIELDS})
+    # L197 report columns (REPORT_U_COLS) of every edited condition emptied, as on a row before L197: they are
+    # recomputed from q and the state and would refuse the row before the check tested here
+    for c in {k[:2] for k in edit if k[:3] in ('g2_', 'g3_', 'g4_', 'g5_')}:
+        rows[-1].update({f'{c}_dat_khi_xet_U': '', f'{c}_cach_nguong': ''})
     rl._write_all(path, rl.TUNING_COLS, rows)
     with pytest.raises(rl.LogError, match=match):
         rl.summary(d)
@@ -613,6 +617,7 @@ def test_g32_1_unknown_q_and_lo_never_pass(ds):
     _end(d, 'dat', gate=_gate(), results_dir='r')
     rows = _rows(d)
     rows[-1].update(g2_q='', g2_lo='')
+    rows[-1].update(g2_dat_khi_xet_U='', g2_cach_nguong='')   # L197 report cells emptied as on a row before L197
     rl._write_all(os.path.join(d, rl.TUNING), rl.TUNING_COLS, rows)
     with pytest.raises(rl.LogError, match='n_undef 0'):
         rl.summary(d)
@@ -784,6 +789,8 @@ def test_cli_end_requires_the_query_files(ds, tmp_path, capsys, platform, stage,
         extra += ['--gain-file', fr.write_trial_gain(os.path.join(d, 'r'))]
     if stage in ('final', 'final_hil'):
         fr.write_trial_gain(os.path.join(d, 'r'))
+    if (platform, stage) == ('HW', 'final'):      # 4fc163f: a floor final run names its scoring route first
+        extra += ['--duong-cham', 'nhanh', '--ly-do', 'F']
     qb, qa = fr.write_queries(str(tmp_path), gid=fr.sample_gain()['id'])
     for q in ([], ['--query-before', qb]):
         rc = rl.main(['--dataset', d, 'end', '--outcome', outcome] + extra + q)
@@ -793,9 +800,15 @@ def test_cli_end_requires_the_query_files(ds, tmp_path, capsys, platform, stage,
             assert rc == 2 and rl._load_open(d) is not None               # refused, the run still open
         else:
             break
+    if (platform, stage) == ('HW', 'final'):
+        # 4fc163f: closing a floor final run also needs its plan, C8 gate file and fast H0 node under the results
+        # dir; that close, with both query files, is test_rq3_x3::test_x3v4_2_round5_session_paths[floor]. Here: the refusals above only.
+        return
     if needed:
         rc = rl.main(['--dataset', d, 'end', '--outcome', outcome] + extra + ['--query-before', qb, '--query-after', qa])
-        assert 'needs --query-before' not in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert 'needs --query-before' not in err
+        assert rc == 0, err
     assert rc == 0 and rl._load_open(d) is None, capsys.readouterr()      # closed
     r = _rows(d)[-1]
     assert (r['platform'], r['stage'], r['run_outcome']) == (platform, stage, outcome)

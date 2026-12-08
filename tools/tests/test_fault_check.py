@@ -60,6 +60,18 @@ def moving_plant():
     return p
 
 
+def ideal_moving_plant():
+    """moving_plant on the IDEAL plant (rpi5/ideal_params.py), for open_loop() of this file only. 03/12 (L194
+    follow-up, Liam at CODE: logic checks on the ideal plant): on the default plant (floor load, slip_omega_s 0.33) the
+    car stops before 350 ms under the near-zero duty, so fewer delayed-IMU frames differ (test_good_run_passes:
+    frames_injected 198 < 230). moving_plant() itself stays the default plant: test_fault_check_plant / _body import it
+    and check the nominal plant against params.py."""
+    import ideal_params
+    p = MecanumPlant(params=ideal_params.ideal_params(), dt=0.001, seed=0)
+    p.reset([0, 0, 0, 0.2, 0, 0.8, 10, 12, 14, 16])
+    return p
+
+
 def write_step_log(path, n, miss_at=(), skip=(), lost=0):
     """A step log as run_hil.py --step-log writes it (CSV + .json), synthetic times."""
     with open(path, 'w', newline='\n') as fh:
@@ -127,7 +139,8 @@ def open_loop(tmp_path, body=BODY, steps=400, run_ms=400, transfer=None, name='f
     csv_.write_text(HEAD + body)
     sched = fs.load(str(csv_), run_ms, 'plant')
     p = str(tmp_path / f'{name}.npz')
-    node = HILNode(moving_plant(), config=HILConfig(simulate_hw=True, max_steps=steps, frame_log=p, faults=sched))
+    node = HILNode(ideal_moving_plant(), config=HILConfig(simulate_hw=True, max_steps=steps, frame_log=p,
+                                                          faults=sched))   # 03/12: was moving_plant()
     node._spi.transfer = transfer or good_miso
     node.run()
     return p, str(csv_), write_step_log(str(tmp_path / f'{name}_steps.csv'), steps)

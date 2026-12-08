@@ -22,7 +22,10 @@ True body velocity (v_true) comes from the plant's body state (spec controller-I
 v2 section 10), so it stays right with the wheels lifted.
 
 Not modelled: RC, ultrasonic interlock, SPI/UART latency (--io-delay-ms adds a
-pure delay on the duty), H7 timing jitter, BNO085 report latency.
+pure delay on the duty). The HIL timing (IMU report arrival and age, irregular
+control ticks, lost RV reports) is modelled only when simulate(timing=...) is
+given: a replay of measured HIL runs (fwsim/hil_timing.py, Liam 07/12/2026);
+without it the reports come on the tick grid with no delay, as before.
 
   python fwsim/fwsim.py --traj circle --speed 0.3 --radius 0.5 --duration 20 --out <dir>
   python fwsim/fwsim.py --traj steps --duration 12 --out <dir>
@@ -45,7 +48,9 @@ from params import MecanumParams              # noqa: E402
 from plant_step import plant_step, traction_nsub   # noqa: E402
 from trajectory_pub import TrajectorySpec, get_body_velocity   # noqa: E402
 from imu_model import imu_from_plant, firmware_view, ImuNoise          # noqa: E402
+from enc_ripple import EncoderRipple, describe_replay                  # noqa: E402
 from plant_blob import plant_source           # noqa: E402
+import hil_timing                             # noqa: E402  (fwsim/, simulate(timing=...))
 # L34 (Fable F-ND #7): git blobs of the plant_step.py / params.py imported just above, taken
 # now (not from the DLL build); written by plant_meta() into every meta.yaml 'plant'
 PLANT_SRC = plant_source()
@@ -94,6 +99,21 @@ def run_validity(log):
                                         pos[:, POS_COLS.index('pos_reset_n')]))
 # Wheel-consistency slip flag (wheel_slip.c, AGV feat/wheel-slip): only with a DLL that has it
 WS_COLS = ['ws_res', 'ws_th', 'ws_eval', 'ws_flag', 'ws_on_count']
+# PID integral clamp indicator "tick cham kep" (spec S03 v8.6 section 2.1; fw_sim.c fwsim_kep_last): only with
+# a DLL that has it. kep_<axis>: 1 when, right after the clamp of pid.c, |integral| equals integral_limit (also
+# when the sum lands on the limit without being cut); kep_I_<axis>: that integral; kep_lech: self-check of the
+# DLL, must be 0: it is set when the replay of kep_step differs from the firmware PID state, or when, on a
+# standstill hold tick, the firmware PID is not in its reset state. All 0 on a tick where the PID did not
+# run (motor off, ADRC).
+KEP_COLS = ['kep_vx', 'kep_vy', 'kep_wz', 'kep_I_vx', 'kep_I_vy', 'kep_I_wz', 'kep_lech']
+# Bit-exact channels (Codex C3-13): every channel of simulate() except 'kep'. With the same firmware, compiler,
+# build flags, plant sources and arguments, a DLL with the integral clamp export and one without it (fw_sim.c
+# before the export, or built with -DFWSIM_NO_KEP) give these arrays bit for bit the same (dtype, shape, bytes),
+# in this order ('pos', 'ws' only with a DLL that has them). 'kep' is the only other key and comes last, so
+# whole-log outputs of the two DLLs (npz, s03_doe.log_digest, log.csv columns, hashes made of them) differ by
+# the 'kep' entry only: compare them on these keys.
+BIT_EXACT_KEYS = ('t', 'sp', 'v_true', 'v_fw', 'duty', 'pwm', 'rpm', 'omega', 'pose', 'en', 'count', 'tick',
+                  'dpwm', 'sat', 'imu', 'r_true', 'inj', 'pos', 'ws')
 
 
 class FirmwareSim:
@@ -145,6 +165,14 @@ class FirmwareSim:
             self.ws_cols = 0
         if self.ws_cols not in (0, len(WS_COLS)):
             sys.exit('fwsim.dll wheel-slip columns mismatch: rebuild with build_fwsim.py')
+        try:                                   # older DLLs have no integral-clamp entry points
+            L.fwsim_kep_cols.restype = ctypes.c_int
+            L.fwsim_kep_last.argtypes = [ctypes.POINTER(ctypes.c_double)]
+            self.kep_cols = L.fwsim_kep_cols()
+        except AttributeError:
+            self.kep_cols = 0
+        if self.kep_cols not in (0, len(KEP_COLS)):
+            sys.exit('fwsim.dll integral-clamp columns mismatch: rebuild with build_fwsim.py')
         self._counts = (ctypes.c_int32 * 4)()
         self._sp = (ctypes.c_float * 3)()
         self._duty = (ctypes.c_double * 4)()
@@ -212,6 +240,12 @@ class FirmwareSim:
         self.lib.fwsim_ws_last(out)
         return list(out)
 
+    def kep_last(self):
+        """PID integral clamp columns of the last tick (KEP_COLS); only when kep_cols > 0."""
+        out = (ctypes.c_double * len(KEP_COLS))()
+        self.lib.fwsim_kep_last(out)
+        return list(out)
+
     def pos_params(self, raw=False):
         """Position-loop parameters held by the firmware: on, kp, ki, v_corr_max, e_win, e_exit,
         still_on, v_still, t_still_us. Rounded to 6 decimals for meta.yaml; raw=True: the exact
@@ -269,9 +303,10 @@ def make_setpoint(args):
 
 def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_mode='idf',
              io_delay_ms=0, pid=None, mode=None, adrc=None, imu=None, run_active=True,
-             fw_params=None, motor_on=True):
+             fw_params=None, motor_on=True, enc_ripple=None, timing=None):
     """Run one closed-loop simulation. Returns a dict of arrays sampled at the
-    firmware tick (100 Hz). mode: 'PID' / 'ADRC' (None = firmware CTRL_MODE).
+    firmware tick (100 Hz). With a DLL that has it, log['kep'] (KEP_COLS) is the PID integral clamp
+    indicator of every tick. mode: 'PID' / 'ADRC' (None = firmware CTRL_MODE).
     pid: {axis: (kp, ki, kd, int_limit, out_limit)};
     adrc: {axis: (omega_c, omega_o, b0, out_limit)}; axis 0 vx, 1 vy, 2 wz.
     imu: None = no IMU reports (imu_get() never succeeds: wz from the encoders,
@@ -294,7 +329,20 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
       hook        f(t, kind, value) -> value or None (drop the report): faults for tests
     run_active: MODE_AUTO with a VALID trajectory (heading loop may run).
     motor_on: False = SWA off for the whole run (driver disabled, controller idle).
-    fw_params: {name: value} thresholds of imu_fusion / heading (fwsim_set_param)."""
+    enc_ripple: None = the params attribute enc_ripple when set, else off (count quantization
+    as before); an enc_ripple.EncoderRipple (used as is); or a dict {'seed': s} (the JSON
+    form: a fresh EncoderRipple is made here on every call, params objects are reused across
+    many runs), s = None -> the seed of this call (the run seed: S02 rep, S03/S04 SEED, as the
+    IMU noise replay). Travel-indexed replay of the measured encoder ripple
+    (rpi5/enc_ripple.py), added to the continuous wheel angle before the count quantization.
+    Default ON for every run whose params come from plant_params() (Liam 03/12, L186, via
+    CODE); a bare MecanumParams() (unit tests, older tools) has no attribute, so off.
+    fw_params: {name: value} thresholds of imu_fusion / heading (fwsim_set_param).
+    timing: None (ticks every FW_DT_US, IMU reports on the report grid, no delay) or a
+    hil_timing.TimingReplay (hil_timing.make builds it from the JSON form and the speed): firmware ticks
+    and gyro / RV report arrivals of a measured HIL run on the 1 ms grid; a report carries the plant
+    state lat_ms steps before its arrival (and the noise row of that time); accel goes with each gyro
+    report; lost RV reports stay lost (Liam 07/12/2026)."""
     p = params or MecanumParams()
     rng = np.random.default_rng(seed)
     fw.reset(pcnt_mode)
@@ -327,10 +375,25 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
     hook = imu.get('hook') or (lambda t, kind, v: v)
     if use_imu:
         fw.imu_reset(int(round(imu.get('boot_reset', -1.0) * 1e6)))
+    enc = enc_ripple if enc_ripple is not None else getattr(p, 'enc_ripple', None)
+    if isinstance(enc, dict):
+        enc = EncoderRipple(int(seed if enc.get('seed') is None else enc['seed']))
+    elif enc is not None and not isinstance(enc, EncoderRipple):
+        raise ValueError(f"enc_ripple {enc!r}: a dict with 'seed', an EncoderRipple or None")
     x_prev = None
 
     dt = 0.001
     n_plant = int(round(duration / dt))
+    tr = timing
+    if tr is not None:
+        if not isinstance(tr, hil_timing.TimingReplay):
+            raise ValueError(f'timing {tr!r}: a hil_timing.TimingReplay (hil_timing.make) or None')
+        tr.check_duration(n_plant)
+    # IMU delay of the plant (params imu_delay_ms, 07/12): a report carries the body state imu_delay_ms (+ the
+    # replayed transport lat_ms) steps before its time, as hil_node._imu_sample sends it on HIL
+    imu_d = int(getattr(p, 'imu_delay_ms', 0) or 0)
+    n_back = imu_d + (tr.lat_ms if tr is not None else 0)
+    hist = []                                      # (x, x_prev) of the last n_back + 1 steps
     x = np.zeros(10)
     theta_w = np.zeros(4)
     duty_q = [np.zeros(4)] * (io_delay_ms + 1)     # duty pipeline, 1 ms per slot
@@ -343,6 +406,8 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         log['pos'] = []
     if fw.ws_cols:
         log['ws'] = []
+    if fw.kep_cols:
+        log['kep'] = []
 
     for k in range(n_plant + 1):
         t_us = k * 1000
@@ -352,9 +417,29 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         while resets and resets[0] * 1e6 <= t_us:      # chip SH2_RESET
             fw.imu_reset(t_us)
             resets.pop(0)
-        if use_imu and t_us >= imu_next_us:              # BNO085 reports (host receive time = t_us)
+        if tr is not None or imu_d:
+            hist.append((x, x_prev))
+            del hist[:-(n_back + 1)]
+        if use_imu and tr is not None and (k in tr.gyro or k in tr.rv):   # replayed HIL report arrivals
+            xs, xps = hist[0]
+            t_s_us = (k - len(hist) + 1) * 1000           # time of the plant state the report carries
+            gz, ax, ay, az, yaw = imu_from_plant(xs, xps, dt, p.g)
+            t = t_us * 1e-6
+            if inj is not None:
+                gz = inj.apply(gz, t_s_us * 1e-6)
+            if noise is not None:
+                gz, acc, yaw_deg = firmware_view(noise.apply((gz, ax, ay, az, yaw), t_s_us))
+            else:
+                acc, yaw_deg = (ax, ay, az), math.degrees(yaw)
+            kinds = ((('accel', acc), ('gyro', gz)) if k in tr.gyro else ()) + ((('rv', yaw_deg),) if k in tr.rv else ())
+            for kind, v in kinds:
+                v = hook(t, kind, v)
+                if v is not None:
+                    fw.imu_report(kind, t_us, v)
+        elif use_imu and tr is None and t_us >= imu_next_us:   # BNO085 reports (host receive time = t_us)
             imu_next_us += imu_period_us
-            gz, ax, ay, az, yaw = imu_from_plant(x, x_prev, dt, p.g)
+            xs, xps = hist[0] if imu_d else (x, x_prev)
+            gz, ax, ay, az, yaw = imu_from_plant(xs, xps, dt, p.g)
             t = t_us * 1e-6
             if inj is not None:
                 gz = inj.apply(gz, t)
@@ -366,8 +451,12 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
                 v = hook(t, kind, v)
                 if v is not None:
                     fw.imu_report(kind, t_us, v)
-        if k > 0 and t_us % FW_DT_US == 0:           # firmware tick
-            counts = np.floor(theta_w * COUNTS_PER_REV / (2 * np.pi))
+        if k > 0 and ((k in tr.ticks) if tr is not None else t_us % FW_DT_US == 0):   # firmware tick
+            if enc is None:
+                counts = np.floor(theta_w * COUNTS_PER_REV / (2 * np.pi))
+            else:
+                theta_c = theta_w * COUNTS_PER_REV / (2 * np.pi)
+                counts = np.floor(theta_c + enc.offset_counts(theta_c))
             duty, v_fw, pwm, rpm, en = fw.tick(t_us, counts, sp_held)
             p.motor_enable = float(en)
             duty_now = duty
@@ -382,6 +471,8 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
                 log['pos'].append(fw.pos_last())
             if fw.ws_cols:
                 log['ws'].append(fw.ws_last())
+            if fw.kep_cols:
+                log['kep'].append(fw.kep_last())
             log['r_true'].append((p.H_fwd @ x[6:10])[2] - x[5])     # wz from wheels - body wz
             log['inj'].append(bool(inj is not None and inj.active(t_us * 1e-6)))
         if k == n_plant:
@@ -390,6 +481,9 @@ def simulate(fw, setpoint, duration, params=None, seed=0, sp_rate_hz=50.0, pcnt_
         x_prev = x
         x = plant_step(x, duty_q[0], p, dt, rng)
         theta_w += x[6:10] * dt
+    # no 'enc_ripple' entry in the log: the log holds arrays only (digests, BIT_EXACT_KEYS, isnan
+    # of S03 / S04 / kep); the replay file, its SHA-256 and the seed rule go into meta.yaml through
+    # plant_meta(), and the seed used is the run seed (or the forced one) of this call
     return {k: np.asarray(v, dtype=float) for k, v in log.items()}
 
 
@@ -414,6 +508,38 @@ def metrics(log, t_from=0.0):
     return out
 
 
+def kep_indicator(log, t_end):
+    """PID integral clamp indicator "tick cham kep" of one simulate() log (spec S03 v8.6 section 2.1):
+      kep_n_vx, kep_n_vy, kep_n_wz            ticks of the window with the DLL flag of the axis set
+      kep_mau                                 ticks of the window with the motor on (log['en'] = 1): the denominator
+      kep_frac_vx, kep_frac_vy, kep_frac_wz   kep_n / kep_mau (NaN when kep_mau = 0)
+    Window: the O1 window [0, t_end] of the evaluator (o1_feasibility.evaluate_v7, o1_gate_eval.evaluate_fig8:
+    the ticks with t <= t_end + 1e-9); the log does not hold it, so the caller passes the evaluator's t_end.
+    ADRC: the DLL reports 0 on every tick, so every kep_n and kep_frac is 0 (kep_mau still counts the ticks).
+    ValueError: no kep channel (DLL without fwsim_kep_last), t_end not a finite number >= 0, a flag that is
+    not 0 / 1 or is set on a tick with the motor off, kep_lech set (the self-check of the DLL failed)."""
+    t, en = np.asarray(log['t'], dtype=float), np.asarray(log['en'], dtype=float)
+    kep = np.asarray(log.get('kep', []), dtype=float)
+    if kep.shape != (len(t), len(KEP_COLS)):
+        raise ValueError('log without the kep channel (KEP_COLS): fwsim.dll has no fwsim_kep_last, rebuild it')
+    if isinstance(t_end, bool) or not isinstance(t_end, (int, float, np.integer, np.floating)) \
+            or not math.isfinite(t_end) or t_end < 0:
+        raise ValueError(f't_end = {t_end!r}: the evaluator t_end, a finite number >= 0')
+    flag, on = kep[:, :3], en == 1
+    if not np.all((flag == 0) | (flag == 1)) or np.any(flag[~on] != 0):
+        raise ValueError('kep flag not 0 / 1, or set on a tick with the motor off')
+    if np.any(kep[:, KEP_COLS.index('kep_lech')] != 0):
+        raise ValueError('kep_lech set: the replay of fw_sim.c kep_step differs from the firmware PID state,'
+                         ' or the firmware PID is not in its reset state on a standstill hold tick')
+    m = on & (t <= t_end + 1e-9)
+    mau = int(np.count_nonzero(m))
+    n = [int(np.count_nonzero(flag[m, i])) for i in range(3)]
+    out = {f'kep_n_{a}': n[i] for i, a in enumerate(('vx', 'vy', 'wz'))}
+    out['kep_mau'] = mau
+    out.update({f'kep_frac_{a}': n[i] / mau if mau else float('nan') for i, a in enumerate(('vx', 'vy', 'wz'))})
+    return out
+
+
 def plant_meta(params):
     """Plant settings for meta.yaml (one YAML flow mapping), with src: the git blobs of
     plant_step.py and params.py this process runs (PLANT_SRC, L34)."""
@@ -423,6 +549,14 @@ def plant_meta(params):
     if params.ground_model == 'traction':
         d.update(mu_hd=np.broadcast_to(params.mu_hd, (4,)).tolist(), slip_omega_s=params.slip_omega_s,
                  slip_nsub=traction_nsub(params))
+    if getattr(params, 'enc_ripple', None) is not None:
+        er = params.enc_ripple
+        if isinstance(er, EncoderRipple):
+            d['enc_ripple'] = er.describe()
+        elif er.get('seed') is None:
+            d['enc_ripple'] = dict(describe_replay(), seed='run seed (simulate seed=)')
+        else:
+            d['enc_ripple'] = EncoderRipple(int(er['seed'])).describe()
     d['src'] = PLANT_SRC
     return json.dumps(d)
 
@@ -440,6 +574,11 @@ def add_plant_imu_args(ap):
     ap.add_argument('--ground', choices=['rigid', 'traction'], default=None,
                     help='plant ground contact (default: params.py ground_model); traction = slip method A')
     ap.add_argument('--mu', type=float, default=None, help='mu_hd of all four wheels for --ground traction')
+    ap.add_argument('--enc-ripple', choices=['off', 'replay'], default='replay',
+                    help='travel-indexed replay of the measured encoder ripple (rpi5/enc_ripple.py; default, '
+                         'part of the plant from 03/12, L186); off = only to re-run runs made before it')
+    ap.add_argument('--enc-ripple-seed', type=int, default=None,
+                    help='force the seed of the encoder ripple replay (default: the run seed of simulate())')
 
 
 def plant_params(a, wheels_lifted=False):
@@ -451,6 +590,14 @@ def plant_params(a, wheels_lifted=False):
         params.ground_model = a.ground
     if a.mu is not None:
         params.mu_hd = np.full(4, a.mu)
+    # default ON, also for a Namespace without the attribute (s03_doe.py, s04_ga.py,
+    # o1_feas_search.py build Namespace(ground=, mu=)); seed None = the run seed
+    mode = getattr(a, 'enc_ripple', 'replay')
+    if mode not in ('replay', 'off'):
+        raise ValueError(f'enc_ripple {mode!r}: replay or off')
+    if mode == 'replay':
+        s = getattr(a, 'enc_ripple_seed', None)
+        params.enc_ripple = {'seed': None if s is None else int(s)}
     return params
 
 

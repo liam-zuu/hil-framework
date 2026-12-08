@@ -181,6 +181,41 @@ def test_data_tick_lost_fails(frames, tmp_path):
     assert s['data_yaw']['seq_missing'] == 1 and s['data_yaw']['bad'] == 0 and t4.exit_code(s) == 1
 
 
+def _no_header_86(data_path, ncol=86):
+    """Rewrite the DATA file as logger.c lines of 86 columns, no header line (S06 03/12 run13: logger.c prints its
+    header once at boot, before the Pi logger listens): log_seq 37, rv_n 49, yaw_rad 45."""
+    out = []
+    for raw in open(data_path).read().splitlines():
+        t, _, line = raw.partition('\t')
+        if line.startswith('timestamp_us'):
+            continue
+        ts, _, yaw, seq, rv = line.split(',')
+        f = ['0'] * ncol
+        f[0], f[37], f[45], f[49] = ts, seq, yaw, rv
+        out.append(f'{t}\t' + ','.join(f))
+    open(data_path, 'w').write('\n'.join(out) + '\n')
+
+
+def test_data_without_header_uses_logger_columns(frames, tmp_path):
+    # S06 03/12 run13 (T4b): no header line in esp32_data.txt -> every DATA line skipped, seq_missing = all,
+    # mã 1 'lost data' although the DATA stream was whole. Now the logger.c columns of AGV 16abec0 are used.
+    t, mosi, miso, seqs = frames
+    ev, data = events(tmp_path, mosi, seqs, name='nohdr.txt')
+    _no_header_86(data)
+    rows, s = t4.check(t, mosi, miso, ev, data, manifest=manifest())
+    assert s['data_yaw']['header'] == 'mac_dinh' and s['data_yaw']['seq_missing'] == 0
+    assert s['data_yaw']['ok'] > 0 and t4.exit_code(s) == 0
+
+
+def test_data_without_header_wrong_width_is_bad(frames, tmp_path):
+    # a line of another width under the fixed table is a bad line (S39), not read at the wrong columns
+    t, mosi, miso, seqs = frames
+    ev, data = events(tmp_path, mosi, seqs, name='nohdr85.txt')
+    _no_header_86(data, ncol=85)
+    rows, s = t4.check(t, mosi, miso, ev, data, manifest=manifest())
+    assert s['data_yaw']['bad_lines'] > 0 and t4.exit_code(s) == 1
+
+
 def test_data_bad_line_fails(frames, tmp_path):
     t, mosi, miso, seqs = frames
     ev, data = events(tmp_path, mosi, seqs, name='badline.txt')
@@ -401,3 +436,13 @@ def test_cli_exit_codes(frames, tmp_path):
     assert t4.main([str(tmp_path / 'frames.npz'), ok, '--out', str(tmp_path / 'o1')]) == 3     # no DATA
     bad, data = events(tmp_path, mosi, seqs, ('gyro', 2397, 'sign'), name='bad.txt')
     assert t4.main([str(tmp_path / 'frames.npz'), bad, '--esp32-data', data, '--out', str(tmp_path / 'o2')]) == 1
+
+
+def test_s6k21_t4_window_source(frames, tmp_path):
+    # S6K-21 (X17): T4 passes the marker affine to the decoder; without it the summary says code 0 is an indicator
+    t, mosi, miso, seqs = frames
+    ev, data = events(tmp_path, mosi, seqs)
+    _, s = t4.check(t, mosi, miso, ev, data, manifest=manifest())
+    assert s['window_source'] == 'udp' and 'X17' in s['x17_note']
+    _, s = t4.check(t, mosi, miso, ev, data, manifest=manifest(), clock_affine=(0.0, 1.0))
+    assert s['window_source'] == 'marker' and s['x17_note'] == ''

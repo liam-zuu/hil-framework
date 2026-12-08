@@ -21,9 +21,12 @@ HAVE_DLL = os.path.isfile(os.path.join(fwsim.HERE, 'build', 'fwsim.dll'))
 
 @pytest.mark.skipif(not HAVE_DLL, reason='fwsim.dll not built')
 def test_kinematics_signs_match_the_plant_on_rigid_ground():
-    from params import MecanumParams
+    # 03/12 (L194 follow-up, Liam at CODE): IDEAL plant (rpi5/ideal_params.py, lxy_eff 0.24 as s02_ref), thresholds
+    # kept. Before: MecanumParams(); with lxy_eff 0.23363 the plant wz is 2.7 % above fk's (0.24) and atol 5e-4 fails.
+    # The real plant: test_kinematics_real_plant_lxy_recorded.
+    from ideal_params import ideal_params
     fw = fwsim.FirmwareSim()
-    p = MecanumParams()
+    p = ideal_params()
     p.ground_model = 'rigid'
     sp = lambda t: (0.3, 0.15, 0.4) if t < 1.5 else (-0.2, 0.25, -0.6)   # noqa: E731  every axis, both signs
     log = fwsim.simulate(fw, sp, 3.0, p, seed=1, mode='PID', imu=dict(rate_hz=20.0, boot_reset=False))
@@ -39,6 +42,26 @@ def test_kinematics_signs_match_the_plant_on_rigid_ground():
     assert np.abs(vb[moving]).min(axis=0).max() > 0.01
     eye = np.eye(3)
     assert np.allclose(s02_ref.ik(eye[:, 0], eye[:, 1], eye[:, 2]).T, p.H_inv)     # same matrix as the plant
+
+
+@pytest.mark.skipif(not HAVE_DLL, reason='fwsim.dll not built')
+def test_kinematics_real_plant_lxy_recorded():
+    """DEFAULT plant, same run on rigid ground: fk (s02_ref, lx + ly 0.24) gives vx, vy of the plant to 5e-4 and wz
+    times lxy_eff / 0.24 (0.9735; the plant uses the measured effective lx + ly 0.23363, XE_THAT b2), checked to 0.5 %.
+    Printed."""
+    from params import MecanumParams
+    fw = fwsim.FirmwareSim()
+    p = MecanumParams()
+    p.ground_model = 'rigid'
+    sp = lambda t: (0.3, 0.15, 0.4) if t < 1.5 else (-0.2, 0.25, -0.6)   # noqa: E731
+    log = fwsim.simulate(fw, sp, 3.0, p, seed=1, mode='PID', imu=dict(rate_hz=20.0, boot_reset=False))
+    vb, om = log['v_true'], log['omega']
+    moving = np.abs(vb[:, 2]) > 0.1
+    f = s02_ref.fk(om[moving])
+    assert np.allclose(f[:, :2], vb[moving, :2], atol=5e-4)
+    ratio = float(np.median(f[:, 2] / vb[moving, 2]))
+    print(f'real plant: fk wz / plant wz median {ratio:.5f}, lxy_eff / 0.24 = {p.lxy_eff / 0.24:.5f}')
+    assert ratio == pytest.approx(p.lxy_eff / 0.24, rel=0.005)
 
 
 @pytest.mark.skipif(not HAVE_DLL, reason='fwsim.dll not built')

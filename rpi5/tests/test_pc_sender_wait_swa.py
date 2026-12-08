@@ -41,7 +41,7 @@ class Rec:
     def out(self, s=''):
         self.lines.append(s)
 
-    def set_gain(self, ip, f, path):
+    def set_gain(self, ip, f, path, source=None):
         self.calls.append(('set', os.path.basename(path)))
         return self.set_code
 
@@ -139,7 +139,7 @@ def test_only_a_schedule_error_becomes_schedule_error(tmp_path):
     """__main__ turns ScheduleError (and only it) into parser.error, as 9476500 did for test_loop's ValueError."""
     r = Rec()
 
-    def bad_set(ip, f, path):
+    def bad_set(ip, f, path, source=None):
         raise ValueError('not a schedule error')
     kw = r.kw()
     kw['set_gain'] = bad_set
@@ -311,7 +311,8 @@ def test_main_old_path_exit_code_when_the_gain_is_not_applied(tmp_path, monkeypa
     calls = []
     monkeypatch.setattr(socket, 'socket', FakeSockets(calls))
     monkeypatch.setattr(sys, 'argv', ['pc_sender.py', '--ip', '127.0.0.1', '--o1', 'O1-F02', '--gain-query-dir',
-                                      str(tmp_path / 'q'), '--gain-file', str(gfile)])
+                                      str(tmp_path / 'q'), '--gain-file', str(gfile),
+                                      '--gain-nguon-tay', 'thu (X5S-3)'])
     with pytest.raises(SystemExit) as e:
         runpy.run_path(os.path.join(RPI5, 'pc_sender.py'), run_name='__main__')
     assert e.value.code == 2 and calls == []
@@ -442,7 +443,7 @@ def test_main_lets_a_non_schedule_value_error_through(tmp_path, monkeypatch, cap
     for extra in ([], ['--pause-swa']):
         d = tmp_path / ('q' + str(len(extra)))
         monkeypatch.setattr(sys, 'argv', ['pc_sender.py', '--ip', '127.0.0.1', '--o1', 'O1-F02', '--gain-query-dir',
-                                          str(d), '--gain-file', str(gfile)] + extra)
+                                          str(d), '--gain-file', str(gfile), '--gain-nguon-tay', 'thu (X5S-3)'] + extra)
         with pytest.raises(ValueError, match='not a schedule error'):
             runpy.run_path(os.path.join(RPI5, 'pc_sender.py'), run_name='__main__')
 
@@ -504,3 +505,19 @@ def test_cli_pause_eof_sends_nothing():
             rx.recvfrom(64)
     finally:
         rx.close()
+
+
+def test_x5s3_car_gain_file_needs_a_source(tmp_path, monkeypatch, capsys):
+    """X5S-3 (Written by Claude, X5 sua gom): pc_sender --o1 --gain-file without a source flag stops before any
+    call to gain_send."""
+    import runpy
+    gfile = tmp_path / 'gain_x.json'
+    gfile.write_text('{}', encoding='utf-8')
+    ran = []
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: ran.append(a) or None)
+    monkeypatch.setattr(sys, 'argv', ['pc_sender.py', '--ip', '127.0.0.1', '--o1', 'O1-F02', '--gain-query-dir',
+                                      str(tmp_path / 'q'), '--gain-file', str(gfile)])
+    with pytest.raises(BaseException):
+        runpy.run_path(os.path.join(RPI5, 'pc_sender.py'), run_name='__main__')
+    assert ran == []
+    assert 'source' in capsys.readouterr().err

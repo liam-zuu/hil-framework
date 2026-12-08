@@ -224,3 +224,20 @@ def test_with_fake_h7_silent_link_times_out():
     fake = FakeH7(faults=[(0, 100000, 'silent')])
     spi_lc = run_with_fake_h7(fake, n_max=40000)
     assert (spi_lc.outcome, spi_lc.detail) == (ERR_ARM_TIMEOUT, 'no_h7')
+
+
+def test_arm_min_s_holds_arm_and_arm_zero_off():
+    # --swa arm (CODE_SWA 06/12): ARM at least arm_min_s even when the H7 answers, no zeros in ARM
+    lc = RunLifecycle(LifecycleConfig(run_s=1.0, arm_h7_fresh_s=0.1, arm_min_s=0.5, arm_zero=False))
+    lc.begin(0.0)
+    outs, _ = drive(lc, 499, h7_reply_new=True)
+    assert lc.phase == ARM and not any(o.send_zero for o in outs) and lc.zeros_sent == 0
+    outs, _ = drive(lc, 3, t0=0.499, h7_reply_new=True)
+    assert lc.phase == RUN and lc.transitions[-1][1] == pytest.approx(0.5)
+    lc.step(StepIn(t=0.6, stop_requested=True))
+    assert lc.phase == STOPPING and lc.first_zero_step is not None   # STOPPING zeros unchanged
+
+
+def test_arm_min_s_must_not_be_negative():
+    with pytest.raises(ValueError):
+        LifecycleConfig(run_s=1.0, arm_min_s=-1.0)

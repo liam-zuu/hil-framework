@@ -81,6 +81,11 @@ SEQ_CUT_PERIODS = 128         # spec dòng 96: unwrap only below 128 report peri
 # 256 periods would alias to 0 and cannot be told from the log. Bench T4 15/11: median 5.7-6.1 ms. A chosen shift
 # whose median |delay| reaches this bound (or 128 periods, whichever is less) is not matched [ĐỀ XUẤT CODE_S06]
 ESP_UDP_DELAY_MAX_US = 200_000.0
+LOGGER_FIRST_START_MAX_US = 10e6   # S6K-08: as s06_z8_check START_MAX_US (logger-first run, first Pi frame late)
+# K12 (S6K-11; Liam 02/12 ở THESIS local_51d9714c, hộp chọn): tần số H7 480 MHz ± 100 ppm theo đồng hồ Pi, lấy từ
+# đoạn khớp DÀI NHẤT, cùng một quy tắc ở mọi công cụ; ngoài dải thì phần thử không đạt (đo 02/12, CLOSED_LOOP
+# 2026-12-02_run08_nguon_vo, H7 3ee430f: 480,0006–480,0007 MHz, +1,3..+1,5 ppm)
+F_K12_MHZ = (480.0 * (1 - 1e-4), 480.0 * (1 + 1e-4))
 PAD_US = 1_000_000.0          # S38 [ĐỀ XUẤT CODE]: the Pi frames and the ESP32 IMU lines must reach this far
                               # beyond #run_start..#run_end, so every report scored inside the run has its
                               # counterpart in the files; the scored window itself is never shrunk
@@ -134,6 +139,26 @@ def unwrap(vals, bits):
             base += d if d < half else d - m
         else:
             base = v
+        out.append(base)
+        prev = v
+    return out
+
+
+def unwrap_forward(vals, bits):
+    """Unwrap a counter that never goes back (every step forward by 0 .. 2**bits - 1).
+
+    01/12 (Liam "Giao CODE_S06"; Pi `hil_panel_runs/20261201_191916_O1-F05_54b5`): the H7 log index
+    (`s06_log.c` 25-58 at f5b67e4) takes one value per push, kept or dropped, and records leave the ring in
+    push order (`S06Log_Pop`), a record going out at most twice in a row with the same index
+    (`spi1_handler.c` 303-307). So the carried index never goes back; with the link down the ring fills
+    and every further push is dropped, and more than 32 768 drops (36 736 in that run) made `unwrap`
+    read the jump as a step back (index from -18 223, 26 123 false gaps). A jump of 65 536 or more
+    drops between two carried records cannot be told from the 16-bit index (nor from the 16-bit drop
+    counter of TICK)."""
+    m = 1 << bits
+    out, base, prev = [], 0, None
+    for v in vals:
+        base = v if prev is None else base + (v - prev) % m
         out.append(base)
         prev = v
     return out
@@ -269,7 +294,7 @@ def cyc_to_pi(segs, cyc):
 def log_records(rows):
     recs, seen = [], set()
     carried = [r for r in rows if not r['empty'] and r['crc_ok'] and r['log_type'] != 0]
-    full = unwrap([r['log_idx16'] for r in carried], 16)
+    full = unwrap_forward([r['log_idx16'] for r in carried], 16)      # 01/12: the index never goes back
     dups = 0
     for r, idx in zip(carried, full):
         if idx in seen:
@@ -572,18 +597,42 @@ def esp_run_span(text):
         return None
 
 
-def pad_check(window, t_send_us, J, I):
+def h7_rate_mhz(segments):
+    """K12: the H7 rate of the longest matched segment (n frames ≥ 2), None without one."""
+    segs = [s for s in segments if s.get('n', 0) >= 2]
+    return float(max(segs, key=lambda s: s['n'])['f_h7_mhz']) if segs else None
+
+
+def in_k12(f_mhz) -> bool:
+    return f_mhz is not None and F_K12_MHZ[0] <= f_mhz <= F_K12_MHZ[1]
+
+
+def pad_check(window, t_send_us, J, I, logger_first=False, j_time='t_rx'):
     """S38: the matching pools (all H7 reports of the frame log, all J/I of the events file) must cover
     the scored window plus PAD_US on both sides; otherwise a report at an end may lack its counterpart
-    only because the recording stopped. Returns a note ('' = covered)."""
+    only because the recording stopped. Returns a note ('' = covered).
+    S6K-08 (Sol vòng 4 S06; Liam 02/12 ở CODE theo khuyến nghị): a logger-first run (T3b, T5: logger, then the
+    plant 4 s later) has no Pi frame before #run_start by design; as Z8 its start is the first Pi frame, at most
+    LOGGER_FIRST_START_MAX_US after #run_start (later: a note), and no H7 report or J/I exists before it, so the
+    start pad is not asked. The end pad is asked as for every run.
+    S6K5-02 (Sol vòng 5, v3.7 K23): the J/I cover is checked on the clock of the window (j_time: t_pi_map when the
+    window comes from the marker clock, else t_rx)."""
     if window is None:
         return ''
     lo, hi = window
     out = []
-    if float(t_send_us[0]) > lo - PAD_US or float(t_send_us[-1]) < hi + PAD_US:
+    f0, f1 = float(t_send_us[0]), float(t_send_us[-1])
+    if logger_first:
+        if f0 > lo + LOGGER_FIRST_START_MAX_US:
+            out.append(f'lượt mở logger trước: frame Pi đầu {(f0 - lo) / 1e6:.1f} s sau #run_start '
+                       f'(> {LOGGER_FIRST_START_MAX_US / 1e6:g} s)')
+        start_ok = True
+    else:
+        start_ok = f0 <= lo - PAD_US
+    if not start_ok or f1 < hi + PAD_US:
         out.append(f'frame Pi [{t_send_us[0]:.0f}; {t_send_us[-1]:.0f}] µs không phủ lượt ± {PAD_US / 1e6:g} s')
-    t_imu = [x['t_rx'] for x in list(J) + list(I)]
-    if not t_imu or min(t_imu) > lo - PAD_US or max(t_imu) < hi + PAD_US:
+    t_imu = [x.get(j_time, x['t_rx']) for x in list(J) + list(I)]
+    if not t_imu or (not logger_first and min(t_imu) > lo - PAD_US) or max(t_imu) < hi + PAD_US:
         out.append(f'dòng J/I của ESP32 không phủ lượt ± {PAD_US / 1e6:g} s')
     return '; '.join(out)
 
@@ -643,7 +692,7 @@ def seq_shifts(h7, J, off):
     return shifts, info
 
 
-def match_esp32(h7, J, I, window=None, span=None):
+def match_esp32(h7, J, I, window=None, span=None, j_time='t_rx'):
     """Match H7 reports with the ESP32 SPI port (J) and callbacks (I) on (epoch, kind, n + shift), the shift a
     multiple of 256 chosen by time per (epoch, kind) (`seq_shifts`). Only reports
     inside `window` (Pi clock: H7 build time t_pi_us; J receive time t_rx) are scored (S32); the rest
@@ -651,7 +700,8 @@ def match_esp32(h7, J, I, window=None, span=None):
     Epochs are anchored on the J received during the Pi frames (`span`, Pi clock)."""
     jk = seq_keys(J)
     map_callbacks(I, J)
-    off, note = epoch_offset(h7, [j for j in J if span is None or span[0] <= j['t_rx'] <= span[1]])
+    # S6K5-02: the epochs are anchored on the J of the frame span on the same clock as the window
+    off, note = epoch_offset(h7, [j for j in J if span is None or span[0] <= j.get(j_time, j['t_rx']) <= span[1]])
     shifts, shift_info = seq_shifts(h7, J, off)
     cb_by_j = defaultdict(list)
     for i in I:
@@ -659,10 +709,15 @@ def match_esp32(h7, J, I, window=None, span=None):
             cb_by_j[id(i['j'])].append(i)
 
     def inside_h7(r):
+        # 03/12 (S06/2026-12-03_thu_T3b2, 2026-12-02_run01): a report built from a frame before the log
+        # (src_before_log: tail of the link period before, made many CYCCNT wraps earlier, Pi time not known)
+        # belongs to that period, not to this run: never scored, counted in h7_before_log_unscored
+        if r.get('src_before_log'):
+            return False
         return window is None or (r.get('t_pi_us') is not None and window[0] <= r['t_pi_us'] <= window[1])
 
     def inside_j(j):
-        return window is None or window[0] <= j['t_rx'] <= window[1]
+        return window is None or window[0] <= j[j_time] <= window[1]
 
     h7k = set()
     for r in h7:
@@ -681,6 +736,7 @@ def match_esp32(h7, J, I, window=None, span=None):
     extra = [j for k, j in jk.items() if k not in h7k and inside_j(j)]
     return dict(epoch_offset_esp32_minus_h7=off, epoch_note=note, seq_shift=shift_info, window_pi_us=window,
                 h7_reports=len(h7), h7_scored=len(sc), matched_spi=matched,
+                h7_before_log_unscored=sum(1 for r in h7 if r.get('src_before_log')),
                 not_at_esp32_spi=len(sc) - matched if off is not None else len(sc),
                 at_spi_not_cb=sum(1 for r in sc if r['esp32_spi'] and not r['esp32_cb']),
                 esp32_without_h7=len(extra) if off is not None else sum(1 for j in J if inside_j(j)),
@@ -726,7 +782,13 @@ def clock_reference(t_send_ns, cal):
                        **{k: cal.get(k) for k in need})
 
 
-def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optional[dict] = None) -> dict:
+def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optional[dict] = None,
+           logger_first: bool = False, clock_affine=None) -> dict:
+    """clock_affine (OFFSET_US, RATE) of tools/s06_clock_sync.py (t_pi = OFFSET + RATE * t_esp, marker pin):
+    S6K-21 (Sol vòng 4 S06; spec X17 [C2-1]; Liam 02/12 ở CODE theo khuyến nghị): the run window #run_start..#run_end
+    goes onto the Pi clock through the marker edges (the ESP32 timestamp_us of the two marks), and the ESP32 port
+    lines J are placed by their own t_us through the same map; without it the window is the UDP receive time
+    (S55 widening) and T1, T4 are indicators only (X17)."""
     mosi = np.asarray(mosi, dtype=np.uint8)
     miso = np.asarray(miso, dtype=np.uint8)
     rows, st = decode_frames(t_send_ns, mosi, miso)
@@ -836,9 +898,19 @@ def decode(t_send_ns, mosi, miso, esp32_events: Optional[str] = None, cal: Optio
     if esp32_events:
         J, I, R, text = esp32_lines(esp32_events)
         span = (float(t_send_us[0]), float(t_send_us[-1]))
-        win, udp_note = udp_widen(common_window(t_send_us, text), text, J, I)
-        res['esp32_match'] = match_esp32(reps, J, I, win, span)
-        res['esp32_match']['pad_note'] = pad_check(win, t_send_us, J, I)
+        esp_span = esp_run_span(text)
+        if clock_affine is not None and esp_span is not None:
+            off, rate = float(clock_affine[0]), float(clock_affine[1])
+            for x in list(J) + list(I):
+                x['t_pi_map'] = off + rate * x['t_us']
+            win, udp_note, j_time = (off + rate * esp_span[0], off + rate * esp_span[1]), '', 't_pi_map'
+        else:
+            win, udp_note = udp_widen(common_window(t_send_us, text), text, J, I)
+            j_time = 't_rx'
+        res['esp32_match'] = match_esp32(reps, J, I, win, span, j_time)
+        res['esp32_match']['window_source'] = 'marker' if j_time == 't_pi_map' else 'udp'
+        res['esp32_match']['pad_note'] = pad_check(win, t_send_us, J, I, logger_first, j_time)
+        res['esp32_match']['logger_first'] = bool(logger_first)
         res['esp32_match']['udp_note'] = udp_note
         res['esp32_run_marks'] = sorted(text)
         res['esp32_run_esp_us'] = esp_run_span(text)
@@ -1034,12 +1106,15 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Giải mã frames.npz (S06, MISO bản 4)')
     ap.add_argument('frames')
     ap.add_argument('--esp32-events', default=None)
+    ap.add_argument('--logger-first', action='store_true',
+                    help='lượt mở logger trước (T3b, T5; session.json s06.logger_first): không đòi frame Pi trước '
+                         '#run_start, frame Pi đầu tối đa 10 s sau (S6K-08, như Z8)')
     ap.add_argument('--out', required=True)
     add_cal_args(ap)
     a = ap.parse_args(argv)
     try:
         z = np.load(a.frames)
-        res = decode(z['t_send_ns'], z['mosi'], z['miso'], a.esp32_events, load_cal(z, a))
+        res = decode(z['t_send_ns'], z['mosi'], z['miso'], a.esp32_events, load_cal(z, a), a.logger_first)
     except stm.RunProblem as ex:
         return stm.report_run_problem(ex)
     except (OSError, KeyError, ValueError) as ex:

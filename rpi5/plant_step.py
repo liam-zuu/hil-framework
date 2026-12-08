@@ -125,12 +125,49 @@ def plant_step(
 OMEGA_EPS = 1e-3   # [rad/s] below this a wheel counts as standing still
 
 
+def effective_duty(u, params):
+    """Effective duty of the 'dc' model per wheel, u after motor_polarity (since 03/12).
+
+    a = |u|: a >= motor_knee_u gives a - u0 (the model before 03/12: tau and gain unchanged);
+    below it a straight knee line from (u_z, 0) to (motor_knee_u, motor_knee_u - u0), 0 at or
+    below u_z. u_z is motor_uz_pos when the command before polarity is > 0 (S01 'pos'), else
+    motor_uz_neg. Same arithmetic as _ueff_scalar (the inner loop of 'traction')."""
+    a = np.abs(u)
+    u0, ak = params.motor_u0, params.motor_knee_u
+    uz = np.where(u * params.motor_polarity > 0, params.motor_uz_pos, params.motor_uz_neg)
+    knee = np.maximum((ak - u0) * (a - uz) / (ak - uz), 0.0)
+    return np.sign(u) * np.where(a >= ak, np.maximum(a - u0, 0.0), knee)
+
+
+def _ueff_scalar(ui, pol, u0, ak, uz_pos, uz_neg):
+    """effective_duty for one wheel with plain floats (ui after polarity)."""
+    a = abs(ui)
+    if a >= ak:
+        e = a - u0 if a > u0 else 0.0
+    else:
+        uz = uz_pos if ui * pol > 0.0 else uz_neg
+        e = (ak - u0) * (a - uz) / (ak - uz)
+        e = e if e > 0.0 else 0.0
+    return e if ui > 0.0 else -e if ui < 0.0 else 0.0
+
+
 def motor_torque(u, omega, params):
     """DC motor torque at the wheel shaft for duty u (already polarity-corrected)."""
     u = np.clip(u, -1.0, 1.0)
-    u_eff = np.sign(u) * np.maximum(np.abs(u) - params.motor_u0, 0.0)
+    u_eff = effective_duty(u, params)
     tau = params.motor_K / params.motor_R * (params.V_batt * u_eff - params.motor_K * omega)
     return tau * params.motor_enable      # EN = 0: open circuit, no torque, no braking
+
+
+def brake_torque(omega, params):
+    """Motor torque at duty 0 with the driver enabled (static brake: firmware motor.c holds both
+    half-bridges high). The brake damping has its own curve, -Bb omega / (1 + cb |omega|),
+    params.motor_brake_B, motor_brake_c (S01 run01, PLANT_REFIT 2026-12-03_run01); without them
+    it is the drive-mode electrical damping -K^2/R omega (the plant before 03/12)."""
+    bb = getattr(params, 'motor_brake_B', None)
+    if bb is None:
+        return -params.motor_K ** 2 / params.motor_R * omega * params.motor_enable
+    return -bb * omega / (1.0 + params.motor_brake_c * np.abs(omega)) * params.motor_enable
 
 
 def rotating_frame_torque(omega, params):
@@ -150,6 +187,7 @@ def _dc_wheel_step(omega, u_cmd, params, rng, dt):
     """One step of the 'dc' wheel model: DC motor, viscous + Coulomb + static friction."""
     u = np.clip(u_cmd, -1.0, 1.0) * getattr(params, 'motor_polarity', 1.0)
     tau_m = motor_torque(u, omega, params)
+    tau_m = np.where(u == 0.0, brake_torque(omega, params), tau_m)   # duty 0, EN 1: static brake
     if not getattr(params, 'wheels_lifted', False):
         if params.slip.enabled:
             tau_m = _apply_slip(tau_m, omega, params, rng)
@@ -195,7 +233,9 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
       omega_c,i = H_inv[i] . v_body                     contact speed seen by wheel i
       tau_c,i   = C_i * sat((omega_i - omega_c,i) / omega_s),  C_i = mu_hd,i * (M g / 4) * r
       J_i domega_i/dt = tau_m,i - tau_f,i - tau_c,i      motor and friction as _dc_wheel_step,
-                                                        static friction holds when |tau_m - tau_c| <= Ts
+                                                        static friction holds when |tau_m - tau_c| <= Ts;
+                                                        on the floor (since 03/12) Tc + floor_Tc,
+                                                        Ts + floor_Tc, b + floor_b (floor load)
     Body: [Fx, Fy, Mz] = H_inv^T tau_c (body frame), integrated in the world frame
     (no Coriolis term needed), then the pose. Power check: the wheels lose tau_c.omega,
     the body gains tau_c.omega_c, the rest tau_c.(omega - omega_c) >= 0 is dissipated.
@@ -210,10 +250,20 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
     inv_ws = 1.0 / p.slip_omega_s
     rows = p.H_inv_rows
     kr = (p.motor_K / p.motor_R).tolist()
-    kk, u0 = p.motor_K.tolist(), p.motor_u0.tolist()
-    tc_f, ts, bv, jw = p.motor_Tc.tolist(), p.motor_Ts.tolist(), p.motor_b.tolist(), p.J_wheels.tolist()
+    kk = p.motor_K.tolist()
+    u0, ak, uzp, uzn = p.motor_u0.tolist(), p.motor_knee_u.tolist(), p.motor_uz_pos.tolist(), p.motor_uz_neg.tolist()
+    ue_l = [_ueff_scalar(u[i], pol[i], u0[i], ak[i], uzp[i], uzn[i]) for i in range(4)]   # u is fixed over dt
+    # Floor load (rolling resistance on the floor, since 03/12; 'traction' only, wheels_lifted never gets here):
+    # Coulomb floor_Tc added to Tc and to the static breakaway Ts, viscous floor_b added to b (params.py floor_*).
+    ftc = np.broadcast_to(getattr(p, 'floor_Tc', 0.0), (4,))
+    fbv = np.broadcast_to(getattr(p, 'floor_b', 0.0), (4,))
+    tc_f, ts = (p.motor_Tc + ftc).tolist(), (p.motor_Ts + ftc).tolist()
+    bv, jw = (p.motor_b + fbv).tolist(), p.J_wheels.tolist()
     vb, en = p.V_batt, p.motor_enable
     m, iz = p.M, p.Iz
+    bb = getattr(p, 'motor_brake_B', None)          # static brake at duty 0 (brake_torque)
+    bb = (p.motor_K ** 2 / p.motor_R).tolist() if bb is None else np.broadcast_to(bb, (4,)).tolist()
+    cb = np.broadcast_to(getattr(p, 'motor_brake_c', 0.0), (4,)).tolist()
 
     xw, yw, th, vxw, vyw, wz = (float(v) for v in x[0:6])
     w = [float(v) for v in x[6:10]]
@@ -229,10 +279,9 @@ def _traction_step(x, u_cmd, params, dt, f_ext=None):
             hx, hy, hz = rows[i]
             z = (wi - (hx * vbx + hy * vby + hz * wz)) * inv_ws
             tc = cap[i] * (1.0 if z > 1.0 else -1.0 if z < -1.0 else z)
-            ui = u[i]
-            a = abs(ui) - u0[i]
-            ue = (a if ui > 0.0 else -a) if a > 0.0 else 0.0
-            drive = kr[i] * (vb * ue - kk[i] * wi) * en - tc
+            drive = kr[i] * (vb * ue_l[i] - kk[i] * wi) * en - tc
+            if u[i] == 0.0:                  # duty 0, EN 1: static brake (plant part 1, feat/plant-ham)
+                drive = -bb[i] * wi / (1.0 + cb[i] * abs(wi)) * en - tc
             if abs(wi) > OMEGA_EPS:
                 wn = wi + h * (drive - bv[i] * wi - (tc_f[i] if wi > 0.0 else -tc_f[i])) / jw[i]
                 if (wn > 0.0) != (wi > 0.0) and abs(drive) <= ts[i]:

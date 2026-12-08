@@ -14,6 +14,7 @@ import fault_schedule as fs
 from fake_h7 import FakeH7
 from hil_node import HILConfig, HILNode
 from mecanum_plant import MecanumPlant
+from params import MecanumParams
 from protocol import CMD_SWA_ON, FRAME_SIZE, OFS_FAULT, OFS_RUN_ID
 from run_lifecycle import ARM, RUN, ControlBox, LifecycleConfig
 from tests.test_run_wire import CountPlant, Owner, done_after
@@ -31,7 +32,13 @@ def schedule(text, run_ms, imu):
 
 
 def open_loop(tmp_path, name, faults, steps=400):
-    plant = MecanumPlant(dt=0.001, seed=0)
+    # Floor load off (03/12, feat/plant-truot-cheo): the expected frame sets below assume the car still turns in
+    # [220, 350) under the near-zero duty; with the floor load it stops earlier, so the delayed IMU frames equal the
+    # true ones (no change). The plant here is only a byte source for the fault windows. Before: MecanumPlant(dt, seed).
+    pp = MecanumParams()
+    pp.floor_Tc = np.zeros(4)
+    pp.floor_b = np.zeros(4)
+    plant = MecanumPlant(params=pp, dt=0.001, seed=0)
     plant.reset([0, 0, 0, 0.2, 0, 0.8, 10, 12, 14, 16])      # turning from the first step: faults change bytes
     p = str(tmp_path / f'{name}.npz')
     cfg = HILConfig(simulate_hw=True, max_steps=steps, period_us=1_000, frame_log=p, faults=faults)

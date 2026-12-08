@@ -278,6 +278,77 @@ def test_config_validation(tmp_path, key, bad):
         fast.load_config(path)
 
 
+SD_SHA = 'a' * 64
+
+
+@pytest.mark.parametrize('bad', [None, [], dict(dieu=['g2']), dict(dieu=['g1'], sha256=SD_SHA),
+                                 dict(dieu=['g2', 'g2'], sha256=SD_SHA), dict(dieu='g2', sha256=SD_SHA),
+                                 dict(dieu=['g2'], sha256='A' * 64), dict(dieu=['g2'], sha256='a' * 63),
+                                 dict(dieu=['g2'], sha256=SD_SHA, x=1)])
+def test_config_so_do_validation(tmp_path, bad):
+    """01/12: cau_hinh.so_do (the gate so_do of the level and the gate SHA) is optional but checked when present."""
+    cfg = config(tmp_path)
+    cfg['so_do'] = bad
+    path = tmp_path / 'config.json'
+    fast.write_json(path, cfg)
+    with pytest.raises(ValueError):
+        fast.load_config(path)
+    cfg['so_do'] = dict(dieu=['g2', 'g3', 'g5'], sha256=SD_SHA)
+    good = tmp_path / 'config_good.json'
+    fast.write_json(good, cfg)
+    assert fast.load_config(good)['so_do']['dieu'] == ['g2', 'g3', 'g5']
+
+
+@pytest.mark.parametrize('so_do', [None, ['g2', 'g3', 'g5'], []])
+def test_cham_passes_the_gate_so_do_to_the_node_only(tmp_path, monkeypatch, so_do):
+    """01/12 (run06 trial: rq3_log end refused a node scored without the C8 gate file): with cau_hinh.so_do the node
+    step gets --so-do and --so-do-sha, no other step does; without it no step does (K2-K4 C8 runs)."""
+    cfg = config(tmp_path)
+    if so_do is not None:
+        cfg['so_do'] = dict(dieu=so_do, sha256=SD_SHA)
+    conf, frames, out = [tmp_path / n for n in ('config.json', 'frames.csv', 'scored')]
+    fast.write_json(conf, cfg)
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)
+    calls = []
+
+    def run(cmd, cwd, stdin, stdout, stderr):
+        calls.append(cmd)
+        if len(calls) == 1:
+            fast.write_json(cmd[-1], dict(nodes_s=[-1, 0, 1, 2]))
+        if len(calls) == 3:
+            f8_result(cmd, ['thieu_neo'])
+        if len(calls) == 6:
+            fast.write_json(cmd[cmd.index('--out') + 1], NODE)
+        return subprocess.CompletedProcess(cmd, 1 if len(calls) == 3 else 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(out)]) == 0
+    assert len(calls) == 6
+    for i, cmd in enumerate(calls, 1):
+        if i == 6 and so_do is not None:
+            j = cmd.index('--so-do')
+            assert cmd[j:j + 4] == ['--so-do', ','.join(so_do), '--so-do-sha', SD_SHA]
+        else:
+            assert '--so-do' not in cmd and '--so-do-sha' not in cmd
+
+
+def test_cham_grid_with_so_do_refused(tmp_path, monkeypatch):
+    """c8b_luoi takes the so_do from its own --gate-file: the grid of cham --luoi is not scored with a config so_do."""
+    cfg = config(tmp_path)
+    cfg['so_do'] = dict(dieu=['g2'], sha256=SD_SHA)
+    conf, frames = tmp_path / 'config.json', tmp_path / 'frames.csv'
+    fast.write_json(conf, cfg)
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('no step may run'))
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(tmp_path / 'o'),
+                      '--luoi']) != 0
+
+
+def test_so_do_ok_is_the_scorer_one():
+    import c7_score
+    assert tuple(sorted(c7_score.SO_DO_OK)) == fast.SO_DO_OK
+
+
 @pytest.mark.parametrize('grid,failed', [(False, False), (True, False), (True, True)])
 def test_cham_steps_and_verdict(tmp_path, monkeypatch, grid, failed):
     cfg = config(tmp_path)
@@ -312,6 +383,12 @@ def test_cham_steps_and_verdict(tmp_path, monkeypatch, grid, failed):
     args = ['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(out)]
     assert fast.main(args + (['--luoi'] if grid else [])) == (2 if failed else 0)
     result = fast.read_json(out / 'ket_luan_nhanh.json')
+    clock = fast.read_json(out / 'meta.yaml')['c8b_gio']
+    expected = {'1_gio_so_bo': calls[0]}
+    if grid and not failed:
+        expected['7_gio_cuoi'] = calls[6]
+    assert clock == expected
+    assert all('--khoa' not in cmd for cmd in clock.values())
     assert len(calls) == len(result['buoc']) == (4 if failed else 8 if grid else 6)
     assert result['buoc']['3_f8_hieu_chuan']['ma'] == 1
     assert result['nhan'] == 'duong_nhanh_v1' and result['sha256']['clip'] == cm.sha256(tmp_path / 'clip')
@@ -640,3 +717,53 @@ def test_frame_step_refuses_times_that_do_not_cover_t_done(times, t):
     """CN-8 (Codex 27/11): finite, strictly increasing frame times that cover the reference t_done."""
     with pytest.raises(ValueError):
         fast.frame_step(times, t)
+
+
+def test_kc1_1_cham_writes_luot(tmp_path, monkeypatch):
+    """KC1-1 (Sol 06/12): ket_luan_nhanh.json records the run — luot_id, task, and the video sha of the session
+    JSON (the opening clip of the run's segment, for the clip H comparison); unreadable session -> None."""
+    cfg = config(tmp_path)
+    conf, frames = tmp_path / 'config.json', tmp_path / 'frames.csv'
+    fast.write_json(conf, cfg)
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)
+
+    def run(cmd, cwd, stdin, stdout, stderr):
+        if str(cmd[-1]).endswith('gio_so_bo.json'):
+            fast.write_json(cmd[-1], dict(nodes_s=[-1, 0, 1, 2]))
+        if '--nut' in cmd:
+            fast.write_json(cmd[cmd.index('--out') + 1], NODE)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(tmp_path / 'o1')]) == 0
+    luot = fast.read_json(tmp_path / 'o1' / 'ket_luan_nhanh.json')['luot']
+    assert (luot['luot_id'], luot['task']) == ('test 1', 'O1-F08')
+    assert luot['session_video_sha256'] is None                     # this config's session file is not JSON
+    (tmp_path / 'session').write_text(json.dumps(dict(video_sha256='7' * 64)))
+    (tmp_path / 'track.json').unlink()
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)   # the session sha changed
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(tmp_path / 'o2')]) == 0
+    luot = fast.read_json(tmp_path / 'o2' / 'ket_luan_nhanh.json')['luot']
+    assert luot['session_video_sha256'] == '7' * 64
+
+
+def test_kc1_1_so_records_dau_vao(tmp_path):
+    """KC1-1/KC1-7 (Sol 06/12): c7_nhanh so records in dau_vao the sha256 of every input it compared."""
+    rows, ds = so_inputs(tmp_path)
+    args = write_so(tmp_path / 'track', rows, rows, ds, ds)
+    node = dict(outcome='hong_he_do', gate_v3=None, gio_c8b=dict(nut=2))
+    fast.write_json(tmp_path / 'lost.json', node)
+    fast.write_json(tmp_path / 'cham.json', verdict_of(node))
+    assert fast.main(args + ['--cham-day', str(tmp_path / 'lost.json'),
+                             '--cham-nhanh', str(tmp_path / 'cham.json'), '--out', str(tmp_path / 's1.json')]) == 0
+    folder = tmp_path / 'track'
+    assert fast.read_json(tmp_path / 's1.json')['dau_vao'] == dict(
+        nhanh_frames_sha256=cm.sha256(folder / 'frames.csv'),
+        nhanh_dets_sha256=cm.sha256(folder / 'dets_nhanh.npz'),
+        day_frames_sha256=cm.sha256(folder / 'day' / 'frames.csv'),
+        day_dets_sha256=cm.sha256(folder / 'day' / 'dets.npz'),
+        cham_nhanh_sha256=cm.sha256(tmp_path / 'cham.json'),
+        cham_day_sha256=cm.sha256(tmp_path / 'lost.json'))
+    assert fast.main(args + ['--out', str(tmp_path / 's2.json')]) == 0
+    dv = fast.read_json(tmp_path / 's2.json')['dau_vao']
+    assert dv['cham_nhanh_sha256'] is None and dv['cham_day_sha256'] is None

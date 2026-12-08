@@ -7,6 +7,7 @@ import pytest
 from params import PARAMS
 from plant_interface import MockPlant
 from mecanum_plant import MecanumPlant
+from enc_ripple import EncoderRipple
 from hil_node import HILConfig, HILNode, plant_to_frame_state
 from trajectory_pub import (
     TrajectorySpec,
@@ -15,7 +16,8 @@ from trajectory_pub import (
     get_reference,
     get_body_velocity,
 )
-from protocol import decode_traj_ref, decode_state, STATE_RANGES, TRAJ_VALID, TRAJ_NEW
+from protocol import (decode_traj_ref, decode_state, decode_torques, STATE_RANGES,
+                      TRAJ_VALID, TRAJ_NEW, FRAME_SIZE)
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +104,64 @@ class TestHILNodeStateOrder:
 
     def test_plant_to_frame_state(self):
         assert plant_to_frame_state(list(range(10))) == [6, 7, 8, 9, 0, 1, 2, 3, 4, 5]
+
+
+class TestHILNodeEncRipple:
+    """cfg.enc_ripple (enc_ripple.EncoderRipple): the measured ripple replayed on the
+    wheel speeds of the MOSI frame; the plant and the rest of the frame run as before."""
+
+    DUTY = bytes([0x10, 0x00] * 4) + bytes(FRAME_SIZE - 8)   # constant MISO: same torques every run
+    INIT = [0.0] * 6 + [25.0, -20.0, 28.0, -24.0]            # wheel speeds ~±20-30 rad/s
+
+    def _run(self, cfg, steps=50):
+        plant = MecanumPlant(PARAMS, dt=0.001, seed=7)
+        plant.reset(list(self.INIT))
+        node = HILNode(plant, config=cfg)
+        node._run_id = 0x12345678          # RS-4: the run_id is random per run; fixed to compare frames
+        frames = []
+        duty = self.DUTY
+        node._spi.transfer = lambda tx: (frames.append(bytes(tx)), duty)[1]
+        node.run()
+        return frames, plant.get_state()
+
+    def _cfg(self, **kw):
+        kw.setdefault('simulate_hw', True)
+        kw.setdefault('max_steps', 50)
+        kw.setdefault('period_us', 1_000)
+        return HILConfig(**kw)
+
+    def test_off_frames_identical_and_ripple_changes_only_omega(self):
+        # (1) HILConfig without enc_ripple, (2) with enc_ripple=None: identical frames;
+        # (3) with the replay: only bytes 0-7 (wheel speeds) may differ — constant MISO
+        # gives the same torques, the plant state and so the rest of the frame stay equal
+        f1, s1 = self._run(self._cfg())
+        f2, s2 = self._run(self._cfg(enc_ripple=None))
+        f3, s3 = self._run(self._cfg(enc_ripple=EncoderRipple(3)))
+        assert f1 == f2 and s1 == s2
+        assert s3 == s1                                   # plant untouched (constant MISO)
+        assert any(a[:8] != b[:8] for a, b in zip(f3, f1))
+        assert all(a[8:] == b[8:] for a, b in zip(f3, f1))
+
+    def test_frame_delta_is_the_ripple(self):
+        """bytes 0-7 of run on - run off = omega_out - omega of a fresh EncoderRipple(3)
+        fed the same continuous plant speeds (parallel plant on the same torques),
+        within the int16 resolution."""
+        f1, _ = self._run(self._cfg())
+        f3, _ = self._run(self._cfg(enc_ripple=EncoderRipple(3)))
+        torques = decode_torques(self.DUTY)
+        ref = EncoderRipple(3)
+        plant = MecanumPlant(PARAMS, dt=0.001, seed=7)
+        plant.reset(list(self.INIT))
+        lsb = STATE_RANGES[0] / 32767
+        differ = 0
+        for k in range(len(f3)):
+            om_true = np.array(plant.get_state()[6:10])
+            want = ref.omega_out(om_true, 1e-3) - om_true
+            got = np.array(decode_state(f3[k])[:4]) - np.array(decode_state(f1[k])[:4])
+            np.testing.assert_allclose(got, want, atol=1.6 * lsb)
+            differ += int(np.any(got != 0))
+            plant.step(torques)
+        assert differ > 0
 
 
 class TestHILNodeTrajRef:

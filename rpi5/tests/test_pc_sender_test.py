@@ -263,15 +263,16 @@ def test_gain_set_file_saves_the_whole_output(tmp_path):
         calls.append(cmd)
         return SimpleNamespace(stdout=ACK, stderr='', returncode=0)
     p = tmp_path / ps.ACK_NAME
-    assert ps.gain_set_file('1.2.3.4', 'g.json', str(p), run=run) == 0
-    assert calls[0][1:] == [ps.GAIN_SEND, '--ip', '1.2.3.4', '--file', 'g.json']
+    src = ps.gain_source_flags(gain_nguon_tay='thu')
+    assert ps.gain_set_file('1.2.3.4', 'g.json', str(p), run=run, source=src) == 0
+    assert calls[0][1:] == [ps.GAIN_SEND, '--ip', '1.2.3.4', '--file', 'g.json', '--nguon-gain-tay', 'thu']
     assert p.read_text(encoding='utf-8') == ACK
     with pytest.raises(FileExistsError):                          # never overwrites a record
-        ps.gain_set_file('1.2.3.4', 'g.json', str(p), run=run)
+        ps.gain_set_file('1.2.3.4', 'g.json', str(p), run=run, source=src)
 
     def refused(cmd, **kw):
         return SimpleNamespace(stdout='# rejected: err=motor_on\n#ket_qua,ma=2\n', stderr='', returncode=2)
-    assert ps.gain_set_file('1.2.3.4', 'g.json', str(tmp_path / 'b.txt'), run=refused) == 2
+    assert ps.gain_set_file('1.2.3.4', 'g.json', str(tmp_path / 'b.txt'), run=refused, source=src) == 2
 
 
 def test_query_dir_refuses_an_old_ack_with_gain_file(tmp_path):

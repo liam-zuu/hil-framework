@@ -20,7 +20,7 @@ import s06_t1_check as t1  # noqa: E402
 from protocol import encode_state  # noqa: E402
 
 N = 20_000
-F_H7 = 483.1e6
+F_H7 = 480.0007e6                  # K12: H7 rate measured 02/12 (CLOSED_LOOP 2026-12-02_run08, +1.5 ppm)
 FAST = dict(skip_s=1.0, window_s=5.0, min_s=10.0)
 
 
@@ -385,8 +385,10 @@ def test_s12_age_in_true_microseconds():
     v = t1.age_verdict(1004, 483.1)
     assert v['verdict'] == 'pass' and v['age_true_hi_us'] < 1000
     assert t1.age_verdict(1010, 483.1)['verdict'] == 'fail'
-    assert t1.age_verdict(1004, None)['verdict'] == 'inconclusive'      # rate unknown: brackets 1000
-    out = run(build(faults={'age': {7000: 1004}}))
+    # K12 (S6K-11): without a fit the band is 480 MHz ± 100 ppm: 1000 nominal brackets 1000, 1004 is over it
+    assert t1.age_verdict(1000, None)['verdict'] == 'inconclusive'
+    assert t1.age_verdict(1004, None)['verdict'] == 'fail'
+    out = run(build(faults={'age': {7000: 998}}))                       # 998 + 1 nominal µs at 480.0007 MHz < 1000
     assert out['verdict'] == 'pass' and out['state_age']['verdict'] == 'pass', out['fails']
 
 
@@ -477,3 +479,48 @@ def test_saturated_frame_with_unmatched_seq_still_counted():
     assert out['frames']['n_age_unknown'] == 1
     assert {w['window']: w['n_age_unknown'] for w in out['_windows']} == _per_window(out, data[0], {7000})
     assert out['frames']['age_max_us'] == 300
+
+
+def test_s6k22_age_lower_bound_uses_window_start():
+    """S6K-22 (Sol vòng 4 S06): in MISO v5 the speed took effect inside [pre_us, pre_us + 4 dur4]; the upper end is
+    the bound for 'pass', the LOWER end (pre_us) the bound for 'fail'. pre 990 + 4*8 = 1022: not a sure failure."""
+    out = run(build(faults={'v5': True, 'age': {7000: 990 | (8 << 11)}}))
+    assert out['frames']['age_max_us'] == 1022
+    assert out['state_age']['verdict'] == 'inconclusive' and out['state_age']['age_true_lo_us'] < 1000
+    assert not any('tuổi trạng thái lớn nhất' in f for f in out['fails'])
+    sure = run(build(faults={'v5': True, 'age': {7000: 1010 | (2 << 11)}}))  # window starts after 1 000 µs
+    assert sure['state_age']['verdict'] == 'fail'
+
+
+def test_s6k21_run_window_through_the_marker_clock():
+    """S6K-21 (X17 [C2-1]): with --clock-affine the run window is #run_start..#run_end (ESP32 timestamp_us) mapped
+    onto the Pi clock by the marker affine, not the UDP receive time widened by UDP_MAX_US; without it T1 says that
+    its code 0 is an indicator only."""
+    data = build()
+    ev = esp32_events(data)
+    marks = [int(x.split('timestamp_us=')[1].split(',')[0]) for x in open(ev).read().splitlines() if '#run_' in x]
+    t, mosi, miso = data[:3]
+    kw = dict(FAST, serial_events=serial(), esp32_events=ev, manifest=whole(t))
+    udp = t1.check(t, mosi, miso, **kw)
+    assert udp['window_source'] == 'udp' and 'X17' in udp['x17_note']
+    for off in (0.0, 2000.0):
+        mk = t1.check(t, mosi, miso, clock_affine=(off, 1.0), **kw)
+        assert mk['window_source'] == 'marker' and mk['x17_note'] == ''
+        assert mk['verdict'] == udp['verdict']
+    res = t1.dec.decode(t, mosi, miso, ev, clock_affine=(2000.0, 1.0))
+    assert res['esp32_match']['window_pi_us'] == (marks[0] + 2000.0, marks[1] + 2000.0)
+    assert res['esp32_match']['udp_note'] == ''
+
+
+def test_s6k11_k12_band_and_longest_segment():
+    """S6K-11 / K12 (Liam 02/12 at THESIS: 480 MHz ± 100 ppm on the Pi clock, longest matched segment, the trial part
+    fails outside the band): the rate is the longest segment's, not the median of the segments."""
+    segs = [dict(n=4, f_h7_mhz=459.366), dict(n=9000, f_h7_mhz=480.0007), dict(n=3, f_h7_mhz=459.4)]
+    assert t1.dec.h7_rate_mhz(segs) == 480.0007                      # the median of the three would be 459.4
+    assert t1.dec.in_k12(480.0007) and not t1.dec.in_k12(483.1) and not t1.dec.in_k12(None)
+    ok = run(build())
+    assert ok['verdict'] == 'pass' and ok['clock']['k12_ok'] is True
+    t, mosi, miso = build(period_us=1000.0)[:3]
+    fast = t1.check((t.astype(np.float64) * (480.0007 / 483.1)).astype(np.int64), mosi, miso,
+                    **{**FAST, 'serial_events': serial(), 'manifest': whole(t)})
+    assert fast['clock']['k12_ok'] is False and any('K12' in f for f in fast['fails'])

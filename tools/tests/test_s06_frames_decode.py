@@ -287,6 +287,34 @@ def test_cut_at_the_log_start_after_reports_made_before_it():
     assert dec.problems(res) == []
 
 
+def test_reports_made_before_log_not_scored_against_esp32(tmp_path):
+    """03/12 (S06/2026-12-03_thu_T3b2, also 2026-12-02_run01): the 3 reports per kind the H7 built after the
+    link of the run before stopped (src_before_log; their build time is many CYCCNT wraps before the log, so
+    their Pi time is not known) fell inside the window of a logger-first run (window opens before the first
+    Pi frame) and were counted '9 report H7 không tới cổng SPI ESP32'. They belong to the link period before:
+    left out of the ESP32 match, counted apart. Fails on 3575f97 (not_at_esp32_spi == 9)."""
+    t, mosi, miso, seqs = build(n=6000, pre_reports=3)
+    skip = {(s, n) for s in range(3) for n in range(3)}       # never at the ESP32 in this run
+    ev = esp32_file(tmp_path, seqs, skip=skip, marks=(-3_000_000, 6000 * 1000 - 1_500_000))
+    res = dec.decode(t, mosi, miso, ev, logger_first=True)
+    m = res['esp32_match']
+    assert res['reports']['src_before_log'] == 9
+    assert m['not_at_esp32_spi'] == 0 and m['esp32_without_h7'] == 0
+    assert m['h7_before_log_unscored'] == 9
+    assert m['matched_spi'] == m['h7_scored'] > 0
+    assert not any('ghép ESP32' in x for x in dec.problems(res))
+
+
+def test_report_inside_log_missing_at_esp32_still_reported_with_reports_before_log(tmp_path):
+    # same start, plus one report of the log lost before the ESP32 SPI port: still reported
+    t, mosi, miso, seqs = build(n=6000, pre_reports=3)
+    skip = {(s, n) for s in range(3) for n in range(3)} | {(1, 200)}
+    ev = esp32_file(tmp_path, seqs, skip=skip, marks=(-3_000_000, 6000 * 1000 - 1_500_000))
+    res = dec.decode(t, mosi, miso, ev, logger_first=True)
+    assert res['esp32_match']['not_at_esp32_spi'] == 1
+    assert any('ghép ESP32: 1 report' in x for x in dec.problems(res))
+
+
 def test_cut_inside_the_log_still_reported():
     # no report built for 1.5 s inside the log (>= 128 periods of 10 ms): one cut per kind, still a fault,
     # also when the log starts with reports made before it
@@ -435,8 +463,32 @@ def test_calibrated_clock_adds_d1w(clean):
     assert dec.decode(t, mosi, miso, cal=dict(t_pulse0_ns=p0, t_pulse1_ns=p1))['clock']['calibrated'] is False
 
 
+def test_drops_over_half_the_index_range_before_the_log():
+    """01/12 (Pi hil_panel_runs/20261201_191916_O1-F05_54b5): 36 736 records dropped while the link was down,
+    more than half the 16-bit index range; the half-range unwrap read the jump as a step back (index from
+    -18 223, 26 123 false gaps, mã 3). The index never goes back (H7 s06_log.c, spi1_handler.c): same result
+    as the 13 118 case, here also across the 65 535 -> 0 wrap of the index."""
+    t, mosi, miso, _ = build(n=5000, cyc0=20_000_000_000, pre_ticks=40, idx0=60_000, idx_jump=36_736,
+                             faults={('tick_drop', 36_736, 0, 0)})
+    res = dec.decode(t, mosi, miso)
+    lg = res['log']
+    assert lg['ticks_before_log'] == 40 and lg['gaps_file'] == 36_736
+    assert lg['gaps'] == 0 and lg['h7_dropped'] == 0 and lg['log_idx_from'] >= 60_000
+    assert lg['gaps_before_first_log_tick'] == 36_736 and lg['h7_dropped_before_log'] == 36_736
+    assert dec.problems(res) == []
+    # drops inside the log after the same pause are still reported
+    t, mosi, miso, _ = build(n=5000, cyc0=20_000_000_000, pre_ticks=40, idx0=60_000, idx_jump=36_736,
+                             faults={('tick_drop', 36_736, 3000, 5), ('drop_log', 40 + 1000)})
+    res = dec.decode(t, mosi, miso)
+    assert res['log']['h7_dropped'] == 5 and res['log']['gaps'] == 1
+
+
 def test_unwrap_and_near():
     assert dec.unwrap([65530, 65535, 3, 10], 16) == [65530, 65535, 65539, 65546]
+    # 01/12: the log index only goes forward (a record twice in a row keeps its index)
+    assert dec.unwrap_forward([8277, 8277, 8278, 45015, 45016], 16) == [8277, 8277, 8278, 45015, 45016]
+    assert dec.unwrap_forward([45015, 8277, 8278], 16) == [45015, 73813, 73814]       # 28 798 forward
+    assert dec.unwrap_forward([65530, 65535, 3, 10], 16) == [65530, 65535, 65539, 65546]
     assert dec.near(5, (1 << 32) - 10) == (1 << 32) + 5
     assert dec.near((1 << 32) - 3, (1 << 32) + 2) == (1 << 32) - 3
 
@@ -641,3 +693,16 @@ def test_t3t_2_udp_delay_bound():
     assert shifts[(1, 'gyro')] is None and '200 ms' in info['1/gyro']['note'], info
     shifts, info = run(6_000.0)
     assert shifts[(1, 'gyro')] == 0 and info['1/gyro']['dt_abs_median_us'] == 6_000.0
+
+
+def test_s6k08_logger_first_start_pad():
+    # S6K-08: T3b, T5 open the logger 4 s before the plant: no Pi frame, no J/I before #run_start by design
+    win = (10e6, 20e6)
+    t = np.arange(14e6, 21.5e6, 1000.0)
+    J = [dict(t_rx=x) for x in np.arange(14.1e6, 21.2e6, 10000.0)]
+    assert 'không phủ' in dec.pad_check(win, t, J, [])                         # a plant-first run: missing start
+    assert dec.pad_check(win, t, J, [], logger_first=True) == ''
+    late = np.arange(21.5e6, 22e6, 1000.0)                                    # first frame 11.5 s after #run_start
+    assert '> 10 s' in dec.pad_check((10e6, 21e6), late, [dict(t_rx=21.6e6), dict(t_rx=22.1e6)], [], logger_first=True)
+    short = np.arange(14e6, 20.5e6, 1000.0)                                   # the end pad is still asked
+    assert 'frame Pi' in dec.pad_check(win, short, J, [], logger_first=True)

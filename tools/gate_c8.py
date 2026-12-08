@@ -64,6 +64,10 @@ from o1_tasks import FIG8                                               # noqa: 
 FORMAT = 'gate_c8_v2'
 OLD_FORMATS = ('gate_c8_v1',)
 MASKABLE = ('g2', 'g3', 'g5')           # O1 3.9 rule 2b: G1, G4 always take the three branches
+SO_DO_SAN = ('g2', 'g3', 'g4', 'g5')   # L197 (Liam 04/12 at CODE local_fcc9a7cb, "duyet ca 5"): on the floor every
+# figure-8 condition G2-G5 is decided by its measured value q (rule 2b steps 1-5), G1 keeps its rule; the bounds U are
+# reported only. The C8 gate file (locked) keeps MASKABLE for its own blocks (Uhat, thresholds, per_level.so_do).
+SO_DO_OK = SO_DO_SAN                    # the conditions a run gate may decide by q (apply_so_do, check_so_do)
 NHANH_SO_DO = 'so_do'                   # the branch of a masked condition: decided by q (CODE 23/11, Liam)
 GATE_VERSION_SO_DO = 'gate_v3.4'        # a run gate with the so_do conditions of its level (o1_gate.py is in the
 # S04 SIM_SOURCES lock, fwsim/s04_ga.py, so the branch is applied here on its gate_v3.2 / v3.3 dict)
@@ -673,6 +677,34 @@ def so_do_state(q_common, q_union, n_undef_union, threshold: float) -> str:
     return 'dat'
 
 
+def aggregate_q(q_k, lo_k, hi_k, threshold: float, undef=None) -> dict:
+    """One condition over the camera frames of a domain, O1 v11.49 3.9 rule 2b step 1 (Liam 04/12 at THESIS "Duyệt,
+    áp"; at CODE local_b9366f4d "Sửa code đi"; L197: U reported only): a frame is DEFINED when its q_k is finite;
+    lo_k, hi_k not finite are reported and do not make the frame undefined. o1_gate.aggregate (S04 SIM_SOURCES lock,
+    not changed) counts a frame undefined unless q, lo, hi are all finite; here n_undef counts the frames whose q is
+    not finite. So that the three-branch state (kept as state_ba_nhanh, reported) stays what it was, hi is NaN when a
+    defined frame has a bound not finite (cond_state then gives chua_ket_luan where the old n_undef gave it; lo and
+    its khong_dat are unchanged). q, lo, ratio: as o1_gate.aggregate (q keeps the q of every frame as a diagnostic).
+    undef: frames made undefined by a measurement decision whatever their q (the D2 mask, c8b_mat_na_d2), or None."""
+    out = o1_gate.aggregate(q_k, lo_k, hi_k, threshold)
+    q, lo, hi = (np.asarray(x, dtype=float).ravel() for x in (q_k, lo_k, hi_k))
+    fq = np.isfinite(q)
+    if undef is not None:
+        fq = fq & ~np.asarray(undef, bool).ravel()
+    out['n_undef'] = int(np.count_nonzero(~fq))
+    if np.any(fq & ~(np.isfinite(lo) & np.isfinite(hi))):
+        out['hi'] = float('nan')
+    out['state'] = o1_gate.cond_state(out['lo'], out['hi'], out['n_undef'], threshold)
+    return out
+
+
+def q_defined_max(q_k, mask) -> float:
+    """The largest q_k over the DEFINED frames of mask (q_k finite; O1 v11.49 rule 2b step 1), NaN when none."""
+    q = np.asarray(q_k, dtype=float)
+    ok = np.asarray(mask, bool) & np.isfinite(q)
+    return float(q[ok].max()) if ok.any() else float('nan')
+
+
 # Two node distances to the middle of the grid within TIE_S are equal (SD1-2). Basis of 1 ns: the offsets are those
 # of c8b_gio.nodes, a linspace of k + 1 nodes over [c - h, c + h] with k = ceil(2h / STEP_S), STEP_S = 1 ms. Their
 # distances to the middle c are |i - k/2| * s with s = 2h / k, so two distances that are not equal differ by a whole
@@ -727,8 +759,13 @@ def check_q_so_do(x, b: dict, w: str, grid: bool) -> dict:
     on a grid the block holds the maxima over the nodes and q_so_do the middle node's, so this is checked per node)."""
     if not isinstance(x, dict) or set(x) != set(SO_DO_KEYS):
         raise GateFileError(f'{w}.q_so_do {x!r}: an object {{nut, q, q_chung}} (SD1-3)')
-    if not ((type(x['nut']) is int) if grid else (x['nut'] is None)):     # SD1-3: null, nothing else, without a grid
-        raise GateFileError(f'{w}.q_so_do.nut {x["nut"]!r}: a node index on a C8b grid, null without one')
+    # SD1-3: null, nothing else, without a grid. On a grid a node index, or null with q, q_chung null when no node is
+    # scored (c8b_luoi.combine: nut_giua None; L197 04/12: so_do at every floor figure-8 level brought this case to
+    # every lost grid; the caller checks that no node is scored)
+    no_node = grid and x['nut'] is None and x.get('q') is None and x.get('q_chung') is None
+    if not (((type(x['nut']) is int) or no_node) if grid else (x['nut'] is None)):
+        raise GateFileError(f'{w}.q_so_do.nut {x["nut"]!r}: a node index on a C8b grid (null with q, q_chung null '
+                            'when no node is scored), null without one')
     for k in ('q', 'q_chung'):
         if x[k] is not None and not _fin(x[k]):
             raise GateFileError(f'{w}.q_so_do.{k} {x[k]!r}: null or a finite number')
@@ -763,9 +800,9 @@ def apply_so_do(gate: dict, so_do: Iterable[str], level: str, gate_file_sha256: 
     the middle node); missing: q_so_do_default. level, gate_file_sha256: the task and the C8 gate file (or the J
     source) giving so_do; written even when so_do is empty."""
     sd = list(so_do)
-    if len(set(sd)) != len(sd) or set(sd) - set(MASKABLE):
-        raise GateFileError(f'so_do {sd!r}: distinct conditions of {MASKABLE}')
-    sd = [c for c in MASKABLE if c in set(sd)]
+    if len(set(sd)) != len(sd) or set(sd) - set(SO_DO_OK):
+        raise GateFileError(f'so_do {sd!r}: distinct conditions of {SO_DO_OK}')
+    sd = [c for c in SO_DO_OK if c in set(sd)]
     if gate.get('version') not in (o1_gate.GATE_VERSION, o1_gate.GATE_VERSION_V1133):
         raise GateFileError(f'gate version {gate.get("version")!r}: so_do is applied to a {o1_gate.GATE_VERSION} or '
                             f'{o1_gate.GATE_VERSION_V1133} gate')
@@ -930,9 +967,9 @@ def _chain_entry(x, w: str) -> dict:
 def count_chain(chain: list, hong_theo_liam: bool = False, sau_hong_theo_liam: bool = False
                 ) -> Tuple[str, Dict[str, int]]:
     """The reruns cap of one C8 cell (J v6 section 5, O1 3.5 line 342, M2 in force): two counters in chain order,
-    never reset: time check (a lost run whose time file says dem_truot_kiem_gio: a slip, not lost by a boot unless
-    the locked check slipped on the whole window before the boot; CODE_C8B design v7 7a, counted by the field, not
-    inferred) and reference window (cua_so_tham_chieu without thao_tac). The fourth of a kind closes the cell (dong_tran) and must
+    never reset: time check (a lost run whose time file says dem_truot_kiem_gio: a slip, never on a run with an
+    operation, a boot included (P-A, Liam 29/11); the field is checked against the run recomputed from its capture,
+    _m2) and reference window (cua_so_tham_chieu without thao_tac). The fourth of a kind closes the cell (dong_tran) and must
     be the last run; otherwise the last run must not be lost (co_luot). GateFileError when neither.
     hong_theo_liam (Liam 22/11, C8 contract section 3 (a): PID F08-1, F08-2 of session 2 recorded lost, not saved):
     the cell's last run is lost to the measurement (he_do, no operation) and Liam's recorded choice keeps it so, not
@@ -1381,6 +1418,12 @@ def _range(x, what: str) -> Tuple[float, float]:
     return lo, hi
 
 
+def car_pose_trong_mien(cp: dict, domain: dict) -> bool:
+    """Check a normalized v2 pose against the C8 camera domain, including both endpoints."""
+    return (all(cp[k] == domain[k] for k in ('side_m', 'phien_ban'))
+            and all(domain[k][0] <= cp[k] <= domain[k][1] for k in ('h_m', 'kappa')))
+
+
 def _check_camera(d: dict) -> dict:
     cam = d['camera']
     w = 'camera.c8b'
@@ -1409,10 +1452,9 @@ def _check_camera(d: dict) -> dict:
     if mc['trang_thai'] != 'dat':
         raise GateFileError(f'{w}.mien_car_pose.trang_thai {mc["trang_thai"]!r}: dat needed (the C8b lock could not '
                             f'state the camera domain: {mc["ly_do"]!r}); C8 is not locked')
-    hl, hh = _range(mc['h_m'], f'{w}.mien_car_pose.h_m')
-    kl, kh = _range(mc['kappa'], f'{w}.mien_car_pose.kappa')
-    if mc['side_m'] != cp['side_m'] or mc['phien_ban'] != cp['phien_ban'] or not hl <= cp['h_m'] <= hh \
-            or not kl <= cp['kappa'] <= kh:
+    _range(mc['h_m'], f'{w}.mien_car_pose.h_m')
+    _range(mc['kappa'], f'{w}.mien_car_pose.kappa')
+    if not car_pose_trong_mien(cp, mc):
         raise GateFileError(f'{w}.moc_dich.nguon.car_pose: outside mien_car_pose (side_m, phien_ban equal; h_m, kappa '
                             'in their ranges)')
     eh = _obj(c8b['eps_H'], ('mm', 'huong_deg'), f'{w}.eps_H')
@@ -1637,28 +1679,39 @@ def _time_file(goc: str, ref: dict, w: str, cell: dict) -> Tuple[dict, str, list
     return fg, logs[0]['file'], sorted(tt)
 
 
-def _m2(fg: dict, ops: list, w: str) -> None:
-    """GC6-2 (round 3): the slip counter of a time file recomputed from the operations of the run (score.json, CODE
-    19/11) by the rule of CODE_C8B design v7 7a (J v6 section 5 M2, J5-9): a slip counts unless the run is lost to an
-    operation, except a boot whose locked check ran on its whole window before the boot and slipped there."""
+def _m2(fg, ops, w, *, root=None, log_path=None, score=None):
+    """M2 (Liam 29/11, direction (i) + P-A; plan 03_CODE/docs/2026-11-29_Ke_hoach_sua_X3_M2_huong_i_v1.md): a time
+    file that reports a slip of the D1 check or a count is recomputed from the run's own capture (log_path, the log of
+    thu_tu_clip.csv, with its .events.txt and .raw.jsonl), its frames and its task (c8b_gio.kiem_lai_luot, no lock:
+    M2R-9) and must agree with the result (doi_chieu, M2R-2); the operations of score.json (ops) must be those of the
+    capture (M2R-3), the frames of score.json (score, frames_sha256) those of the time file (X3V3-3). A run with an
+    operation never counts (P-A). A time file reporting neither a slip nor a count is
+    not recomputed here (limit). Scope (Liam 29/11): the counter guards against a wrong file and tool faults
+    (a thesis tool run by its author)."""
     k1 = fg['kiem_gio_d1']
-    tb = k1['truoc_boot']
-    co = 'boot' in ops
-    if tb.get('co_boot') is not co:
-        raise GateFileError(f'{w}: truoc_boot.co_boot {tb.get("co_boot")!r}, the operations of the run {ops} say '
-                            f'{co} (GC6-2)')
-    cw = fg.get('cua_so_ghep_log_s')
-    if tb.get('du_cua_so') is True and not (co and _isnum(tb.get('t_boot_log_s')) and isinstance(cw, list)
-                                           and len(cw) == 2 and all(_isnum(v) for v in cw)
-                                           and cw[1] < tb['t_boot_log_s']):
-        raise GateFileError(f'{w}: truoc_boot.du_cua_so true without a boot time in the log (t_boot_log_s): the window '
-                            'before the boot cannot be told (c8b_gio f11; GC6-2)')
-    want = k1.get('trang_thai') == 'truot' and (not ops or (co and tb.get('du_cua_so') is True
-                                                           and tb.get('trang_thai') == 'truot'))
-    if fg.get('dem_truot_kiem_gio') is not want:
-        raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}; from kiem_gio_d1 '
-                            f'{k1.get("trang_thai")!r}, the operations {ops} and truoc_boot it is {want} (M2, J5-9; '
-                            'GC6-2)')
+    if not isinstance(fg.get('dem_truot_kiem_gio'), bool):
+        raise GateFileError(f'{w}: dem_truot_kiem_gio {fg.get("dem_truot_kiem_gio")!r}: true / false (F11, M2)')
+    startup = (fg.get('khoi_dong') or {}).get('ket_qua') if isinstance(fg.get('khoi_dong'), dict) else None
+    if k1.get('trang_thai') != 'truot' and fg['dem_truot_kiem_gio'] is not True and startup != 'khong_nhat_quan':
+        return                     # X3V5-2: a start-up mismatch (an older writer kept it dat / false) is recomputed
+    if root is None or log_path is None:
+        raise GateFileError(f'{w}: M2 needs the run capture for a time file with a D1 slip')
+    import c8b_gio as gio
+    try:
+        kho = _Kho(root)
+
+        def find_input(digest):
+            ref = kho.by(digest, w)
+            return os.path.join(root, kho.ref(ref['duong_dan'])['duong_dan'])
+
+        frames_sha = (score.get('frames_sha256') or '') if isinstance(score, dict) else None   # X3V5-3: required
+        res = gio.kiem_lai_luot(fg, log_path, root, find_input, score_frames_sha=frames_sha)
+        gio.doi_chieu(fg, res)
+        if res['thao_tac'] != sorted(set(ops)):
+            raise GateFileError(f'{w}: score.json states the operations {sorted(set(ops))}, the capture gives '
+                                f'{res["thao_tac"]} (M2R-3)')
+    except (gio.GioError, gio.cu.InputError, OSError, ValueError, KeyError, IndexError, TypeError, csv.Error) as exc:
+        raise GateFileError(f'{w}: M2: {exc}') from exc
 
 
 def _scoring_file(goc: str, ref: dict, w: str, cell: dict, gio_ref: Optional[dict], clip: str) -> dict:
@@ -1846,9 +1899,9 @@ def _grid_outcome(fc: dict, nodes: list, w: str) -> None:
                             '(CODE, Liam "duyệt bảng luật mới"); the grid is scored again with so_do')
     st, sd = fc.get('states'), fc.get('so_do')
     if not isinstance(st, dict) or any(st.get(c) not in GRID_STATES for c in o1_gate.CONDS) \
-            or not isinstance(sd, list) or any(c not in MASKABLE for c in sd):
+            or not isinstance(sd, list) or any(c not in SO_DO_OK for c in sd):
         raise GateFileError(f'{w}: luoi.json states {{g1..g5: dat / khong_dat / chua_ket_luan}}, so_do of '
-                            f'{MASKABLE} (GC9-5)')
+                            f'{SO_DO_OK} (GC9-5)')
     ds = [st[c] for c in o1_gate.CONDS]
     if fc.get('fail_cause') == 'vi_pham_truoc_loi_he_do':
         want = 'khong_dat' if nodes and all(s.get('outcome') == 'khong_dat' for s in nodes) else None
@@ -2452,7 +2505,8 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt != tops:
                     raise GateFileError(f'{w}: the time file states the operations {tt}, score.json {tops} (score.json '
                                         'wins: the time file was made from another list; GC6-2)')
-                _m2(fg, tops, f'{w}: file_gio')
+                _m2(fg, tops, f'{w}: file_gio', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']),
+                    score=sj)
             # GC6-1 (rounds 3, 4): the log itself, hashed, named as thu_tu_clip.csv names the log of the clip, also on a
             # lost run without a time file
             lp = os.path.basename((row.get('log_pi') or '').strip().replace('\\', '/'))
@@ -2506,7 +2560,7 @@ def _check_runs_nguon(d: dict, goc: str) -> Tuple[Dict[str, list], Dict[str, dt.
                 if tt1 != tops or fg1['thao_tac_nguon']['sha256'] not in allowed:
                     raise GateFileError(f'{w}: the second time file states the operations {tt1} from another '
                                         f'source; the run has {tops} (GC6-2)')
-                _m2(fg1, tops, f'{w}: file_gio_h1')
+                _m2(fg1, tops, f'{w}: file_gio_h1', root=goc, log_path=os.path.join(goc, x['file_log']['duong_dan']))
             src = set()
             thieu = False
             for (fcx, ndx, _), fgx, ix in zip(scorings, (fg, fg1), idxs):
@@ -3460,11 +3514,11 @@ def check_nguon(d: dict, goc: str) -> dict:
 # ── reader ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def check_so_do(so_do: Iterable[str]) -> Tuple[str, ...]:
-    """so_do as distinct conditions of MASKABLE, in MASKABLE order."""
+    """so_do as distinct conditions of SO_DO_OK, in SO_DO_OK order (L197: G4 too)."""
     sd = list(so_do)
-    if len(set(sd)) != len(sd) or set(sd) - set(MASKABLE):
-        raise GateFileError(f'so_do {sd!r}: distinct conditions of {MASKABLE}')
-    return tuple(c for c in MASKABLE if c in set(sd))
+    if len(set(sd)) != len(sd) or set(sd) - set(SO_DO_OK):
+        raise GateFileError(f'so_do {sd!r}: distinct conditions of {SO_DO_OK}')
+    return tuple(c for c in SO_DO_OK if c in set(sd))
 
 
 def mask_applies(platform: str, stage: str, campaign: str) -> bool:
@@ -3500,7 +3554,11 @@ class GateC8:
             # the mask, also when F08 is no gate level (J section 4: a dropped level still runs its check); decided by
             # q since 23/11 (CODE, Liam "duyệt bảng luật mới")
             sd.add('g5')
-        return tuple(c for c in MASKABLE if c in sd)
+        if platform == 'HW' and (level in self.data['dieu_2b']['per_level'] or level == G5_F08):
+            # L197 (Liam 04/12, "duyet ca 5"): a floor run of the figure 8 decides G2-G5 by q, whatever the Uhat of
+            # the locked C8 gate file; HIL (U = 0) and the K tasks keep the list of the gate file (none for K)
+            sd = set(SO_DO_SAN)
+        return tuple(c for c in SO_DO_OK if c in sd)
 
 
 def _finite(x, what: str, lo: float, strict: bool = False) -> float:

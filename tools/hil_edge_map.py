@@ -153,7 +153,13 @@ COARSE, FINE = 0.25, 0.01        # steps (PWM side)
 # on 16702ff) changes only logger.c / logger.h (the #gain line gets boot) and a comment in us_state.h; src/main.c and
 # src/encoder/ are those of 16702ff (AGV git diff 16702ff 5bde4c5; a test checks when the AGV repo is there). Liam
 # 15/11 CODE_RS4 local_3b1a170b "Thêm 5bde4c5, Codex riêng (Recommended)".
-FW_COUNTS_AT_TICK = ('16702ff0e688', '5bde4c55bf3a')
+# AGV diff 5bde4c5..1882010 changes only src/controller/gain_set.c (gain limits, L142).
+# Its src/main.c and src/encoder/ still match 16702ff.
+# 58b08be: campaign binary (CODE 29/11; X5). f8bd538: campaign binary since 03/12 (L187, L194), AGV diff 58b08be..f8bd538
+# changes only src/controller/gain_set.c (range table of the merged plant with floor load); its src/main.c and
+# src/encoder/ still match 16702ff (checked 03/12; test_fw_counts_at_tick_keep_the_count_read_path). 58b08be stays: logs
+# of 03/12 used it. dc993cf (bang_v6) left out: never flashed, no log.
+FW_COUNTS_AT_TICK = ('16702ff0e688', '5bde4c55bf3a', '18820107799e', '58b08be22e7c', 'f8bd5383a55b')
 FW_COUNTS_BASE = '16702ff0e688'         # the firmware L98 was checked on; the others keep its count read path
 LOG_CNT_INVALID = -2 ** 31       # AGV main.c LOG_CNT_INVALID (INT32_MIN): line dropped
 J_READ_US = 50.0                 # AGV main.c LOG_CNT_WIN_US (a test checks)

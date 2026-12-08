@@ -58,9 +58,17 @@ void     S06Load_SetIdleCal(uint32_t n_pass, uint32_t cycles);
  * S06Load_PrintNext() prints one line of that window per call (header first,
  * then one line per handler with n > 0, same lines as before) and returns 0
  * when none is left, so the main loop prints one line per pass. */
-void     S06Load_Snapshot(void);
+void     S06Load_Snapshot(uint32_t lk, uint32_t up_ms);
 int      S06Load_PrintNext(void);
+/* Main loop, every pass (T10U-R6-2, R6-3; Liam 15/11 'Sua du + vong 7'): takes
+ * the window (S06Load_Snapshot) and returns 1 when it is S06_WIN_MS old and
+ * the previous block is printed (printing == 0); else 0. lk = link-up count
+ * since boot, up_ms = tick of the first frame of the current (or last) link
+ * period (0 before the first), both printed in the header (round 7). Windows
+ * tile and are >= S06_WIN_MS. */
+#define  S06_WIN_MS 10000u
+int      S06Load_PollSnapshot(uint32_t lk, uint32_t up_ms, int printing);
 /* Snapshot + every line at once (PC test) */
-void     S06Load_Report(void);
+void     S06Load_Report(uint32_t lk, uint32_t up_ms);
 
 #endif /* S06_LOAD_H */

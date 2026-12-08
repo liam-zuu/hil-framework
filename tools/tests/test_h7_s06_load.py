@@ -20,7 +20,10 @@ CHECKS = ['outer_exclusive', 'middle_exclusive', 'inner_exclusive', 'sibling_exc
           'idle_counted', 'report_restores_primask',
           # 08/11 (L51): one T10 line per call
           'print_next_idle', 'snapshot_restarts_window', 'print_next_lines', 'print_next_done',
-          'print_keeps_next_window', 'print_next_one_handler', 'snapshot_restores_primask']
+          'print_keeps_next_window', 'print_next_one_handler', 'snapshot_restores_primask',
+          # T10U-R6-2 (Liam 15/11, CODE_S06 'Sua du + vong 7'): main-loop poll
+          'poll_waits_print', 'poll_takes_due', 'poll_not_twice', 'poll_not_early', 'poll_takes_at_10000',
+          'poll_restores_primask']
 
 
 @pytest.fixture(scope='module')
@@ -52,3 +55,44 @@ def test_check(result, name):
 def test_exit_code(result):
     code, _, out = result
     assert code == 0, out
+
+
+def test_t10_header_window_number_and_start(result):
+    """T10U-R3-1 (Liam 15/11, CODE_S06 'H7 in so cua so + vong 6'): every 'T10:' header ends with wn (window
+    number since boot) and t0_ms (HAL tick at the window start): Report at 10 s, snapshots at 20 s, 30 s."""
+    import re
+    _, _, out = result
+    heads = [ln for ln in out.splitlines() if ln.startswith('T10:')]
+    got = [tuple(int(x) for x in re.search(r' wn=(\d+) t0_ms=(\d+) lk=\d+ up_ms=\d+\s*$', h).groups())
+           for h in heads]
+    assert got[:3] == [(1, 0), (2, 10000), (3, 20000)], heads
+    assert all(re.match(r'T10: win_ms=\d+ isr_us=\d+ idle_pass=\d+ idle_us_est=\d+ cal=\d+/\d+ ovh_cyc=\d+ ', h)
+               for h in heads)                                         # older parsers still match the prefix
+
+
+def test_t10_poll_window_tiles_and_link_count(result):
+    """T10U-R6-2, R6-3 (Codex round 6; Liam 15/11, CODE_S06 'Sua du + vong 7'): with the tick advancing 1 ms per read,
+    the polled windows are >= 10 000 ms, each starts where the previous one ended, and the header ends with
+    lk = the link-up count passed in (fails on 60c69df: no S06Load_PollSnapshot, no lk)."""
+    import re
+    _, _, out = result
+    rx = re.compile(r'T10: win_ms=(\d+) .* wn=(\d+) t0_ms=(\d+) lk=(\d+) up_ms=(\d+)\s*$')
+    got = [tuple(int(x) for x in rx.search(ln).groups()) for ln in out.splitlines() if ln.startswith('T10:')]
+    assert [g[3] for g in got] == [0, 0, 0, 7, 8], got
+    assert got[3:] == [(10006, 4, 30000, 7, 12345), (10001, 5, 40006, 8, 45678)], got
+    for p, q in zip(got[2:], got[3:]):
+        assert q[2] == p[2] + p[0]                                       # windows tile
+    assert all(g[0] >= 10000 for g in got[1:])
+
+
+def test_link_period_line_and_poll_pass_up_tick():
+    """Round 7 (Liam 15/11, CODE_S06 'Sua hep + vong 8'): main.c is not built by the PC sim, so its source is checked:
+    the 'Link period' line ends with ' up_ms=' printed from _up_first_ms (the tick of 'SPI link up at t='), and the
+    T10 poll gets the same tick (fails on 344f21f)."""
+    import re
+    src = open(os.path.join(H7, 'Core', 'Src', 'main.c'), encoding='utf-8').read()
+    m = re.search(r'printf\("Link period: [^"]*\(Pi: %lu ms at 1 kHz\) up_ms=%lu\\r\\n",(.*?)\);', src, re.S)
+    assert m, 'Link period printf without up_ms'
+    assert m.group(1).rstrip().endswith('(unsigned long)_up_first_ms')
+    assert 'S06Load_PollSnapshot(_n_link_up, _up_first_ms, _t10_pend)' in src
+    assert re.search(r'printf\("SPI link up at t=%lu ms\\r\\n", \(unsigned long\)_up_first_ms\);', src)

@@ -72,6 +72,15 @@ static bool time_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
  * fresh again (signed difference in time_ge). */
 #define STALE_LATCH_US 0x80000000u
 
+/* Report period the chip really keeps for a requested interval: its own
+ * clock runs off by rate_ppm, so the reports drift against the host clock
+ * the way the BNO085 on the car does. */
+static uint32_t chip_period(const bno_emu_t *e, uint32_t interval)
+{
+    int64_t p = (int64_t)interval + ((int64_t)interval * e->cfg.rate_ppm) / 1000000;
+    return (p < 1) ? 1u : (uint32_t)p;
+}
+
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v)
 {
@@ -322,7 +331,16 @@ static void handle_control(bno_emu_t *e, const uint8_t *p, uint16_t n, uint32_t 
             uint32_t interval = get32(p + c + 5);
             if (idx >= 0 && e->period_us[idx] != interval) {   /* same period: keep cadence */
                 e->period_us[idx] = interval;
-                e->next_due_us[idx] = now_us + interval;
+                e->next_due_us[idx] = now_us + chip_period(e, interval);
+                /* The chip runs every sensor of one rate on one schedule and
+                 * sends their reports in one packet (car log: gyro and game RV
+                 * arrive together); join a sensor already enabled at this rate. */
+                for (unsigned j = 0; interval != 0u && j < BNO_EMU_N_SENSORS; j++) {
+                    if ((int)j != idx && e->period_us[j] == interval) {
+                        e->next_due_us[idx] = e->next_due_us[j];
+                        break;
+                    }
+                }
                 if (interval == 0u) e->pend[idx] = false;      /* disabled: its waiting report goes (BNOW-R1-1) */
             }
             send_feature_resp(e, p[c + 1], p + c);
@@ -386,6 +404,9 @@ void bno_emu_default_cfg(bno_emu_cfg_t *cfg)
     cfg->stale_periods       = 3u;       /* G0 v1 §3.2 */
     cfg->accel_range         = 8.0f * 9.80665f;      /* +-8 g, to check against the datasheet */
     cfg->gyro_range          = 2000.0f * 3.14159265f / 180.0f;   /* +-2000 deg/s */
+    /* BNO085 on the car: 50 ms requested, 49.887-49.889 ms kept (gyro_n slope
+     * on the ESP32 clock, 7 logs S05 A-PID/A-LADRC buoi 1, 05/12/2026) */
+    cfg->rate_ppm            = -2240;    /* 50 000 us -> 49 888 us */
 }
 
 void bno_emu_init(bno_emu_t *e, const bno_emu_cfg_t *cfg, uint32_t now_us)
@@ -444,11 +465,12 @@ void bno_emu_poll(bno_emu_t *e, uint32_t now_us)
         if (p == 0u) continue;
         if (pmin == 0u || p < pmin) pmin = p;
         if (time_ge(now_us, e->next_due_us[i])) {
+            uint32_t pc = chip_period(e, p);
             due[i] = true;
             any_due = true;
-            e->next_due_us[i] += p;
+            e->next_due_us[i] += pc;
             if (time_ge(now_us, e->next_due_us[i])) {   /* more than one period behind */
-                e->next_due_us[i] = now_us + p;
+                e->next_due_us[i] = now_us + pc;
                 e->st.late_resyncs++;
             }
         }

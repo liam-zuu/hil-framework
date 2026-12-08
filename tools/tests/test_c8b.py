@@ -221,6 +221,46 @@ def test_negative_age_has_no_limit(tmp_path, age):
     assert out['ok'] and out['kiem']['n_age_neg'] >= 1 and out['kiem']['age_min_ms'] == pytest.approx(float(age))
 
 
+def test_bk7_cd_ranges_only_report_and_startup_uses_c15_allowances(tmp_path, base_run):
+    fp, lp = base_run[1:3]
+    gio = tmp_path / 'campaign.json'
+    assert G.main(['--frames', fp, '--esp32', lp, '--task', 'O1-F05', '--out', str(gio)]) == 0
+    out = json.loads(gio.read_text(encoding='utf-8'))
+    assert out['khoi_dong']['e_p_m'] == pytest.approx(0.005)
+    assert out['khoi_dong']['e_psi_deg'] == pytest.approx(0.5)
+    assert all(math.isfinite(out[k]) for k in ('width_s', 'gyro_minus_rv_s'))
+    assert out['kiem_gio_d1']['trong_dai_c8'] is None
+    assert out['ok'] and out['kiem_gio_d1']['trang_thai'] == 'dat'
+    assert not out['dem_truot_kiem_gio']
+
+
+@pytest.mark.parametrize('lock_task', ['O1-F05', 'O1-F08'], ids=['outside-both-ranges', 'missing-level'])
+def test_x3cd_6_diagnostic_lock(tmp_path, base_run, lock_task):
+    fp, lp = base_run[1:3]
+    dai = {lock_task: dict(width_s=[8, 9], gyro_minus_rv_s=[8, 9])}
+    lock = dict(U_p_m=0.2, U_psi_deg=4, dai=dai)
+    path = tmp_path / 'khoa.json'
+    path.write_text(json.dumps(lock), encoding='utf-8')
+    gio = tmp_path / 'diagnostic.json'
+    assert G.main(['--frames', fp, '--esp32', lp, '--task', 'O1-F05', '--out', str(gio), '--khoa', str(path)]) == 0
+    out = json.loads(gio.read_text(encoding='utf-8'))
+    d1 = out['kiem_gio_d1']
+    decision = out['ket_luan'], d1['trang_thai'], out['dem_truot_kiem_gio']
+    if lock_task == 'O1-F05':
+        assert decision == ('hong_he_do', 'truot', True)
+        assert d1['trong_dai_c8'] is False
+        for field in ('width_s', 'gyro_minus_rv_s'):
+            assert out['kiem'][f'{field}_in_c8_range'] is False
+            assert any(reason.startswith(field) for reason in d1['ly_do'])
+    else:
+        assert decision == ('chua_ket_luan', 'khong_kiem', False)
+        assert d1['trong_dai_c8'] is None
+        assert out['ly_do_chua'] and not d1['ly_do']
+    assert out['ok'] is False
+    assert out['khoi_dong']['e_p_m'] == pytest.approx(2 * lock['U_p_m'])
+    assert out['khoi_dong']['e_psi_deg'] == pytest.approx(2 * lock['U_psi_deg'])
+
+
 def test_f11_blocks_on_a_good_run(tmp_path):
     fp, lp = make_run(str(tmp_path))
     out, _, _ = G.analyse(fp, lp, 'O1-F05')
@@ -250,9 +290,10 @@ def _f11_case(st_fail, t_boot, cw_end, tt=()):
 
 @pytest.mark.parametrize('fail,t_boot,cw_end,dem,truoc', [
     (True, None, 10.0, True, None),               # failed, no boot: counts
-    (True, 12.0, 10.0, True, 'truot'),            # failed on rows all before the boot (whole window before): counts
-    (True, 8.0, 10.0, False, 'khong_kiem'),       # the window reaches past the boot: not independent, not counted
-    (False, 12.0, 10.0, False, 'dat'),
+    # P-A (Liam 29/11, X3 M2 direction (i); J5-9 dropped): a boot run never counts, no pre-boot result is kept
+    (True, 12.0, 10.0, False, None),              # failed on rows all before the boot: not counted any more
+    (True, 8.0, 10.0, False, None),
+    (False, 12.0, 10.0, False, None),
 ])
 def test_m2_boot_and_the_clock_check_count(fail, t_boot, cw_end, dem, truoc):
     # the boot comes from the scorer's thao_tac (one source, CODE 19/11); t_boot_log_s is its time in the log
@@ -289,10 +330,10 @@ def test_m2_reset_n_is_not_a_boot(tmp_path):
 
 
 def test_m2_boot_from_the_score_without_its_time_not_counted():
-    # a boot told by the scorer, its time not in the log rows (one boot per file): not independent evidence (J5-9)
+    # a boot told by the scorer: never counted (P-A, Liam 29/11), no boot time, no pre-boot result
     r = _f11_case(True, None, 10.0, ('boot',))
     tb = r['kiem_gio_d1']['truoc_boot']
-    assert tb['co_boot'] and not tb['du_cua_so'] and tb['trang_thai'] == 'khong_kiem' and 'ly_do' in tb
+    assert tb['co_boot'] and not tb['du_cua_so'] and tb['trang_thai'] is None and 'P-A' in tb['ly_do']
     assert r['dem_truot_kiem_gio'] is False
 
 
@@ -331,7 +372,8 @@ def test_cli_operator_kinds_from_the_score(tmp_path, base_run):
 def test_f11_missing_c8_range_is_not_checked(tmp_path):
     fp, lp = make_run(str(tmp_path))
     out, _, _ = G.analyse(fp, lp, 'O1-F05', khoa=dict(dai={}))
-    assert out['kiem_gio_d1']['trong_dai_c8'] is None and out['kiem_gio_d1']['trang_thai'] == 'khong_kiem'
+    assert out['ket_luan'] == 'chua_ket_luan' and out['kiem_gio_d1']['trong_dai_c8'] is None
+    assert out['kiem_gio_d1']['trang_thai'] == 'khong_kiem'
 
 
 def test_repeated_log_seq_refused(tmp_path):
@@ -347,10 +389,11 @@ def test_c8_range_check(tmp_path, base_run):
     w = out['width_s']
     khoa = dict(dai={'O1-F05': dict(width_s=[w + 0.002, w + 0.004], gyro_minus_rv_s=[-1, 1])})
     out2, _, _ = G.analyse(base_run[1], base_run[2], 'O1-F05', khoa)
-    assert out2['ket_luan'] == 'hong_he_do' and any('C8 range' in x for x in out2['ly_do_hong'])
+    assert not out2['ok'] and not out2['kiem']['width_s_in_c8_range'] and out2['kiem']['gyro_minus_rv_s_in_c8_range']
+    assert out2['kiem_gio_d1']['trang_thai'] == 'truot' and out2['kiem_gio_d1']['trong_dai_c8'] is False
     khoa['dai']['O1-F05']['width_s'] = [w - 0.001, w + 0.001]
     out3, _, _ = G.analyse(base_run[1], base_run[2], 'O1-F05', khoa)
-    assert out3['ok']
+    assert out3['ok'] and out3['kiem_gio_d1']['trong_dai_c8'] is True
 
 
 def _startup_inputs(fp, lp):

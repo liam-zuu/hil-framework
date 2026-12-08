@@ -4,10 +4,8 @@
 Design: 03_CODE/docs/2026-11-15_Thiet_ke_CODE_C13_v1.md (sections 1-4, 10; approved by Liam 15/11, CODE_C13 local_8feba1cc:
 "Ghim high", "Mỗi file một dòng", "Duyệt, code sau C8", "Duyệt, sửa luôn STRA_A"; code now: Liam 16/11, CODE_C13
 local_0fc6525a "giờ làm cái này trước đi"). S05 §2.1, §2.5, §2.6 rule 5. Codex Sol round 1 (01a1e3b7) SA-1..SA-23,
-Liam 16/11 "sửa hết + vòng 2". S03 v8.4 / S05 v3.41 (CODE_FEAS 17/11, Liam "Code + Codex 2 vòng"; design
-03_CODE/docs/2026-11-17_Thiet_ke_S03_v84_kiem_ngoai_mien_v1.md section 3): mien takes the original grid up to b (the
-extension points luoi noi are not in the A domain) and needs kiem_ngoai_mien.csv 'đã kiểm đủ' for both controllers
-with no point 'cờ'.
+Liam 16/11 "sửa hết + vòng 2". Under S03 v8.8 §11 item 7(d) and S05 v3.51 §2.5, mien writes the campaign's
+firmware send bounds to mien_A.csv and reports the public out-of-range check in mien_A.json.
 
   python tools/chep_luot_A.py luot   --run-uid S:I --tuning-log F --freeze F --esp32 F --score F --rows F
                                      --frames F --track F [--segments F] [--ghi-chu-file F | --ghi-chu TEXT] [--thay]
@@ -15,7 +13,7 @@ with no point 'cờ'.
                                      [--tuning-log F (mien_A)]
   python tools/chep_luot_A.py mien   --s03-run DIR --tuning-log F --out DIR [--thay]
   python tools/chep_luot_A.py ke-khai --out F (--truoc F | --lan-dau) [--nhiem "LUC|FILE|NOI_DUNG"] [--phien ...]
-  python tools/chep_luot_A.py kiem-c13 --spec-commit SHA --ke-khai F --mien-a F
+  python tools/chep_luot_A.py kiem-c13 --spec-commit SHA --khoa-commit SHA --ke-khai F --mien-a F
   python tools/chep_luot_A.py cai-hoi-codex
   python tools/chep_luot_A.py dong-goi --dich DIR --freeze F --ke-khai F [--transcript F ...]
 
@@ -37,12 +35,16 @@ import math
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 
 import yaml
+
+if __package__:
+    from . import gain_table
+else:
+    import gain_table
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 THESIS = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'CLAUDE_THESIS'))   # worktree D:\HIL_WT\x\tools
@@ -67,7 +69,8 @@ SCORE_ESP32_SHA = 'esp32_sha256'        # C8: c7_score.py keys
 SCORE_FRAMES_SHA = 'frames_sha256'
 SCORE_OUTCOME = 'outcome'
 SCORE_VERSION_KEYS = ('version', 'scorer_version', 'gate_version')
-ROWS_NEED = ('e_perp', 'e_theta_lane', 'e_theta_cmd')       # C8: c7_score.py --rows columns
+ROWS_NEED = ('e_perp', 'e_theta_lane_deg', 'e_theta_cmd_deg')   # C8: c7_score.py --rows columns (names of c7_score_v2;
+#   01/12 run-through of CODE_NHACTAM: the pre-C8 names e_theta_lane, e_theta_cmd refused every real rows.csv)
 ROLES = ('log_esp32', 'log_segments', 'score', 'sai_so', 'quy_dao', 'theo_doi', 'ghi_chu')
 ROLE_EXT = dict(log_esp32=('.csv',), log_segments=('.csv',), score=('.json',), sai_so=('.csv',), quy_dao=('.csv',),
                 theo_doi=('.json',), ghi_chu=('.txt', '.md'))                 # SA2-1: format by role
@@ -78,16 +81,11 @@ S03_HISTORY = ('2026-11-10_run02',)     # S05 §3.2: history, never the A domain
 CTRL_MAP = {'PID': 'PID', 'ADRC': 'LADRC'}
 GAINS_S03 = {'PID': {'kp_xy', 'ki_xy', 'kp_wz', 'ki_wz', 'pos_kp', 'pos_ki', 'k_psi'},          # S05 §2.4 (SA-14)
              'ADRC': {'omega_c_xy', 'omega_o_xy', 'omega_c_wz', 'omega_o_wz', 'pos_kp', 'pos_ki', 'k_psi'}}
-OMEGA_O = ('omega_o_xy', 'omega_o_wz')
-OMEGA_O_MAX = 48.0
 DEFAULT_ROWS = ('(default check)', '(default)')
-LUOI = ('log', 'mac_dinh', '0', 'noi')
-LEVEL_COLS = ('a', 'b', 'L_nguon', 'H_nguon')               # S03 v8.3/v8.4 §3.1 (CODE_FEAS); b_n not needed (v8.4)
-# S03 v8.4 §3.1, S05 v3.41 §2.5 (CODE_FEAS 17/11, design 03_CODE/docs/2026-11-17_Thiet_ke_S03_v84_kiem_ngoai_mien_v1.md
-# section 3): the A domain only from a sweep whose out-of-range check is 'đã kiểm đủ' for both controllers, no 'cờ'
+LEVEL_COLS = ('a', 'T', 'L_nguon', 'H_nguon')
 KIEM_FILE = 'kiem_ngoai_mien.csv'
-KIEM_NEED = ('dong', 'controller', 'factor', 'value', 'can', 'can_value', 'ket_qua', 'n_diem_ngoai', 'n_da_kiem',
-             'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co')
+KIEM_COUNTS = ('n_diem_ngoai', 'n_da_kiem', 'n_chua_kiem', 'n_co', 'n_chua_ket_luan', 'n_khong_co')
+KIEM_NEED = ('dong', 'controller', 'factor', 'value', 'can', 'can_value', 'ket_qua') + KIEM_COUNTS
 KIEM_POINT = ('không cờ', 'chưa kết luận', 'cờ')
 KIEM_TOTAL = ('đã kiểm đủ', 'kiểm dở', 'không kiểm')
 S03_PUBLIC = ('sweep.csv', 'levels.csv', KIEM_FILE, 'meta.yaml')     # opened by mien, hashed in mien_A.json
@@ -96,17 +94,23 @@ GAIN_COL = {'kp_xy': 'g_kp_xy', 'ki_xy': 'g_ki_xy', 'kp_wz': 'g_kp_wz', 'ki_wz':
             'omega_c_wz': 'g_wc_wz', 'omega_o_wz': 'g_wo_wz'}
 MIEN_COLS = ['controller_s03', 'controller', 'gain', 'lo', 'hi', 'n_diem', 'co_diem_0', 'nguon_hi']
 RESERVED = ('readme.md', 'mien_a.csv', 'sweep.csv', 'levels.csv', 'luot', 'luot.json')   # SA-3, compared casefold
-# design section 6 (sha256sum 15/11) and the fence results of 14/11 (SA-19, pinned 16/11)
+# design section 6 (sha256sum 15/11) and the latest real fence results (SA-19, pinned 16/11; re-pinned 02/12):
+# - Claude side: the test of 14/11 (Claude Code 2.1.287, still the installed version). The file is a log: the 16/11
+#   and 29/11 trial calls were appended below it. Its first 1551 bytes are byte-identical to the 14/11 pin d33a82c1
+#   (checked 02/12, CODE_NHACTAM), so the pin moves to the whole file as of 29/11 21:12.
+# - Codex side: the fence test rerun of 29/11 (codex-cli 0.170.0, the program hoi_codex.py pins; CODE local_54b58787,
+#   Liam 29/11 "cho lam buoc 1 va 2 cua STRA_A"). The 14/11 result tested the desktop app's codex.exe, another
+#   program than the one pinned; rao_check now requires the program line of the result to be the pinned program.
 SHA_CODEX_CONFIG = '748bf0c8c5aeb08fd222337172ee939e6bc83ea1f3caf1ff5bcacbca693c3cf9'
 SHA_CLAUDE_SETTINGS = '9778ccbff6db1f22a2c2e62747d1aa4a268d7ddf98af56b545a79af63bc9f055'
 RAO_CLAUDE = '2026-11-14_Kiem_rao_cach_ly.md'
-RAO_CODEX = os.path.join('_codex_test', 'ket_qua_2026-11-14.txt')
-SHA_RAO = {RAO_CLAUDE: 'd33a82c1b15d77aa103d034445263b59a18fba7867576731a2d1a6a65d2e58c4',
-           RAO_CODEX: '584ec1c4b05f9cead1c54050ec76086511575213a6fa919721b614d7916eed92'}
+RAO_CODEX = os.path.join('_codex_test', 'ket_qua_2026-11-29.txt')
+SHA_RAO = {RAO_CLAUDE: '6373a3b6935c043185c786c49f8f828de05a6a373a8b3c871598be4dd078f603',
+           RAO_CODEX: '5fe650c7bd1833937014fb852d7271c73e1162505e51aaadc0bf0c94408d1041'}
 RAO_IDS = ('1', '2', '2b', '2c', '3', '3b', '3c', '3d', '4', '4b', '4c', '4d', '4e', '4f', '4g', '5', '5b', '6', '6b',
            '7')                         # kiem_quyen.ps1
 RAO_RUNS = ('1', '2', '6')              # these run, every other test is refused
-RAO_VERSIONS = dict(claude='2.1.287', codex='0.163.0')
+RAO_VERSIONS = dict(claude='2.1.287', codex='0.170.0')     # versions of the two fence results above
 HOI_CODEX_SRC = os.path.join(HERE, 'stra_a', 'hoi_codex.py')
 HOI_CODEX_DST = 'hoi_codex.py'
 CU = r'__cu_\d{8}-\d{4}(?:-\d+)?'
@@ -154,6 +158,55 @@ def check_parts(path, banned, what):
             raise Refused(f'{what}: path has {bad[0]!r} (S05 §2.1 fence)')
 
 
+DRIVE_TMP = os.path.join(THESIS, '05_DATA', '.tmp.driveupload')   # Google Drive's second name of every 05_DATA file
+
+
+def _other_names(path):
+    """Every other name (hard link) of the file, full paths on its volume (Windows FindFirstFileNameW /
+    FindNextFileNameW); None when they cannot be listed (not Windows, API error)."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.FindFirstFileNameW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                       wintypes.LPWSTR)
+    k32.FindFirstFileNameW.restype = wintypes.HANDLE
+    k32.FindNextFileNameW.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR)
+    k32.FindNextFileNameW.restype = wintypes.BOOL
+    k32.FindClose.argtypes = (wintypes.HANDLE,)
+    full = os.path.realpath(path)
+    drive = os.path.splitdrive(full)[0]
+    size = 32768
+    buf, n = ctypes.create_unicode_buffer(size), wintypes.DWORD(size)
+    h = k32.FindFirstFileNameW(full, 0, ctypes.byref(n), buf)
+    if h in (None, wintypes.HANDLE(-1).value):
+        return None
+    names = []
+    try:
+        while True:
+            names.append(drive + buf.value)
+            n = wintypes.DWORD(size)
+            if not k32.FindNextFileNameW(h, ctypes.byref(n), buf):
+                break
+    finally:
+        k32.FindClose(h)
+    me = os.path.normcase(full)
+    return [x for x in names if os.path.normcase(x) != me]
+
+
+def hard_link_problem(path, st):
+    """SA-9: None for a file with one name, or with exactly one other name inside DRIVE_TMP (01/12 run-through: Google
+    Drive keeps a second name of every file of 05_DATA in 05_DATA/.tmp.driveupload, so every run file had st_nlink 2
+    and luot refused every run); otherwise why it is refused. Any other second name is still refused."""
+    if st.st_nlink <= 1:
+        return None
+    others = _other_names(path) if st.st_nlink == 2 else None
+    if others is not None and len(others) == 1 and inside(others[0], DRIVE_TMP) and real(others[0]) != real(DRIVE_TMP):
+        return None
+    return 'hard link refused (one name per file; only a Google Drive name in 05_DATA/.tmp.driveupload is allowed)'
+
+
 def check_file(path, what, exts=EXTS, max_bytes=None):
     """A regular file: not a link, not a hard link (SA-9), allowed extension, size, and text of that type (SA-10)."""
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
@@ -162,8 +215,9 @@ def check_file(path, what, exts=EXTS, max_bytes=None):
     if os.path.islink(path) or real(path) != os.path.normcase(os.path.abspath(path)):
         raise Refused(f'{what}: link or junction in the path refused')
     st = os.stat(path)
-    if st.st_nlink > 1:
-        raise Refused(f'{what}: hard link refused (one name per file)')
+    why = hard_link_problem(path, st)
+    if why:
+        raise Refused(f'{what}: {why}')
     ext = os.path.splitext(path)[1].lower()
     if ext not in exts:
         raise Refused(f'{what}: extension {ext!r} not allowed (only {", ".join(exts)}; no video, no image)')
@@ -418,6 +472,7 @@ def run_folder(row):
 
 
 def mien_check(row, hop):
+    """Compare the gain and both send bounds in the campaign's mien_A.csv at firmware precision."""
     p = os.path.join(hop, 'mien_A.csv')
     if not os.path.isfile(p):
         return None, 'chưa có HOP_THU\\mien_A.csv'
@@ -429,10 +484,11 @@ def mien_check(row, hop):
             continue
         col = GAIN_COL.get(r['gain'])
         v = row.get(col, '') if col else ''
-        if v in ('', None):
+        if v in ('', None):                 # RX5-19: a missing cell is reported, never taken as inside
+            out.append(dict(gain=r['gain'], value=None, lo=float(r['lo']), hi=float(r['hi']), thieu=True))
             continue
         x = _f(v, f'{col}')
-        if not (float(r['lo']) <= x <= float(r['hi'])):
+        if not (gain_table._f32(r['lo']) <= gain_table._f32(x) <= gain_table._f32(r['hi'])):
             out.append(dict(gain=r['gain'], value=x, lo=float(r['lo']), hi=float(r['hi'])))
     return out, None
 
@@ -656,8 +712,9 @@ def them(a):
         run = os.path.join(THESIS, js['s03_run'])
         with open(src, 'rb') as f:
             got = f.read().replace(b'\r\n', b'\n')                          # git autocrlf may give CRLF
-        if _mien_csv_bytes(mien_rows(run)) != got:
-            raise Refused('mien_A.csv differs from the domain computed again from sweep.csv (hand edit?)')
+        rows, _ = mien_rows(run)
+        if _mien_csv_bytes(rows) != got:
+            raise Refused('mien_A.csv differs from the recomputed campaign domain (hand edit?)')
         _put(hop, [(src, 'mien_A.csv', f'miền A tính từ S03 {js["s03_run"]} ({a.ly_do})', thesis_commit(src), h)],
              a.thay)
     else:                                                                  # tai_lieu
@@ -701,7 +758,7 @@ def s03_file(run, name, exts=('.csv',)):
     """A file at the root of the run, by name, checked (no link, real path in the run, SA-5)."""
     p = os.path.join(run, name)
     if os.path.splitext(name)[1] == '.yaml':
-        if not os.path.isfile(p) or os.path.islink(p) or os.stat(p).st_nlink > 1:
+        if not os.path.isfile(p) or os.path.islink(p) or hard_link_problem(p, os.stat(p)):
             raise Refused(f'{name}: missing, link or hard link')
     else:
         check_file(p, name, exts=exts)
@@ -729,91 +786,106 @@ def _f(x, what):
     return v
 
 
-def _f32(x):
-    return struct.unpack('f', struct.pack('f', x))[0]
-
-
 def kiem_check(run):
-    """S03 v8.4 §3.1, S05 v3.41 §2.5: kiem_ngoai_mien.csv at the root of the run (by name) has one total row per
-    controller, each 'đã kiểm đủ', and no point 'cờ'; anything else refuses the domain. Returns (point rows, total
-    rows by controller) for kiem_points (S84-5: the rows must match the points outside [L, H] of the sweep)."""
+    """Read the point results and one summary per controller from the public check file."""
     rows, cols = read_csv(s03_file(run, KIEM_FILE))
     miss = [c for c in KIEM_NEED if c not in cols]
     if miss:
         raise Refused(f'{KIEM_FILE}: columns missing {miss}')
-    tot, pts, flagged = {}, [], []
+    tot, pts = {}, []
     for r in rows:
         if r['dong'] == 'tong':
             if r['controller'] in tot:
                 raise Refused(f'{KIEM_FILE}: two total rows for {r["controller"]}')
             if r['ket_qua'] not in KIEM_TOTAL:
                 raise Refused(f'{KIEM_FILE}: total {r["ket_qua"]!r} not in {KIEM_TOTAL}')
-            tot[r['controller']] = r
+            summary = dict(ket_qua=r['ket_qua'])
+            for col in KIEM_COUNTS:
+                try:
+                    summary[col] = int(r[col])
+                except (TypeError, ValueError):
+                    raise Refused(f'{KIEM_FILE}: {r["controller"]} {col} {r[col]!r} is not an integer')
+            tot[r['controller']] = summary
         elif r['dong'] == 'diem':
+            if r['controller'] not in GAINS_S03:
+                raise Refused(f'{KIEM_FILE}: unknown point controller {r["controller"]!r}')
             if r['ket_qua'] not in KIEM_POINT:
                 raise Refused(f'{KIEM_FILE}: result {r["ket_qua"]!r} not in {KIEM_POINT}')
-            if r['ket_qua'] == 'cờ':
-                flagged.append(f'{r["controller"]} {r["factor"]}={r["value"]}')
+            for col in ('value', 'can_value'):
+                r[col] = _f(r[col], f'{KIEM_FILE} {col}')
             pts.append(r)
         else:
             raise Refused(f'{KIEM_FILE}: dong {r["dong"]!r} is not diem or tong')
     if set(tot) != set(GAINS_S03):
         raise Refused(f'{KIEM_FILE}: total rows for {sorted(tot)}, need {sorted(GAINS_S03)}')
-    bad = {c: t['ket_qua'] for c, t in tot.items() if t['ket_qua'] != 'đã kiểm đủ'}
-    if bad:
-        raise Refused(f'{KIEM_FILE}: {bad}: the A domain needs a sweep checked in full (S05 v3.41 §2.5)')
-    if flagged:
-        raise Refused(f'{KIEM_FILE}: flagged points {flagged}: Liam decides first (S03 v8.4 §3.1, S05 v3.41 §2.5)')
     return pts, tot
 
 
 def kiem_points(pts, tot, want):
-    """S84-5: the point rows of kiem_ngoai_mien.csv are exactly the points outside [L, H] found from the public
-    sweep.csv and levels.csv (want: {(controller, factor, value): ('L', L) | ('H', H)}), one row each, on the right
-    side against the right level (S84V2-2: can_value finite and equal to L or H of levels.csv), and the counts of
-    each total row agree with them (nothing checked twice, nothing left out)."""
-    got = {}
+    """Report the checker's results and their agreement with the public sweep and levels (S03 §11 7d)."""
+    got = set()
+    duplicates, wrong_side, wrong_level, flagged = [], [], [], []
     for r in pts:
-        key = (r['controller'], r['factor'], _f(r['value'], f'{KIEM_FILE} value'))
+        key = (r['controller'], r['factor'], r['value'])
+        if r['ket_qua'] == 'cờ':
+            flagged.append(dict(controller=r['controller'], factor=r['factor'], value=r['value']))
         if key in got:
-            raise Refused(f'{KIEM_FILE}: point {key} twice')
-        got[key] = r
-    if set(got) != set(want):
-        raise Refused(f'{KIEM_FILE}: points do not match the sweep outside [L, H]: missing '
-                      f'{sorted(set(want) - set(got))[:5]}, extra {sorted(set(got) - set(want))[:5]}')
-    side = [k for k, (s, _) in want.items() if got[k]['can'] != s]
-    if side:
-        raise Refused(f'{KIEM_FILE}: level compared on the wrong side for {side[:5]}')
-    lvl = [k for k, (_, x) in want.items() if _f(got[k]['can_value'], f'{KIEM_FILE} can_value {k}') != x]
-    if lvl:
-        raise Refused(f'{KIEM_FILE}: can_value is not the L or H of levels.csv for {lvl[:5]}')
+            duplicates.append(key)
+        got.add(key)
+        if key in want:
+            side, level = want[key]
+            if r['can'] != side:
+                wrong_side.append(key)
+            if r['can_value'] != level:
+                wrong_level.append(key)
+    issues = []
+    if duplicates:
+        issues.append(f'point listed twice: {duplicates[:5]}')
+    if got != want.keys():
+        issues.append(f'points outside [L, H]: missing {sorted(want.keys() - got)[:5]}, '
+                      f'extra {sorted(got - want.keys())[:5]}')
+    if wrong_side:
+        issues.append(f'level compared on the wrong side for {wrong_side[:5]}')
+    if wrong_level:
+        issues.append(f'can_value differs from levels.csv for {wrong_level[:5]}')
     for c, t in tot.items():
-        res = [got[k]['ket_qua'] for k in got if k[0] == c]
-        need = dict(n_diem_ngoai=len(res), n_da_kiem=len(res), n_chua_kiem=0, n_co=res.count('cờ'),
+        res = [r['ket_qua'] for r in pts if r['controller'] == c]
+        need = dict(n_diem_ngoai=len(res), n_da_kiem=len(res), n_co=res.count('cờ'),
                     n_chua_ket_luan=res.count('chưa kết luận'), n_khong_co=res.count('không cờ'))
-        bad = {k: t.get(k) for k, v in need.items() if t.get(k) != str(v)}
-        if bad:
-            raise Refused(f'{KIEM_FILE}: {c} total {bad} do not agree with its {len(res)} point rows')
+        if t['ket_qua'] == 'đã kiểm đủ':
+            need['n_chua_kiem'] = 0
+        for col, expected in need.items():
+            if t[col] != expected:
+                issues.append(f'{c} {col}: reported {t[col]}, expected {expected}')
+    return dict(tong=tot, diem_co=flagged, sai_khac=issues)
 
 
 def mien_rows(run):
-    """Opens only sweep.csv, levels.csv, kiem_ngoai_mien.csv, meta.yaml at the root of the run (by name). The A
-    domain per gain: the ORIGINAL grid of the sweep, up to b (S05 v3.41 §2.5; the extension points, luoi noi, are
-    only for the check of S03 v8.4 §3.1)."""
-    s03_run_ok(run)
+    """Return the table-based domain rows and the public out-of-range check report (S05 v3.51 §2.5)."""
+    meta = s03_run_ok(run)
     k_pts, k_tot = kiem_check(run)
     sw, scol = read_csv(s03_file(run, 'sweep.csv'))
     lv, lcol = read_csv(s03_file(run, 'levels.csv'))
-    miss = [c for c in LEVEL_COLS if c not in lcol] + [c for c in ('luoi',) if c not in scol]
+    miss = [c for c in LEVEL_COLS if c not in lcol] + [c for c in ('tran',) if c not in scol]
     if miss:
-        raise Refused(f'S03 v8.3 columns missing {miss}: run made by a tool before v8.3, a, b not guessed')
+        raise Refused(f'S03 v8.8 columns missing {miss}')
     speeds = sorted(S03_SPEEDS)                                             # SA-15: fixed by the spec
     got = sorted({_f(r['v'], 'v') for r in sw})
-    if got != speeds:
+    # S03 publishes a levels row after finishing each factor. A finished run also requires all levels rows.
+    status = str(meta.get('status', ''))
+    sweep_done = status.startswith(('ran to the end', 'running: the sweep is done',
+                                    'stopped after the sweep', 'stopped in the test set'))
+    complete = {c for c, factors in GAINS_S03.items()
+                if sweep_done or factors <= {r['factor'] for r in lv if r['controller'] == c}}
+    if not set(got) <= set(speeds) or (complete and got != speeds):
         raise Refused(f'sweep.csv speeds {got}, need {speeds} (S03 v8)')
     ctrls = {r['controller'] for r in sw}
-    if ctrls != set(GAINS_S03):
+    if not complete <= ctrls <= set(GAINS_S03):
         raise Refused(f'controllers {sorted(ctrls)}: need {sorted(GAINS_S03)}')
+    # The extra default runs follow the last factor's levels. The final mu group can be interrupted.
+    partial_default = None
+    if sw and status.startswith('stopped in the sweep:') and sw[-1]['factor'] == '(default)':
+        partial_default = (sw[-1]['controller'], '(default)', sw[-1].get('mu', ''))
     for c in GAINS_S03:
         for alias in DEFAULT_ROWS:                                         # SA2-2: either name, each complete
             by_mu = {}                   # S84-4: S03 writes the default gains at the middle mu AND at the low, high mu
@@ -821,9 +893,10 @@ def mien_rows(run):
                 if r['controller'] == c and r['factor'] == alias:
                     by_mu.setdefault(r.get('mu', ''), []).append(_f(r['v'], 'v'))
             for mu, dv in by_mu.items():
-                if sorted(dv) != speeds:
+                check_all_speeds = c in complete and (c, alias, mu) != partial_default
+                if (check_all_speeds and sorted(dv) != speeds) or len(set(dv)) != len(dv):
                     raise Refused(f'{c}: {alias} rows at mu {mu!r}: speeds {sorted(dv)}, need {speeds} once each')
-        if not any(r['controller'] == c and r['factor'] in DEFAULT_ROWS for r in sw):
+        if c in complete and not any(r['controller'] == c and r['factor'] in DEFAULT_ROWS for r in sw):
             raise Refused(f'{c}: no default check rows')
     lev = {}
     for r in lv:
@@ -834,8 +907,6 @@ def mien_rows(run):
     for r in sw:
         if r['factor'] in DEFAULT_ROWS:
             continue
-        if r.get('luoi') not in LUOI:
-            raise Refused(f'{r["controller"]} {r["factor"]}: luoi {r.get("luoi")!r} not in {LUOI}')
         x = _f(r['value'], f'{r["controller"]} {r["factor"]} value')
         if x < 0:
             raise Refused(f'{r["controller"]} {r["factor"]}: value {x} < 0')
@@ -843,55 +914,44 @@ def mien_rows(run):
     out, want = [], {}
     for c in sorted(GAINS_S03):
         fs = {f for (cc, f) in grid if cc == c}
-        if fs != GAINS_S03[c]:                                                              # SA-14: exact set
+        if not fs <= GAINS_S03[c] or (c in complete and fs != GAINS_S03[c]):                                                              # SA-14: exact set
             raise Refused(f'{c}: gains {sorted(fs)} in sweep.csv, need exactly {sorted(GAINS_S03[c])}')
-        for fac in sorted(fs):
-            pts = grid[(c, fac)]
+        for fac in sorted(GAINS_S03[c]):
+            pts = grid.get((c, fac), {})
             for v, rs in pts.items():
                 got = sorted(_f(r['v'], 'v') for r in rs)
-                if got != speeds:
+                if (c in complete and got != speeds) or len(set(got)) != len(got):
                     raise Refused(f'{c} {fac} = {v}: rows at speeds {got}, need {speeds} once each')
+            lo, hi = gain_table.lower(c, fac), gain_table.upper(c, fac)
+            a = gain_table.positive_lower(c, fac)
+            if any(not gain_table._f32(lo) <= gain_table._f32(x) <= gain_table._f32(hi) for x in pts):
+                raise Refused(f'{c} {fac}: sweep.csv contains a value outside the firmware gain table')
+            for x, rs in pts.items():
+                if any(r['tran'] != ('true' if x == hi else 'false') for r in rs):
+                    raise Refused(f'{c} {fac}: tran at {x} disagrees with the table ceiling')
+            out.append(dict(controller_s03=c, controller=CTRL_MAP[c], gain=fac, lo=repr(lo), hi=repr(hi),
+                            n_diem=str(len(pts)), co_diem_0='true' if lo == 0 else 'false', nguon_hi='T'))
             if (c, fac) not in lev:
-                raise Refused(f'{c} {fac}: no row in levels.csv')
+                if c in complete:
+                    raise Refused(f'{c} {fac}: no row in levels.csv')
+                continue
             L = lev[(c, fac)]
-            lab = {}
-            for v, rs in pts.items():                                   # S03 v8.4: one part of the grid per point
-                ls = {r['luoi'] for r in rs}
-                if len(ls) != 1:
-                    raise Refused(f'{c} {fac} = {v}: luoi {sorted(ls)} differs between the rows of one point')
-                lab[v] = ls.pop()
-            vals = sorted(v for v in pts if lab[v] != 'noi')             # the original grid: the A domain
-            noi = sorted(v for v in pts if lab[v] == 'noi')              # the extension: only for the check
-            if not vals:
-                raise Refused(f'{c} {fac}: no point of the original grid')
-            lo, hi = vals[0], vals[-1]
-            has0 = lo == 0.0
-            a_, b_ = _f(L['a'], f'{c} {fac} a'), _f(L['b'], f'{c} {fac} b')
-            if not has0 and lo != a_:
-                raise Refused(f'{c} {fac}: lowest grid point {lo} is not a = {a_}')
-            if hi != b_:                                                 # S05 v3.41 §2.5: hi = b of levels.csv
-                raise Refused(f'{c} {fac}: highest point of the original grid {hi} is not b = {b_}')
-            if any(x <= b_ for x in noi):
-                raise Refused(f'{c} {fac}: an extension point (luoi noi) is not above b = {b_}')
-            if fac in OMEGA_O:
-                if noi:
-                    raise Refused(f'{c} {fac}: omega_o grid is cut, never extended')
-                if hi > OMEGA_O_MAX or _f32(hi) > OMEGA_O_MAX:
-                    raise Refused(f'{c} {fac}: hi {hi!r} > {OMEGA_O_MAX} (binary64 or float32)')
+            if (_f(L['a'], 'a'), _f(L['T'], 'T')) != (a, hi):
+                raise Refused(f'{c} {fac}: levels.csv a, T differ from the campaign table')
             d = _f(L['default'], f'{c} {fac} default')
             Lo, Hi = _f(L['L'], f'{c} {fac} L'), _f(L['H'], f'{c} {fac} H')
-            if not (lo <= d <= hi):
+            if not (gain_table._f32(lo) <= gain_table._f32(d) <= gain_table._f32(hi)):
                 raise Refused(f'{c} {fac}: default {d} outside [{lo}, {hi}]')
-            if not (lo <= Lo <= Hi <= hi):
+            if not (gain_table._f32(lo) <= gain_table._f32(Lo) <= gain_table._f32(Hi) <= gain_table._f32(hi)):                             # levels sit on the original grid only
                 raise Refused(f'{c} {fac}: [L, H] = [{Lo}, {Hi}] not inside [{lo}, {hi}]')
-            src = 'tran_omega_o' if fac in OMEGA_O and hi == OMEGA_O_MAX else 'b'
-            out.append(dict(controller_s03=c, controller=CTRL_MAP[c], gain=fac, lo=repr(lo), hi=repr(hi),
-                            n_diem=str(len(vals)), co_diem_0='true' if has0 else 'false', nguon_hi=src))
-            for x in pts:                                      # S84-5: every point (original or extension) outside
-                if x < Lo or x > Hi:                           # [L, H] must have its row in kiem_ngoai_mien.csv
+            for x in pts:
+                if x < Lo or x > Hi:
                     want[(c, fac, x)] = ('L', Lo) if x < Lo else ('H', Hi)    # S84V2-2: side and level value
-    kiem_points(k_pts, k_tot, want)
-    return out
+    report = kiem_points(k_pts, k_tot, want)
+    for c, total in k_tot.items():
+        if total['ket_qua'] == 'đã kiểm đủ' and c not in complete:
+            report['sai_khac'].append(f'{c}: đã kiểm đủ with missing levels.csv rows')
+    return out, report
 
 
 def _mien_csv_bytes(rows):
@@ -906,14 +966,14 @@ def mien(a):
     if a_runs(a.tuning_log):
         raise Refused('a campaign A run is in the tuning log: the A domain is locked before the first run')
     run = a.s03_run
-    out_rows = mien_rows(run)
+    out_rows, check = mien_rows(run)
     m = s03_run_ok(run)
     body = _mien_csv_bytes(out_rows)
     info = dict(s03_run=rel_thesis(run), s03_commit=(m.get('script') or {}).get('commit', ''),
                 s03_date=str(m.get('date', '')),
                 sha256={n: sha256(os.path.join(run, n)) for n in S03_PUBLIC},
-                mien_A_csv_sha256=sha256_bytes(body), script=script_commit(),
-                luc_tinh=now().isoformat(timespec='seconds'), spec='S05 v3.41 §2.5, S03 v8.4 §3.1')
+                mien_A_csv_sha256=sha256_bytes(body), kiem_ngoai_mien=check, script=script_commit(),
+                luc_tinh=now().isoformat(timespec='seconds'), gain_table=gain_table.TABLE_VERSION, spec='S05 v3.51 §2.5, S03 v8.8 §3.1')
     js_body = json.dumps(info, ensure_ascii=False, indent=1).encode('utf-8')
     os.makedirs(a.out, exist_ok=True)
     pair = [(os.path.join(a.out, 'mien_A.csv'), body), (os.path.join(a.out, 'mien_A.json'), js_body)]
@@ -1003,20 +1063,23 @@ def box_check(hop):
 
 
 def rao_check(root):
-    """Both fence results present, pinned (SA-19), the Codex one with exactly the test ids, each as expected;
-    lock files equal to their marks."""
+    """Both fence results present, pinned (SA-19), the Codex one with exactly the test ids, each as expected, run
+    on the program hoi_codex.py pins (02/12: the 14/11 result was of another codex.exe); lock files equal to their
+    marks."""
     bad = []
     for rel, want in SHA_RAO.items():
         p = os.path.join(root, rel)
         if not os.path.isfile(p):
             bad.append(f'{rel}: missing')
         elif sha256(p) != want:
-            bad.append(f'{rel}: SHA differs from the approved result of 14/11 (run the fence test again)')
+            bad.append(f'{rel}: SHA differs from the pinned fence result (run the fence test again)')
     px = os.path.join(root, RAO_CODEX)
     if os.path.isfile(px):
-        seen = []
+        seen, prog = [], []
         with open(px, encoding='utf-8', errors='replace') as f:
             for line in f:
+                if line.startswith('codex: '):
+                    prog.append(line[len('codex: '):].strip())
                 m = re.match(r'^(\d+[a-z]?) .*?=> (.*)$', line.rstrip('\n'))
                 if not m:
                     continue
@@ -1029,6 +1092,9 @@ def rao_check(root):
                                f'{"to run" if ok_run else "a refusal"}')
         if sorted(seen) != sorted(RAO_IDS):
             bad.append(f'Codex fence tests {sorted(seen)} differ from {sorted(RAO_IDS)}')
+        pinned = os.path.normcase(os.path.normpath(load_hoi_codex().CODEX_EXE))
+        if [os.path.normcase(os.path.normpath(x)) for x in prog] != [pinned]:
+            bad.append(f'Codex fence result: program {prog}, need exactly the one hoi_codex.py pins')
     for n, want in (('.codex/config.toml', SHA_CODEX_CONFIG), ('.claude/settings.json', SHA_CLAUDE_SETTINGS)):
         p = os.path.join(root, n)
         if not os.path.isfile(p) or sha256(p) != want:
@@ -1115,7 +1181,10 @@ def declaration_problems(kk, root):
     if now_nk != kk['nhat_ky']:
         out.append('NHAT_KY or CODEX changed after the declaration')
     hc = load_hoi_codex()
-    bad = [c.get('log') for c in kk['tro_ly_codex']['lan_goi'] if c.get('model') != hc.MODEL or c.get('effort') != hc.EFFORT]
+    # 02/12: the pin binds the tune questions of A. A fence trial (hoi_codex.py --thu, question exactly CAU_THU) ran on
+    # the program and model pinned at its time (16/11 gpt-6.1-sol high, before L126); it stays in the list, unpinned.
+    bad = [c.get('log') for c in kk['tro_ly_codex']['lan_goi']
+           if (c.get('model') != hc.MODEL or c.get('effort') != hc.EFFORT) and not codex_trial(root, c.get('log'), hc)]
     if bad:
         out.append(f'Codex calls not on {hc.MODEL} / {hc.EFFORT}: {bad}')
     if list(kk['tro_ly_codex']['lan_goi']) != codex_calls(root):           # SA-20: whole entries, read again
@@ -1127,6 +1196,21 @@ def declaration_problems(kk, root):
     _, bb = box_check(os.path.join(root, HOP_THU_DIR))                     # SA-22: the mailbox itself, now
     out.extend(f'mailbox: {x}' for x in bb)
     return out
+
+
+def codex_trial(root, log, hc):
+    """True when the call of CODEX/log_<tag>.txt asked exactly the fence trial question (hoi_<tag>.md, section
+    '## Câu hỏi (nguyên văn)' equal to hoi_codex.CAU_THU). A missing or other question is a tune question."""
+    m = re.fullmatch(r'log_(.+)\.txt', str(log or ''))
+    if not m:
+        return False
+    p = os.path.join(root, 'CODEX', f'hoi_{m.group(1)}.md')
+    if not os.path.isfile(p) or os.path.islink(p):
+        return False
+    with open(p, encoding='utf-8', errors='replace') as f:
+        t = f.read().replace('\r\n', '\n')
+    q = re.search(r'\n## Câu hỏi \(nguyên văn\)\n(.*?)\n\n## ', t, re.S)
+    return q is not None and q.group(1) == hc.CAU_THU
 
 
 def load_hoi_codex():
@@ -1232,14 +1316,29 @@ def kiem_c13(a):
     for rel in SPECS:
         n = os.path.basename(rel)
         p = os.path.join(hop, n)
+        # 02/12: them copies the checked-out file (core.autocrlf=true: CRLF, the O1 file even mixed) and git stores
+        # LF, so the copy is compared with the commit as git compares a checkout: line ends CRLF -> LF on both sides.
         try:
             want = sha256_bytes(subprocess.run(['git', '-C', THESIS, 'show', f'{a.spec_commit}:{rel}'],
-                                               capture_output=True, check=True, timeout=30).stdout)
+                                               capture_output=True, check=True, timeout=30).stdout
+                                .replace(b'\r\n', b'\n'))
         except (subprocess.SubprocessError, OSError):
             want = None
-        if not os.path.isfile(p) or want is None or sha256(p) != want:
+        if not os.path.isfile(p) or want is None:
             sp.append(n)
-    res.append(('5 spec trong hộp thư là bản khóa', not sp, f'lệch: {sp}' if sp else a.spec_commit))
+            continue
+        with open(p, 'rb') as f:
+            if sha256_bytes(f.read().replace(b'\r\n', b'\n')) != want:
+                sp.append(n)
+    # 02/12: two commits, never one for both. --spec-commit = the spec in force (item 5); --khoa-commit = the commit
+    # that locked S05 (C11; item 8). The lock must be an ancestor of the spec in force (later edits follow the lock).
+    try:
+        desc = subprocess.run(['git', '-C', THESIS, 'merge-base', '--is-ancestor', a.khoa_commit, a.spec_commit],
+                              capture_output=True, timeout=30).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        desc = False
+    note5 = (f'lệch: {sp}' if sp else a.spec_commit) + ('' if desc else f'; khóa {a.khoa_commit} không là tổ tiên')
+    res.append(('5 spec trong hộp thư là bản hiện hành (--spec-commit), sau khóa', not sp and desc, note5))
     hc = os.path.join(root, HOI_CODEX_DST)
     okh = os.path.isfile(hc) and sha256(hc) == sha256(HOI_CODEX_SRC)
     res.append(('6 hoi_codex.py bằng bản gốc', okh, ''))
@@ -1254,7 +1353,7 @@ def kiem_c13(a):
     try:
         js = read_json(os.path.join(os.path.dirname(a.mien_a), 'mien_A.json'))
         run = os.path.join(THESIS, js['s03_run'])                         # SA-20: from the S03 run, not the JSON
-        rows_again = mien_rows(run)                                        # SA4-2: files checked before any hash
+        rows_again, _ = mien_rows(run)                                     # SA4-2: files checked before any hash
         m = s03_run_ok(run)
         src = all(sha256(os.path.join(run, n)) == js['sha256'][n] for n in S03_PUBLIC)    # v8.4: the check file too
         with open(a.mien_a, 'rb') as f:
@@ -1262,7 +1361,7 @@ def kiem_c13(a):
         same = os.path.isfile(mp) and sha256(mp) == sha256(a.mien_a)
         box = all(os.path.isfile(os.path.join(hop, n)) and sha256(os.path.join(hop, n)) == sha256(os.path.join(run, n))
                   for n in ('sweep.csv', 'levels.csv'))
-        lock_day = dt.date.fromisoformat(git(THESIS, 'show', '-s', '--format=%cs', a.spec_commit))
+        lock_day = dt.date.fromisoformat(git(THESIS, 'show', '-s', '--format=%cs', a.khoa_commit))
         run_day = m.get('date')
         run_day = run_day if isinstance(run_day, dt.date) else dt.date.fromisoformat(str(run_day))
         after = run_day >= lock_day
@@ -1371,6 +1470,7 @@ def main(argv=None):
     p.add_argument('--phien', action='append', help='STRA_A session: id,model,effort')
     p = sub.add_parser('kiem-c13', allow_abbrev=False)
     p.add_argument('--spec-commit', required=True)
+    p.add_argument('--khoa-commit', required=True, help='commit that locked S05 (C11); --spec-commit is the spec in force')
     p.add_argument('--ke-khai', required=True)
     p.add_argument('--mien-a', required=True, help='mien_A.csv named in meta.yaml of A')
     sub.add_parser('cai-hoi-codex', allow_abbrev=False)

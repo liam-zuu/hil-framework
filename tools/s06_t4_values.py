@@ -114,10 +114,19 @@ def required_points(kind):
     return {f'{nm}={x:g}' for nm, x in prof.LEVELS if nm in CHANNELS[kind]} | {'ramp'}
 
 
+# S06 03/12 (run13 T4b): logger.c prints its header line once, when the logger task starts after WiFi, before the
+# Pi logger listens, so no S06 run of 02/12 has it (only 2026-11-15_run01_thu). Without a header the columns of
+# logger.c at AGV 16abec0 are used (header string logger.c:145: 86 columns, log_seq 37, rv_n 49, yaw_rad 45; the
+# same as the header of 2026-11-15_run01_thu), only for lines of exactly that many columns; others are bad lines.
+DATA_COLS_NO_HEADER = dict(n=86, log_seq=37, rv_n=49, yaw_rad=45)
+
+
 def data_yaw_rows(path):
-    """DATA lines of esp32_data.txt (logger.c): (log_seq, rv_n, yaw_rad); the header line gives the columns.
-    A line that does not parse is counted (`bad_lines`), not dropped silently (S39)."""
-    out, cols, bad = [], None, 0
+    """DATA lines of esp32_data.txt (logger.c): (log_seq, rv_n, yaw_rad); the header line gives the columns
+    (none: DATA_COLS_NO_HEADER). A line that does not parse is counted (`bad_lines`), not dropped silently (S39).
+    Returns (rows, header, bad): header = 'log' (header line seen), 'mac_dinh' (fixed table) or False (no line)."""
+    out, cols, ncol, bad, header = [], None, None, 0, False
+    d = DATA_COLS_NO_HEADER
     with open(path, encoding='utf-8', errors='replace') as fh:
         for raw in fh:
             _, sep, line = raw.rstrip('\n').partition('\t')
@@ -125,16 +134,20 @@ def data_yaw_rows(path):
                 continue
             if line.startswith('timestamp_us'):
                 names = line.split(',')
-                cols = (names.index('log_seq'), names.index('rv_n'), names.index('yaw_rad'))
+                cols, ncol, header = (names.index('log_seq'), names.index('rv_n'), names.index('yaw_rad')), None, 'log'
                 continue
-            if cols is None or line.startswith('#'):
+            if line.startswith('#'):
                 continue
+            if cols is None:
+                cols, ncol, header = (d['log_seq'], d['rv_n'], d['yaw_rad']), d['n'], 'mac_dinh'
             f = line.split(',')
             try:
+                if ncol is not None and len(f) != ncol:
+                    raise IndexError(len(f))
                 out.append((int(f[cols[0]]), int(f[cols[1]]), float(f[cols[2]])))
             except (ValueError, IndexError):
                 bad += 1
-    return out, cols is not None, bad
+    return out, header, bad
 
 
 def check_data_yaw(data_path, callbacks, seq_span=None):
@@ -205,11 +218,14 @@ def stimulus_check(t_send_us, mosi, window, src_frames, period_us=1000.0):
     return len(ks), bad, first
 
 
-def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest=None):
+X17 = 'X17 [C2-1]: không có --clock-affine (chân đánh dấu, s06_clock_sync): cửa sổ lượt theo giờ nhận UDP, mã 0 chỉ là chỉ báo, không dùng làm số chính'
+
+
+def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest=None, clock_affine=None):
     """Score every callback line I that has a report identity (S33: also applied = 0, whose value was
     read before the mutex), S38: every callback inside #run_start..#run_end on the ESP32 clock (the same
     clock the I lines carry; no edge left out)."""
-    res = dec.decode(t_send_ns, mosi, miso, events_path, cal)
+    res = dec.decode(t_send_ns, mosi, miso, events_path, cal, clock_affine=clock_affine)
     period_us = float(manifest['period_us']) if manifest and manifest.get('period_us') else 1000.0   # S73
     m = res['esp32_match']
     off = m['epoch_offset_esp32_minus_h7']
@@ -260,6 +276,8 @@ def check(t_send_ns, mosi, miso, events_path, data_path=None, cal=None, manifest
     text = res.get('_esp32_text', {})
     data = check_data_yaw(data_path, res['_esp32_I'], data_seq_span(text)) if data_path else None
     summary = dict(epoch_offset_esp32_minus_h7=off, epoch_note=m['epoch_note'], window_pi_us=win,
+                   window_source=m.get('window_source'),
+                   x17_note=X17 if m.get('window_source') == 'udp' else '',
                    qseq_stream=dec.stm.qseq_stream(events_path),
                    dut=dict(data_yaw_bad=data['bad'], data_no_callback=data['no_callback'],
                             data_no_rv=data['no_rv']) if data else None,
@@ -287,6 +305,9 @@ def outcome(summary):
         return 1, None
     if not qs['ok'] or qs['malformed']:
         return 1, None
+    # S06 03/12: no DATA line read at all is evidence missing (C2-7), not 'every tick lost' (it gave mã 1 before)
+    if d is not None and not d['ticks'] and not d['bad_lines']:
+        return 3, 'thieu_bang_chung'
     if d and (d['bad_lines'] or d['seq_missing'] or d['seq_dups']):
         return 1, None
     # S64: MOSI off the schedule while the manifest says the Pi ran `--imu-profile t4` is a fault of the HIL
@@ -320,12 +341,20 @@ def main(argv=None) -> int:
     ap.add_argument('esp32_events')
     ap.add_argument('--esp32-data', default=None, help='esp32_data.txt của s06_logger.py (dòng DATA, S28)')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--clock-affine', nargs=2, type=float, default=None, metavar=('OFFSET_US', 'RATE'),
+                    help='S6K-21 (X17): t_pi = OFFSET + RATE * t_esp của tools/s06_clock_sync.py; đặt cửa sổ '
+                         'lượt lên giờ Pi qua chân đánh dấu; thiếu thì mã 0 chỉ là chỉ báo')
+    ap.add_argument('--clock-json', default=None, help=dec.stm.CLOCK_JSON_HELP)
     dec.add_cal_args(ap)
     a = ap.parse_args(argv)
+    err = dec.stm.apply_clock_json(a, a.frames, a.esp32_events)
+    if err:
+        print(f'lỗi đầu vào: {err}', file=sys.stderr)
+        return 2
     try:
         z = np.load(a.frames)
         rows, summary = check(z['t_send_ns'], z['mosi'], z['miso'], a.esp32_events, a.esp32_data,
-                              dec.load_cal(z, a), dec.load_manifest(z))
+                              dec.load_cal(z, a), dec.load_manifest(z), a.clock_affine)
         for i, r in enumerate(rows):
             r['idx'] = i
         summary['exit_code'], summary['reason'] = outcome(summary)

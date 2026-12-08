@@ -490,8 +490,8 @@ def test_integer_beyond_float():
 
 @pytest.mark.parametrize('level, platform, stage, campaign, want', [
     ('O1-F08', 'SIM', 'script', 'B-chung', ()),
-    ('O1-F08', 'HW', 'screen', 'A-PID', ('g5',)),
-    ('O1-F05', 'HW', 'confirm', 'A-PID', ()),
+    ('O1-F08', 'HW', 'screen', 'A-PID', ('g2', 'g3', 'g4', 'g5')),     # L197 (Liam 04/12): G2-G5 by q on the floor
+    ('O1-F05', 'HW', 'confirm', 'A-PID', ('g2', 'g3', 'g4', 'g5')),    # L197: whatever the Uhat of the file
     ('O1-K1', 'HW', 'final', 'A-PID', ()),
     ('O1-F08', 'HIL', 'hil_check', 'B-PID', ('g5',)),
     ('O1-F08', 'HIL', 'final_hil', 'RQ2', ()),
@@ -1426,7 +1426,8 @@ def test_gc6_2_lost_kinds_from_the_sources(tmp_path):
     assert GC._lost_kinds(fc, None, [], [dict(outcome='dat'), dict(outcome='hong_he_do')], 'x') == set()
     with pytest.raises(GC.GateFileError, match='c8b_luoi rule'):
         GC._lost_kinds(dict(fc, loai_hong=[]), None, [], [dict(outcome='dat'), dict(outcome='hong_he_do')], 'x')
-    # M2 counted on a gain load error without a boot (Codex round 2)
+    # M2 counted on a gain load error without a boot (Codex round 2). Since M2 direction (i) (Liam 29/11) every time
+    # file that reports a D1 slip is recomputed from the capture: these FAKE files beside a FAKE log are refused by M2
     lk = dict(loai_hong=['thao_tac'])
     for name, ops, tb, dem, msg in [
             ('e3', ('loi_nap_gain',), dict(co_boot=False, t_boot_log_s=None, du_cua_so=True, trang_thai='truot',
@@ -1436,26 +1437,27 @@ def test_gc6_2_lost_kinds_from_the_sources(tmp_path):
                                   thao_tac=['boot']), True, 'M2'),
             # Codex round 3: co_boot false on a boot run, the slip counted
             ('f2', ('boot',), dict(co_boot=False, t_boot_log_s=None, du_cua_so=False, trang_thai=None,
-                                   thao_tac=['boot']), True, 'co_boot'),
+                                   thao_tac=['boot']), True, 'M2'),
             # an independent slip before the boot not counted: refused too (the counter is recomputed both ways)
             ('f3', ('boot',), dict(co_boot=True, t_boot_log_s=5.0, du_cua_so=True, trang_thai='truot',
                                    thao_tac=['boot']), False, 'M2'),
             # Codex round 4: a boot without its time in the log, the whole window claimed before it
             ('f4', ('boot',), dict(co_boot=True, t_boot_log_s=None, du_cua_so=True, trang_thai='truot',
-                                   thao_tac=['boot']), True, 'without a boot time')]:
+                                   thao_tac=['boot']), True, 'M2')]:
         d, goc = build_c8(tmp_path / name)
         _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=dem, ops=ops, luoi_kw=lk,
                   gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=dem,
                               kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
         with pytest.raises(GC.GateFileError, match=msg):
             GC.check_nguon(d, goc)
-    # M2 with the independent evidence: counted, accepted
+    # The declared window and boot time agree, but the capture has no raw boot evidence.
     d, goc = build_c8(tmp_path / 'g')
     tb = dict(co_boot=True, t_boot_log_s=5.0, du_cua_so=True, trang_thai='truot', thao_tac=['boot'])
     _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=True, ops=('boot',), luoi_kw=lk,
               gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=True,
                           kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
-    GC.check_nguon(d, goc)
+    with pytest.raises(GC.GateFileError, match='M2R-4'):                # P-A: the sidecars of the capture first
+        GC.check_nguon(d, goc)
 
 
 def _ops(goc, d, x, ops):
@@ -1650,7 +1652,9 @@ def test_gc6_7_g5_f08_needs_no_liam_choice_and_holds_off_the_gate_levels(tmp_pat
     with pytest.raises(GC.GateFileError, match='not needed'):
         GC.so_do_of('O1-F08', uh, {'g5': dict(chon='quyet')})
     gf = GC.read_gate_c8(_write(tmp_path, GC.fake_gate(('O1-F05',))))      # F08 not a gate level
-    assert gf.run_so_do('O1-F08', 'HW', 'final', 'A-PID') == ('g5',)
+    # L197 (Liam 04/12, O1 v11.48 2b): a floor run of the figure 8 decides G2-G5 by q, also at F08 when F08 is no
+    # gate level; was ('g5',) under GC6-7 alone
+    assert gf.run_so_do('O1-F08', 'HW', 'final', 'A-PID') == ('g2', 'g3', 'g4', 'g5')
     assert gf.run_so_do('O1-F08', 'SIM', 'script', 'B-chung') == ()
     assert gf.run_so_do('O1-K1', 'HW', 'final', 'A-PID') == ()
 
@@ -2289,13 +2293,14 @@ def _rewrite_nodes(goc, d, x, edit, h1=False):
 
 
 def test_round5_m2_window_before_the_boot(tmp_path):
-    """GC6-2: du_cua_so only when the window of the check ends before the boot (c8b_gio f11)."""
+    """GC6-2 after P-A (Liam 29/11): a reported slip of a boot run is recomputed from the capture (M2), never
+    counted on du_cua_so."""
     tb = dict(co_boot=True, t_boot_log_s=5.0, du_cua_so=True, trang_thai='truot', thao_tac=['boot'])
     d, goc = build_c8(tmp_path)
     _add_lost(goc, d, 0, 1, ['thao_tac', 'he_do'], d1='truot', dem=True, ops=('boot',), luoi_kw=dict(loai_hong=['thao_tac']),
               gio_kw=dict(ok=False, ket_luan='hong_he_do', dem_truot_kiem_gio=True, cua_so_ghep_log_s=[1.0, 9.0],
                           kiem_gio_d1=dict(trang_thai='truot', truoc_boot=tb)))
-    with pytest.raises(GC.GateFileError, match='without a boot time'):
+    with pytest.raises(GC.GateFileError, match='M2'):
         GC.check_nguon(d, goc)
 
 
@@ -2659,13 +2664,13 @@ def test_gc6_16_write_gate_on_a_boundary_case_with_its_sources(tmp_path, monkeyp
     assert 'g3' in GC.read_gate_c8(str(tmp_path / 'b.json')).so_do(lv)
 
 
-# ── campaign side with a v2 gate (CODE's choice (a), 19/11) ───────────────────────────────────────────────────
-
-def test_campaign_u_moc_refuses_a_v2_gate(tmp_path):
+def test_x3_3_cd_reads_four_locks_from_the_gate_of_the_run(tmp_path):
     p = _write(tmp_path, _good())
     r = dict(run_uid='X', gate_file_sha256=GC.sha256_file(p))
-    with pytest.raises(rl.LogError, match='CAMPAIGN_V2_TODO'):
-        rl._gate_lock(p, r)
+    gate, lock = rl._gate_lock(p, r)
+    assert all(lock[k] == gate.data['camera']['c8b']['moc_dich'][k] for k in GC.MOC_KEYS)
+    with pytest.raises(rl.LogError, match='gate_file_sha256'):
+        rl._gate_lock(p, dict(r, gate_file_sha256='0' * 64))
 
 
 def test_rt4_1_worst_case_slope_needs_the_window_ends(monkeypatch):
@@ -2707,7 +2712,7 @@ def _only_lost(goc, d, o, **kw):
     return ci
 
 
-def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path):
+def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path, monkeypatch):
     o = 'O1-F08_PID'
     d, goc = build_c8(tmp_path / 'a')
     _only_lost(goc, d, o)
@@ -2740,7 +2745,9 @@ def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path):
         _ghep(goc, o_hong_theo_liam={'O1-F11_PID': LIAM_HONG})
     with pytest.raises(GC.GateFileError, match='ngay'):
         _ghep(goc, o_hong_theo_liam={o: dict(LIAM_HONG, ngay='22/11')})
-    # a cell closed at its cap (dong_tran) is no cell kept lost by Liam
+    # a cell closed at its cap (dong_tran) is no cell kept lost by Liam. The chain rule only: the four FAKE counted
+    # slips are not recomputed here (M2 direction (i): test_x3_m2r, test_x3v3_4)
+    monkeypatch.setattr(GC, '_m2', lambda *a, **k: None)
     d, goc = build_c8(tmp_path / 'c')
     tb = dict(co_boot=False, t_boot_log_s=None, du_cua_so=False, trang_thai=None, thao_tac=[])
     ci = next(i for i, c_ in enumerate(d['o_c8']) if c_['o'] == o)
@@ -2754,6 +2761,7 @@ def test_liam_22_11_a_cell_kept_lost_without_a_rerun(tmp_path):
     assert next(c_ for c_ in _ghep(goc, ho_so='chuan_u/ho_so_c.json')['o_c8'] if c_['o'] == o)['trang_thai'] == 'dong_tran'
     with pytest.raises(GC.GateFileError, match="chain gives 'dong_tran'"):
         _ghep(goc, ho_so='chuan_u/ho_so_c2.json', o_hong_theo_liam={o: LIAM_HONG})
+    monkeypatch.undo()
     # a run lost to an operation is run again whatever the record (J v6 section 5)
     d, goc = build_c8(tmp_path / 'b')
     _only_lost(goc, d, o, lh=['thao_tac', 'he_do'], ops=('boot',))
@@ -3117,7 +3125,9 @@ def test_code_23_11_apply_so_do_three_branch_kept_and_outcome_by_q():
 
 def test_code_23_11_apply_so_do_refuses():
     g = _gate_v32()
-    for args, msg in [((g, ['g4'], 'O1-F08', 'a' * 64), 'so_do'), ((g, ['g5', 'g5'], 'O1-F08', 'a' * 64), 'so_do'),
+    # L197 (Liam 04/12, O1 v11.48 2b): g4 is a so_do condition on the floor now, so the refused condition is g1 (never
+    # decided by q); was ['g4']
+    for args, msg in [((g, ['g1'], 'O1-F08', 'a' * 64), 'so_do'), ((g, ['g5', 'g5'], 'O1-F08', 'a' * 64), 'so_do'),
                       ((g, ['g5'], '', 'a' * 64), 'level'), ((g, ['g5'], 'O1-F08', 'A' * 64), 'gate_file_sha256'),
                       ((dict(g, report_only=['g5']), ['g5'], 'O1-F08', 'a' * 64), 'report only is no rule'),
                       ((dict(g, version='gate_v3.4'), ['g5'], 'O1-F08', 'a' * 64), 'gate version')]:
@@ -3292,8 +3302,10 @@ def test_sd1_3_q_so_do_required_and_bounded():
     cols = rl.gate_columns(a, 'a' * 64)
     back = rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08'))
     rl._recompute(back, 'HW', ('g5',))
+    # L197 report columns (REPORT_U_COLS): the q cells emptied, so the cach_nguong cell (THRESHOLD - q) is empty too,
+    # else gate_from_row refuses that cell before the undefined-q check tested here
     back = rl.gate_from_row(dict(cols, run_uid='X', trajectory='O1-F08', g5_so_do_q='', g5_so_do_q_chung='',
-                                 g5_state='chua_ket_luan'))
+                                 g5_state='chua_ket_luan', g5_cach_nguong=''))
     with pytest.raises(rl.LogError, match='is undefined'):
         rl._recompute(back, 'HW', ('g5',))
     # SD1-1: frames not all defined, no frame data (o1_gate block): q unknown, chua_ket_luan, never khong_dat
