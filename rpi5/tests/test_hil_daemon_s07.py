@@ -56,7 +56,8 @@ def test_s07_files_are_the_s07_schedules_byte_for_byte():
     for name, digest in S07_SHA.items():
         assert fault_schedule.file_sha256((S07_DIR / name).read_bytes()) == digest, name
     for fault, target, params in P3:
-        assert (S07_DIR / f'p3_{fault}.csv').read_bytes() == p3_text(fault, target, params).encode()
+        assert (fault_schedule.file_sha256((S07_DIR / f'p3_{fault}.csv').read_bytes())   # CRLF checkout too
+                == fault_schedule.file_sha256(p3_text(fault, target, params).encode()))
     assert {s for _, _, s in hd.S07_TESTS} == set(files)          # every file has its panel entry
 
 
