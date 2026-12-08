@@ -267,7 +267,7 @@ def pi_period(t_send_ns, k_first, k_last, period_us):
 
 
 def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=False, gate_file=None, stage='',
-          campaign='', gate_file_fake=False):
+          campaign='', gate_file_fake=False, truth_lag_ms=None):
     if task not in FIG8 and task not in FINAL_SET:
         raise ValueError(f'task {task!r}: one of {tuple(FIG8) + FINAL_SET}')
     if task in FINAL_SET and not allow_final_set:
@@ -293,7 +293,15 @@ def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=Fals
         note = (f'HIL: t = 0 at the plant RUN step, run_active edge not mapped ({em["reason"]}): U_t not known, '
                 'G3, G5, G4 report only (G1, G2 decide, O1 3.5)')
     sl = slice(k0, len(state))
-    log = dict(t=(np.arange(len(state))[sl] - a) * period, pose=state[sl, 4:7], v_true=state[sl, 7:10],
+    # Truth aligned with the IMU delay of the plant (CODE 09/12, Liam 09/12 at CODE "Dung, sua di"): the plant hands
+    # the firmware a body state imu_delay_ms old, so the pose and v_true the run is scored against are taken
+    # imu_delay_ms earlier (n = round(delay / period) plant steps; the first n steps repeat step 0).
+    lag_ms = float(manifest.get('imu_delay_ms', 0) or 0) if truth_lag_ms is None else float(truth_lag_ms)
+    n_lag = int(round(lag_ms * 1e-3 / period))
+    truth = state[:, 4:10]
+    if n_lag > 0:
+        truth = np.vstack([np.repeat(truth[:1], n_lag, axis=0), truth[:-n_lag]])
+    log = dict(t=(np.arange(len(state))[sl] - a) * period, pose=truth[sl, 0:3], v_true=truth[sl, 3:6],
                duty=duty[sl], pwm=np.round(duty[sl] * 1000.0))
     if task in FIG8:
         out, _, frames = o1_gate_eval.evaluate_fig8(log, Path8(), Schedule(FIG8[task]))
@@ -301,6 +309,7 @@ def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=Fals
     else:
         out, _, frames = o1_gate_eval.evaluate_k(log, task)
     out['tv_duty_h7_1khz'] = out.pop('tv_duty')                          # not the S05 4.7 tv_duty (docstring)
+    out.update(truth_lag_ms=lag_ms, truth_lag_steps=n_lag)
     # pi_period_ppm on the steps of T (module docstring): k_last is the frame at t_end, t of frame k = (k - a) x period
     t_end = out.get('t_end')
     k_last = (int(k0 + round((float(t_end) - (k0 - a) * period) / period))
@@ -376,12 +385,14 @@ def main(argv=None) -> int:
     ap.add_argument('--gate-file-fake', action='store_true', help='accept a wholly FAKE gate file (tests, demo; GC6-14)')
     ap.add_argument('--pre-b81-15', action='store_true',
                     help='score a frame log from before the Pi plant-state check (development only, O1 3.5)')
+    ap.add_argument('--truth-lag-ms', type=float, default=None,
+                    help='lag of the scored truth (pose, v_true) in ms; default: imu_delay_ms of the frame-log manifest')
     a = ap.parse_args(argv)
     try:
         if (a.stage or a.campaign) and not a.gate_file:
             raise ValueError('--stage / --campaign only with --gate-file')
         out = _json_safe(score(a.frame_log, a.task, a.allow_final_set, a.esp_log or None, a.pre_b81_15,
-                               a.gate_file or None, a.stage, a.campaign, a.gate_file_fake))
+                               a.gate_file or None, a.stage, a.campaign, a.gate_file_fake, a.truth_lag_ms))
     except (ValueError, KeyError, OSError) as exc:
         print('hil_o1_score:', exc, file=sys.stderr)
         print('#ket_qua,ma=2')

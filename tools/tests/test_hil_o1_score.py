@@ -72,7 +72,7 @@ def fig8_pose(task, t):
     return np.asarray(out), sch
 
 
-def write_frame_log(path, task, k0=400, lifecycle=True, tail=T_LATE + 0.5):
+def write_frame_log(path, task, k0=400, lifecycle=True, tail=T_LATE + 0.5, imu_delay_ms=None):
     """Frame log as run_hil.py writes it: plant held at 0 during ARM (k < k0), then the figure 8,
     logged to T_cmd + tail."""
     sch = Schedule(H.FIG8[task])
@@ -94,8 +94,31 @@ def write_frame_log(path, task, k0=400, lifecycle=True, tail=T_LATE + 0.5):
                     lifecycle=(dict(outcome='completed', transitions=[dict(step=0, t=0, phase='ARM'),
                                                                       dict(step=k0, t=0.4, phase='RUN')])
                                if lifecycle else None))
+    if imu_delay_ms is not None:
+        manifest['imu_delay_ms'] = imu_delay_ms
     np.savez(path, manifest=np.array(json.dumps(manifest)), mosi=mosi, miso=np.zeros((n, P.FRAME_SIZE), dtype=np.uint8))
     return pose[k0:], vel[k0:], wz[k0:], sch
+
+
+def test_truth_lagged_by_the_imu_delay_of_the_manifest(tmp_path):
+    """CODE 09/12 (Liam "Dung, sua di"): the scored pose and v_true are the plant state imu_delay_ms earlier
+    (manifest key; --truth-lag-ms overrides). Equal to evaluate_v7 on the shifted state; no key = no lag."""
+    p = str(tmp_path / 'run.npz')
+    pose, vel, wz, sch = write_frame_log(p, 'O1-F08', imu_delay_ms=26)
+    out = H.score(p, 'O1-F08')
+    assert out['truth_lag_ms'] == 26 and out['truth_lag_steps'] == 26
+    full = np.column_stack([pose, vel, wz])
+    lag = np.vstack([np.zeros((26, 6)), full[:-26]])            # the 26 steps before RUN: plant held at 0
+    t = np.arange(len(pose)) * DT
+    ref, _ = evaluate_v7(dict(t=t, pose=lag[:, :3], v_true=lag[:, 3:], duty=np.zeros((len(t), 4)),
+                              pwm=np.zeros((len(t), 4))), Path8(), sch)
+    assert out['e_theta_cmd_max_deg'] == pytest.approx(ref['e_theta_cmd_max_deg'], abs=0.05)
+    assert out['e_trk_max'] == pytest.approx(ref['e_trk_max'], abs=5e-4)
+    out0 = H.score(p, 'O1-F08', truth_lag_ms=0)
+    assert out0['truth_lag_steps'] == 0 and out0['e_trk_max'] < out['e_trk_max']   # exact figure 8: lag adds error
+    q = str(tmp_path / 'old.npz')
+    write_frame_log(q, 'O1-F08')                                # frame log before a993f22: no key, no lag
+    assert H.score(q, 'O1-F08')['truth_lag_steps'] == 0
 
 
 def test_frame_log_path_matches_evaluate_v7(tmp_path):
