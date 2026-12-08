@@ -387,12 +387,18 @@ def esp_coverage(capture, marks, stop):
                     ok=(not malformed and len(ts) > 2 and min(gaps) >= 0 and max(gaps) <= esp.DATA_GAP_US
                         and 610_000_000 <= duration <= 610_000_000 + esp.T9_ACK_US))
     # S6T9-R3-3: without #run_end the coverage law reaches the Pi STOP command (§4.3 V2-1); a loss already
-    # seen there stays a failure, only a clean partial prefix is inconclusive.
-    ts = [int(rs['kv']['timestamp_us']), *(r['ts'] for r in data if r['seq'] >= lo and r['t_rx'] <= stop)]
+    # seen there stays a failure, only a clean partial prefix is inconclusive. S6T9-R4-1: only rows received
+    # up to STOP count (a malformed row of the idle tail after STOP is outside the window). S6T9-R3-3 (vòng 4):
+    # the DATA rows carry the logger counters log_qdrop / log_send_err; a rise inside the window is a loss seen
+    # even when #run_end and #run_stats are both missing (§4.3 điều 4, Z19).
+    data, _, malformed, _ = esp.parse_data([e for e in read_events(path) if e[0] <= stop])
+    rows = [r for r in data if r['seq'] >= lo]
+    ts = [int(rs['kv']['timestamp_us']), *(r['ts'] for r in rows)]
     gaps = [b - a for a, b in zip(ts, ts[1:])]
-    bad = bool(malformed) or any(g < 0 or g > esp.DATA_GAP_US for g in gaps)
-    return dict(max_gap_us=max(gaps) if gaps else None, data_rows=len(ts) - 1,
-                ok=False if bad else None, why='missing #run_end (§4.3)')
+    rise = [k for k in ('qdrop', 'send_err') if any(b[k] > a[k] for a, b in zip(rows, rows[1:]))]
+    bad = bool(malformed) or bool(rise) or any(g < 0 or g > esp.DATA_GAP_US for g in gaps)
+    return dict(max_gap_us=max(gaps) if gaps else None, data_rows=len(ts) - 1, malformed_to_stop=malformed,
+                data_counter_rise=rise, ok=False if bad else None, why='missing #run_end (§4.3)')
 
 
 def view_counts(rows, cap, window):

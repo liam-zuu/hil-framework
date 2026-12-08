@@ -333,6 +333,45 @@ def test_r3_3_loss_counter_fails_with_run_end_too(tmp_path, steps):
     assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
 
 
+def _no_run_end(cap):
+    path = cap / 'capture.yaml'
+    y = yaml.safe_load(path.read_text())
+    y.update(result='no_run_end', run_end=dict(t_rx_us=None, line=''))
+    path.write_text(yaml.safe_dump(y))
+    (cap / 'esp32_events.txt').write_text(f"{RS_RX}\t{y['run_start']['line']}\n")   # no #run_end, no #run_stats
+
+
+def test_r3_3_v4_data_counters_rise_without_run_end_and_stats(tmp_path, steps, capsys):
+    # Sol vòng 4 S6T9-R3-3: #run_end and #run_stats both missing; the DATA rows before STOP show log_qdrop 0 -> 1
+    # and log_send_err 0 -> 2. The loss is seen in the data at hand: mã 1, not mã 3.
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    _no_run_end(cap)
+    data = cap / 'esp32_data.txt'
+    lines = data.read_text().splitlines(keepends=True)
+    lines[30_001:] = [ln.replace(',0,0\n', ',1,2\n') for ln in lines[30_001:]]
+    data.write_text(''.join(lines))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
+    res = json.loads((tmp_path / 'out/t9_bang.json').read_text(encoding='utf-8'))['t2']
+    assert res['esp32_coverage']['data_counter_rise'] == ['qdrop', 'send_err']
+    assert capsys.readouterr().out.splitlines()[-1] == '#ket_qua,ma=1'
+
+
+def test_r4_1_malformed_row_after_stop_is_outside_the_window(tmp_path, steps, capsys):
+    # Sol vòng 4 S6T9-R4-1: clean DATA up to STOP, H2 clean, one broken row in the idle tail at STOP + 1.2 s:
+    # the ESP32 DATA window ends at STOP (V2-1), so the run stays inconclusive (mã 3), not a failure.
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    _no_run_end(cap)
+    data = cap / 'esp32_data.txt'
+    data.write_text(data.read_text() + f'{STOP + 1_200_000}\t273000000,x,0,0\n')
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 3
+    res = json.loads((tmp_path / 'out/t9_bang.json').read_text(encoding='utf-8'))['t2']
+    assert res['esp32_coverage']['malformed_to_stop'] == 0
+    assert capsys.readouterr().out.splitlines()[-1] == '#ket_qua,ma=3,ly_do=khong_du_dieu_kien'
+    # the same broken row before STOP is a failure
+    data.write_text(data.read_text().replace(f'{STOP + 1_200_000}\t', f'{STOP - 5_000}\t'))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps, out='before') == 1
+
+
 def test_r2_3_stop_retry_after_run_end_rx(tmp_path, steps):
     rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
     path = cap / 'capture.yaml'
