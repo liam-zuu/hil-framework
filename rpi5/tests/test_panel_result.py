@@ -133,6 +133,28 @@ def test_verdict(tmp_path, monkeypatch, fault, rc, empty, crc, counts, code, tex
     assert other == expected
 
 
+# S07 P4 on the bench 08/12 (run 20261208_120706_S07-P4-RC-LOSS_e695): iBUS lost, motors off, iBUS back with SWA
+# still on, the DUT re-arms and resets its pose (pos_reset_n 2 -> 3) = the firmware's answer to the fault, not a
+# second run in the log. With rearm (the run's schedule has ibus_loss) only the first motor-on stretch counts.
+P4_DUT = dict(timestamp_us=[0, 10, 20, 30, 40, 50], run_active=[0, 1, 0, 0, 1, 0], motor_on=[1, 1, 0, 0, 1, 0],
+              pos_reset_n=[1, 2, 2, 2, 3, 3], segment=[0] * 6, segment_status=['ok'] * 6)
+
+
+@pytest.mark.parametrize('rearm,counts,code,text', [
+    (True, [1, 2, 2, 2, 3, 3], pp.CHK_CLEAN_NO_SPIFIX, 'SPIfix not checked'),
+    (False, [1, 2, 2, 2, 3, 3], pp.CHK_INCONCLUSIVE, 'pos_reset invalid'),     # without ibus_loss: as before
+    (True, [1, 2, 3, 3, 4, 4], pp.CHK_BAD, 'pos_reset_mid 1'),                 # a reset before the loss still counts
+    (True, [1, 2, 2, 1, 3, 3], pp.CHK_INCONCLUSIVE, 'pos_reset invalid'),      # counter back inside the stretch
+])
+def test_rc_loss_rearm_is_the_reaction_not_a_second_run(tmp_path, monkeypatch, rearm, counts, code, text):
+    decoder_double(monkeypatch, tmp_path, 0)
+    dut = dict(P4_DUT, pos_reset_n=counts)
+    check, _ = pr.run_check(tmp_path, True, True, dut, threading.Event(), rearm=rearm)
+    assert check['code'] == code and check['text'].startswith(text)
+    assert check['dut_log_complete'] is True
+    assert ('pos_reset_scope' in check) == rearm
+
+
 @pytest.mark.parametrize('other,code,text', [
     (False, pp.CHK_CLEAN_NO_SPIFIX, 'SPIfix not checked'),       # only the H7 log gap: clean
     (True, pp.CHK_INCONCLUSIVE, 'decoder conditions 1'),        # another condition still counts

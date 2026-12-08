@@ -574,10 +574,10 @@ def test_without_ip_no_logger_and_both_starts_refused_until_check_finishes(tmp_p
     entered, release = threading.Event(), threading.Event()
     run_check = hd.panel_result.run_check
 
-    def check(*args):
+    def check(*args, **kw):
         entered.set()
         assert release.wait(5)
-        return run_check(*args)
+        return run_check(*args, **kw)
 
     monkeypatch.setattr(hd.panel_result, 'run_check', check)
     assert d.start(0) == pp.RES_OK
@@ -668,3 +668,16 @@ def test_track_times_reach_the_snapshot_and_reset_on_start(tmp_path, monkeypatch
     snap = wait_for(d, (pp.ST_END,))
     assert snap.tracks == tracks and snap.track_times == times
 
+
+
+@pytest.mark.parametrize('name,rearm', [('S07-P4-RC-LOSS', True), ('DEMO-IBUS', True), ('S07-P1-ENC-FL', False),
+                                        ('DEMO-ENC', False), ('A-L1', False)])
+def test_check_told_rearm_only_for_rc_loss_runs(tmp_path, monkeypatch, name, rearm):
+    # S07 P4 on the bench 08/12: the re-arm after the iBUS comes back is the reaction, not a second run
+    seen = []
+    monkeypatch.setattr(hd.panel_result, 'run_check',
+                        lambda *a, **kw: (seen.append(kw.get('rearm')), (dict(code=pp.CHK_CLEAN, text='clean', reason='clean'), []))[1])
+    d = daemon(tmp_path)
+    assert d.start(d.profiles().index(name)) == pp.RES_OK
+    wait_for(d, (pp.ST_END,))
+    assert seen == [rearm]

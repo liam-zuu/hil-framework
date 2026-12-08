@@ -1253,8 +1253,10 @@ class HilDaemon:
                     self._meta['trajectory'] = dict(e_max_mm=maximum, e_end_mm=last)
             except (OSError, ValueError) as exc:
                 errors.append(str(exc))
+            # iBUS loss: the DUT re-arms when the RC comes back (S07 P4, bench 08/12), not a second run
+            rearm = any(row.fault == 'ibus_loss' for row in self._fault_rows)
             check, other = panel_result.run_check(folder, '--faults' in self._meta.get('argv', ()),
-                                                 logger_ok, dut, self._shutdown)
+                                                 logger_ok, dut, self._shutdown, rearm=rearm)
         except Exception as exc:
             check = panel_result.inconclusive(f'{type(exc).__name__}: {exc}')
         with self._lock:

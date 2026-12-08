@@ -273,20 +273,48 @@ def _decode(folder, cancel, timeout):
         return rc, json.load(f)
 
 
-def run_check(folder, fault, logger_ok, dut, cancel, timeout=120):
+def until_rearm(dut):
+    """The DUT log rows up to (not including) the first motor-on row after a motor-off stretch that
+    follows the first active row: the first motor-on stretch of the run. An iBUS loss turns the motors
+    off; when the iBUS comes back with SWA still on the DUT re-arms and resets its pose (S07 P4 on the
+    bench 08/12, run 20261208_120706_S07-P4-RC-LOSS_e695: pos_reset_n 2 -> 3 at the re-arm). That is the
+    firmware's answer to the fault, not a second run in the log, so only the stretch before it is checked."""
+    active, motor = dut['run_active'], dut['motor_on']
+    k0 = next((k for k, v in enumerate(active) if v == 1), None)
+    if k0 is None:
+        return dut, False
+    off = False
+    for k in range(k0, len(motor)):
+        if motor[k] == 0:
+            off = True
+        elif off and motor[k] == 1:
+            return {key: (v[:k] if isinstance(v, list) else v) for key, v in dut.items()}, True
+    return dut, False
+
+
+def run_check(folder, fault, logger_ok, dut, cancel, timeout=120, rearm=False):
     """logger_ok: the UDP logger was alive until the daemon stopped it and closed cleanly (exit 0).
     A clean verdict needs that and a DUT log that reaches the end of the run (dut_complete);
-    a proven bad run (bad frames, a pose reset seen) stays BAD without them."""
+    a proven bad run (bad frames, a pose reset seen) stays BAD without them. rearm: the run's
+    schedule has an iBUS loss, so pos_reset is checked over the first motor-on stretch only
+    (until_rearm); the DUT log must still reach the end of the run."""
     reset = reset_error = None
     complete = bool(logger_ok) and dut_complete(dut)
+    scope = None
     try:
         if dut:
+            rows = dut
+            if rearm:
+                rows, cut = until_rearm(dut)
+                scope = 'until the RC re-arm' if cut else 'whole run (no re-arm)'
             # All logger rows, including the inactive tail that can reveal a lost reset.
-            reset = pos_reset_mid(dut['run_active'], dut['pos_reset_n'], dut['motor_on'])
+            reset = pos_reset_mid(rows['run_active'], rows['pos_reset_n'], rows['motor_on'])
     except ValueError as exc:
         reset_error = str(exc)
     details = dict(pos_reset_mid=reset, pos_reset_error=reset_error, dut_log_complete=complete,
                    spifix='not checked')
+    if scope is not None:
+        details['pos_reset_scope'] = scope
     other = []
     try:
         rc, summary = _decode(folder, cancel, timeout)
