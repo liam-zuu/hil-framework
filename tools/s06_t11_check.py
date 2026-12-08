@@ -33,7 +33,7 @@ Exit codes (CB1/CB2): 0 pass, 1 fail, 2 invalid input, 3 insufficient evidence.
       constants of the control sources the DLL compiles (fwsim/build_fwsim.py FW_SOURCES + the headers of its
       include folders). For different builds, read the initialized parameters of both revisions with the
       fwsim shim and the HIL env flags. Compare the plant fields from plant_by_mu, RUN_pi.txt and
-      frames/RUN_frames.npz. A missing delay has no implicit value.
+      frames/RUN_frames.npz. Recover omitted plant settings from the recorded GA script and Pi firmware revisions.
       For the T11 tool-check, export the selected.csv PID send_to_HIL row (latest lan_thu) to a gain JSON
       with ctrl, id and the seven gains from *_f32. Use hil_bench_session.py with the bench arguments and
       --gain-query --gain-file FILE --gain-nguon-tay "T11 GA <run folder>, PID, lan_thu <n>".
@@ -57,6 +57,7 @@ stages (GA: true plant velocity; HIL: encoder velocity) and are not compared (sp
 definition table of spec (5).
 """
 import argparse
+import ast
 import configparser
 import csv
 import hashlib
@@ -117,7 +118,7 @@ METRIC_UNITS = dict(e_vx='m/s', e_vy='m/s', e_wz='rad/s', rms_w_err='rad/s', e_y
 # (3) schema of each stage, locked here (spec S06 line 137 (3)); chuoi checks the files against it
 SCHEMA = dict(
     logger=dict(columns=LOGGER_COLUMNS, header='match', mode='strict', status='closed', wheels=WHEELS,
-                wheel_units=dict(rpm='rpm', dpwm='PWM counts', sat='ticks')),
+                wheel_units=dict(count='encoder counts', rpm='rpm', pwm='PWM counts', dpwm='PWM counts', sat='ticks')),
     frames=dict(proto='mosi_v4_miso_v6'),
     metrics=dict(version='s02_metrics_v3', columns=('run_id', 'platform', 'controller', 'test_id', 'status') +
                  ('t0_metric_method', 't0_metric_us', 'window_s', 'window_rows') + COMPARED[:8], units=METRIC_UNITS),
@@ -241,6 +242,8 @@ def make_known_lines():
                    wz_src=0 if i % 5 else 1, run_active=1, **cnt)
         for j, w in enumerate(WHEELS):
             row[f'{w}_rpm'] = (wref[j] + 0.05 * math.sin(0.2 * i + j)) * 60.0 / (2 * math.pi)
+            row[f'pwm_{w}'] = (j + 1) * 100 + i % 100
+            row[f'{w}_count'] = (j + 1) * (1000 + i)
         if (i + 1) % LOST_EVERY == 0:
             lost.append(seq)                                    # taken by the DUT, never sent (queue drop)
         else:
@@ -405,8 +408,8 @@ def write_stage_meta(out, inputs):
 def check_known_csv(path, summary, meta):
     why = []
     # First two motor-on ticks. Independent of the serialization loop and symmetric wheel averages.
-    counters = {110: ([100, 207, 314, 421], [101, 200, 300, 400]),
-                111: ([113, 227, 341, 455], [101, 200, 301, 400])}
+    counters = {110: ([100, 207, 314, 421], [101, 200, 300, 400], [100, 200, 300, 400], [1000, 2000, 3000, 4000]),
+                111: ([113, 227, 341, 455], [101, 200, 301, 400], [101, 201, 301, 401], [1001, 2002, 3003, 4004])}
     seen = set()
     with open(path, newline='', encoding='utf-8') as f:
         reader = csv.DictReader(f)
@@ -418,11 +421,12 @@ def check_known_csv(path, summary, meta):
                 why.append('85-column DATA reached the CSV')
             if seq in counters:
                 seen.add(seq)
-                dpwm, sat = counters[seq]
+                dpwm, sat, pwm, count = counters[seq]
                 for j, wheel in enumerate(WHEELS):
                     rpm = float(_f(0.05 * math.sin(0.2 * (seq - 110) + j) * 60 / (2 * math.pi)))
-                    if (float(row[f'{wheel}_rpm']), int(row[f'dpwm_{wheel}']), int(row[f'sat_{wheel}'])) != (
-                            rpm, dpwm[j], sat[j]):
+                    got = (float(row[f'{wheel}_rpm']), int(row[f'dpwm_{wheel}']), int(row[f'sat_{wheel}']),
+                           int(row[f'pwm_{wheel}']), int(row[f'{wheel}_count']))
+                    if got != (rpm, dpwm[j], sat[j], pwm[j], count[j]):
                         why.append(f'wheel mapping: seq {seq}, {wheel}')
     if seen != counters.keys():
         why.append('missing wheel reference rows')
@@ -575,8 +579,32 @@ def firmware_imu_rate(repo, commit, macros):
     return (1e6 / p if p else None), f'src/imu/imu.h default {m.group(1).strip() if m else "?"}'
 
 
+def control_source_diff(paths, left, right):
+    """Keep target-only C branches and macros when ignoring comments. The host build cannot verify those."""
+    changed, target_dependent = [], []
+    for path in paths:
+        versions = []
+        for files in (left, right):
+            # -fpreprocessed leaves directives in place. -P drops line markers, -dD keeps macro definitions.
+            result = subprocess.run(['gcc', '-E', '-P', '-dD', '-fpreprocessed', '-x', 'c', '-'],
+                                    input=files.get(path, ''), capture_output=True, text=True, encoding='utf-8')
+            if result.returncode:
+                raise InputError(f'controller source {path}: {result.stderr[:1000]}')
+            versions.append(result.stdout)
+        if versions[0] == versions[1]:
+            continue
+        changed.append(path)
+        # For an unconditional .c implementation the emitted instructions can establish equivalence
+        # (e.g. the same folded kd expression). Headers and target-dependent code need independent evidence.
+        directives = [re.findall(r'^\s*#.*$', s, re.M) for s in versions]
+        if (path.endswith('.h') or directives[0] != directives[1]
+                or any(re.match(r'\s*#\s*(if|define|pragma)', d) for d in directives[0])):
+            target_dependent.append(path)
+    return changed, target_dependent
+
+
 def controller_values(texts, macros, out_dir):
-    """Read initialized fixed fields through the firmware API, using the same host shim as build_fwsim."""
+    """Read initialized fields and retain the compiler's assembly for code outside the parameter API."""
     fields = {}
     for axis in ('vx', 'vy', 'wz'):
         fields[f'vel_ctrl_pid()->{axis}.'] = 'kd integral_limit output_limit'
@@ -604,14 +632,16 @@ def controller_values(texts, macros, out_dir):
         shim = Path(REPO) / 'fwsim/shim'
         flags = [f'-D{k}={v}' if v is not None else f'-D{k}' for k, v in macros.items()]
         exe = root / 'params.exe'
-        cmd = ['gcc', '-std=gnu11', '-ffp-contract=off', *flags, '-I' + str(shim),
-               *['-I' + str(root / 'src' / d) for d in FW_INCLUDES],
-               *[root / n for n in texts if n.endswith('.c')], shim / 'fw_shim.c', probe, '-lm', '-o', exe]
+        cmd = ['gcc', '-std=gnu11', '-ffp-contract=off', '-fkeep-inline-functions', '-save-temps=obj',
+               *flags, '-I' + str(shim),
+               *['-Isrc/' + d for d in FW_INCLUDES],
+               *[n for n in texts if n.endswith('.c')], shim / 'fw_shim.c', probe.name, '-lm', '-o', exe.name]
         for args in (cmd, [exe]):
-            result = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace')
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace')
             if result.returncode:
                 raise InputError(f'controller parameter probe: {result.stderr[:1000]}')
-        return dict(zip(expressions, map(float, result.stdout.split()), strict=True))
+        assembly = {p.name: sha256_file(p) for p in root.glob('*.s')}
+        return dict(zip(expressions, map(float, result.stdout.split()), strict=True)), assembly
 
 
 def read_events_fw(events_path):
@@ -658,6 +688,7 @@ def run_inputs(ga, gain, log):
                 lock=Path(ga) / 'lock.yaml', main=Path(ga) / 'meta_PID.yaml',
                 gain_file=Path(gain), log=log, events=Path(str(log) + '.events.txt'),
                 ack=log.with_name(stem + '_gain_ack.txt'), pi_log=log.with_name(stem + '_pi.txt'),
+                bench_meta=log.parent.parent / 'meta.yaml',
                 frames=log.parent.parent / 'frames' / (stem + '_frames.npz'))
 
 
@@ -695,26 +726,101 @@ def plant_value(key, value):
     return value
 
 
-def compare_plants(add, meta, ctrl, paths):
-    pi = {}
+def recorded_plant_defaults(record, side):
+    """Read the code that supplied omitted settings. Only recognize the plant paths used by S04 and run_hil."""
+    sha = record.get('commit')
+    if not isinstance(sha, str) or not re.fullmatch('[0-9a-fA-F]{7,40}', sha) or record.get('dirty'):
+        return {}
 
-    def observe(k, v):
+    def module(path):
+        try:
+            return ast.parse(git(REPO, 'show', f'{sha}:{path}'))
+        except (InputError, SyntaxError):
+            return None
+
+    def definition(tree, *names):
+        for name in names:
+            if tree is None:
+                break
+            tree = next((n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == name),
+                        None)
+        return tree
+
+    def code(node):
+        return ast.unparse(node) if node is not None else ''
+
+    result = {}
+    if side == 'GA':
+        driver = module('fwsim/s04_ga.py')
+        gate = code(definition(driver, 'run_gate'))
+        consumer = 'fwsim/fwsim.py'
+        sim = code(definition(module(consumer), 'simulate'))
+        if 'io_delay_ms=GA_IO_DELAY_MS' in gate:
+            for n in driver.body:
+                if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'GA_IO_DELAY_MS':
+                    if isinstance(n.value, ast.Constant) and type(n.value.value) is int:
+                        result['io_delay_ms'] = (n.value.value, f'{sha}:fwsim/s04_ga.py GA_IO_DELAY_MS')
+        if 'imu=dict(s3.IMU)' in gate and ' = imu_from_plant(' in sim:
+            result['imu_source'] = ('plant', f'{sha}:fwsim/s04_ga.py run_gate / {consumer} imu_from_plant')
+        reads_delay = "getattr(p, 'imu_delay_ms', 0)" in sim
+        direct = 'imu_from_plant(x, x_prev, dt, p.g)' in sim
+    else:
+        consumer = 'rpi5/hil_node.py'
+        node = definition(module(consumer), 'HILNode')
+        tick = definition(node, '_tick')
+        tick_code = code(tick)
+        # This is the injected plant I/O delay, not a measurement of the SPI transport latency.
+        if ('torques = decode_torques(miso)' in tick_code and 'self.plant.step(torques)' in tick_code
+                and sum(isinstance(n, ast.Name) and n.id == 'torques' for n in ast.walk(tick)) == 2):
+            result['io_delay_ms'] = (0, f'{sha}:{consumer} _tick, current MISO to plant.step')
+        reads_delay = "getattr(PARAMS, 'imu_delay_ms', 0)" in code(definition(node, '__init__'))
+        direct = 'imu_from_plant(state, self._prev_state,' in code(definition(node, '_imu_sample'))
+
+    init = definition(module('rpi5/params.py'), 'MecanumParams', '__init__')
+    if init is None:
+        return result
+    source = f'{sha}:rpi5/params.py / {consumer}'
+    setters = [n for n in ast.walk(init) if isinstance(n, ast.Attribute)
+               and n.attr == 'imu_delay_ms' and isinstance(n.ctx, ast.Store)]
+    if not setters and (reads_delay or direct):
+        result['imu_delay_ms'] = (0, source + (' getattr default 0' if reads_delay else ' current plant state'))
+    elif reads_delay and len(setters) == 1:
+        for n in init.body:
+            if isinstance(n, ast.Assign) and n.targets == setters and isinstance(n.value, ast.Constant):
+                delay = n.value.value
+                if type(delay) in (int, float) and math.isfinite(delay) and delay >= 0:
+                    result['imu_delay_ms'] = (int(delay), source)
+    return result
+
+
+def compare_plants(add, meta, ctrl, paths):
+    pi, pi_sources = {}, {}
+
+    def observe(k, v, source):
         v = plant_value(k, v)
         if v is not None:
             if k in pi and pi[k] != v:
                 raise InputError(f'conflicting Pi records for {k}: {pi[k]} / {v}')
             pi[k] = v
+            pi_sources.setdefault(k, []).append(source)
 
     if paths['frames'].is_file():
         man = frame_manifest(paths['frames'])
         for k in PLANT_FIELDS:
-            observe(k, man.get(k))
+            if k != 'imu_delay_ms' or man.get('imu_source') == 'plant':
+                observe(k, man.get(k), paths['frames'].name)
     if paths['pi_log'].is_file():
         fields = '|'.join(PLANT_FIELDS)
         for k, raw in re.findall(rf'\b({fields})\s*=\s*(\[[^\]\n]*\]|[^,\s]+)',
                                  paths['pi_log'].read_text(encoding='utf-8')):
             # run_hil prints a Python list of numpy scalars (NumPy 2 includes the type in repr).
-            observe(k, yaml.safe_load(re.sub(r'np\.float(?:32|64)\(([^()]+)\)', r'\1', raw)))
+            observe(k, yaml.safe_load(re.sub(r'np\.float(?:32|64)\(([^()]+)\)', r'\1', raw)), paths['pi_log'].name)
+    fallback_fields = ('io_delay_ms', 'imu_source', 'imu_delay_ms')
+    if paths['bench_meta'].is_file() and any(k not in pi for k in fallback_fields):
+        record = read_mapping(paths['bench_meta']).get('firmware', {}).get('rpi5') or {}
+        for k, (value, source) in recorded_plant_defaults(record, 'Pi').items():
+            if k not in pi and (k != 'imu_delay_ms' or pi.get('imu_source') == 'plant'):
+                observe(k, value, source)
     pbm = meta.get('controllers', {}).get(ctrl, {}).get('plant_by_mu') or {}
     plants = []
     for mu, plant in pbm.items():
@@ -725,11 +831,17 @@ def compare_plants(add, meta, ctrl, paths):
         plants.append({k: plant_value(k, values.get(k)) for k in PLANT_FIELDS})
     # One Pi run can reproduce one of the friction cases evaluated by S04. Keep that whole case together.
     cases = [p for p in plants if p['mu_hd'] == pi.get('mu_hd')] or plants
+    defaults = {}
+    if any(p[k] is None for p in cases for k in fallback_fields):
+        defaults = recorded_plant_defaults(meta.get('script') or {}, 'GA')
     for k in PLANT_FIELDS:
-        vals = [p[k] for p in cases]
+        values = [(p[k], 'meta.yaml') if p[k] is not None else defaults.get(k, (None, '?')) for p in cases]
+        vals = [v for v, source in values]
+        ga_source = ', '.join(dict.fromkeys(source for v, source in values))
+        pi_source = ', '.join(dict.fromkeys(pi_sources.get(k, ['?'])))
         known = vals and None not in vals and k in pi
         add(k, vals, pi.get(k), known and all(v == pi[k] for v in vals),
-            'GA meta.yaml plant_by_mu / Pi frame manifest and run_hil log', kq=None if known else 'thieu')
+            f'GA {ga_source} / Pi {pi_source}', kq=None if known else 'thieu')
 
 
 def check_ga(add, meta, ctrl, paths):
@@ -854,8 +966,14 @@ def y12_rows(a):
     relevant = any(re.search(rf'\b{re.escape(k)}\b', s) for k in flags for s in texts.values())
     if diff or relevant:
         dll_text = texts if ga_c == hil_c else {p: git(a.agv, 'show', f'{ga_c}:{p}') for p in dll_files}
-        left = controller_values(dll_text, {}, a.out)
-        right = controller_values(texts, macros, a.out)
+        left, ga_asm = controller_values(dll_text, {}, a.out)
+        right, hil_asm = controller_values(texts, macros, a.out)
+        changed, target_dependent = control_source_diff(diff, dll_text, texts)
+        if changed:
+            proven = bool(ga_asm) and ga_asm == hil_asm and not target_dependent
+            add('compiled control logic', ga_c, hil_c, proven,
+                f'host shim assembly, changed C source: {changed}, target-dependent: {target_dependent}',
+                kq=None if proven else 'thieu')
         if ga_rate and ga_rate > 0:
             left['imu_fusion_params()->t_age_us'] = round(1e6 / ga_rate) * 5 // 2  # simulate() overrides this
         for key in sorted(left.keys() | right.keys()):
@@ -903,9 +1021,13 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def csv_rows(path):
+def csv_rows(path, required=()):
     with open(path, newline='', encoding='utf-8-sig') as f:
-        return list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        missing = [k for k in required if k not in (reader.fieldnames or [])]
+        if missing:
+            raise InputError(f'{path}: missing columns {", ".join(missing)}')
+        return list(reader)
 
 
 def score_log(item, data, events, t0, test):
@@ -917,8 +1039,8 @@ def score_log(item, data, events, t0, test):
         marks.append((tag, dict(pair.split('=', 1) for pair in pairs if '=' in pair)))
     starts = [v for tag, v in marks if tag == '#run_start' or (tag == '#us' and v.get('ev') == 'start')]
     ends = [v for tag, v in marks if tag == '#run_end']
-    first = {int(s.get('first_data_seq', s.get('first_seq'))) for s in starts}
-    last = {int(e['last_data_seq']) for e in ends}
+    first = {int(s.get('first_data_seq', s.get('first_seq'))) for s in starts if 'first_data_seq' in s or 'first_seq' in s}
+    last = {int(e['last_data_seq']) for e in ends if 'last_data_seq' in e}
     if len(first) != 1 or len(last) != 1:
         item('HIL', 'unique start and end seq', False, [sorted(first), sorted(last)], MISSING)
         return
@@ -950,21 +1072,20 @@ def score_log(item, data, events, t0, test):
     gaps = [b - a for a, b in zip(stamps, stamps[1:])]
     item('HIL', 'DATA spacing <= 20 ms', all(0 < g <= 20000 for g in gaps), max(gaps, default=0),
          MISSING, 'khong_du_dieu_kien')
-    # AGV's #us start is generated on the first motor-on DATA tick. The footer of older builds has
-    # no DUT timestamp. Neither PC arrival time nor the last received DATA proves the end time.
-    begin = start.get('timestamp_us')
-    if begin is None and 'first_seq' in start and int(inside[0]['log_seq']) == lo and inside[0]['motor_on'] == '1':
+    # f8bd538: #us start names the first motor-on DATA and #run_end names the last one.
+    # Use exactly those two DATA records when the firmware omits a marker timestamp.
+    first_row, last_row = inside[0], inside[-1]
+    begin, finish = start.get('timestamp_us'), end.get('timestamp_us')
+    if begin is None and int(first_row['log_seq']) == lo and first_row['motor_on'] == '1':
         begin = stamps[0]
-    finish = end.get('timestamp_us')
+    if finish is None and int(last_row['log_seq']) == hi and last_row['motor_on'] == '1':
+        finish = stamps[-1]
     planned = start.get('duration_s')
-    have_marks = begin is not None and finish is not None and planned is not None
-    timed = False
-    if have_marks:
-        begin, finish = int(begin), int(finish)
-        timed = (0 <= stamps[0] - begin <= 20000 and 0 <= finish - stamps[-1] <= 20000
-                 and abs(finish - begin - float(planned) * 1e6) <= 20000)
-    item('HIL', 'start/end DATA coverage and planned duration (20 ms)', timed, (begin, finish, planned), MISSING,
-         'khong_du_dieu_kien' if have_marks else 'thieu_bang_chung')
+    have_bounds = begin is not None and finish is not None
+    timed = (have_bounds and 0 <= stamps[0] - int(begin) <= 20000 and 0 <= int(finish) - stamps[-1] <= 20000
+             and (planned is None or abs(int(finish) - int(begin) - float(planned) * 1e6) <= 20000))
+    item('HIL', 'start/end DATA coverage and recorded duration (20 ms)', timed, (begin, finish, planned), MISSING,
+         'khong_du_dieu_kien' if have_bounds else 'thieu_bang_chung')
     covered = test in s02_ref.GROUP_A and math.isfinite(t0) and stamps[0] <= t0 and (
         stamps[-1] >= t0 + s02_ref.t_cmd(test) * 1e6)
     item('HIL', 'DATA covers Pi sender schedule', covered, (stamps[0], stamps[-1], t0, test), MISSING)
@@ -998,7 +1119,11 @@ def chain_items(a):
     script = meta.get('script') or {}
     fw = meta.get('fwsim_build') or {}
     esp = fw.get('esp32') or {}
-    stage('fwsim', fw.get('sources') or [], [p['meta']], esp.get('commit'))
+    digest = fw.get('dll_sha256')
+    valid_digest = isinstance(digest, str) and re.fullmatch('[0-9a-fA-F]{64}', digest) is not None
+    stage('fwsim', fw.get('sources') or [], [f'fwsim.dll sha256={digest}' if valid_digest else 'fwsim.dll'],
+          esp.get('commit'))
+    item('fwsim', 'DLL SHA-256 from fwsim_build.json', valid_digest, digest, MISSING)
     item('fwsim', 'DLL firmware commit and source inputs', esp.get('commit') and fw.get('sources'),
          esp, MISSING)
     item('fwsim', 'DLL clean', esp.get('dirty') is False, esp, FAIL if 'dirty' in esp else MISSING)
@@ -1031,7 +1156,7 @@ def chain_items(a):
              if arg == '--test' or arg.startswith('--test=')]
     test = tests[0] if len(tests) == 1 else None
     item('HIL', 'session group A test', test in s02_ref.GROUP_A, tests, FAIL if tests else MISSING)
-    hmeta_path = bench / 'meta.yaml'
+    hmeta_path = p['bench_meta']
     hmeta = read_mapping(hmeta_path) if exists('HIL', hmeta_path) else {}
     boards = hmeta.get('firmware') or {}
     commits = {}
@@ -1098,7 +1223,7 @@ def chain_items(a):
     t0 = math.nan
     if have_runs and have_metrics:
         runs = [r for r in csv_rows(rc) if r['run_id'] == a.run]
-        scored = [r for r in csv_rows(mc) if r['run_id'] == a.run]
+        scored = [r for r in csv_rows(mc, SCHEMA['metrics']['columns']) if r['run_id'] == a.run]
         if len(runs) != 1 or len(scored) != 1:
             raise InputError(f'expected one --run {a.run!r} in {rc} and {mc}, found {len(runs)} and {len(scored)}')
         item('phan tich', 'unique run_id in runs.csv and metrics.csv', True, a.run)
@@ -1112,10 +1237,17 @@ def chain_items(a):
                  for row in (r, m)), (a.run, test, a.ctrl), FAIL if test else MISSING)
         item('phan tich', 'metrics.csv row status ok', m['status'] == 'ok', m['status'])
         # s02_metrics derives its sender map name from plant_file (or the analyzed CSV's stem).
-        plant = metrics / r['plant_file'] if r.get('plant_file') else source.with_name(source.stem + '_plant.csv')
+        plant_file = (r.get('plant_file') or '').strip()
+        plant = metrics / plant_file if plant_file else source.with_name(source.stem + '_plant.csv')
         mp_sender = plant.with_name(plant.stem + '_map.json')
         trace['phan tich']['input_files'] = [str(f) for f in (rc, source, mp_sender)]
-        sender = read_mapping(mp_sender) if mp_sender.is_file() else {}
+        sender = {}
+        if mp_sender.is_file():
+            sender = read_mapping(mp_sender)
+            expected = dict(esp_log=log.name, frame_log=p['frames'].name, test=test or r['test_id'])
+            for key, value in expected.items():
+                if sender.get(key) != value:
+                    raise InputError(f'{mp_sender}: {key}={sender.get(key)!r}, expected {value!r} for {a.run}')
         t0 = number(sender, 'sender_t0_us') if sender.get('ok') is True else math.nan
         item('phan tich', 'sender t0', m.get('t0_metric_method') == 'sender' and math.isfinite(t0)
              and abs(number(m, 't0_metric_us') - t0) <= 0.5, (mp_sender, m.get('metric_reason')), MISSING)
@@ -1167,6 +1299,9 @@ def cmd_chuoi(a):
     bad = [f"{x['khau']}: {x['muc']}" for x in items if not x['ok']]
     res = dict(ok=not bad, khong_dat=bad, items=items, schema=SCHEMA,
                gioi_han=['one functional run, not statistics (spec S06 T11)',
+                         'When duration_s or a marker timestamp_us is absent, the firmware seq bounds, DATA '
+                         'timestamps and sender schedule establish coverage. Independent marker time or total '
+                         'planned duration is available only when recorded.',
                          'GA side read from what the GA recorded (meta.yaml, fwsim_build); a DLL rebuilt later is '
                          'not seen here'])
     with open(os.path.join(a.out, 't11.json'), 'x', encoding='utf-8') as f:

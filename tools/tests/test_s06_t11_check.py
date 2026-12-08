@@ -166,6 +166,7 @@ void vel_ctrl_init(void) {
             'src/controller/gain_set.c': 'int range = 1;\n'}
     base.update({'src/' + s: f'/* {s} */\n' for s in t11.FW_SOURCES_DEFAULT if s != 'controller/vel_ctrl.c'})
     base['src/controller/pid.c'] = 'float pid_kd(void) {return 0.0f;}\n'
+    base['src/controller/imu_fusion.c'] = 'int below(float ar, float r_th) {return ar < 0.5f * r_th;}\n'
     a = _commit(repo, base, 'A')
     b = _commit(repo, {'src/controller/gain_set.c': 'int range = 2;\n'}, 'B: not compiled into the DLL')
     c = _commit(repo, {'src/controller/pid.c': 'float pid_kd(void) {return 0.25f;}\n'}, 'C: different kd')
@@ -176,7 +177,8 @@ def _ga(tmp_path, dll_commit, rate=20.0, ground='traction', imu=True, gains=PID)
     d = tmp_path / 'ga'
     d.mkdir()
     meta = dict(tool_check=True, script=dict(commit='abc1234', dirty=False),
-                fwsim_build=dict(esp32=dict(commit=dll_commit[:7], dirty=False), sources=t11.FW_SOURCES_DEFAULT),
+                fwsim_build=dict(esp32=dict(commit=dll_commit[:7], dirty=False), sources=t11.FW_SOURCES_DEFAULT,
+                                 dll_sha256='ab' * 32),
                 imu=dict(rate_hz=rate) if imu else None, plant_seed=1, s03_run='x',
                 controllers=dict(PID=dict(plant_by_mu={'0.5': dict(ground_model=ground, mu_hd=[0.5]*4,
                     wheels_lifted=True, io_delay_ms=0, imu_source='plant', imu_delay_ms=26)})))
@@ -324,7 +326,8 @@ def chain(tmp_path, agv):
     metrics = tmp_path / 'metrics'
     metrics.mkdir()
     _csv(metrics / 'runs.csv', [dict(run_id='run', platform='hil', controller='PID', test_id='A-K1', file=str(log))])
-    _dump(log.with_name('run_plant_map.json'), dict(ok=True, sender_t0_us=t11.T0_US))
+    _dump(log.with_name('run_plant_map.json'), dict(ok=True, sender_t0_us=t11.T0_US, test='A-K1',
+                                                   esp_log=log.name, frame_log='run_frames.npz'))
     scored, = sm.run_dir_metrics(str(metrics))
     assert scored['status'] == 'ok' and scored['t0_metric_method'] == 'sender'
     _dump(metrics / 'meta.yaml', dict(commit=b, inputs=['runs.csv', str(log)]))
@@ -368,7 +371,35 @@ def test_S6T11_1_missing_delay_is_unknown(tmp_path, agv, missing, capsys):
     assert capsys.readouterr().out.splitlines()[-1] == '#ket_qua,ma=3,ly_do=thieu_bang_chung'
 
 
-@pytest.mark.parametrize('field', ['ga', 'gain_file', 'log', 'ack', 'pi_log', 'frames'])
+@pytest.mark.parametrize('ga_rev,pi_rev,manifest_delay,code', [
+    ('a993f22', 'a993f22', 26, 0), ('a993f22', 'a993f22', None, 0),
+    ('468442d', '468442d', None, 0), ('468442d', 'a993f22', None, 1),
+    ('a993f22', '468442d', None, 1), ('a993f22', 'a993f22', 0, 1),
+])
+def test_S6T11_1_R2_1_recorded_plant_revisions(tmp_path, agv, ga_rev, pi_rev, manifest_delay, code):
+    repo, a, b, _ = agv
+    ga, hil = _ga(tmp_path, a), _hil(tmp_path, b)
+    meta = yaml.safe_load((ga / 'meta.yaml').read_text())
+    meta['script']['commit'] = ga_rev
+    plant = meta['controllers']['PID']['plant_by_mu']['0.5']
+    for field in ('io_delay_ms', 'imu_source', 'imu_delay_ms'):
+        del plant[field]
+    _dump(ga / 'meta.yaml', meta)
+    bench = tmp_path / 'hil'
+    _dump(bench / 'meta.yaml', dict(firmware=dict(rpi5=dict(commit=pi_rev, dirty=False))))
+    _frames(bench, imu_source='plant', **({'imu_delay_ms': manifest_delay} if manifest_delay is not None else {}))
+    assert _y12(tmp_path, repo, ga, hil) == code
+    with (tmp_path / 'y12/y12.csv').open(encoding='utf-8') as f:
+        rows = {r['muc']: r for r in csv.DictReader(f)}
+    for field in ('io_delay_ms', 'imu_source', 'imu_delay_ms'):
+        assert ga_rev in rows[field]['nguon']
+    assert 's04_ga.py' in rows['io_delay_ms']['nguon'] and pi_rev in rows['io_delay_ms']['nguon']
+    assert 'run_frames.npz' in rows['imu_source']['nguon']
+    assert ('run_frames.npz' if manifest_delay is not None else pi_rev) in rows['imu_delay_ms']['nguon']
+    assert rows['imu_delay_ms']['ket_qua'] == ('lech' if code else 'khop')
+
+
+@pytest.mark.parametrize('field', ['ga', 'gain_file', 'log', 'ack', 'pi_log', 'frames', 'bench_meta'])
 def test_S6T11_2_wrong_y12_inputs(chain, tmp_path, field, capsys):
     capsys.readouterr()
     p = tmp_path / 'y12/y12.json'
@@ -377,8 +408,9 @@ def test_S6T11_2_wrong_y12_inputs(chain, tmp_path, field, capsys):
         report[field] = str(tmp_path / 'other-run')
     else:
         # A different record in the same canonical path (copied the wrong ACK/Pi evidence).
-        target = (tmp_path / 'hil' / ('frames/run_frames.npz' if field == 'frames' else
-                                      'pi/run_gain_ack.txt' if field == 'ack' else 'pi/run_pi.txt'))
+        files = dict(frames='frames/run_frames.npz', ack='pi/run_gain_ack.txt', pi_log='pi/run_pi.txt',
+                     bench_meta='meta.yaml')
+        target = tmp_path / 'hil' / files[field]
         with target.open('ab') as f:
             f.write(b'\n')
     _dump(p, report)
@@ -401,13 +433,27 @@ def test_S6T11_3_analysis_of_this_sender_run(chain, tmp_path, change, code):
     assert t11.main(chain) == code
 
 
+@pytest.mark.parametrize('key,other', [('esp_log', 'B.csv'), ('frame_log', 'B_frames.npz'), ('test', 'A-L1')])
+def test_S6T11_3_wrong_plant_file(chain, tmp_path, key, other, capsys):
+    d = tmp_path / 'metrics'
+    run, = t11.csv_rows(d / 'runs.csv')
+    _csv(d / 'runs.csv', [dict(run, plant_file='B_plant.csv')])
+    sender = json.loads((tmp_path / 'hil/pi/run_plant_map.json').read_text())
+    _dump(d / 'B_plant_map.json', {**sender, key: other})
+    row, = sm.run_dir_metrics(str(d))
+    assert np.isfinite(row['e_vx']) and row['t0_metric_method'] == 'sender'
+    capsys.readouterr()
+    assert t11.main(chain) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
 def test_S6T11_4_bench_gain_handover():
     for term in ('send_to_HIL', '*_f32', '--gain-query --gain-file', '--gain-nguon-tay', 'pi/<RUN>_gain_ack.txt'):
         assert term in t11.__doc__
 
 
 @pytest.mark.parametrize('change,code', [('drop', 1), ('send_err', 1), ('hole', 1), ('duplicate', 1),
-                                         ('no_end_time', 3), ('no_start', 3), ('gap', 3)])
+                                         ('bad_end_time', 3), ('no_start', 3), ('gap', 3)])
 def test_S6T11_5_log_evidence(chain, tmp_path, change, code):
     log = tmp_path / 'hil/pi/run.csv'
     events = Path(str(log) + '.events.txt')
@@ -423,9 +469,8 @@ def test_S6T11_5_log_evidence(chain, tmp_path, change, code):
         data.insert(150, data[150])
     elif change == 'gap':
         data[150]['timestamp_us'] = str(int(data[149]['timestamp_us']) + 20001)
-    elif change == 'no_end_time':
-        ev = [line for line in ev if '#run_start' not in line]
-        ev[-1] = ev[-1].split(',timestamp_us=')[0]
+    elif change == 'bad_end_time':
+        ev[-1] = ev[-1].split(',timestamp_us=')[0] + f",timestamp_us={int(data[-1]['timestamp_us']) + 20001}"
     else:
         ev = [line for line in ev if '#run_start' not in line and '#us,ev=start' not in line]
     events.write_text('\n'.join(ev) + '\n')
@@ -433,6 +478,31 @@ def test_S6T11_5_log_evidence(chain, tmp_path, change, code):
     # Preserve the same run binding in this synthetic input. Only §4.3 should decide the outcome.
     _refresh_fixture_hashes(tmp_path, ('log', 'events'))
     assert t11.main(chain) == code
+
+
+@pytest.mark.parametrize('change,code', [('clean', 0), ('short', 3), ('idle boundary', 3), ('gap', 3), ('loss', 1)])
+def test_S6T11_5_R2_1_frozen_firmware(chain, tmp_path, change, code):
+    log = tmp_path / 'hil/pi/run.csv'
+    path = Path(str(log) + '.events.txt')
+    events = [s for s in path.read_text().splitlines() if '#run_start' not in s and '#run_end' not in s]
+    data = t11.csv_rows(log)
+    if change == 'short':
+        data = data[:-20]                     # self-consistent seq and footer, cuts into the sender schedule
+    elif change == 'idle boundary':
+        data[-1]['motor_on'] = '0'
+    elif change == 'gap':
+        data[150]['timestamp_us'] = str(int(data[149]['timestamp_us']) + 20001)
+    last = int(data[-1]['log_seq'])
+    for i in (1, 2, 3):
+        events.append(f'2026-12-04T10:00:09 #run_end,seq={last+i},last_data_seq={last},log_qdrop=0,'
+                      f'log_send_err={int(change == "loss")},udp_drop=0,udp_take=0')
+    path.write_text('\n'.join(events) + '\n')
+    _csv(log, data)
+    _refresh_fixture_hashes(tmp_path, ('log', 'events'))
+    assert t11.main(chain) == code
+    if change == 'clean':
+        report = json.loads((tmp_path / 'chain/t11.json').read_text())
+        assert any('duration_s' in s and 'timestamp_us' in s for s in report['gioi_han'])
 
 
 def _refresh_fixture_hashes(folder, fields):
@@ -500,9 +570,10 @@ def test_S6T11_8_metric_units(chain, tmp_path):
     assert t11.main(chain) == 1
 
 
-def test_S6T11_8_swapped_wheels_in_logger_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize('cols', [[('fl_rpm', 'fr_rpm'), ('dpwm_fl', 'dpwm_fr'), ('sat_fl', 'sat_fr')],
+                                  [('pwm_fl', 'pwm_fr')], [('fl_count', 'fr_count')]])
+def test_S6T11_8_swapped_wheels_in_logger_output(tmp_path, monkeypatch, cols):
     def swapped(grams, out_csv, speed):
-        cols = [('fl_rpm', 'fr_rpm'), ('dpwm_fl', 'dpwm_fr'), ('sat_fl', 'sat_fr')]
         for i, line in enumerate(grams):
             if not line[0].isdigit():
                 continue
@@ -576,10 +647,37 @@ def test_S6T11_11_effective_kd(tmp_path, agv):
     assert float(kd['phia_ga']) == 0 and float(kd['phia_hil']) == 0.25
 
 
+@pytest.mark.parametrize('change,code', [('threshold', (1, 3)), ('target only', (1, 3)), ('comment', (0,))])
+def test_S6T11_11_R2_2_unprobed_imu_threshold(tmp_path, agv, change, code):
+    repo, a, _, _ = agv
+    src = 'src/controller/imu_fusion.c'
+    original = t11.git(repo, 'show', f'{a}:{src}')
+    modified = '/* slip threshold */\n' + original
+    if change == 'threshold':
+        modified = original.replace('0.5f', '0.8f')
+    elif change == 'target only':
+        modified = '#ifdef ESP_PLATFORM\n' + original.replace('0.5f', '0.8f') + '#else\n' + original + '#endif\n'
+    hil_c = _commit(repo, {src: modified,
+                           'src/controller/pid.c': t11.git(repo, 'show', f'{a}:src/controller/pid.c')}, 'slip')
+    assert _y12(tmp_path, repo, _ga(tmp_path, a), _hil(tmp_path, hil_c)) in code
+
+
 def test_S6T11_12_input_error_has_no_result(tmp_path, capsys):
     assert t11.main(['y12', '--ga', str(tmp_path / 'typo'), '--ctrl', 'PID', '--gain-file', 'g.json',
                      '--log', 'run.csv', '--out', str(tmp_path / 'out')]) == 2
     assert '#ket_qua' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('field', ['e_vx', 't0_metric_method', 'window_rows'])
+def test_S6T11_12_R2_3_missing_metric_column(chain, tmp_path, capsys, field):
+    path = tmp_path / 'metrics/metrics.csv'
+    row, = t11.csv_rows(path)
+    del row[field]
+    _csv(path, [row])
+    capsys.readouterr()
+    assert t11.main(chain) == 2
+    capture = capsys.readouterr()
+    assert field in capture.err and '#ket_qua' not in capture.out
 
 
 def test_S6T11_12_unreadable_frame_has_no_result(chain, tmp_path, capsys):
@@ -611,6 +709,23 @@ def test_S6T11_13_chain_trace_csv(chain, tmp_path, capsys):
     assert {r['stage'] for r in rows} == {'fwsim', 'GA', 'gain', 'HIL', 'logger', 'phan tich', 'dap an', 'Y12'}
     assert all(json.loads(r['input_files']) and json.loads(r['output_files']) and r['commit'] and r['ok'] == 'True'
                for r in rows)
+    dll_hash = yaml.safe_load((tmp_path / 'ga/meta.yaml').read_text())['fwsim_build']['dll_sha256']
+    assert all('fwsim.dll' in r['output_files'] and dll_hash in r['output_files'] for r in rows if r['stage'] == 'fwsim')
+
+
+@pytest.mark.parametrize('digest', [None, 'ab1234'])
+def test_S6T11_13_unidentified_dll(chain, tmp_path, digest):
+    path = tmp_path / 'ga/meta.yaml'
+    meta = yaml.safe_load(path.read_text())
+    if digest is None:
+        del meta['fwsim_build']['dll_sha256']
+    else:
+        meta['fwsim_build']['dll_sha256'] = digest
+    _dump(path, meta)
+    _refresh_fixture_hashes(tmp_path, ('meta',))
+    assert t11.main(chain) == 3
+    res = json.loads((tmp_path / 'chain/t11.json').read_text())
+    assert any(i['khau'] == 'fwsim' and i['code'] == 3 for i in res['items'])
 
 
 def test_chain_reports_missing_stages(chain, tmp_path):
