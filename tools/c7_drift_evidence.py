@@ -56,6 +56,15 @@ def check_score_scope(score, drift, name):
         raise ValueError(f'{name} score is task {task!r}, drift.json covers {drift["tasks"]}')
     if task in ('O1-K1', 'O1-K2'):
         ks = pose_triple(score.get('k_start'), f'{name} score k_start')
+        if isinstance(score.get('khung_tuong_doi_v1'), dict):
+            # H4 (CODE_KIEMCUOI 08/12; CODE: "lam dung nhu chuoi day du", Liam "Sua di"): a relative-frame score
+            # (c7_score --tuong-doi, fast node or grid node) lays the K lane at the run's own start, k_start (0, 0, 0)
+            # by construction (c7_score.score refuses --k-start with it). The full chain does not compare it with the
+            # nominal pose of the clip H comparison (gate_c8._drift_file: task in drift.tasks, sessions, segment);
+            # neither does this check. The relative lane itself is still required at the origin.
+            if any(abs(v) > 1e-9 for v in ks):
+                raise ValueError(f'{name} score k_start {ks}: a relative-frame K score has its lane at (0, 0, 0)')
+            return
         dk = pose_triple(drift['k_start'], 'drift.json k_start')
         if max(abs(a - b) for a, b in zip(ks, dk)) > 1e-9:
             raise ValueError(f'{name} score k_start {ks} is not the k_start of drift.json {dk}')

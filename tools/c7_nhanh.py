@@ -381,6 +381,23 @@ def track(a):
 
 
 CONFIG_FILES = ('esp32', 'sender', 'clip', 'session', 'hang_so', 'a6', 'xoay', 'truc_xe', 'khoa_gop')
+K2_AXIS = 'truc_xe_K2'      # H4: the locked 'truc_xe K2' source, in the config of an O1-K2 run only (s05_cau_hinh_nhanh)
+
+
+def axis_args(cfg):
+    """H4 (CODE_KIEMCUOI 08/12; CODE "lam dung nhu chuoi day du", Liam "Sua di"): the car axis of the full chain.
+    Scoring (05_DATA/results/C8/_quy_trinh/chay_c8.py _sc): F the locked 'goc' axis, K1 none (c7_score takes the K1
+    place), K2 the locked K2 axis. Reference F12 (chay_buoi_c8.py b_f12): F the 'goc' axis, K none.
+    Returns (scoring args, F12 args)."""
+    task = cfg['task']
+    if task == 'O1-K1':
+        return [], []
+    if task == 'O1-K2':
+        return ['--truc-xe', cfg[K2_AXIS]], []
+    goc = ['--truc-xe', cfg['truc_xe']]
+    return goc, goc
+
+
 GATES = ('g1', 'g2', 'g3', 'g4', 'g5')
 SO_DO_OK = ('g2', 'g3', 'g4', 'g5')      # = c7_score.SO_DO_OK (O1 3.9 rule 2b; G4 since L197, Liam 04/12; tested)
 
@@ -409,7 +426,11 @@ def load_config(path):
         raise ValueError('f8.mau_n: expected nonnegative frame index')
     parse_neo(f8['neo'])
     base = Path(path).resolve().parent
-    for key in CONFIG_FILES:
+    if (cfg['task'] == 'O1-K2') != (K2_AXIS in cfg):
+        raise ValueError(f'cau_hinh.{K2_AXIS}: the locked K2 car axis, required for O1-K2 and only for it (H4)')
+    for key in CONFIG_FILES + ((K2_AXIS,) if K2_AXIS in cfg else ()):
+        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
+            raise ValueError(f'cau_hinh.{key}: expected nonempty string')
         file = (base / cfg[key]).resolve()
         if not file.is_file():
             raise ValueError(f'{key}: no input file {file}')
@@ -506,7 +527,7 @@ def cham(a):
     run_id = ['--luot-id', cfg['luot_id']]
     session = ['--session', cfg['session']]
     a6 = ['--a6', cfg['a6']]
-    tx = ['--truc-xe', cfg['truc_xe']]
+    tx, tx_ref = axis_args(cfg)
     xoay = ['--xoay', cfg['xoay']]
     f8 = cfg['f8']
     sc = ['--tuong-doi', '--c8b-khoa', cfg['khoa_gop'], '--cua-so', cua, '--tham-chieu', ref,
@@ -556,7 +577,7 @@ def cham(a):
         step('4_f8_lan_lap', 'c7_nhac_tam', 'lan_lap', '--hieu-chuan', hc, '--cua-so', cua, *session,
              *a6, '--tam-id', f8['tam_id'], '--out', ll.parent)
         step('5_f12', 'c7_score', 'tham-chieu', '--frames', frames, *task, *hs, '--cua-so', cua, *run_id,
-             *a6, *xoay, '--lan-lap', ll, *tx, '--out', ref)
+             *a6, *xoay, '--lan-lap', ll, *tx_ref, '--out', ref)
         nodes = read_json(gio).get('nodes_s')
         if not isinstance(nodes, list) or not nodes:
             raise ValueError(f'{gio}: no nodes_s')

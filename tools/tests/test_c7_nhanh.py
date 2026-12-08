@@ -332,6 +332,54 @@ def test_cham_passes_the_gate_so_do_to_the_node_only(tmp_path, monkeypatch, so_d
             assert '--so-do' not in cmd and '--so-do-sha' not in cmd
 
 
+@pytest.mark.parametrize('task,score_axis,f12_axis', [('O1-F08', 'truc_xe', 'truc_xe'), ('O1-K1', None, None),
+                                                      ('O1-K2', 'truc_xe_K2', None)])
+def test_h4_cham_takes_the_car_axis_of_the_full_chain(tmp_path, monkeypatch, task, score_axis, f12_axis):
+    """H4 (CODE_KIEMCUOI 08/12, C8 run02 C8-L-K1-1: 'truc_xe_v1 of place goc, the task O1-K1 needs K1'): the car axis
+    as the full chain (chay_c8._sc, chay_buoi_c8.b_f12): F the locked goc axis at F12 and scoring; K no axis at F12;
+    K1 no axis at scoring, K2 the locked K2 axis."""
+    cfg = dict(config(tmp_path), task=task)
+    if task == 'O1-K2':
+        (tmp_path / 'truc_xe_K2').write_text('truc_xe_K2')
+        cfg['truc_xe_K2'] = 'truc_xe_K2'
+    conf, frames, out = [tmp_path / n for n in ('config.json', 'frames.csv', 'scored')]
+    fast.write_json(conf, cfg)
+    track_fixture(frames, frames.with_name('dets_nhanh.npz'), tmp_path)
+    calls = []
+
+    def run(cmd, cwd, stdin, stdout, stderr):
+        calls.append(cmd)
+        if len(calls) == 1:
+            fast.write_json(cmd[-1], dict(nodes_s=[-1, 0, 1, 2]))
+        if len(calls) == 3:
+            f8_result(cmd, ['thieu_neo'])
+        if len(calls) == 6:
+            fast.write_json(cmd[cmd.index('--out') + 1], dict(NODE, task=task))
+        return subprocess.CompletedProcess(cmd, 1 if len(calls) == 3 else 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert fast.main(['cham', '--cau-hinh', str(conf), '--frames', str(frames), '--out', str(out)]) == 0
+
+    def axis(cmd):
+        return Path(cmd[cmd.index('--truc-xe') + 1]).name if '--truc-xe' in cmd else None
+    assert [c[5:7] for c in calls[4:6]] == [['tools/c7_score.py', 'tham-chieu'],      # step 5 F12
+                                            ['tools/c7_score.py', '--frames']]        # step 6 the node
+    assert (axis(calls[4]), axis(calls[5])) == (f12_axis, score_axis)
+    assert all('--truc-xe' not in c for c in calls[:4])
+
+
+@pytest.mark.parametrize('task,give', [('O1-K2', False), ('O1-F08', True), ('O1-K1', True)])
+def test_h4_k2_axis_only_and_always_for_k2(tmp_path, task, give):
+    cfg = dict(config(tmp_path), task=task)
+    if give:
+        (tmp_path / 'truc_xe_K2').write_text('truc_xe_K2')
+        cfg['truc_xe_K2'] = 'truc_xe_K2'
+    path = tmp_path / 'config.json'
+    fast.write_json(path, cfg)
+    with pytest.raises(ValueError, match='truc_xe_K2'):
+        fast.load_config(path)
+
+
 def test_cham_grid_with_so_do_refused(tmp_path, monkeypatch):
     """c8b_luoi takes the so_do from its own --gate-file: the grid of cham --luoi is not scored with a config so_do."""
     cfg = config(tmp_path)

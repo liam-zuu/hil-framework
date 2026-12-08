@@ -93,6 +93,25 @@ def test_builds_config_on_real_run(tmp_path):
 
 
 @real
+@pytest.mark.parametrize('task', ['O1-F05', 'O1-K1', 'O1-K2'])
+def test_h4_final_k2_takes_the_locked_k2_axis(tmp_path, task):
+    """H4 (CODE_KIEMCUOI 08/12): a final O1-K2 run gets the lock's 'truc_xe K2' source (F7 K2 be0cf5ab, as the full
+    chain's truc_xe_K2) as truc_xe_K2, hashed in nguon; other tasks do not get it. c7_nhanh reads the config back."""
+    rid = f'RQ2-INIT-LADRC_o001_{task}_1'
+    d = run_dir(tmp_path, rid)
+    assert t1.main(args(d, task=task, extra=('--final',))) == 0
+    cfg = json.loads((d / 'cau_hinh.json').read_text(encoding='utf-8'))
+    assert sha(cfg['truc_xe']).startswith(LOCKED['truc_xe'])
+    if task == 'O1-K2':
+        assert sha(cfg['truc_xe_K2']).startswith('be0cf5ab')
+        assert cfg['nguon']['sha256']['truc_xe_K2'] == sha(cfg['truc_xe_K2'])
+    else:
+        assert 'truc_xe_K2' not in cfg and 'truc_xe_K2' not in cfg['nguon']['sha256']
+    import c7_nhanh
+    c7_nhanh.load_config(str(d / 'cau_hinh.json'))
+
+
+@real
 @pytest.mark.parametrize('sua', ['khoa_doi', 'khoa_mat_nguon'])
 def test_lock_must_be_the_gate_one(tmp_path, capsys, sua):
     """The lock is found from the gate (results/<c8_dir>/<khoa_c8b>) and must have the gate's sha256; its a6, xoay,

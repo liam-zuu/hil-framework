@@ -796,6 +796,29 @@ def test_k_start_of_a_k_score_must_be_that_of_the_drift(drift):
         cd.combine(drift, bad, tr('s0'), 'f0', *args(bad))
 
 
+@pytest.mark.parametrize('drift', [DRIFT_OK, DRIFT_OVER])
+@pytest.mark.parametrize('task', ['O1-K1', 'O1-K2'])
+def test_h4_relative_k_score_is_not_compared_with_the_nominal_pose(drift, task):
+    """H4 (CODE_KIEMCUOI 08/12): a relative-frame K score (khung_tuong_doi_v1, lane at (0, 0, 0)) combines with the
+    clip H comparison sampled at the nominal pose, as the full chain (gate_c8._drift_file) does; its lane must stay at
+    the origin; a K score without the relative block and a figure 8 score keep their checks."""
+    two = drift['vuot']
+    drift = dict(drift, tasks=TASKS + ['O1-K2'])
+    args = lambda s: (dict(s, frames_sha256='f1'), tr('s1', frames='f1'), 'f1') if two else ()   # noqa: E731
+    rel = dict(sc('dat', task=task, ks=(0.0, 0.0, 0.0)), khung_tuong_doi_v1=dict(schema='FAKE'))
+    cd.combine(drift, rel, tr('s0'), 'f0', *args(rel))
+    off = dict(rel, k_start=[0.0, 0.0, 0.5])
+    with pytest.raises(ValueError, match='relative-frame'):
+        cd.combine(drift, off, tr('s0'), 'f0', *args(off))
+    plain = sc('dat', task=task, ks=(0.0, 0.0, 0.0))                     # no relative block: compared as before
+    with pytest.raises(ValueError, match='k_start'):
+        cd.combine(drift, plain, tr('s0'), 'f0', *args(plain))
+    f8 = dict(sc('dat', task='O1-F05'), khung_tuong_doi_v1=dict(schema='FAKE'))
+    cd.combine(drift, f8, tr('s0'), 'f0', *args(f8))                     # figure 8: task scope only, unchanged
+    with pytest.raises(ValueError, match='task'):
+        cd.combine(dict(drift, tasks=['O1-F02']), f8, tr('s0'), 'f0', *args(f8))
+
+
 # ---------------------------------------------------------------- CLI
 def _session_file(tmp_path, name, s):
     p = tmp_path / f'{name}.json'
