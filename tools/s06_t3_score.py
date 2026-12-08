@@ -15,6 +15,9 @@ Mọi giờ trong phép chấm là giờ ESP32 (`esp_timer` trong ISR GPIO), nê
     bậc không đạt (xung thừa); D ngoài mọi cửa sổ → H3 không đạt;
   * (i) = t_D − t_M; (ii) = cạnh N đầu tiên của bánh đổi (kênh A hay B, sớm nhất) sau D và trong cửa sổ, trừ t_D;
     không có N trong cửa sổ → bản ghi hết hạn (spec: vượt cận, lỗi công cụ HIL), không đạt (T3C-5).
+    Trừ vùng mù (CODE_S06 p11, Liam 05/12 "Duyệt sửa"; buổi nền 04/12 run14, run33): N rơi trước lúc mở chân nên
+    không được ghi, cạnh đầu ghi được là kênh sau F = N + hp_mới/2 (encoder_gen._retime) → N suy = F − hp_mới/2 khi
+    N − t_D ∈ [−BLIND_LAT_US; BLIND_MAX_US] và cạnh N kế tới đúng N + hp_mới; verdict_ii `suy_ra`, đếm `inferred_ii`.
   * Giới hạn (T3C-2, Liam 17/11 "Ghi giới hạn"; câu chữ sửa sau Codex vòng 2, T3C-R2-3): firmware mở ngắt encoder
     trong ISR của D, nên cạnh rơi giữa lúc PF3 đổi và lúc mở xong chân encoder không được ghi, (ii) báo cạnh kế.
     Vùng mù = trễ ISR của D (D lấy giờ trước khóa) + thời gian chờ khóa `s_t3_mux`, ghi bản ghi và mở 8 chân; phần
@@ -85,6 +88,37 @@ WHEEL_PINS = {0: (4, 5), 1: (2, 42), 2: (6, 7), 3: (20, 19)}
 COLUMNS = ['step', 'wheel', 'w_from', 'w_to', 'hp_old_us', 'hp_new_us', 'frame', 't_mark_esp_us',
            'win_end_esp_us', 'n_dbg', 't_dbg_esp_us', 'delay_us', 'pin_n', 't_n_esp_us', 'quant_us',
            'gpio_spi_us', 'verdict_i', 'verdict_ii', 'bug_class', 'note']
+
+# Vùng mù (T3C-2) [ĐỀ XUẤT CODE_S06 p11, Liam 05/12 "Duyệt sửa"]: N suy từ F chỉ nhận khi N − t_D trong
+# [−BLIND_LAT_US; BLIND_MAX_US] (D lấy giờ sau trễ ISR ≤ ~41 µs đo được; vùng mù = trễ đó + chờ khóa + mở 8 chân, phần
+# sau chưa đo) và cạnh N kế ở chân kia tới đúng N + hp_mới trong ± BLIND_TOL_US (nhịp ISR ESP32).
+BLIND_LAT_US = 100.0
+BLIND_MAX_US = 200.0
+BLIND_TOL_US = 60.0
+
+
+def infer_blind_edge(td: float, hp_new: float, pins, enc: Dict[int, List[int]]):
+    """(chân F, t_F, t_N suy ra) hay None. encoder_gen._retime (H7): kênh đi trước N giữ cạnh cũ (hay now + hp nếu
+    sớm hơn), kênh sau F = N + hp/2, rồi mỗi kênh lặp mỗi hp. Khi N rơi vào vùng mù, cạnh đầu tiên ghi được sau D là F
+    (chân f), cạnh kế là N + hp ở chân kia."""
+    first = None
+    for pin in pins:
+        ts_pin = enc.get(pin, [])
+        k = int(np.searchsorted(ts_pin, td, 'right'))
+        if k < len(ts_pin) and (first is None or ts_pin[k] < first[1]):
+            first = (pin, ts_pin[k])
+    if first is None:
+        return None
+    pin_f, t_f = first
+    t_n = t_f - hp_new / 2.0
+    if not (-BLIND_LAT_US <= t_n - td <= BLIND_MAX_US):
+        return None
+    other = pins[1] if pin_f == pins[0] else pins[0]
+    ts_o = enc.get(other, [])
+    k = int(np.searchsorted(ts_o, td, 'right'))
+    if k >= len(ts_o) or abs(ts_o[k] - (t_n + hp_new)) > BLIND_TOL_US:
+        return None
+    return pin_f, float(t_f), float(t_n)
 
 
 def marked_frames(z) -> List[dict]:
@@ -195,7 +229,14 @@ def score(steps: List[dict], t3_rows: List[dict], t_run_start: int, u_us: Option
                 k = int(np.searchsorted(ts_pin, td, 'right'))
                 if k < len(ts_pin) and ts_pin[k] <= t1 and (best is None or ts_pin[k] < best[1]):
                     best = (pin, ts_pin[k])
-            if best is None:
+            inf = None if best is not None else infer_blind_edge(td, hp_new, WHEEL_PINS[s['wheel']], enc)
+            if best is None and inf is not None:
+                # Vùng mù (T3C-2; Liam 05/12 p11 "Duyệt sửa"): N rơi trước lúc mở chân encoder nên không được ghi;
+                # N = F − hp_mới/2 (infer_blind_edge). (ii) = max(0, N − t_D).
+                pin_f, t_f, t_n = inf
+                row.update(pin_n=pin_f, t_n_esp_us=t_n, quant_us=max(0.0, t_n - float(td)), verdict_ii='suy_ra',
+                           note=f'(ii) suy ra: N trong vùng mù, N = F (chân {pin_f}, {t_f:.0f}) − hp_mới/2')
+            elif best is None:
                 # T3C-5: spec "không có cạnh trong cửa sổ → bản ghi hết hạn (vượt cận, lỗi công cụ HIL)"
                 row.update(verdict_ii='het_han', bug_class='loi_cong_cu_HIL',
                            note='(ii): không có cạnh encoder của bánh sau D trong cửa sổ: bản ghi hết hạn')
@@ -215,10 +256,12 @@ def score(steps: List[dict], t3_rows: List[dict], t_run_start: int, u_us: Option
         mine = [r for r in rows if lo <= r['w_to'] < hi]
         cover[f'{lo:g}-{hi:g}'] = dict(steps=len(mine),
                                        measured_i=sum(1 for r in mine if r['verdict_i'] == 'do_duoc'),
-                                       measured_ii=sum(1 for r in mine if r['verdict_ii'] == 'do_duoc'))
+                                       measured_ii=sum(1 for r in mine if r['verdict_ii'] == 'do_duoc'),
+                                       inferred_ii=sum(1 for r in mine if r['verdict_ii'] == 'suy_ra'))
     summ = dict(steps=len(rows), measured=len(delays),
                 expired=sum(1 for r in rows if r['verdict_i'] == 'het_han'),
                 expired_ii=sum(1 for r in rows if r['verdict_i'] == 'do_duoc' and r['verdict_ii'] == 'het_han'),
+                inferred_ii=sum(1 for r in rows if r['verdict_ii'] == 'suy_ra'),
                 extra_pulse=sum(1 for r in rows if r['verdict_i'] == 'khong_dat'),
                 no_data=sum(1 for r in rows if r['verdict_i'] == 'no_data'),
                 unsynced=sum(1 for r in rows if r['verdict_i'] == 'chua_ghep'),
@@ -434,7 +477,7 @@ def main(argv=None) -> int:
                esp32_events=a.esp32_events)
     with open(os.path.join(a.out, 'T3_summary.json'), 'w', encoding='utf-8') as f:
         json.dump(out, f, ensure_ascii=False, indent=1, default=str)
-    print(f"T3: {summ['steps']} bậc, đo được {summ['measured']}, hết hạn {summ['expired']} (ii: {summ['expired_ii']}), "
+    print(f"T3: {summ['steps']} bậc, đo được {summ['measured']}, hết hạn {summ['expired']} (ii: {summ['expired_ii']}; ii suy ra vùng mù: {summ['inferred_ii']}), "
           f"xung thừa {summ['extra_pulse']}, D ngoài cửa sổ {summ['stray_dbg']}; trễ lớn nhất {summ['delay_max_us']} µs, "
           f"u {u_us} µs; (ii) lớn nhất {summ['quant_max_us']} µs")
     for x in why + notes:
