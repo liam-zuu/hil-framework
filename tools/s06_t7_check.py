@@ -382,14 +382,14 @@ class Run:
 
 # ── 2. luồng vết đủ không (§4.3 điều 6) ─────────────────────────────────────────────────────────
 
-def stream_check(run):
+def stream_check(run, phases=None):
     """Mất dữ liệu vết → danh sách lý do (rỗng = đủ) và hàng streams_check.csv.
     v2: STAT phải có đủ trường số STAT_FIELDS, drained=1, lost/bytes_lost/out_err=0 (Z19); chỉ số bản ghi của
     kịch bản phải đúng bằng dải STAT first..last và nối tiếp giữa các kịch bản."""
     p, why = run.p, []
     expected = received = gaps = dups = overflow = 0
     prev_last = None
-    for ph in run.phase_names:
+    for ph in run.phase_names if phases is None else phases:
         P = p['phases'].get(ph)
         if P is None:
             why.append(f'thiếu kịch bản {ph}')
