@@ -1,0 +1,6 @@
+# hil-fault-schedule v1
+# Panel demo (CODE_PANEL 30/11). Level mu=0.0545 on all wheels as FAULT_C7/2026-11-16_run03 mu_time_00545
+# (design 2026-11-15 section 3: MATLAB oil/dry 0.10/0.80 x mu 0.436 [converted, not measured]); window 4-9 s (C7: 5 s).
+# fwsim 30/11 (AGV 1882010, O1-F05, seed 0, max off the baseline path): PID 144 mm, LADRC 177 mm; run complete.
+id,fault,target,start_ms,end_ms,params
+DEMO-SLIP,mu_time,all,4000,9000,mu=0.0545

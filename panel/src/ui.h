@@ -20,3 +20,6 @@ const char *ui_begin(void);
 /* hash of what is on screen: redraw only when it changes (or once a second) */
 uint32_t ui_signature(const PanelView &v);
 void ui_draw(const PanelView &v);
+/* UPDATE PANEL / OTA mode (design 7): full screen, state line, detail line (IP), progress
+ * 0-100 or -1 (waiting: shows "STOP = cancel") */
+void ui_ota(const char *state, const char *detail, int pct);
