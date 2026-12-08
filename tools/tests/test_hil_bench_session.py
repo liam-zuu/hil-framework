@@ -1325,3 +1325,56 @@ def test_s6k08_logger_first_reaches_the_decoder_and_esp32_check(tmp_path, monkey
     seen.clear()
     hb.analyze_run(str(out), 't5', s06=True, check_sub='check2')
     assert seen['dec'] == {} and '--logger-first' not in seen['argv']
+
+
+# ── S6T8-15: tag imu-loss của --s06 (lượt T8 mất IMU: thông lượng IMU liên tục chỉ báo, không chấm) ──
+
+def test_s6t8_15_plan_s06_imu_loss_tag():
+    plan = _plan('t8=--steps 40000')
+    got = hb.plan_s06(['t8=heavy,30,logger-first,imu-loss'], plan)['t8']
+    assert got['imu_loss'] is True and got['logger_first'] is True
+    assert 'imu_loss' not in hb.plan_s06(['t8=heavy,30'], plan)['t8']        # other runs: session.json as before
+    for spec in ('t8=heavy,30,imu-los', 't8=heavy,30,imu-loss,imu-loss', 't8=heavy,30,'):
+        with pytest.raises(ValueError):
+            hb.plan_s06([spec], plan)
+
+
+def test_s6t8_15_imu_loss_reaches_esp32_check(tmp_path, monkeypatch):
+    # S6T8-15: a --s06 TÊN=…,imu-loss run passes --imu-loss to s06_esp32_check; without the tag, no flag
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'pi' / 't8_esp').mkdir(parents=True)
+    (out / 'pi' / 't8_esp' / 'esp32_events.txt').write_text('')
+    t, mosi, miso = frames(n=10)
+    np.savez(out / 'frames' / 't8_frames.npz', t_send_ns=t, mosi=mosi, miso=miso)
+    seen = {}
+    monkeypatch.setattr(hb.dec, 'decode', lambda *x, **kw: dict(frames=dict(frames=10, miso_crc_bad=0,
+                                                                          empty_in_run=0, unanswered=0)))
+    monkeypatch.setattr(hb.dec, 'problems', lambda res: [])
+    monkeypatch.setattr(hb.dec, 'conditions', lambda res: [])
+    monkeypatch.setattr(hb, 'tracking', lambda *x: {})
+    import s06_esp32_check as sec
+    monkeypatch.setattr(sec, 'main', lambda argv: seen.setdefault('argv', argv) and 0)
+    assert hb.analyze_run(str(out), 't8', s06=True, imu_loss=True)['clean']
+    assert '--imu-loss' in seen['argv']
+    seen.clear()
+    hb.analyze_run(str(out), 't8', s06=True, check_sub='check2')
+    assert '--imu-loss' not in seen['argv']
+
+
+def test_s6t8_15_analyze_only_forwards_imu_loss(tmp_path, monkeypatch):
+    # S6T8-15: --analyze-only reads imu_loss from the s06 record of session.json, as logger_first
+    import json as _j
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'frames' / 't8_frames.npz').write_bytes(b'')
+    (out / 'frames' / 'k1_frames.npz').write_bytes(b'')
+    (out / 'session.json').write_text(_j.dumps(dict(runs=[dict(name='t8', s06=dict(profile='heavy',
+                                                                                 imu_loss=True)),
+                                                        dict(name='k1')])), encoding='utf-8')
+    seen = {}
+    monkeypatch.setattr(hb, 'analyze_run', lambda o, n, *x, **kw: seen.update({n: kw}) or
+                        dict(name=n, clean=True, why=[]))
+    monkeypatch.setattr(hb, 'summary_line', lambda r: r['name'])
+    hb.analyze_only(SimpleNamespace(out=str(out)))
+    assert seen['t8']['imu_loss'] is True and 'imu_loss' not in seen['k1']
