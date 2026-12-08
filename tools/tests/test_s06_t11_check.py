@@ -24,6 +24,16 @@ def _dump(path, value):
     path.write_text(json.dumps(value), encoding='utf-8')
 
 
+@pytest.fixture(autouse=True)
+def _sender_map_of_this_run(monkeypatch):
+    # The synthetic frame logs here hold a manifest only, s02_plant_ticks.map_run cannot run on them: the map the
+    # fixture wrote next to this run's log (<log stem>_plant_map.json) stands for the recomputed map (S6T11-3).
+    def fake(frames, log, test):
+        path = Path(log).with_name(Path(log).stem + '_plant_map.json')
+        return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    monkeypatch.setattr(t11, 'recompute_sender_map', fake)
+
+
 def _frames(bench, **man):
     np.savez(bench / 'frames' / 'run_frames.npz', manifest=np.array(json.dumps(dict(proto='mosi_v4_miso_v6', **man))))
 
@@ -184,7 +194,8 @@ def _ga(tmp_path, dll_commit, rate=20.0, ground='traction', imu=True, gains=PID)
                     wheels_lifted=True, io_delay_ms=0, imu_source='plant', imu_delay_ms=26)})))
     budget = dict(seeds=[1], pop=4, n_gen=2)
     _dump(d / 'lock.yaml', dict(common=dict(tool_check=True), controllers=dict(PID=dict(tool_check=True, **budget))))
-    _dump(d / 'meta_PID.yaml', dict(tool_check=True, controller='PID', run=dict(phase='main', **budget)))
+    _dump(d / 'meta_PID.yaml', dict(tool_check=True, controller='PID', run=dict(phase='main', **budget),
+                                    firmware=dict(dll_sha256='ab' * 32)))
     (d / 'pareto.csv').write_text('controller,feasible\nPID,True\n')
     (d / 'meta.yaml').write_text(''.join(f'{k}: {json.dumps(v)}\n' for k, v in meta.items()), encoding='utf-8')
     cols = ['kind', 'controller', 'lan_thu', 'feasible'] + [n + s for n in t11.glc.NAMES['PID'] for s in ('', '_f32')]
@@ -498,6 +509,20 @@ def test_S6T11_5_log_evidence(chain, tmp_path, change, code):
     assert t11.main(chain) == code
 
 
+def _stop_tail(data):
+    """The bench keeps SWA on through STOPPING (t_cmd + 1 s after the sender t0, S6T11-R3-1): motor-on DATA rows
+    continue the known log at its own period until then, as a frozen-firmware run (no duration_s) records it."""
+    import s02_ref
+    period = int(data[-1]['timestamp_us']) - int(data[-2]['timestamp_us'])
+    end = t11.T0_US + (s02_ref.t_cmd(t11.TEST) + t11.STOP_HOLD_S) * 1e6
+    data = list(data)
+    while int(data[-1]['timestamp_us']) < end:
+        last = data[-1]
+        data.append(dict(last, log_seq=str(int(last['log_seq']) + 1),
+                         timestamp_us=str(int(last['timestamp_us']) + period)))
+    return data
+
+
 def _frozen_events(log, data, change='clean'):
     path = Path(str(log) + '.events.txt')
     events = [s for s in path.read_text().splitlines() if '#run_start' not in s and '#run_end' not in s]
@@ -517,9 +542,9 @@ def _frozen_events(log, data, change='clean'):
                                          ('conflicting us_end', 3), ('loss', 1)])
 def test_S6T11_5_R2_1_frozen_firmware(chain, tmp_path, change, code):
     log = tmp_path / 'hil/pi/run.csv'
-    data = t11.csv_rows(log)
+    data = _stop_tail(t11.csv_rows(log))
     if change == 'short':
-        data = data[:-20]                     # self-consistent seq and footer, cuts into the sender schedule
+        data = data[:-20]                     # self-consistent seq and footer, ends 200 ms before STOPPING ends
     elif change == 'idle boundary':
         data[-1]['motor_on'] = '0'
     elif change == 'gap':
@@ -536,7 +561,15 @@ def test_S6T11_5_R2_1_frozen_firmware(chain, tmp_path, change, code):
 def test_S6T11_R2_1_clean_producer_formats(chain, tmp_path, agv):
     ga, bench = tmp_path / 'ga', tmp_path / 'hil'
     log = bench / 'pi/run.csv'
-    _frozen_events(log, t11.csv_rows(log))
+    data = _stop_tail(t11.csv_rows(log))
+    _frozen_events(log, data)
+    _csv(log, data)
+    seg = Path(str(log) + '.segments.csv')            # the logger writes one segment row per data row
+    _csv(seg, [dict(row=i, log_seq=r['log_seq'], timestamp_us=r['timestamp_us'], segment=0, status='ok')
+               for i, r in enumerate(data, 1)])
+    _dump(Path(str(log) + '.summary.json'), dict(mode='strict', status='closed', header='match',
+          files={name: sm.file_digest(p) for name, p in [('csv', log), ('segments', seg)]},
+          segments=[dict(segment=0, consistent=True, run_end_groups=[dict(last_data_seq=int(data[-1]['log_seq']))])]))
     meta = t11.read_mapping(ga / 'meta.yaml')
     pi_sha = t11.full_sha(t11.REPO, 'a993f22')
     meta['script']['commit'] = 'a993f22'
@@ -818,6 +851,79 @@ def test_S6T11_13_unidentified_dll(chain, tmp_path, digest):
     assert t11.main(chain) == 3
     res = json.loads((tmp_path / 'chain/t11.json').read_text())
     assert any(i['khau'] == 'fwsim' and i['code'] == 3 for i in res['items'])
+
+
+# ── Sol vòng 3 (2026-12-08_Sol_S06_T11_vong3) ───────────────────────────────────────────────────────────────────
+
+def test_S6T11_3_v3_map_of_another_session_same_names(chain, tmp_path, capsys):
+    # runs.csv of A points to the map of session B: same file names and test, sender t0 1 ms off. Names alone pass;
+    # the map recomputed from A's frame log and ESP32 log differs: wrong file, mã 2, no #ket_qua.
+    d = tmp_path / 'metrics'
+    run, = t11.csv_rows(d / 'runs.csv')
+    other = tmp_path / 'other'
+    other.mkdir()
+    sender = json.loads((tmp_path / 'hil/pi/run_plant_map.json').read_text())
+    _dump(other / 'run_plant_map.json', {**sender, 'sender_t0_us': t11.T0_US + 1000})
+    _csv(d / 'runs.csv', [dict(run, plant_file='../other/run_plant.csv')])
+    sm.run_dir_metrics(str(d))
+    capsys.readouterr()
+    assert t11.main(chain) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('end_s, code', [(None, 0), (9.020, 3)])
+def test_S6T11_R3_1_motor_on_through_stopping(chain, tmp_path, end_s, code):
+    # f8bd538 (no duration_s): the bench holds SWA on 1 s in STOPPING after the 9 s sender schedule; motor-on DATA
+    # that stops at t0 + 9.020 s with matching seq and markers and no loss is not a complete run (§4.3).
+    log = tmp_path / 'hil/pi/run.csv'
+    data = _stop_tail(t11.csv_rows(log))
+    if end_s is not None:
+        data = [r for r in data if int(r['timestamp_us']) <= t11.T0_US + end_s * 1e6]
+    _frozen_events(log, data)
+    _csv(log, data)
+    _refresh_fixture_hashes(tmp_path, ('log', 'events'))
+    assert t11.main(chain) == code
+    report = json.loads((tmp_path / 'chain/t11.json').read_text())
+    assert any('STOPPING' in s for s in report['khong_dat']) == bool(code)
+
+
+def test_S6T11_12_v3_cut_metrics_row_is_input_error(chain, tmp_path, capsys):
+    # header intact, the status=ok row cut before wz_src_enc_frac: a damaged file (CB1), mã 2 without #ket_qua
+    p = tmp_path / 'metrics/metrics.csv'
+    head, row = p.read_text(encoding='utf-8').splitlines()[:2]
+    k = head.split(',').index('wz_src_enc_frac')
+    p.write_text(head + '\n' + ','.join(row.split(',')[:k]) + '\n', encoding='utf-8')
+    capsys.readouterr()
+    assert t11.main(chain) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
+def test_S6T11_R3_2_broken_run_is_a_scored_failure(chain, tmp_path, capsys):
+    # s02_metrics writes a broken run (loss over 1 %) without its metric columns: a failure seen (Z19, CB3), mã 1
+    p = tmp_path / 'metrics/metrics.csv'
+    row, = csv.DictReader(p.open(encoding='utf-8'))
+    _csv(p, [dict({k: row[k] for k in sm.ID_FIELDS}, status='broken',
+                  status_reason='missing_over (2.52 % > 1 %, P2-5)', missing_pct='2.52', missing_over='1')])
+    assert t11.main(chain) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == '#ket_qua,ma=1'
+
+
+def test_S6T11_13_v3_stale_fwsim_build_sha(chain, tmp_path):
+    # a fwsim_build.json left from an earlier build: 64 hex digits, not the DLL meta_PID.yaml says the GA ran
+    path = tmp_path / 'ga/meta.yaml'
+    meta = yaml.safe_load(path.read_text())
+    meta['fwsim_build']['dll_sha256'] = 'cd' * 32
+    _dump(path, meta)
+    _refresh_fixture_hashes(tmp_path, ('meta',))
+    assert t11.main(chain) == 3
+    res = json.loads((tmp_path / 'chain/t11.json').read_text())
+    assert any('meta_PID.yaml firmware.dll_sha256' in s for s in res['khong_dat'])
+
+
+def test_stop_hold_matches_the_bench_lifecycle():
+    sys.path.insert(0, os.path.join(HERE, '..', '..', 'rpi5'))
+    from run_lifecycle import LifecycleConfig
+    assert t11.STOP_HOLD_S == LifecycleConfig.stop_s
 
 
 def test_chain_reports_missing_stages(chain, tmp_path):

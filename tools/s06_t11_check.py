@@ -1063,13 +1063,35 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def csv_rows(path, required=()):
+def recompute_sender_map(frames, log, test):
+    """The sender map s02_plant_ticks.py writes for this frame log and ESP32 log (S6T11-3); tests replace it."""
+    import s02_plant_ticks
+    return s02_plant_ticks.map_run(str(frames), str(log), test)[0]
+
+
+# STOPPING keeps SWA on for stop_s after RUN (rpi5/run_lifecycle.py LifecycleConfig.stop_s, run_hil.py without --o1;
+# hil_node._swa_bit): the DUT motors stay on t_cmd + STOP_HOLD_S after the sender t0 (S6T11-R3-1)
+STOP_HOLD_S = 1.0
+DATA_GAP_US = 20_000                  # §4.3 điều 3: 2 control periods (as s06_esp32_check.DATA_GAP_US)
+
+
+def csv_rows(path, required=(), required_if_ok=()):
+    """Rows of an analysis CSV (metrics.csv, runs.csv). S6T11-12 (Sol vòng 3): a row shorter or longer than the
+    header is a damaged file (mã 2, CB1), not a metric that could not be computed. S6T11-R3-2: s02_metrics writes
+    a broken run without its metric columns, so `required_if_ok` is checked only when a row has status ok."""
     with open(path, newline='', encoding='utf-8-sig') as f:
         reader = csv.DictReader(f)
-        missing = [k for k in required if k not in (reader.fieldnames or [])]
-        if missing:
-            raise InputError(f'{path}: missing columns {", ".join(missing)}')
-        return list(reader)
+        rows = list(reader)
+    names = reader.fieldnames or []
+    need = list(required) + (list(required_if_ok) if any(r.get('status') == 'ok' for r in rows) else [])
+    missing = [k for k in need if k not in names]
+    if missing:
+        raise InputError(f'{path}: missing columns {", ".join(missing)}')
+    for i, r in enumerate(rows, start=2):
+        if None in r or any(v is None for v in r.values()):
+            raise InputError(f'{path}: line {i} has {len(r) - (None in r)} of {len(names)} fields '
+                             '(row cut or extra fields)')
+    return rows
 
 
 def score_log(item, data, events, t0, test):
@@ -1136,6 +1158,13 @@ def score_log(item, data, events, t0, test):
     covered = test in s02_ref.GROUP_A and math.isfinite(t0) and stamps[0] <= t0 and (
         stamps[-1] >= t0 + s02_ref.t_cmd(test) * 1e6)
     item('HIL', 'DATA covers Pi sender schedule', covered, (stamps[0], stamps[-1], t0, test), MISSING)
+    if planned is None:
+        # S6T11-5 / S6T11-R3-1 (Sol vòng 3): without duration_s the firmware gives no planned length; the bench run
+        # keeps SWA on through STOPPING, so motor-on DATA must reach t0 + t_cmd + STOP_HOLD_S (one DATA gap)
+        hold = test in s02_ref.GROUP_A and math.isfinite(t0) and (
+            stamps[-1] >= t0 + (s02_ref.t_cmd(test) + STOP_HOLD_S) * 1e6 - DATA_GAP_US)
+        item('HIL', 'motor-on DATA through STOPPING (t_cmd + 1 s, no duration_s)', hold,
+             (stamps[-1], t0, test, STOP_HOLD_S), MISSING, 'khong_du_dieu_kien')
 
 
 def number(row, key):
@@ -1171,6 +1200,12 @@ def chain_items(a):
     stage('fwsim', fw.get('sources') or [], [f'fwsim.dll sha256={digest}' if valid_digest else 'fwsim.dll'],
           esp.get('commit'))
     item('fwsim', 'DLL SHA-256 from fwsim_build.json', valid_digest, digest, MISSING)
+    # S6T11-13 (Sol vòng 3): a fwsim_build.json left from an earlier build still has 64 hex digits; the DLL the
+    # GA hashed itself is firmware.dll_sha256 of meta_PID.yaml (s04_ga.py), the two must agree
+    main_fw = ((read_mapping(p['main']) if p['main'].is_file() else {}).get('firmware') or {})
+    used = main_fw.get('dll_sha256')
+    item('fwsim', 'fwsim_build.json DLL = DLL the GA ran (meta_PID.yaml firmware.dll_sha256)',
+         valid_digest and isinstance(used, str) and used.lower() == digest.lower(), (digest, used), MISSING)
     item('fwsim', 'DLL firmware commit and source inputs', esp.get('commit') and fw.get('sources'),
          esp, MISSING)
     item('fwsim', 'DLL clean', esp.get('dirty') is False, esp, FAIL if 'dirty' in esp else MISSING)
@@ -1268,7 +1303,8 @@ def chain_items(a):
     have_runs = exists('phan tich', rc)
     have_metrics = exists('phan tich', mc)
     t0 = math.nan
-    metrics_rows = csv_rows(mc, SCHEMA['metrics']['columns']) if have_metrics else []
+    cols = SCHEMA['metrics']['columns']
+    metrics_rows = csv_rows(mc, cols[:5], cols[5:]) if have_metrics else []
     if have_runs and have_metrics:
         runs = [r for r in csv_rows(rc) if r['run_id'] == a.run]
         scored = [r for r in metrics_rows if r['run_id'] == a.run]
@@ -1296,7 +1332,19 @@ def chain_items(a):
             for key, value in expected.items():
                 if sender.get(key) != value:
                     raise InputError(f'{mp_sender}: {key}={sender.get(key)!r}, expected {value!r} for {a.run}')
-        t0 = number(sender, 'sender_t0_us') if sender.get('ok') is True else math.nan
+            # S6T11-3 (Sol vòng 3): the map records file names only, and two sessions run by the same guide both
+            # write T11.csv / T11_frames.npz; a map of another session passes the name check. Recompute the map
+            # from this run's frame log and ESP32 log and require the same result (CB1: wrong file, mã 2).
+            if p['frames'].is_file() and log.is_file():
+                again = recompute_sender_map(p['frames'], log, test or r['test_id'])
+                same = again.get('ok') is sender.get('ok') and (
+                    sender.get('ok') is not True
+                    or abs(number(again, 'sender_t0_us') - number(sender, 'sender_t0_us')) <= 0.5)
+                if not same:
+                    raise InputError(f'{mp_sender}: not computed from {p["frames"].name} and {log.name} of this '
+                                     f'run (recomputed ok={again.get("ok")} sender_t0_us={again.get("sender_t0_us")}'
+                                     f', file ok={sender.get("ok")} sender_t0_us={sender.get("sender_t0_us")})')
+        t0 =number(sender, 'sender_t0_us') if sender.get('ok') is True else math.nan
         item('phan tich', 'sender t0', m.get('t0_metric_method') == 'sender' and math.isfinite(t0)
              and abs(number(m, 't0_metric_us') - t0) <= 0.5, (mp_sender, m.get('metric_reason')), MISSING)
         window, count = number(m, 'window_s'), number(m, 'window_rows')
