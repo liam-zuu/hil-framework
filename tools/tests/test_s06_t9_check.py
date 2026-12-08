@@ -158,9 +158,10 @@ def test_s6t9_3_ack_must_belong_to_this_row(tmp_path, capsys):
 RS_RX = 1_002_000_000
 STOP = RS_RX + 610_012_000
 END_RX = STOP + 40_000
+PI_DIR = '/home/pi/s06/run01'
 
 
-def _t2_capture(tmp_path):
+def _t2_capture(tmp_path, pi_dir=PI_DIR):
     # DATA has separate source and receiver clocks. Several DATA records may arrive in one UART read.
     src = 238_036_157
     duration = END_RX - RS_RX
@@ -168,7 +169,12 @@ def _t2_capture(tmp_path):
     n = (duration - 1) // 10_000 + 1
     rs = RS.format(run=7)
     end = RE.format(run=7, reason='pi_stop').replace('273036448', str(src + duration)).replace('27188', str(seq0+n-1))
-    d = capture(tmp_path, [(RS_RX, rs), (END_RX, end)], 't2')
+    (tmp_path / 'pi').mkdir()
+    d = capture(tmp_path / 'pi', [(RS_RX, rs), (END_RX, end)], 'T2p_esp')
+    session = dict(pi_dir=pi_dir.replace('/home/pi/', '~/'), host='pi@bench',
+                   runs=[dict(name='T2p', args=f'--step-log {pi_dir}/steps.csv --steps 625000',
+                              s06=dict(profile='heavy', duration=610, no_auto_end=True))])
+    (tmp_path / 'session.json').write_text(json.dumps(session))
     cap = dict(started_wall='2026-12-05T10:00:00+07:00', t0_rx_us=RS_RX - 2_000_000,
                profile='heavy', duration_s=610, auto_end=0,
                run_start=dict(t_rx_us=RS_RX, line=rs), run_end=dict(t_rx_us=END_RX, line=end),
@@ -181,7 +187,7 @@ def _t2_capture(tmp_path):
     return d
 
 
-def _step_log(path, late_us=(), last_us=STOP+1_001_000):
+def _step_log(path, late_us=(), last_us=STOP+1_001_000, pi_dir=PI_DIR):
     # Plant starts before #run_start, so a relative --score-s window would select different steps.
     base = RS_RX - 3_000_000
     n = (last_us - base) // 1000 + 1
@@ -192,8 +198,10 @@ def _step_log(path, late_us=(), last_us=STOP+1_001_000):
             miss = int(ts in late_us)
             done = ts + (1100 if miss else 300)
             f.write(f'{i},{ts},{ts+5},{done},{done+1},{miss}\n')
+    argv = ['run_hil.py', '--step-log', f'{pi_dir}/{path.name}', '--steps', '625000',
+            '--marker', '10hz', '--frame-log', f'{pi_dir}/T2p_frames.npz']
     path.with_suffix('.csv.json').write_text(json.dumps(dict(rows=n, first_step=0, steps_written=n,
-                                                             overflow=0, lost_or_torn=0)))
+                                                             overflow=0, lost_or_torn=0, argv=argv)))
     return path
 
 
@@ -223,7 +231,7 @@ def _t2_rows(tmp_path, last_view='2026-12-05T10:09:00', press='2026-12-05T10:07:
 def test_s6t9_1_h2_scores_through_actual_stop_plus_one_second(tmp_path, steps):
     rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
     assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 0
-    late = _step_log(tmp_path / 'late.csv', (STOP + 1_000_000,))
+    late = _step_log(tmp_path / 'steps.csv', (STOP + 1_000_000,))
     assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', late, out='late') == 1
     res = json.loads((tmp_path / 'late/t9_bang.json').read_text(encoding='utf-8'))['t2']
     assert res['h2']['misses'] == 1 and res['h2_window_us'] == [RS_RX + 10_000_000, STOP + 1_000_000]
@@ -235,6 +243,56 @@ def test_s6t9_1_esp32_log_ends_before_stop(tmp_path, steps):
     data = cap / 'esp32_data.txt'
     data.write_text(''.join(data.read_text().splitlines(keepends=True)[:-20]))
     assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
+
+
+def test_r2_1_step_log_from_another_session_with_same_uptime(tmp_path, steps, capsys):
+    pi_dir = '/home/pi/s06/run02'
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path, pi_dir)
+    own = _step_log(tmp_path / 'pi/steps.csv', (STOP + 500_000,), pi_dir=pi_dir)
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', own) == 1
+    capsys.readouterr()
+    # Both sessions called the run T2p and the file steps.csv. Only the foreign log is clean.
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps, out='foreign') == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+    meta_path = own.with_suffix('.csv.json')
+    meta = json.loads(meta_path.read_text())
+    meta['argv'][2] = f'{PI_DIR}/steps.csv'  # Correct frame name and directory, conflicting --step-log.
+    meta_path.write_text(json.dumps(meta))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', own, out='wrong_step') == 2
+    del meta['argv']
+    meta_path.write_text(json.dumps(meta))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', own, out='unidentified') == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('miss, code', [(False, 3), (True, 1)])
+def test_r2_2_no_run_end_still_scores_h2(tmp_path, steps, miss, code, capsys):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    path = cap / 'capture.yaml'
+    y = yaml.safe_load(path.read_text())
+    y.update(result='no_run_end', run_end=dict(t_rx_us=None, line=''))
+    path.write_text(yaml.safe_dump(y))
+    (cap / 'esp32_events.txt').write_text(f"{RS_RX}\t{y['run_start']['line']}\n")
+    log = _step_log(tmp_path / 'steps.csv', (STOP + 500_000,)) if miss else steps
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', log) == code
+    res = json.loads((tmp_path / 'out/t9_bang.json').read_text(encoding='utf-8'))
+    assert res['t2']['h2']['misses'] == int(miss)
+    expected = '#ket_qua,ma=1' if miss else '#ket_qua,ma=3,ly_do=khong_du_dieu_kien'
+    assert capsys.readouterr().out.splitlines()[-1] == expected
+
+
+def test_r2_3_stop_retry_after_run_end_rx(tmp_path, steps):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    path = cap / 'capture.yaml'
+    y = yaml.safe_load(path.read_text())
+    y['commands'].append(dict(t_us=STOP + 201_000, cmd='STOP pi_stop'))
+    path.write_text(yaml.safe_dump(y))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 0
+    res = json.loads((tmp_path / 'out/t9_bang.json').read_text(encoding='utf-8'))['t2']
+    assert res['stop_us'] == STOP and res['esp32_coverage']['duration_rx_us'] == 610_052_000
+    del y['commands'][1]  # With only the late send, STOP cannot explain this #run_end.
+    path.write_text(yaml.safe_dump(y))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps, out='late_only') == 2
 
 
 @pytest.mark.parametrize('source, reason, sec, press, evidence, code', [

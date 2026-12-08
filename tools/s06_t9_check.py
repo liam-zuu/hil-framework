@@ -39,7 +39,9 @@ Two commands, exit codes 0 pass, 1 fail, 2 input error, 3 inconclusive (CB1/CB2)
       the T2 run): the rows with luot t2 must hold >= 3 xem_trang_thai and >= 1 bao_loi inside the scored 10 minutes
       [t_rx(#run_start) + 10 s, t_rx(#run_start) + 610 s] (wall time mapped to the Pi clock by capture.yaml
       started_wall / t0_rx_us, accounting for the resolution of both wall times). A refusal uses its daemon
-      monotonic time. H2 uses the same start and extends to the actual Pi STOP + 1 s. START precedes H2.
+      monotonic time. For a PC copy, keep pi/<run>_esp and session.json in the bench session layout, and the
+      step CSV with its run_hil.py .json. H2 uses the same start and extends to the first Pi STOP + 1 s,
+      including when the logger reports no_run_end. START precedes H2.
       Output DIR/t9_bang.json.
 
 Limit (V10): the T2 part shows only "no missed deadline seen in 10 minutes with the panel" (spec line 135).
@@ -49,7 +51,9 @@ import csv
 import datetime
 import json
 import os
+from pathlib import Path, PurePosixPath
 import re
+import shlex
 import sys
 
 import yaml
@@ -273,7 +277,7 @@ def wall_stamp(value):
 
 
 def t2_capture(capture):
-    """Bind the logger's commands and both firmware markers to the PC-started run."""
+    """Bind the logger's commands and the available firmware markers to the PC-started run."""
     with open(os.path.join(capture, 'capture.yaml'), encoding='utf-8') as f:
         # Preserve the written resolution even for an unquoted YAML timestamp.
         cap = yaml.load(f, Loader=yaml.BaseLoader)
@@ -284,15 +288,20 @@ def t2_capture(capture):
     if marks['_problem'] or marks['_run'] is None:
         raise InputError(f'{capture}: expected one ESP32 run')
     for name in ('run_start', 'run_end'):
-        mark, raw = marks[name], cap[name]
-        if (not isinstance(raw['line'], str) or not raw['line'].startswith('#' + name + ',')
+        mark, raw = marks.get(name), cap.get(name)
+        if (name == 'run_end' and mark is None and cap.get('result') == 'no_run_end'
+                and (raw is None or raw == {'line': '', 't_rx_us': 'null'})):
+            continue
+        if (mark is None or not isinstance(raw, dict) or not isinstance(raw['line'], str)
+                or not raw['line'].startswith('#' + name + ',')
                 or kv_of(raw['line']) != mark['kv']
                 or int(raw['t_rx_us']) != mark['t_rx']):
             raise InputError(f'{capture}: #{name} differs from esp32_events.txt')
-    start, end = marks['run_start']['kv'], marks['run_end']['kv']
-    if (start['profile'], start['duration_s'], start['auto_end'], end['reason']) != ('heavy', '610', '0', 'pi_stop'):
+    start, end = marks['run_start']['kv'], marks.get('run_end')
+    if ((start['profile'], start['duration_s'], start['auto_end']) != ('heavy', '610', '0')
+            or (end is not None and end['kv']['reason'] != 'pi_stop')):
         raise InputError(f'{capture}: wrong ESP32 run configuration or end reason')
-    rs, re_us = marks['run_start']['t_rx'], marks['run_end']['t_rx']
+    rs = marks['run_start']['t_rx']
     starts, stops = [], []
     for c in cap['commands']:
         if not isinstance(c['cmd'], str):
@@ -307,9 +316,54 @@ def t2_capture(capture):
     if not starts or not stops or not cap['t0_rx_us'] <= min(starts) <= max(starts) <= rs:
         raise InputError(f'{capture}: missing or misplaced START/STOP')
     stop = min(stops)
-    if not rs + 610_000_000 <= stop <= max(stops) <= re_us or cap.get('pi_stop_reason', 'pi_stop') != 'pi_stop':
+    if (stop < rs + 610_000_000 or (end is not None and stop >= end['t_rx'])
+            or cap.get('pi_stop_reason', 'pi_stop') != 'pi_stop'):
         raise InputError(f'{capture}: STOP pi_stop does not close this 610 s run')
     return cap, marks, stop
+
+
+def check_step_identity(path, capture):
+    """Match the run_hil outputs to the named logger capture, on the Pi or in a copied bench session."""
+    argv = _load_json(path + '.json').get('argv')
+    if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv)
+            or PurePosixPath(argv[0]).name != 'run_hil.py'):
+        raise InputError(f'{path}.json: expected run_hil.py argv')
+    steps, frames = t2._opt(argv, '--step-log'), t2._opt(argv, '--frame-log')
+    if len(steps) != 1 or PurePosixPath(steps[0]).name != Path(path).name:
+        raise InputError(f'{path}: CSV name differs from run_hil.py --step-log {steps}')
+    cap_dir = Path(capture).resolve()
+    name = cap_dir.name.removesuffix('_esp')
+    if not name or not cap_dir.name.endswith('_esp'):
+        raise InputError(f'{capture}: expected the bench capture <run>_esp')
+    frame_name = name + '_frames.npz'
+    if frames == [(cap_dir.parent / frame_name).as_posix()]:
+        return  # Original Pi directory: hil_bench_session created both outputs side by side.
+    if cap_dir.parent.name != 'pi':
+        raise InputError(f'{path}: no bench session ties --step-log to {capture}')
+    session = _load_json(cap_dir.parent.parent / 'session.json')
+    runs = [r for r in session['runs'] if r['name'] == name]
+    if len(runs) != 1:
+        raise InputError(f'{capture}: expected one run named {name} in session.json')
+    s06 = runs[0]['s06']
+    if (s06['profile'], s06['duration'], s06['no_auto_end']) != ('heavy', 610, True):
+        raise InputError(f'{capture}: bench run {name} is not heavy,610,no-auto-end')
+
+    # Pi paths in the PC command may still use the SSH user's home; sys.argv has shell-expanded paths.
+    def pi_path(value):
+        p = PurePosixPath(value)
+        if p.parts[:1] == ('~',):
+            host = session['host']
+            if not isinstance(host, str) or '@' not in host:
+                raise InputError(f'{capture}: cannot resolve Pi home for {value}')
+            user = host.split('@', 1)[0]
+            home = PurePosixPath('/root') if user == 'root' else PurePosixPath('/home', user)
+            return home.joinpath(*p.parts[1:])
+        return p
+
+    planned = t2._opt(shlex.split(runs[0]['args']), '--step-log')
+    if (len(planned) != 1 or pi_path(planned[0]) != PurePosixPath(steps[0])
+            or frames != [str(pi_path(session['pi_dir']) / frame_name)]):
+        raise InputError(f'{path}: run_hil.py outputs differ from bench run {name} in {capture}')
 
 
 def esp_coverage(capture, marks):
@@ -374,15 +428,15 @@ def score_t2(rows, cap, marks, window, stop, args):
     elif low < T2_NEED['xem_trang_thai']:
         uncertain.append('chua_ket_luan')
     h2_window = (window[0], stop + 1_000_000)
-    if not os.path.isfile(args.steps_t2 + '.json'):
-        raise InputError(f'{args.steps_t2}.json: missing step log counters')
-    try:
-        h2 = t2.check_run(args.steps_t2, window_us=h2_window)
-    except AttributeError as exc:  # check_run expects a JSON object containing the step log counters
-        raise InputError(f'{args.steps_t2}.json: invalid step log metadata ({exc})') from exc
-    cover = esp_coverage(args.capture_t2, marks)
-    if not cover['ok']:
-        failures.append('T2: ESP32 duration or DATA coverage (§4.3)')
+    check_step_identity(args.steps_t2, args.capture_t2)
+    h2 = t2.check_run(args.steps_t2, window_us=h2_window)
+    if 'run_end' in marks:
+        cover = esp_coverage(args.capture_t2, marks)
+        if not cover['ok']:
+            failures.append('T2: ESP32 duration or DATA coverage (§4.3)')
+    else:
+        cover = dict(ok=None, why='missing #run_end (§4.3)')
+        uncertain.append('khong_du_dieu_kien')
     if h2['status'] in ('fail', 'fail_data_loss'):
         failures.append('T2 H2: ' + h2['status'])
     elif h2['status'] == 'too_short':
