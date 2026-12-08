@@ -2,11 +2,13 @@
 capture S06/2026-12-03_thu_T6b (s06_load 4b63f13: '#run_start,run=1,...', '#run_end,run=1,...,reason=...').
 Run: python -m pytest tools/tests/test_s06_t9_check.py -q"""
 import csv
+from datetime import datetime, timedelta
 import json
 import os
 import sys
 
 import pytest
+import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
@@ -18,14 +20,10 @@ RE = '#run_end,run={run},last_data_seq=27188,log_qdrop=345,log_send_err=0,timest
      'elapsed_us=35000291,log_qdrop_run=0,ev_qdrop_run=0,enc_ovf_run=0,imu_drop_run=0/0/3,gyro_gap_max_us=11433,qseq=41986'
 
 
-def capture(tmp_path, lines, name='cap', yaml_extra=None):
+def capture(tmp_path, lines, name='cap'):
     d = tmp_path / name
     d.mkdir()
     (d / 'esp32_events.txt').write_text(''.join(f'{t}\t{l}\n' for t, l in lines), encoding='utf-8')
-    y = dict(started_wall='"2026-12-05T10:00:00+07:00"', t0_rx_us=1_000_000_000, auto_end=0,
-             run_start='{t_rx_us: 1002000000, line: "x"}')
-    y.update(yaml_extra or {})
-    (d / 'capture.yaml').write_text(''.join(f'{k}: {v}\n' for k, v in y.items()), encoding='utf-8')
     return d
 
 
@@ -77,16 +75,26 @@ def _table(tmp_path, rows):
     return p
 
 
-def _evidence(tmp_path):
-    (tmp_path / 'run1').mkdir()
-    (tmp_path / 'run1' / 'meta.json').write_text(json.dumps(dict(test='A-L1', outcome='user_stop')), encoding='utf-8')
-    (tmp_path / 'run2').mkdir()
-    (tmp_path / 'run2' / 'meta.json').write_text(json.dumps(dict(test='A-C1', outcome='error', error='ibus_loss')),
-                                                 encoding='utf-8')
-    (tmp_path / 'ack1').mkdir()
-    (tmp_path / 'ack1' / 'ack.json').write_text(json.dumps(dict(ok=True, ack_us=40000)), encoding='utf-8')
-    (tmp_path / 'ack2').mkdir()
-    (tmp_path / 'ack2' / 'ack.json').write_text(json.dumps(dict(ok=False, ack_us=140000)), encoding='utf-8')
+def _evidence(tmp_path, third_ack=40_000, third_zero=0, third_tail='idle'):
+    for k in (1, 2, 3):
+        send = k * 100_000_000
+        dt = third_ack if k == 3 else 40_000
+        idle = 'S,41988,273536448,0,0,0,0,0,0,0,0,0,0,0,0,30.1'
+        events = [(send - 5_000_000, RS.format(run=k)), (send + dt, RE.format(run=k, reason='panel'))]
+        if k != 3 or third_tail != 'missing':
+            events.append((send + dt + 500_000, idle))
+        if k == 3 and third_tail == 'active':
+            events.append((send + dt + 510_000, 'E,234,273546448,273546450,0,0,0,0,3'))
+        d = capture(tmp_path, events, f'run{k}')
+        p = stop_meta(d, send)
+        meta = json.loads(p.read_text())
+        meta.update(run_id=f'run{k}', outcome='user_stop', stop_request_us=send - 20_000,
+                    plant_zero_us=send + (third_zero if k == 3 else 0))
+        p.write_text(json.dumps(meta))
+        assert t9.main(['ack', '--stop', str(p), '--capture', str(d), '--out', str(tmp_path / f'ack{k}')]) == (
+            1 if dt > 100_000 else 0)
+    (tmp_path / 'fault').mkdir()
+    (tmp_path / 'fault' / 'meta.json').write_text(json.dumps(dict(test='A-C1', outcome='error', error='ibus_loss')))
 
 
 def _good_rows():
@@ -98,9 +106,9 @@ def _good_rows():
                  dict(chuc_nang='chon_cau_hinh', lan=k, gio=g, mong_doi='A-L1', quan_sat='A-L1 shown', ket_qua='dung',
                       bang_chung='run1/meta.json'),
                  dict(chuc_nang='start_stop', lan=k, gio=g, quan_sat='RUN then END', ket_qua='dung',
-                      bang_chung='run1/meta.json', ack='ack1/ack.json'),
+                      bang_chung=f'run{k}/meta.json', ack=f'ack{k}/ack.json'),
                  dict(chuc_nang='bao_loi', lan=k, gio=g, quan_sat='FAULT 1 ibus_loss', ket_qua='dung',
-                      bang_chung='run2/meta.json')]
+                      bang_chung='fault/meta.json')]
     return rows
 
 
@@ -110,11 +118,9 @@ def test_bang_all_functions_three_times(tmp_path):
 
 
 @pytest.mark.parametrize('change, want', [
-    (dict(chuc_nang='start_stop', field='ack', value='ack2/ack.json'), 'start_stop'),       # ACK over 100 ms
     (dict(chuc_nang='chon_cau_hinh', field='mong_doi', value='A-K1'), 'chon_cau_hinh'),     # another test ran
     (dict(chuc_nang='bao_loi', field='bang_chung', value='run1/meta.json'), 'bao_loi'),     # no error recorded
     (dict(chuc_nang='xem_trang_thai', field='quan_sat', value=''), 'xem_trang_thai'),
-    (dict(chuc_nang='xem_trang_thai', field='bang_chung', value='nope/meta.json'), 'xem_trang_thai'),
     (dict(chuc_nang='xem_trang_thai', field='ket_qua', value='sai'), 'xem_trang_thai'),
 ])
 def test_bang_one_bad_row_fails_its_function(tmp_path, change, want):
@@ -127,57 +133,199 @@ def test_bang_one_bad_row_fails_its_function(tmp_path, change, want):
     assert [fn for fn, v in res['funcs'].items() if not v['ok']] == [want]
 
 
-def test_bang_t2_counts_inside_the_scored_ten_minutes(tmp_path):
+def _bang(tmp_path, rows, *extra, out='out'):
+    return t9.main(['bang', '--table', str(_table(tmp_path, rows)), *map(str, extra), '--out', str(tmp_path / out)])
+
+
+@pytest.mark.parametrize('zero, tail', [(80_000, 'idle'), (0, 'missing'), (0, 'active')])
+def test_s6t9_2_fast_ack_requires_ordered_zero_and_idle_tail(tmp_path, zero, tail):
+    _evidence(tmp_path, third_zero=zero, third_tail=tail)
+    assert _bang(tmp_path, _good_rows()) == 1
+
+
+def test_s6t9_3_ack_must_belong_to_this_row(tmp_path, capsys):
+    _evidence(tmp_path, third_ack=145_000)
+    rows = _good_rows()
+    row = next(r for r in rows if r['chuc_nang'] == 'start_stop' and r['lan'] == 3)
+    capsys.readouterr()
+    row['ack'] = 'ack2/ack.json'
+    assert _bang(tmp_path, rows) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+    row['ack'] = 'ack3/ack.json'
+    assert _bang(tmp_path, rows) == 1
+
+
+RS_RX = 1_002_000_000
+STOP = RS_RX + 610_012_000
+END_RX = STOP + 40_000
+
+
+def _t2_capture(tmp_path):
+    # DATA has separate source and receiver clocks. Several DATA records may arrive in one UART read.
+    src = 238_036_157
+    duration = END_RX - RS_RX
+    seq0 = 23689
+    n = (duration - 1) // 10_000 + 1
+    rs = RS.format(run=7)
+    end = RE.format(run=7, reason='pi_stop').replace('273036448', str(src + duration)).replace('27188', str(seq0+n-1))
+    d = capture(tmp_path, [(RS_RX, rs), (END_RX, end)], 't2')
+    cap = dict(started_wall='2026-12-05T10:00:00+07:00', t0_rx_us=RS_RX - 2_000_000,
+               profile='heavy', duration_s=610, auto_end=0,
+               run_start=dict(t_rx_us=RS_RX, line=rs), run_end=dict(t_rx_us=END_RX, line=end),
+               commands=[dict(t_us=RS_RX-90_000, cmd='START heavy 610 0 n=ab.1'), dict(t_us=STOP, cmd='STOP pi_stop')])
+    (d / 'capture.yaml').write_text(yaml.safe_dump(cap))
+    with (d / 'esp32_data.txt').open('w') as f:
+        f.write(f'{RS_RX}\ttimestamp_us,log_seq,log_qdrop,log_send_err\n')
+        for k in range(n):
+            f.write(f'{RS_RX + k*10_000}\t{src + k*10_000},{seq0 + k},0,0\n')
+    return d
+
+
+def _step_log(path, late_us=(), last_us=STOP+1_001_000):
+    # Plant starts before #run_start, so a relative --score-s window would select different steps.
+    base = RS_RX - 3_000_000
+    n = (last_us - base) // 1000 + 1
+    with path.open('w') as f:
+        f.write('step,t_sched_us,t_start_us,t_done_us,t_end_us,miss\n')
+        for i in range(n):
+            ts = base + 1000*i
+            miss = int(ts in late_us)
+            done = ts + (1100 if miss else 300)
+            f.write(f'{i},{ts},{ts+5},{done},{done+1},{miss}\n')
+    path.with_suffix('.csv.json').write_text(json.dumps(dict(rows=n, first_step=0, steps_written=n,
+                                                             overflow=0, lost_or_torn=0)))
+    return path
+
+
+@pytest.fixture(scope='module')
+def steps(tmp_path_factory):
+    # Misses just outside both edges must not affect the score.
+    return _step_log(tmp_path_factory.mktemp('plant') / 'steps.csv', (RS_RX+9_999_000, STOP+1_001_000))
+
+
+def _daemon_log(tmp_path, source='panel', reason='PC', wall='2026-12-05T10:07:03+07:00', mono=RS_RX+421_000_000):
+    (tmp_path / 'daemon.log').write_text(f'#start_refused,wall={wall},t_mono_us={mono},index=3,name=A-L1,'
+                                        f'source={source},reason={reason}\n')
+
+
+def _t2_rows(tmp_path, last_view='2026-12-05T10:09:00', press='2026-12-05T10:07:00'):
     _evidence(tmp_path)
-    # run_start t_rx 1002 s on the Pi clock = 10:00:02 local (t0_rx_us 1000 s at 10:00:00+07:00): scored 10:00:12-10:10:12
-    cap = capture(tmp_path, [], name='t2')
-    t2 = [dict(chuc_nang='xem_trang_thai', lan=k, gio=g, quan_sat='RUN', ket_qua='dung', bang_chung='run1/meta.json',
-               luot='t2') for k, g in ((1, '2026-12-05T10:01:00'), (2, '2026-12-05T10:05:00'), (3, '2026-12-05T10:09:00'))]
-    _daemon_log(tmp_path, '2026-12-05T10:07:02+07:00')
-    t2.append(dict(chuc_nang='bao_loi', lan=1, gio='2026-12-05T10:07:00', quan_sat='START: BUSY', ket_qua='dung',
-                   bang_chung='daemon.log', luot='t2'))
-    args = ['bang', '--table', str(_table(tmp_path, _good_rows() + t2)), '--capture-t2', str(cap)]
-    assert t9.main(args + ['--out', str(tmp_path / 'o1')]) == 0
-    t2[2]['gio'] = '2026-12-05T10:10:30'                    # after the scored window: only 2 views count
-    assert t9.main(['bang', '--table', str(_table(tmp_path, _good_rows() + t2)), '--capture-t2', str(cap),
-                    '--out', str(tmp_path / 'o2')]) == 1
-    t2[2]['gio'] = '2026-12-05T10:00:13'                    # 1 s after the window opens: near the edge, not counted
-    assert t9.main(['bang', '--table', str(_table(tmp_path, _good_rows() + t2)), '--capture-t2', str(cap),
-                    '--out', str(tmp_path / 'o3')]) == 1
-    res = json.loads((tmp_path / 'o3' / 't9_bang.json').read_text(encoding='utf-8'))
-    assert res['t2']['near_edge'] == ['xem_trang_thai 3'] and res['t2']['counts']['xem_trang_thai'] == 2
+    _daemon_log(tmp_path)
+    rows = _good_rows()
+    for k, gio in enumerate(('2026-12-05T10:01:00', '2026-12-05T10:05:00', last_view), 1):
+        rows.append(dict(chuc_nang='xem_trang_thai', lan=k, gio=gio, quan_sat='RUN', ket_qua='dung',
+                         bang_chung='run1/meta.json', luot='t2'))
+    rows.append(dict(chuc_nang='bao_loi', lan=1, gio=press, quan_sat='START: BUSY', ket_qua='dung',
+                     bang_chung='daemon.log', luot='t2'))
+    return rows
 
 
-def test_bang_t2_capture_must_be_a_pi_stop_run(tmp_path):
-    _evidence(tmp_path)
-    cap = capture(tmp_path, [], name='t2', yaml_extra=dict(auto_end=1))
-    assert t9.main(['bang', '--table', str(_table(tmp_path, _good_rows())), '--capture-t2', str(cap),
-                    '--out', str(tmp_path / 'o')]) == t9.BAD
+def test_s6t9_1_h2_scores_through_actual_stop_plus_one_second(tmp_path, steps):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 0
+    late = _step_log(tmp_path / 'late.csv', (STOP + 1_000_000,))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', late, out='late') == 1
+    res = json.loads((tmp_path / 'late/t9_bang.json').read_text(encoding='utf-8'))['t2']
+    assert res['h2']['misses'] == 1 and res['h2_window_us'] == [RS_RX + 10_000_000, STOP + 1_000_000]
+    assert res['esp32_coverage']['ok']
 
 
-def _daemon_log(tmp_path, wall, name='daemon.log'):
-    (tmp_path / name).write_text('hil_daemon on /dev/ttyAMA0\n'
-                                 f'#start_refused,wall={wall},t_mono_us=1,index=3,name=A-L1,source=panel,reason=PC\n',
-                                 encoding='utf-8')
+def test_s6t9_1_esp32_log_ends_before_stop(tmp_path, steps):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    data = cap / 'esp32_data.txt'
+    data.write_text(''.join(data.read_text().splitlines(keepends=True)[:-20]))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
 
 
-def _t2_rows(bao_loi):
-    rows = [dict(chuc_nang='xem_trang_thai', lan=k, gio=g, quan_sat='RUN', ket_qua='dung', bang_chung='run1/meta.json',
-                 luot='t2') for k, g in ((1, '2026-12-05T10:01:00'), (2, '2026-12-05T10:05:00'), (3, '2026-12-05T10:09:00'))]
-    return rows + [dict(dict(chuc_nang='bao_loi', lan=1, gio='2026-12-05T10:07:00', quan_sat='START: BUSY',
-                             ket_qua='dung', luot='t2'), **bao_loi)]
-
-
-@pytest.mark.parametrize('wall, evidence, code', [
-    ('2026-12-05T10:07:03+07:00', 'daemon.log', 0),          # TS-15: refused START logged 3 s after the noted time
-    ('2026-12-05T10:07:40+07:00', 'daemon.log', 1),          # the refusal is another press (40 s away)
-    ('2026-12-05T10:07:03+07:00', 'run2/meta.json', 1),      # TS-15: a meta.json error is not the T2 evidence
+@pytest.mark.parametrize('source, reason, sec, press, evidence, code', [
+    ('panel', 'PC', 11, '10:00:04', 'daemon.log', 0),   # inside by daemon clock, handwritten time outside
+    ('panel', 'PC', 5, '10:00:16', 'daemon.log', 1),    # outside by daemon clock, matched within 9 s
+    ('panel', 'DUT', 420, '10:07:00', 'daemon.log', 1),
+    ('web', 'PC', 420, '10:07:00', 'daemon.log', 1),
+    ('panel', 'PC', 420, '10:07:40', 'daemon.log', 1),
+    ('panel', 'PC', 420, '10:07:00', 'fault/meta.json', 1),
 ])
-def test_bang_t2_bao_loi_is_the_refused_start_in_the_daemon_log(tmp_path, wall, evidence, code):
+def test_s6t9_4_only_panel_pc_refusal_in_daemon_window(tmp_path, steps, source, reason, sec, press, evidence, code):
+    rows, cap = _t2_rows(tmp_path, press='2026-12-05T' + press), _t2_capture(tmp_path)
+    wall = datetime.fromisoformat('2026-12-05T10:00:02+07:00') + timedelta(seconds=sec)
+    _daemon_log(tmp_path, source, reason, wall.isoformat(), RS_RX + sec*1_000_000)
+    rows[-1]['bang_chung'] = evidence
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == code
+
+
+@pytest.mark.parametrize('wrong', ['profile', 'auto_end', 'start_cmd', 'late_start', 'stop', 'end_id', 'end_reason'])
+def test_s6t9_5_capture_must_match_pc_run(tmp_path, steps, wrong, capsys):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    path = cap / 'capture.yaml'
+    y = yaml.safe_load(path.read_text())
+    if wrong == 'profile':
+        y['profile'] = 'zero'
+    elif wrong == 'auto_end':
+        y['auto_end'] = 1
+    elif wrong == 'start_cmd':
+        y['commands'][0]['cmd'] = 'START zero 610 0'
+    elif wrong == 'late_start':
+        y['commands'][0]['t_us'] = RS_RX + 1
+    elif wrong == 'stop':
+        y['commands'].pop()
+    else:
+        end = y['run_end']['line']
+        y['run_end']['line'] = end.replace('run=7', 'run=8') if wrong == 'end_id' else end.replace('pi_stop', 'panel')
+        ev = cap / 'esp32_events.txt'
+        ev.write_text(ev.read_text().replace(end, y['run_end']['line']))
+    path.write_text(yaml.safe_dump(y))
+    capsys.readouterr()
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('anchor, view, code', [
+    ('00', '10:00:13', 0), ('00', '10:00:12', 3), ('00', '10:00:11', 1),
+    ('00.500', '10:00:12.501', 0), ('00.500', '10:00:12.500', 3),
+    ('00.500', '10:10:12.501', 1), ('00.500', '10:10:12.499', 0),
+])
+def test_s6t9_6_wall_resolution_at_both_edges(tmp_path, steps, anchor, view, code, capsys):
+    rows, cap = _t2_rows(tmp_path, '2026-12-05T' + view), _t2_capture(tmp_path)
+    path = cap / 'capture.yaml'
+    path.write_text(path.read_text().replace('10:00:00+07:00', '10:00:' + anchor + '+07:00'))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == code
+    suffix = ',ly_do=chua_ket_luan' if code == 3 else ''
+    assert capsys.readouterr().out.splitlines()[-1] == f'#ket_qua,ma={code}{suffix}'
+
+
+def test_s6t9_6_extra_uncertain_row_does_not_change_pass(tmp_path, steps):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    rows.append(dict(rows[-2], gio='2026-12-05T10:00:12', lan=4))
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 0
+
+
+def test_s6t9_6_views_share_one_wall_anchor(tmp_path, steps):
+    rows, cap = _t2_rows(tmp_path), _t2_capture(tmp_path)
+    rows[-4]['gio'] = '2026-12-05T10:00:12.250000'
+    rows[-2]['gio'] = '2026-12-05T10:10:12.750000'
+    # These two views cannot both be inside: one needs the anchor offset <= .250, the other >= .750.
+    assert _bang(tmp_path, rows, '--capture-t2', cap, '--steps-t2', steps) == 1
+
+
+def test_s6t9_7_input_errors_never_close_a_run(tmp_path, capsys):
+    ev = capture(tmp_path, [])
+    args = ['ack', '--stop', str(tmp_path / 'missing'), '--capture', str(ev), '--out', str(tmp_path / 'out')]
+    assert t9.main(args) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
     _evidence(tmp_path)
-    _daemon_log(tmp_path, wall)
-    cap = capture(tmp_path, [], name='t2')
-    rows = _good_rows() + _t2_rows(dict(bang_chung=evidence))
-    assert t9.main(['bang', '--table', str(_table(tmp_path, rows)), '--capture-t2', str(cap),
-                    '--out', str(tmp_path / 'o')]) == code
+    rows = _good_rows()
+    capsys.readouterr()
+    rows[0]['bang_chung'] = 'missing/meta.json'
+    assert _bang(tmp_path, rows) == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('dt, sent, code', [(40_000, True, 0), (145_000, True, 1), (0, False, 3)])
+def test_s6t9_7_ack_result_is_last_line(tmp_path, dt, sent, code, capsys):
+    cap = capture(tmp_path, [(1, RS.format(run=1)), (500+dt, RE.format(run=1, reason='panel'))])
+    m = stop_meta(tmp_path, 500, sent=sent)
+    assert t9.main(['ack', '--stop', str(m), '--capture', str(cap), '--out', str(tmp_path / 'out')]) == code
+    detail, result = capsys.readouterr().out.splitlines()
+    assert detail.startswith('#ack,')
+    assert result == f'#ket_qua,ma={code}' + (',ly_do=thieu_bang_chung' if code == 3 else '')
 

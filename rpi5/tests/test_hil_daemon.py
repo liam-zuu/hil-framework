@@ -177,6 +177,17 @@ def test_refused_start_prints_the_t9_evidence_line(tmp_path, capsys):
     assert '#start_refused' not in capsys.readouterr().out     # no line without a refused START
 
 
+def test_s6t9_4_refusal_records_the_busy_decision(tmp_path, capsys):
+    d = make(tmp_path)
+    busy = iter([True, False])  # PC releases the bench just after the refusal
+    d.busy_check = lambda pid: next(busy)
+    assert d.start(0) == pp.RES_BUSY
+    assert ',source=panel,reason=PC' in capsys.readouterr().out
+    d._querying = True
+    assert d.start(0) == pp.RES_BUSY
+    assert ',source=panel,reason=DUT' in capsys.readouterr().out
+
+
 def test_refusals_without_side_effects(tmp_path):
     d = make(tmp_path, busy=True)
     assert d.start(0) == pp.RES_BUSY and d.snapshot().run_no == 0 and d.proc is None

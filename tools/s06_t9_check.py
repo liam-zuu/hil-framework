@@ -7,7 +7,7 @@ vài tiếng là xong mà, phải làm chứ"; guide 03_CODE/docs/2026-12-04_Huo
 Q6 (the T2 run with the panel is started by hil_bench_session, `--s06 NAME=heavy,610,no-auto-end`; the daemon runs
 beside it, view only) and Q7 (ACK <= 100 ms needs this tool; the 120 ms of s06_esp32_check is the duration rule).
 
-Two commands, exit code 0 pass, 1 fail, 3 bad input / not enough evidence (as the other S06 tools):
+Two commands, exit codes 0 pass, 1 fail, 2 input error, 3 inconclusive (CB1/CB2):
 
   ack --stop META.json --capture DIR [--reason panel] --out DIR
       STOP acknowledgement: from the moment the Pi wrote the STOP command (the daemon's first 'stop_udp' entry with
@@ -17,7 +17,7 @@ Two commands, exit code 0 pass, 1 fail, 3 bad input / not enough evidence (as th
       0 < ACK <= ACK_MAX_US. The '#run_end' must be of the run that was going when STOP was written (run= of the last
       '#run_start' before it). Output DIR/ack.json.
 
-  bang --table T9.csv [--capture-t2 DIR] --out DIR
+  bang --table T9.csv [--capture-t2 DIR --steps-t2 steps.csv] --out DIR
       the table of the panel functions, one row per operation, written during the session (Claude writes the time
       Liam acted and what the panel showed, Liam says it): columns
         chuc_nang   xem_trang_thai | chon_cau_hinh | start_stop | bao_loi
@@ -30,15 +30,16 @@ Two commands, exit code 0 pass, 1 fail, 3 bad input / not enough evidence (as th
                     daemon.log, ...); at least one, every one must exist
         ack         start_stop: the ack.json of `ack` for that STOP (must be ok)
         luot        t2 for the operations made during the T2 run with the panel, else empty
-      Checked by machine where the files allow it: start_stop rows need an ok ack.json; chon_cau_hinh rows need a
+      start_stop rows need their own ACK, the STOPPING marker after the first zero transfer, and the ESP32
+      idle tail (the periodic S record reports inactive and E sampling has stopped). chon_cau_hinh rows need a
       meta.json among the evidence whose 'test' is mong_doi; bao_loi rows need a meta.json with an 'error' or outcome
       'error', except the luot t2 rows (TS-15, THESIS 07/12): a '#start_refused' line of the daemon log within
       REFUSED_TOL_S of gio (START / RESET DUT pressed on the panel while the PC run holds the bench). A function passes with >= N_PER_FUNC rows 'dung' that pass their checks and no row 'sai' (reading
       of spec line 135 "mỗi chức năng 3 lần làm đúng", CODE 04/12: one wrong time fails the function). With --capture-t2 (the s06_logger folder of
       the T2 run): the rows with luot t2 must hold >= 3 xem_trang_thai and >= 1 bao_loi inside the scored 10 minutes
       [t_rx(#run_start) + 10 s, t_rx(#run_start) + 610 s] (wall time mapped to the Pi clock by capture.yaml
-      started_wall / t0_rx_us; started_wall has 1 s resolution, so a row within 2 s of an edge is reported, not
-      counted). The T2 timing itself (H2, the duration rule) is scored by the T2 tools and s06_esp32_check.
+      started_wall / t0_rx_us, accounting for the resolution of both wall times). A refusal uses its daemon
+      monotonic time. H2 uses the same start and extends to the actual Pi STOP + 1 s. START precedes H2.
       Output DIR/t9_bang.json.
 
 Limit (V10): the T2 part shows only "no missed deadline seen in 10 minutes with the panel" (spec line 135).
@@ -51,7 +52,13 @@ import os
 import re
 import sys
 
-PASS, FAIL, BAD = 0, 1, 3
+import yaml
+
+import s06_esp32_check as esp
+import s06_stream as stm
+import s06_t2_check as t2
+
+PASS, FAIL, BAD, INCONCLUSIVE = 0, 1, 2, 3
 ACK_MAX_US = 100_000              # spec S06 line 135: STOP written -> '#run_end' with the STOP reason received
 FUNCS = ('xem_trang_thai', 'chon_cau_hinh', 'start_stop', 'bao_loi')
 N_PER_FUNC = 3
@@ -61,8 +68,6 @@ T2_NEED = dict(xem_trang_thai=3, bao_loi=1)
 # TS-15: the row's gio is written by hand (1 s resolution, Claude notes it as Liam acts) against the daemon's
 # own clock: match within this many seconds [ĐỀ XUẤT CODE_S06 07/12, tool tolerance, not a criterion]
 REFUSED_TOL_S = 10
-REFUSED_RE = re.compile(r'#start_refused,wall=([0-9T:+\-]+),')
-EDGE_S = 2.0                      # wall-time rows this close to an edge of the scored window: reported, not counted
 
 
 class InputError(Exception):
@@ -82,45 +87,74 @@ def kv_of(line):
 def read_events(path):
     """[(t_rx_us, line)] of an s06_logger esp32_events.txt."""
     out = []
-    with open(path, encoding='utf-8', errors='replace') as f:
+    with open(path, encoding='utf-8') as f:
         for raw in f:
             t, sep, line = raw.rstrip('\n').partition('\t')
-            if sep and t.strip().isdigit():
-                out.append((int(t), line))
+            if not sep or not t.isdigit():
+                raise InputError(f'{path}: expected a Pi timestamp and a tab')
+            out.append((int(t), line))
     return out
 
 
 def first_stop(meta, reason):
     """t_mono_us of the first STOP '<reason>' the daemon sent (meta.json 'stop_udp')."""
     want = f'STOP {reason}'
-    for e in meta.get('stop_udp') or []:
-        if isinstance(e, dict) and e.get('text') == want and e.get('sent') is True \
-                and isinstance(e.get('t_mono_us'), int):
+    if not isinstance(meta['stop_udp'], list):
+        raise InputError('meta.json: invalid stop_udp')
+    for e in meta['stop_udp']:
+        if type(e['t_mono_us']) is not int or type(e['sent']) is not bool:
+            raise InputError('meta.json: invalid STOP record')
+        if e['text'] == want and e['sent']:
             return e['t_mono_us']
     return None
+
+
+def idle_tail(events, end_index, end_us, run):
+    """Use firmware source times so buffered encoder reads arriving after END are attributed correctly."""
+    def tail_records():
+        for i in range(end_index + 1, len(events)):
+            t, line = events[i]
+            if line.startswith('#run_start,'):
+                break
+            if line.startswith(('S,', 'E,')):
+                yield t, line
+
+    tail = esp.parse_events(tail_records())
+    status = [s for s in tail['S'] if s['t_us'] > end_us]
+    # Field 'run' of the periodic S record is the active flag. E carries the run id.
+    idle = next((s['t_us'] for s in status if s['run'] == 0), None)
+    last_read = max((e['t_before'] for e in tail['E'] if e['run_id'] == int(run)), default=None)
+    ok = (idle is not None and not tail['bad'] and (last_read is None or last_read < idle)
+          and all(s['run'] == 0 for s in status if s['t_us'] >= idle))
+    return dict(idle_status_esp_us=idle, last_tail_read_esp_us=last_read, idle_tail_ok=ok)
 
 
 def ack_result(meta, events, reason):
     t_send = first_stop(meta, reason)
     if t_send is None:
         return dict(ok=False, conclusive=False, why=f"no sent 'STOP {reason}' in meta.json stop_udp")
-    starts = [(t, kv_of(l)) for t, l in events if l.startswith('#run_start,') and t <= t_send]
+    starts = [i for i, (t, line) in enumerate(events) if t <= t_send and line.startswith('#run_start,')]
     if not starts:
         return dict(ok=False, conclusive=False, t_send_us=t_send, why='no #run_start before the STOP')
-    run = starts[-1][1].get('run')
-    ends = [(t, kv_of(l)) for t, l in events if l.startswith('#run_end,')]
-    mine = [(t, kv) for t, kv in ends if kv.get('run') == run]
+    start = starts[-1]
+    run = kv_of(events[start][1])['run']
     res = dict(t_send_us=t_send, run=run, reason=reason, ack_max_us=ACK_MAX_US)
-    if not mine:
-        return dict(res, ok=False, conclusive=True, why=f'no #run_end of run {run}: STOP not acknowledged')
-    t_rx, kv = min(mine, key=lambda x: x[0])
-    res.update(t_rx_us=t_rx, run_end_reason=kv.get('reason'), ack_us=t_rx - t_send)
-    why = []
-    if kv.get('reason') != reason:
-        why.append(f"#run_end reason={kv.get('reason')!r}, not {reason!r}: the run ended by something else")
-    if not 0 < t_rx - t_send <= ACK_MAX_US:
-        why.append(f'ACK {t_rx - t_send} us outside (0; {ACK_MAX_US}]')
-    return dict(res, ok=not why, conclusive=True, why='; '.join(why))
+    for i in range(start + 1, len(events)):
+        t, line = events[i]
+        if line.startswith('#run_start,'):
+            break
+        if line.startswith('#run_end,'):
+            kv = kv_of(line)
+            if kv['run'] == run:
+                res.update(idle_tail(events, i, int(kv['timestamp_us']), run))
+                res.update(t_rx_us=t, run_end_reason=kv['reason'], ack_us=t - t_send)
+                why = []
+                if kv['reason'] != reason:
+                    why.append(f"#run_end reason={kv['reason']!r}, expected {reason!r}")
+                if not 0 < t - t_send <= ACK_MAX_US:
+                    why.append(f'ACK {t - t_send} us outside (0; {ACK_MAX_US}]')
+                return dict(res, ok=not why, conclusive=True, why='; '.join(why))
+    return dict(res, ok=False, conclusive=True, why=f'no #run_end of run {run}: STOP not acknowledged')
 
 
 def _make_dir(path):
@@ -130,148 +164,279 @@ def _make_dir(path):
 
 
 def cmd_ack(a):
-    with open(a.stop, encoding='utf-8') as f:
-        meta = json.load(f)
+    meta = _load_json(a.stop)
     ev = os.path.join(a.capture, 'esp32_events.txt')
     if not os.path.isfile(ev):
         raise InputError(f'{ev}: no events file')
     res = ack_result(meta, read_events(ev), a.reason)
     res.update(stop_meta=os.path.abspath(a.stop), capture=os.path.abspath(a.capture))
+    if meta.get('run_id'):
+        res['run_id'] = meta['run_id']
     _make_dir(a.out)
     with open(os.path.join(a.out, 'ack.json'), 'x', encoding='utf-8') as f:
         json.dump(res, f, indent=1)
     print(f"#ack,ok={int(res['ok'])},ack_us={res.get('ack_us')},why={json.dumps(res.get('why', ''), ensure_ascii=True)}")
-    return PASS if res['ok'] else (FAIL if res.get('conclusive') else BAD)
+    return stm.report_result(PASS if res['ok'] else (FAIL if res['conclusive'] else INCONCLUSIVE))
 
 
 COLS = ('chuc_nang', 'lan', 'gio', 'mong_doi', 'quan_sat', 'ket_qua', 'bang_chung', 'ack', 'luot')
 
 
 def _load_json(path):
-    try:
-        with open(path, encoding='utf-8') as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
+    with open(path, encoding='utf-8') as f:
+        obj = json.load(f)
+    if not isinstance(obj, dict):
+        raise InputError(f'{path}: expected a JSON object')
+    return obj
 
 
-def check_row(r, base):
+def check_row(r, base, window=None):
     """[why] of one table row (empty = the row's checks pass)."""
     why = []
-    if r['chuc_nang'] not in FUNCS:
-        return [f"chuc_nang {r['chuc_nang']!r}"]
-    if r['ket_qua'] not in ('dung', 'sai'):
-        why.append(f"ket_qua {r['ket_qua']!r}")
+    if r['chuc_nang'] not in FUNCS or r['ket_qua'] not in ('dung', 'sai'):
+        raise InputError(f"table row: invalid chuc_nang/ket_qua {r['chuc_nang']!r}/{r['ket_qua']!r}")
     if not (r.get('quan_sat') or '').strip():
         why.append('quan_sat empty')
-    try:
-        datetime.datetime.fromisoformat(r['gio'])
-    except (TypeError, ValueError):
-        why.append(f"gio {r.get('gio')!r} not ISO")
+    wall_stamp(r['gio'])
     files = [os.path.join(base, p.strip()) for p in (r.get('bang_chung') or '').split(';') if p.strip()]
     if not files:
-        why.append('no bang_chung')
+        raise InputError('no bang_chung')
     missing = [f for f in files if not os.path.isfile(f)]
     if missing:
-        why.append(f'bang_chung missing: {missing}')
-    metas = [m for m in (_load_json(f) for f in files if f.endswith('.json') and os.path.isfile(f))
-             if isinstance(m, dict)]
+        raise InputError(f'bang_chung missing: {missing}')
+    metas = {p: _load_json(p) for p in files if os.path.basename(p) == 'meta.json'}
     fn = r['chuc_nang']
     if fn == 'start_stop':
-        ack = _load_json(os.path.join(base, r['ack'])) if (r.get('ack') or '').strip() else None
-        if not isinstance(ack, dict) or ack.get('ok') is not True:
+        if len(metas) != 1 or not r['ack']:
+            raise InputError('start_stop needs one meta.json and its ack.json')
+        path, meta = next(iter(metas.items()))
+        ack = _load_json(os.path.join(base, r['ack']))
+        if ack.get('run_id') and meta.get('run_id'):
+            same = ack['run_id'] == meta['run_id']
+        else:
+            same = os.path.normcase(os.path.realpath(ack['stop_meta'])) == os.path.normcase(os.path.realpath(path))
+        if not same:
+            raise InputError(f"{r['ack']}: STOP belongs to another meta.json")
+        if type(ack['ok']) is not bool:
+            raise InputError(f"{r['ack']}: invalid ok")
+        if not ack['ok']:
             why.append('start_stop: no ok ack.json (STOP ACK <= 100 ms)')
+        else:
+            if ack['reason'] != 'panel':
+                why.append('start_stop: STOP source is not panel')
+            if not meta['stop_request_us'] <= meta['plant_zero_us'] <= ack['t_send_us'] <= ack['t_rx_us']:
+                why.append('start_stop: plant zero and STOP ACK out of order')
+            if ack['idle_tail_ok'] is not True:
+                why.append('start_stop: no idle tail after #run_end')
     elif fn == 'chon_cau_hinh':
-        if not any(m.get('test') == r.get('mong_doi') for m in metas):
+        if not any(m['test'] == r.get('mong_doi') for m in metas.values()):
             why.append(f"chon_cau_hinh: no meta.json with test {r.get('mong_doi')!r}")
     elif fn == 'bao_loi' and r.get('luot') == 't2':
         # TS-15 (THESIS 07/12, Q10 (a)): during the T2 run Liam presses START or RESET DUT on the panel, the daemon
         # refuses it (RES_BUSY); the evidence is the daemon log line '#start_refused' at the row's time
-        if not refused_near(files, r.get('gio')):
+        if not refused_near(files, r['gio'], window):
             why.append(f"bao_loi t2: no '#start_refused' line in the evidence within {REFUSED_TOL_S} s of gio")
     elif fn == 'bao_loi':
-        if not any(m.get('error') or m.get('outcome') == 'error' for m in metas):
+        if not any(m.get('error') or m.get('outcome') == 'error' for m in metas.values()):
             why.append('bao_loi: no meta.json with an error')
     return why
 
 
-def refused_near(files, gio):
-    """True when a non-JSON evidence file (daemon log) has a '#start_refused,wall=...' line within
-    REFUSED_TOL_S of the row's wall time gio (both local times; the table and the Pi use +07:00)."""
-    try:
-        g = datetime.datetime.fromisoformat(gio)
-    except (TypeError, ValueError):
-        return False
+def refused_near(files, gio, window):
+    """Use wall time to identify the press, and the daemon clock to score it (TS-15)."""
+    g, _ = wall_stamp(gio)
     for f in files:
-        if f.endswith('.json') or not os.path.isfile(f):
+        if f.endswith('.json'):
             continue
-        with open(f, encoding='utf-8', errors='replace') as fh:
+        with open(f, encoding='utf-8') as fh:
             for line in fh:
-                m = REFUSED_RE.search(line)
-                if not m:
+                _, tag, fields = line.partition('#start_refused,')
+                if not tag:
                     continue
-                w = datetime.datetime.fromisoformat(m.group(1))
+                kv = kv_of(tag + fields)
+                if kv['source'] != 'panel' or kv['reason'] != 'PC':
+                    continue
+                w, _ = wall_stamp(kv['wall'])
                 gg = g.replace(tzinfo=w.tzinfo) if g.tzinfo is None else g
-                if abs((w - gg).total_seconds()) <= REFUSED_TOL_S:
+                if abs((w - gg).total_seconds()) <= REFUSED_TOL_S and window[0] <= int(kv['t_mono_us']) <= window[1]:
                     return True
     return False
 
 
-def t2_window(capture):
-    """(t0_rx_us, started_wall datetime, scored window on the Pi clock) of the T2 capture."""
-    import yaml
+def wall_stamp(value):
+    """An ISO wall time truncated to the written unit, and that unit in microseconds."""
+    match = re.fullmatch(r'\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,](\d{1,6}))?(?:Z|[+-]\d\d:\d\d)?',
+                         value)
+    if not match:
+        raise InputError(f'invalid ISO wall time: {value!r}')
+    return datetime.datetime.fromisoformat(value), 10 ** (6 - len(match[1] or ''))
+
+
+def t2_capture(capture):
+    """Bind the logger's commands and both firmware markers to the PC-started run."""
     with open(os.path.join(capture, 'capture.yaml'), encoding='utf-8') as f:
-        cap = yaml.safe_load(f) or {}
-    rs = (cap.get('run_start') or {}).get('t_rx_us')
-    if not isinstance(rs, int) or not isinstance(cap.get('t0_rx_us'), int) or not cap.get('started_wall'):
-        raise InputError(f'{capture}/capture.yaml: no run_start t_rx_us, t0_rx_us or started_wall')
-    if cap.get('auto_end') != 0:
-        raise InputError(f'{capture}: auto_end is not 0: not the T9 run (--no-auto-end, Pi STOP at +610 s)')
-    wall = datetime.datetime.fromisoformat(str(cap['started_wall']))
-    return cap['t0_rx_us'], wall, (rs + T2_SKIP_S * 1_000_000, rs + (T2_SKIP_S + T2_SCORED_S) * 1_000_000)
+        # Preserve the written resolution even for an unquoted YAML timestamp.
+        cap = yaml.load(f, Loader=yaml.BaseLoader)
+    if (cap['profile'], cap['duration_s'], cap['auto_end']) != ('heavy', '610', '0'):
+        raise InputError(f'{capture}: expected heavy,610,no-auto-end')
+    cap['t0_rx_us'] = int(cap['t0_rx_us'])
+    marks = stm.run_marks(os.path.join(capture, 'esp32_events.txt'))
+    if marks['_problem'] or marks['_run'] is None:
+        raise InputError(f'{capture}: expected one ESP32 run')
+    for name in ('run_start', 'run_end'):
+        mark, raw = marks[name], cap[name]
+        if (not isinstance(raw['line'], str) or not raw['line'].startswith('#' + name + ',')
+                or kv_of(raw['line']) != mark['kv']
+                or int(raw['t_rx_us']) != mark['t_rx']):
+            raise InputError(f'{capture}: #{name} differs from esp32_events.txt')
+    start, end = marks['run_start']['kv'], marks['run_end']['kv']
+    if (start['profile'], start['duration_s'], start['auto_end'], end['reason']) != ('heavy', '610', '0', 'pi_stop'):
+        raise InputError(f'{capture}: wrong ESP32 run configuration or end reason')
+    rs, re_us = marks['run_start']['t_rx'], marks['run_end']['t_rx']
+    starts, stops = [], []
+    for c in cap['commands']:
+        if not isinstance(c['cmd'], str):
+            raise InputError(f'{capture}: expected a command string')
+        words = c['cmd'].split()
+        if words[:4] == ['START', 'heavy', '610', '0']:
+            starts.append(int(c['t_us']))
+        elif words == ['STOP', 'pi_stop']:
+            stops.append(int(c['t_us']))
+        else:
+            raise InputError(f"{capture}: unexpected command {c['cmd']!r}")
+    if not starts or not stops or not cap['t0_rx_us'] <= min(starts) <= max(starts) <= rs:
+        raise InputError(f'{capture}: missing or misplaced START/STOP')
+    stop = min(stops)
+    if not rs + 610_000_000 <= stop <= max(stops) <= re_us or cap.get('pi_stop_reason', 'pi_stop') != 'pi_stop':
+        raise InputError(f'{capture}: STOP pi_stop does not close this 610 s run')
+    return cap, marks, stop
+
+
+def esp_coverage(capture, marks):
+    """§4.3(3): use source time for DATA coverage and Pi receive time for the 610 s duration."""
+    path = os.path.join(capture, 'esp32_data.txt')
+    data, _, malformed, _ = esp.parse_data(read_events(path))
+    rs, end = marks['run_start'], marks['run_end']
+    lo, hi = int(rs['kv']['first_data_seq']), int(end['kv']['last_data_seq'])
+    ts = [int(rs['kv']['timestamp_us']), *(r['ts'] for r in data if lo <= r['seq'] <= hi),
+          int(end['kv']['timestamp_us'])]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    duration = end['t_rx'] - rs['t_rx']
+    return dict(duration_rx_us=duration, max_gap_us=max(gaps), data_rows=len(ts) - 2,
+                ok=(not malformed and len(ts) > 2 and min(gaps) >= 0 and max(gaps) <= esp.DATA_GAP_US
+                    and 610_000_000 <= duration <= 610_000_000 + esp.T9_ACK_US))
+
+
+def view_counts(rows, cap, window):
+    """Min/max possible number of views. All rows share the same truncated logger wall-time anchor."""
+    wall0, unit0 = wall_stamp(cap['started_wall'])
+    w0, w1 = window
+    certain, possible, edge = [], [], []
+    for row in rows:
+        g, unit = wall_stamp(row['gio'])
+        if g.tzinfo is None:
+            g = g.replace(tzinfo=wall0.tzinfo)
+        t = cap['t0_rx_us'] + (g - wall0) // datetime.timedelta(microseconds=1)
+        # With an anchor offset d in [0, unit0), the press spans [t-d, t-d+unit-1].
+        # These are the offsets for which that span is wholly/partly inside the scored window.
+        sure = (max(0, t + unit - 1 - w1), min(unit0 - 1, t - w0))
+        maybe = (max(0, t - w1), min(unit0 - 1, t + unit - 1 - w0))
+        certain.append(sure)
+        possible.append(maybe)
+        if maybe[0] <= maybe[1] and sure != (0, unit0 - 1):
+            edge.append(f"xem_trang_thai {row['lan']}")
+
+    # Counts can change only at the ends of these integer intervals.
+    def counts(intervals):
+        offsets = {0}
+        for a, b in intervals:
+            if a <= b:
+                offsets.add(a)
+                if b + 1 < unit0:
+                    offsets.add(b + 1)
+        return [sum(a <= d <= b for a, b in intervals) for d in offsets]
+
+    return min(counts(certain)), max(counts(possible)), edge
+
+
+def score_t2(rows, cap, marks, window, stop, args):
+    good = [r for r in rows if r['luot'] == 't2' and r['dat']]
+    views = [r for r in good if r['chuc_nang'] == 'xem_trang_thai']
+    low, high, edge = view_counts(views, cap, window)
+    counts = dict(xem_trang_thai=low, bao_loi=sum(r['chuc_nang'] == 'bao_loi' for r in good))
+    failures, uncertain = [], []
+    if any(r['luot'] == 't2' and r['ket_qua'] == 'sai' for r in rows):
+        failures.append('T2: thao tác sai')
+    if counts['bao_loi'] < T2_NEED['bao_loi']:
+        failures.append('T2 bao_loi: no panel refusal by PC ownership in the scored 10 min')
+    if high < T2_NEED['xem_trang_thai']:
+        failures.append('T2 xem_trang_thai: fewer than three views in the scored 10 min')
+    elif low < T2_NEED['xem_trang_thai']:
+        uncertain.append('chua_ket_luan')
+    h2_window = (window[0], stop + 1_000_000)
+    if not os.path.isfile(args.steps_t2 + '.json'):
+        raise InputError(f'{args.steps_t2}.json: missing step log counters')
+    try:
+        h2 = t2.check_run(args.steps_t2, window_us=h2_window)
+    except AttributeError as exc:  # check_run expects a JSON object containing the step log counters
+        raise InputError(f'{args.steps_t2}.json: invalid step log metadata ({exc})') from exc
+    cover = esp_coverage(args.capture_t2, marks)
+    if not cover['ok']:
+        failures.append('T2: ESP32 duration or DATA coverage (§4.3)')
+    if h2['status'] in ('fail', 'fail_data_loss'):
+        failures.append('T2 H2: ' + h2['status'])
+    elif h2['status'] == 'too_short':
+        uncertain.append('khong_du_dieu_kien')
+    elif h2['status'] == 'inconclusive':
+        uncertain.append('chua_ket_luan')
+    result = dict(window_us=window, counts=counts, max_views=high, need=T2_NEED, near_edge=edge,
+                  stop_us=stop, h2_window_us=h2_window, h2=h2, esp32_coverage=cover, ok=not (failures or uncertain),
+                  note='V10: nếu đạt, chỉ kết luận không thấy lỡ hạn trong 10 phút có panel. '
+                       'H2 gồm tới STOP + 1 s. START nằm trước đoạn chấm.')
+    return result, failures, uncertain
 
 
 def cmd_bang(a):
+    if bool(a.capture_t2) != bool(a.steps_t2):
+        raise InputError('--capture-t2 and --steps-t2 are required together')
     base = os.path.dirname(os.path.abspath(a.table))
     with open(a.table, newline='', encoding='utf-8') as f:
-        rd = csv.DictReader(f)
+        rd = csv.DictReader(f, strict=True)
         miss = [c for c in COLS if c not in (rd.fieldnames or [])]
         if miss:
             raise InputError(f'{a.table}: columns missing {miss}')
         rows = list(rd)
+    window = None
+    if a.capture_t2:
+        cap, marks, stop = t2_capture(a.capture_t2)
+        rs = marks['run_start']['t_rx']
+        window = (rs + T2_SKIP_S * 1_000_000, rs + (T2_SKIP_S + T2_SCORED_S) * 1_000_000)
+    elif any(r['luot'] == 't2' for r in rows):
+        raise InputError('table has T2 rows: supply --capture-t2 and --steps-t2')
     out_rows = []
     for r in rows:
-        why = check_row(r, base)
+        if None in r or None in r.values() or r['luot'] not in ('', 't2'):
+            raise InputError(f'invalid T9 table row: {r}')
+        why = check_row(r, base, window)
         out_rows.append(dict(r, kiem=why, dat=(not why and r['ket_qua'] == 'dung')))
     funcs = {}
     for fn in FUNCS:
         mine = [r for r in out_rows if r['chuc_nang'] == fn and r.get('luot') != 't2']
         good = sum(1 for r in mine if r['dat'])
-        bad = [r['lan'] for r in mine if r['ket_qua'] == 'sai']
+        bad = [r['lan'] for r in out_rows if r['chuc_nang'] == fn and r['ket_qua'] == 'sai']
         funcs[fn] = dict(dung_da_kiem=good, sai=bad, ok=good >= N_PER_FUNC and not bad)
     res = dict(funcs=funcs, rows=out_rows, n_per_func=N_PER_FUNC)
     why = [f'{fn}: {v["dung_da_kiem"]} dung/{N_PER_FUNC}, sai {v["sai"]}' for fn, v in funcs.items() if not v['ok']]
-    why += [f"row {r['chuc_nang']} {r['lan']}: {'; '.join(r['kiem'])}" for r in out_rows if r['kiem']]
+    why += [f"row {r['chuc_nang']} {r['lan']}: {'; '.join(r['kiem'])}" for r in out_rows
+            if r['kiem'] and r['luot'] != 't2']
+    uncertain = []
     if a.capture_t2:
-        t0, wall0, (w0, w1) = t2_window(a.capture_t2)
-        counts, edge = {k: 0 for k in T2_NEED}, []
-        for r in out_rows:
-            if r.get('luot') != 't2' or r['chuc_nang'] not in T2_NEED or not r['dat']:
-                continue
-            g = datetime.datetime.fromisoformat(r['gio'])
-            if g.tzinfo is None and wall0.tzinfo is not None:
-                g = g.replace(tzinfo=wall0.tzinfo)       # the table's local time, the Pi's offset (+07:00)
-            t = t0 + int((g - wall0).total_seconds() * 1e6)
-            if min(abs(t - w0), abs(t - w1)) < EDGE_S * 1e6:
-                edge.append(f"{r['chuc_nang']} {r['lan']}")
-            elif w0 <= t <= w1:
-                counts[r['chuc_nang']] += 1
-        t2_ok = all(counts[k] >= n for k, n in T2_NEED.items())
-        res['t2'] = dict(window_us=[w0, w1], counts=counts, need=T2_NEED, near_edge=edge, ok=t2_ok,
-                         note='T2 timing (H2) and the duration rule: T2 tools and s06_esp32_check (V10)')
-        if not t2_ok:
-            why.append(f'T2 with the panel: {counts} in the scored 10 min, need {T2_NEED}')
-    res['ok'] = not why
+        res['t2'], failures, uncertain = score_t2(out_rows, cap, marks, window, stop, a)
+        why.extend(failures)
+        print(res['t2']['note'])
+    code = FAIL if why else INCONCLUSIVE if uncertain else PASS
+    res['ok'] = code == PASS
+    why.extend(dict.fromkeys(uncertain))
     res['why'] = why
     _make_dir(a.out)
     with open(os.path.join(a.out, 't9_bang.json'), 'x', encoding='utf-8') as f:
@@ -279,7 +444,7 @@ def cmd_bang(a):
     for fn, v in funcs.items():
         print(f"{'dat ' if v['ok'] else 'KHONG'} {fn}: {v['dung_da_kiem']} dung da kiem, sai {v['sai']}")
     print(f"#t9_bang,ok={int(res['ok'])},why={json.dumps(why, ensure_ascii=True)}")
-    return PASS if res['ok'] else FAIL
+    return stm.report_result(code, uncertain)
 
 
 def main(argv=None):
@@ -298,11 +463,12 @@ def main(argv=None):
     p = sub.add_parser('bang')
     p.add_argument('--table', required=True)
     p.add_argument('--capture-t2', help='s06_logger folder of the T2 run with the panel')
+    p.add_argument('--steps-t2', help='run_hil.py step log of the same T2 run')
     p.add_argument('--out', required=True)
     a = ap.parse_args(argv)
     try:
         return cmd_ack(a) if a.cmd == 'ack' else cmd_bang(a)
-    except (InputError, OSError, ValueError, KeyError) as e:
+    except (InputError, OSError, ValueError, KeyError, TypeError, IndexError, csv.Error, yaml.YAMLError) as e:
         print(f'#loi,{type(e).__name__}: {e}', file=sys.stderr)
         return BAD
 
