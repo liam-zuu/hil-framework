@@ -480,8 +480,7 @@ def cmd_dap_an(a):
             f.write(r.stdout + r.stderr)
         rows_m = []
         if r.returncode == 0 and os.path.isfile(os.path.join(a.out, 'metrics.csv')):
-            with open(os.path.join(a.out, 'metrics.csv'), newline='') as f:
-                rows_m = list(csv.DictReader(f))
+            rows_m = csv_rows(Path(a.out) / 'metrics.csv', dict.fromkeys(SCHEMA['metrics']['columns'] + COMPARED))
         if len(rows_m) != 1 or rows_m[0].get('status') != 'ok':
             why.append(f's02_metrics.py: exit {r.returncode}, rows {[x.get("status") for x in rows_m]}')
         else:
@@ -579,28 +578,54 @@ def firmware_imu_rate(repo, commit, macros):
     return (1e6 / p if p else None), f'src/imu/imu.h default {m.group(1).strip() if m else "?"}'
 
 
-def control_source_diff(paths, left, right):
-    """Keep target-only C branches and macros when ignoring comments. The host build cannot verify those."""
-    changed, target_dependent = [], []
-    for path in paths:
-        versions = []
-        for files in (left, right):
-            # -fpreprocessed leaves directives in place. -P drops line markers, -dD keeps macro definitions.
-            result = subprocess.run(['gcc', '-E', '-P', '-dD', '-fpreprocessed', '-x', 'c', '-'],
-                                    input=files.get(path, ''), capture_output=True, text=True, encoding='utf-8')
-            if result.returncode:
-                raise InputError(f'controller source {path}: {result.stderr[:1000]}')
-            versions.append(result.stdout)
-        if versions[0] == versions[1]:
+def control_source_diff(paths, left, right, flags):
+    """Ignore comments. Host assembly alone cannot establish equivalence of arbitrary ESP32 code."""
+    changed, unverified, used_flags = [], [], set()
+    # An unconditional floating-point getter returning literal arithmetic has no target or shim inputs.
+    # Its emitted value can be compared even if a constant was written as a different expression.
+    constant_functions = re.compile(r'(?:\s*float\s+\w+\s*\(\s*void\s*\)\s*\{\s*return\s+'
+                                    r'[\d.fF+*/()\s-]+;\s*\}\s*)+')
+    # A comment can add space next to punctuation. Preserve literals, compound operators,
+    # directive boundaries and the significant absence of space in a function-like #define.
+    tokens = re.compile(r"""(?:u8|[uUL])?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+                        r'|(?:\d|\.\d)(?:[eEpP][+-]|[\w.])*|\w+|%:%:|>>=|<<=|\.\.\.'
+                        r'|->|\+\+|--|<<|>>|&&|\|\||\#\#|<:|:>|<%|%>|%:|[+*/%&|^!<>=-]=|\S')
+
+    def source_tokens(text):
+        result = []
+        for line in text.splitlines():
+            parts = tokens.findall(line)
+            if parts[:1] == ['#']:
+                function_macro = bool(re.match(r'^\s*#\s*define\s+\w+\(', line))
+                result.append((function_macro, parts))
+            else:
+                result.extend(parts)
+        return result
+
+    def uncomment(source, path):
+        # Preserve directives and target-only branches. Strip comments and generated line markers.
+        result = subprocess.run(['gcc', '-E', '-P', '-dD', '-fpreprocessed', '-x', 'c', '-'],
+                                input=source.replace('\\\n', ''), capture_output=True, text=True, encoding='utf-8')
+        if result.returncode:
+            raise InputError(f'controller source {path}: {result.stderr[:1000]}')
+        return result.stdout
+
+    for path in sorted(set(paths) | right.keys()):
+        source = right.get(path, '')
+        candidates = [k for k in flags if k in source]
+        if path not in paths and not candidates:
+            continue
+        hil = uncomment(source, path)
+        used_flags.update(k for k in candidates if re.search(rf'\b{re.escape(k)}\b', hil))
+        if path not in paths:
+            continue
+        ga = uncomment(left.get(path, ''), path)
+        if ga == hil or source_tokens(ga) == source_tokens(hil):
             continue
         changed.append(path)
-        # For an unconditional .c implementation the emitted instructions can establish equivalence
-        # (e.g. the same folded kd expression). Headers and target-dependent code need independent evidence.
-        directives = [re.findall(r'^\s*#.*$', s, re.M) for s in versions]
-        if (path.endswith('.h') or directives[0] != directives[1]
-                or any(re.match(r'\s*#\s*(if|define|pragma)', d) for d in directives[0])):
-            target_dependent.append(path)
-    return changed, target_dependent
+        if not path.endswith('.c') or not all(constant_functions.fullmatch(s) for s in (ga, hil)):
+            unverified.append(path)
+    return changed, unverified, sorted(used_flags)
 
 
 def controller_values(texts, macros, out_dir):
@@ -684,12 +709,16 @@ def read_mapping(path):
 def run_inputs(ga, gain, log):
     log = Path(log).resolve()
     stem = log.stem
-    return dict(meta=Path(ga) / 'meta.yaml', selected=Path(ga) / 'selected.csv',
-                lock=Path(ga) / 'lock.yaml', main=Path(ga) / 'meta_PID.yaml',
-                gain_file=Path(gain), log=log, events=Path(str(log) + '.events.txt'),
-                ack=log.with_name(stem + '_gain_ack.txt'), pi_log=log.with_name(stem + '_pi.txt'),
-                bench_meta=log.parent.parent / 'meta.yaml',
-                frames=log.parent.parent / 'frames' / (stem + '_frames.npz'))
+    paths = dict(meta=Path(ga) / 'meta.yaml', selected=Path(ga) / 'selected.csv',
+                 lock=Path(ga) / 'lock.yaml', main=Path(ga) / 'meta_PID.yaml',
+                 gain_file=Path(gain), log=log, events=Path(str(log) + '.events.txt'),
+                 ack=log.with_name(stem + '_gain_ack.txt'), pi_log=log.with_name(stem + '_pi.txt'),
+                 bench_meta=log.parent.parent / 'meta.yaml',
+                 frames=log.parent.parent / 'frames' / (stem + '_frames.npz'))
+    session = log.parent.parent / 'session.json'
+    if session.is_file() and read_mapping(session).get('pi_git'):
+        paths['pi_session'] = session
+    return paths
 
 
 def input_record(paths):
@@ -816,11 +845,22 @@ def compare_plants(add, meta, ctrl, paths):
             # run_hil prints a Python list of numpy scalars (NumPy 2 includes the type in repr).
             observe(k, yaml.safe_load(re.sub(r'np\.float(?:32|64)\(([^()]+)\)', r'\1', raw)), paths['pi_log'].name)
     fallback_fields = ('io_delay_ms', 'imu_source', 'imu_delay_ms')
-    if paths['bench_meta'].is_file() and any(k not in pi for k in fallback_fields):
-        record = read_mapping(paths['bench_meta']).get('firmware', {}).get('rpi5') or {}
+    if any(k not in pi for k in fallback_fields):
+        bench = read_mapping(paths['bench_meta']) if paths['bench_meta'].is_file() else {}
+        record = (bench.get('firmware') or {}).get('rpi5') or {}
+        revision_source = 'meta.yaml firmware.rpi5'
+        if 'pi_session' in paths:
+            # hil_bench_session records the status line followed by git log -1 --format=%H on the Pi.
+            lines = read_mapping(paths['pi_session'])['pi_git']
+            if isinstance(lines, list) and lines and re.fullmatch(r'[0-9a-fA-F]{40}', str(lines[-1])):
+                sha = lines[-1].lower()
+                if record.get('commit') and not sha.startswith(str(record['commit']).lower()):
+                    raise InputError(f'Pi commit differs between {paths["pi_session"]} and {paths["bench_meta"]}')
+                record = dict(record, commit=sha)
+                revision_source = 'session.json pi_git'
         for k, (value, source) in recorded_plant_defaults(record, 'Pi').items():
             if k not in pi and (k != 'imu_delay_ms' or pi.get('imu_source') == 'plant'):
-                observe(k, value, source)
+                observe(k, value, revision_source + ' ' + source)
     pbm = meta.get('controllers', {}).get(ctrl, {}).get('plant_by_mu') or {}
     plants = []
     for mu, plant in pbm.items():
@@ -962,23 +1002,25 @@ def y12_rows(a):
         'meta.yaml imu', kq='thieu' if 'imu' not in meta else None)
     fw_rate, src = firmware_imu_rate(a.agv, hil_c, macros)
     flags = macros.keys() - {'CTRL_MODE'}
-    texts = {p: git(a.agv, 'show', f'{hil_c}:{p}') for p in hil_files} if diff or flags else {}
-    relevant = any(re.search(rf'\b{re.escape(k)}\b', s) for k in flags for s in texts.values())
-    if diff or relevant:
+    if diff or flags:
+        texts = {p: git(a.agv, 'show', f'{hil_c}:{p}') for p in hil_files}
         dll_text = texts if ga_c == hil_c else {p: git(a.agv, 'show', f'{ga_c}:{p}') for p in dll_files}
-        left, ga_asm = controller_values(dll_text, {}, a.out)
-        right, hil_asm = controller_values(texts, macros, a.out)
-        changed, target_dependent = control_source_diff(diff, dll_text, texts)
-        if changed:
-            proven = bool(ga_asm) and ga_asm == hil_asm and not target_dependent
-            add('compiled control logic', ga_c, hil_c, proven,
-                f'host shim assembly, changed C source: {changed}, target-dependent: {target_dependent}',
-                kq=None if proven else 'thieu')
-        if ga_rate and ga_rate > 0:
-            left['imu_fusion_params()->t_age_us'] = round(1e6 / ga_rate) * 5 // 2  # simulate() overrides this
-        for key in sorted(left.keys() | right.keys()):
-            add(f'control parameter {key}', left.get(key), right.get(key), left.get(key) == right.get(key),
-                f'initialized DLL sources / HIL env {fw[2]}')
+        try:
+            changed, unverified, used_flags = control_source_diff(diff, dll_text, texts, flags)
+            if changed or used_flags:
+                left, ga_asm = controller_values(dll_text, {}, a.out)
+                right, hil_asm = controller_values(texts, macros, a.out)
+                proven = bool(ga_asm) and ga_asm == hil_asm and not unverified and not used_flags
+                add('compiled control logic', ga_c, hil_c, proven,
+                    f'host shim assembly, changed C source: {changed}, unverified sources: {unverified}, '
+                    f'HIL control flags: {used_flags}', kq=None if proven else 'thieu')
+                if ga_rate and ga_rate > 0:
+                    left['imu_fusion_params()->t_age_us'] = round(1e6 / ga_rate) * 5 // 2  # simulate() overrides this
+                for key in sorted(left.keys() | right.keys()):
+                    add(f'control parameter {key}', left.get(key), right.get(key), left.get(key) == right.get(key),
+                        f'initialized DLL sources / HIL env {fw[2]}')
+        except (InputError, OSError) as exc:
+            add('compiled control logic', ga_c, hil_c, False, str(exc), kq='thieu')
     add('IMU rate Hz', ga_rate, fw_rate, ga_rate is not None and fw_rate is not None and abs(ga_rate - fw_rate) < 1e-9,
         f'meta.yaml imu.rate_hz / {src}', kq='thieu' if ga_rate is None or fw_rate is None else None)
     import s02_metrics as sm
@@ -1044,7 +1086,7 @@ def score_log(item, data, events, t0, test):
     if len(first) != 1 or len(last) != 1:
         item('HIL', 'unique start and end seq', False, [sorted(first), sorted(last)], MISSING)
         return
-    lo, hi = first.pop(), int(ends[0]['last_data_seq'])
+    lo, hi = first.pop(), last.pop()
     inside = sorted((r for r in data if lo <= int(r['log_seq']) <= hi), key=lambda r: int(r['log_seq']))
     seqs = [int(r['log_seq']) for r in inside] + [int(v['seq']) for tag, v in marks if 'seq' in v]
     span = seq_stream(seqs, lo, hi)
@@ -1076,6 +1118,11 @@ def score_log(item, data, events, t0, test):
     # Use exactly those two DATA records when the firmware omits a marker timestamp.
     first_row, last_row = inside[0], inside[-1]
     begin, finish = start.get('timestamp_us'), end.get('timestamp_us')
+    if (begin is None or finish is None or 'duration_s' not in start) and any('first_seq' in s for s in starts):
+        # push_run_end() snapshots last_data_seq for both #us_end and #run_end on motor-off.
+        us_last = {int(v['last_data_seq']) for tag, v in marks if tag == '#us_end' and 'last_data_seq' in v}
+        item('HIL', 'motor-on DATA within firmware seq bounds',
+             all(r['motor_on'] == '1' for r in inside) and us_last <= {hi}, (lo, hi, sorted(us_last)), MISSING)
     if begin is None and int(first_row['log_seq']) == lo and first_row['motor_on'] == '1':
         begin = stamps[0]
     if finish is None and int(last_row['log_seq']) == hi and last_row['motor_on'] == '1':
@@ -1221,9 +1268,10 @@ def chain_items(a):
     have_runs = exists('phan tich', rc)
     have_metrics = exists('phan tich', mc)
     t0 = math.nan
+    metrics_rows = csv_rows(mc, SCHEMA['metrics']['columns']) if have_metrics else []
     if have_runs and have_metrics:
         runs = [r for r in csv_rows(rc) if r['run_id'] == a.run]
-        scored = [r for r in csv_rows(mc, SCHEMA['metrics']['columns']) if r['run_id'] == a.run]
+        scored = [r for r in metrics_rows if r['run_id'] == a.run]
         if len(runs) != 1 or len(scored) != 1:
             raise InputError(f'expected one --run {a.run!r} in {rc} and {mc}, found {len(runs)} and {len(scored)}')
         item('phan tich', 'unique run_id in runs.csv and metrics.csv', True, a.run)

@@ -399,6 +399,24 @@ def test_S6T11_1_R2_1_recorded_plant_revisions(tmp_path, agv, ga_rev, pi_rev, ma
     assert rows['imu_delay_ms']['ket_qua'] == ('lech' if code else 'khop')
 
 
+@pytest.mark.parametrize('bench_commit,code', [(None, 0), ('468442d', 2)])
+def test_S6T11_1_pi_session_commit(tmp_path, agv, bench_commit, code):
+    repo, a, b, _ = agv
+    ga, hil = _ga(tmp_path, a), _hil(tmp_path, b)
+    bench = tmp_path / 'hil'
+    pi_sha = t11.full_sha(t11.REPO, 'a993f22')
+    _dump(bench / 'session.json', dict(pi_git=['## main', pi_sha], runs=[dict(name='run')]))
+    if bench_commit:
+        _dump(bench / 'meta.yaml', dict(firmware=dict(rpi5=dict(commit=bench_commit, dirty=False))))
+    _frames(bench, imu_source='plant')
+    assert _y12(tmp_path, repo, ga, hil) == code
+    if code == 0:
+        rows = {r['muc']: r for r in t11.csv_rows(tmp_path / 'y12/y12.csv')}
+        assert pi_sha in rows['imu_delay_ms']['nguon'] and 'session.json' in rows['io_delay_ms']['nguon']
+        report = json.loads((tmp_path / 'y12/y12.json').read_text())
+        assert report['inputs']['pi_session']['sha256'] == sm.file_digest(bench / 'session.json')['sha256']
+
+
 @pytest.mark.parametrize('field', ['ga', 'gain_file', 'log', 'ack', 'pi_log', 'frames', 'bench_meta'])
 def test_S6T11_2_wrong_y12_inputs(chain, tmp_path, field, capsys):
     capsys.readouterr()
@@ -480,11 +498,25 @@ def test_S6T11_5_log_evidence(chain, tmp_path, change, code):
     assert t11.main(chain) == code
 
 
-@pytest.mark.parametrize('change,code', [('clean', 0), ('short', 3), ('idle boundary', 3), ('gap', 3), ('loss', 1)])
-def test_S6T11_5_R2_1_frozen_firmware(chain, tmp_path, change, code):
-    log = tmp_path / 'hil/pi/run.csv'
+def _frozen_events(log, data, change='clean'):
     path = Path(str(log) + '.events.txt')
     events = [s for s in path.read_text().splitlines() if '#run_start' not in s and '#run_end' not in s]
+    last = int(data[-1]['log_seq'])
+    us_last = last - 1 if change == 'conflicting us_end' else last
+    ticks = sum(r['motor_on'] == '1' for r in data)
+    for _ in range(3):
+        events.append('2026-12-04T10:00:09 #us_end,boot=4753dc47,on=0,swb=1500,changes=0,blk_ticks=0,'
+                      f'cut_ticks=0,ticks={ticks},last_data_seq={us_last},line_drop=0')
+    for i in (1, 2, 3):
+        events.append(f'2026-12-04T10:00:09 #run_end,seq={last+i},last_data_seq={last},log_qdrop=0,'
+                      f'log_send_err={int(change == "loss")},udp_drop=0,udp_take=0')
+    path.write_text('\n'.join(events) + '\n')
+
+
+@pytest.mark.parametrize('change,code', [('clean', 0), ('short', 3), ('idle boundary', 3), ('gap', 3),
+                                         ('conflicting us_end', 3), ('loss', 1)])
+def test_S6T11_5_R2_1_frozen_firmware(chain, tmp_path, change, code):
+    log = tmp_path / 'hil/pi/run.csv'
     data = t11.csv_rows(log)
     if change == 'short':
         data = data[:-20]                     # self-consistent seq and footer, cuts into the sender schedule
@@ -492,17 +524,42 @@ def test_S6T11_5_R2_1_frozen_firmware(chain, tmp_path, change, code):
         data[-1]['motor_on'] = '0'
     elif change == 'gap':
         data[150]['timestamp_us'] = str(int(data[149]['timestamp_us']) + 20001)
-    last = int(data[-1]['log_seq'])
-    for i in (1, 2, 3):
-        events.append(f'2026-12-04T10:00:09 #run_end,seq={last+i},last_data_seq={last},log_qdrop=0,'
-                      f'log_send_err={int(change == "loss")},udp_drop=0,udp_take=0')
-    path.write_text('\n'.join(events) + '\n')
+    _frozen_events(log, data, change)
     _csv(log, data)
     _refresh_fixture_hashes(tmp_path, ('log', 'events'))
     assert t11.main(chain) == code
     if change == 'clean':
         report = json.loads((tmp_path / 'chain/t11.json').read_text())
         assert any('duration_s' in s and 'timestamp_us' in s for s in report['gioi_han'])
+
+
+def test_S6T11_R2_1_clean_producer_formats(chain, tmp_path, agv):
+    ga, bench = tmp_path / 'ga', tmp_path / 'hil'
+    log = bench / 'pi/run.csv'
+    _frozen_events(log, t11.csv_rows(log))
+    meta = t11.read_mapping(ga / 'meta.yaml')
+    pi_sha = t11.full_sha(t11.REPO, 'a993f22')
+    meta['script']['commit'] = 'a993f22'
+    plant = meta['controllers']['PID']['plant_by_mu']['0.5']
+    for key in ('io_delay_ms', 'imu_source', 'imu_delay_ms'):
+        del plant[key]
+    plant['wheels_lifted'] = False
+    _dump(ga / 'meta.yaml', meta)
+    session = t11.read_mapping(bench / 'session.json')
+    _dump(bench / 'session.json', dict(session, pi_git=['## main', pi_sha]))
+    meta = t11.read_mapping(bench / 'meta.yaml')
+    meta['firmware']['rpi5']['commit'] = pi_sha[:7]
+    _dump(bench / 'meta.yaml', meta)
+    _frames(bench, imu_source='plant', imu_delay_ms=26)
+    pi_log = log.with_name('run_pi.txt')
+    pi_log.write_text(f'INFO Plant RNG seed = 1, wheels_lifted = False, ground_model = traction, '
+                      f'mu_hd = [{", ".join(["np.float64(0.5)"] * 4)}]\n')
+    hil = tuple(map(str, (log, log.with_name('run_gain_ack.txt'), pi_log, log.with_name('gain.json'))))
+    assert _y12(tmp_path, agv[0], ga, hil, 'y12_frozen') == 0
+    chain[chain.index('--y12') + 1] = str(tmp_path / 'y12_frozen')
+    scored, = sm.run_dir_metrics(str(tmp_path / 'metrics'))
+    assert scored['status'] == 'ok'
+    assert t11.main(chain) == 0
 
 
 def _refresh_fixture_hashes(folder, fields):
@@ -647,7 +704,9 @@ def test_S6T11_11_effective_kd(tmp_path, agv):
     assert float(kd['phia_ga']) == 0 and float(kd['phia_hil']) == 0.25
 
 
-@pytest.mark.parametrize('change,code', [('threshold', (1, 3)), ('target only', (1, 3)), ('comment', (0,))])
+@pytest.mark.parametrize('change,code', [('threshold', (1, 3)), ('target only', (1, 3)), ('target ABI', (1, 3)),
+                                         ('env flag', (1, 3)), ('target header', (3,)), ('comment', (0,)),
+                                         ('inline comment', (0,))])
 def test_S6T11_11_R2_2_unprobed_imu_threshold(tmp_path, agv, change, code):
     repo, a, _, _ = agv
     src = 'src/controller/imu_fusion.c'
@@ -657,7 +716,21 @@ def test_S6T11_11_R2_2_unprobed_imu_threshold(tmp_path, agv, change, code):
         modified = original.replace('0.5f', '0.8f')
     elif change == 'target only':
         modified = '#ifdef ESP_PLATFORM\n' + original.replace('0.5f', '0.8f') + '#else\n' + original + '#endif\n'
-    hil_c = _commit(repo, {src: modified,
+    elif change == 'target ABI':
+        # The ESP32 uses 32-bit pointers. A 64-bit host can fold this change away.
+        modified = original.replace('0.5f', '(sizeof(void *) == 4 ? 0.8f : 0.5f)')
+    elif change == 'target header':
+        modified = '#include "esp_target_only.h"\n' + original
+    elif change == 'inline comment':
+        modified = original.replace('below(', 'below/* S06_LOAD */(')
+    ini = INI
+    if change == 'env flag':
+        modified = original.replace('0.5f', 'SLIP_THRESHOLD')
+        modified = '#ifndef SLIP_THRESHOLD\n#define SLIP_THRESHOLD 0.5f\n#endif\n' + modified
+        a = _commit(repo, {src: modified, 'src/controller/pid.c': t11.git(repo, 'show', f'{a}:src/controller/pid.c')},
+                    'default threshold')
+        ini = INI.replace('    ; -DTEST_MODE', '    -DSLIP_THRESHOLD=0.8f')
+    hil_c = _commit(repo, {src: modified, 'platformio.ini': ini,
                            'src/controller/pid.c': t11.git(repo, 'show', f'{a}:src/controller/pid.c')}, 'slip')
     assert _y12(tmp_path, repo, _ga(tmp_path, a), _hil(tmp_path, hil_c)) in code
 
@@ -678,6 +751,25 @@ def test_S6T11_12_R2_3_missing_metric_column(chain, tmp_path, capsys, field):
     assert t11.main(chain) == 2
     capture = capsys.readouterr()
     assert field in capture.err and '#ket_qua' not in capture.out
+
+
+def test_S6T11_12_R2_3_dap_an_missing_metric_column(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(t11, 'play_through_logger', _receive_known)
+    run = subprocess.run
+
+    def omit_column(args, **kwargs):
+        result = run(args, **kwargs)
+        if Path(args[1]).name == 's02_metrics.py' and result.returncode == 0:
+            path = Path(args[2]) / 'metrics.csv'
+            row, = t11.csv_rows(path)
+            del row['e_vx']
+            _csv(path, [row])
+        return result
+
+    monkeypatch.setattr(subprocess, 'run', omit_column)
+    assert t11.main(['dap-an', '--out', str(tmp_path / 'out')]) == 2
+    captured = capsys.readouterr()
+    assert 'e_vx' in captured.err and '#ket_qua' not in captured.out
 
 
 def test_S6T11_12_unreadable_frame_has_no_result(chain, tmp_path, capsys):
