@@ -50,7 +50,7 @@ COLUMNS = ['ghi_luc', 'loai_dong', 'lan', 'phep_thu', 'commit_pi', 'commit_h7', 
            'cong_cu', 'ma', 'ly_do', 'nhom_nguyen_nhan', 'bang_chung', 'ghi_chu', 'cham_lai_ly_do', 'da_doi']
 CAPS = ('st-link', 'khong')                     # spec mục 2 điểm 6, CB5
 NGUONS = ('usb', 'buck')
-TESTS = ('T1', 'T2', 'T3', 'T3b', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'CB5',
+TESTS = ('T1', 'T2', 'T3', 'T3b', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12a', 'T12b', 'T12c', 'T12d', 'CB5',
          'T2_S02')    # T2_S02: lượt cấu hình S02 của T2 (chuỗi bài S02, không khối tải nặng; v3.7 K30, S6K5-03)
 REASONS = ('chua_ket_luan', 'khong_du_dieu_kien', 'thieu_bang_chung')      # spec 3.1, bảng mã kết quả
 # W5: danh sách ngoại sinh khóa trước (mục 4) + chưa xác định; `chua_xac_dinh` mặc định là lỗi bộ HIL

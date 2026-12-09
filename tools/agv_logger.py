@@ -622,17 +622,19 @@ class LoggerCore:
                 self._counter_event(g, name, v, seq)
         return (g.index, status)
 
-    def assign_footers(self):
+    def assign_footers(self, *, with_rx=False):
         """Each '#run_end' received goes to the one segment it can belong to (footer_fits),
         else it stays unassigned and every candidate segment counts it as unresolved
-        (B45/N4: a segment holding data line L is not preferred over one that lost it)."""
+        (B45/N4: a segment holding data line L is not preferred over one that lost it).
+        With with_rx, assigned observations retain the receive time used for placement."""
         per_seg = {g.index: [] for g in self.segments}
         unresolved = {g.index: 0 for g in self.segments}
         unassigned = []
-        for f_seq, L, q, e, t_rx in self.footer_obs:
+        for observation in self.footer_obs:
+            f_seq, L, q, e, t_rx = observation
             cands = [g for g in self.segments if g.footer_fits(L, t_rx)]
             if len(cands) == 1:
-                per_seg[cands[0].index].append((f_seq, L, q, e))
+                per_seg[cands[0].index].append(observation if with_rx else (f_seq, L, q, e))
                 continue
             for g in cands:
                 unresolved[g.index] += 1

@@ -141,6 +141,7 @@ def test_required_tools_are_the_spec_table():
         'T6': ['s06_t6_check.py', 's06_esp32_check.py', z8, ck],                # TS-5: không s06_la_duty.py
         'CB5': ['s06_t2_check.py', 's06_esp32_check.py', 's06_frames_decode.py', 's06_enc_alive.py', ck],
         'T3': ['s06_t3_score.py', 's06_esp32_check.py', z8, ck],        # CB3 17/11 (THESIS 6102a2b6)
+        **{test: ['s06_t12_check.py'] for test in ('T12a', 'T12b', 'T12c', 'T12d')},
         'T2_S02': ['s06_t2_check.py']}                                   # v3.7 K30 (S6K5-03)
 
 
@@ -154,6 +155,17 @@ def test_ts2_clock_inconclusive_closes_as_inconclusive(f, tmp_path, capsys):
     assert result(f, tmp_path, '#ket_qua,ma=3,ly_do=chua_ket_luan\n', tool='s06_clock_sync') == 0
     code, out = status(f, capsys)
     assert code == 0 and 'đã đóng, chưa kết luận (s06_clock_sync)' in out
+
+
+def test_t12v3_2_ab_status_needs_both_results(f, tmp_path, capsys):
+    assert opened(f, run='AB_a', test='T12a') == 0
+    assert opened(f, run='AB_b', test='T12b') == 0
+    assert result(f, tmp_path, '#ket_qua,ma=0\n', run='AB_a', tool='s06_t12_check.py') == 0
+    code, out = status(f, capsys)
+    assert code == 1 and 'thiếu kết quả s06_t12_check' in out and 'còn lượt mở: AB_b' in out
+    assert result(f, tmp_path, '#ket_qua,ma=3,ly_do=chua_ket_luan\n', run='AB_b', tool='s06_t12_check.py') == 0
+    code, out = status(f, capsys)
+    assert code == 0 and 'đã đóng, chưa kết luận (s06_t12_check)' in out
 
 
 def test_closed_run_with_a_failure_is_not_labelled_inconclusive(f, tmp_path, capsys):

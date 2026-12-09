@@ -501,6 +501,41 @@ def test_a5_bench_uses_serial_ip_and_judges_the_logger(tmp_path, monkeypatch):
 H7_FW = '#fw sha=45ec4cd0aaaa dirty=0 env=Debug'
 
 
+@pytest.mark.parametrize('pre,post', [(True, True), (False, True), (True, False)])
+def test_t12v3_9_wait_for_empty_ibus_at_both_edges(tmp_path, monkeypatch, pre, post):
+    started = []
+
+    def reply(cmd):
+        if 'run_hil.py --test' in cmd:
+            started.append(hb.time.time())
+            hb.time.sleep(5)
+        return 0, '## HEAD\nabc'
+
+    args, _, _ = _bench_env(monkeypatch, tmp_path, run=['AB=--test A-L1'], wait_ibus_empty=True, ssh_reply=reply)
+    hb.time.monotonic = hb.time.time
+    class Port(_FakeSerial):
+        def since(self, t0, t1=None):
+            return super().since(t0, min(t1 or hb.time.time(), hb.time.time()))
+
+    monkeypatch.setattr(hb, 'SerialLog', Port)
+    idle = 'IBUS: win=1 on=0 frames=0 P=0.00..0.00 ms n=0 late=0 tgap=0 us en=0 total=197'
+    busy = 'IBUS: win=2 on=1 frames=197 P=7.00..7.09 ms n=196 late=0 tgap=134 us en=1 total=394'
+    # A stale empty window from before the wait cannot satisfy the precondition.
+    lines = [(99, idle), (100, busy), (105, 'IBUS: win=3 on=0 frames=0')]
+    if pre:
+        lines += [(110, idle), (120, busy)]
+        if post:
+            lines += [(130, idle)]
+    Port.lines = {'COM3': lines}
+    code, _ = hb.bench(args)
+    if pre:
+        assert len(started) == 1 and 110 <= started[0] < 111
+        assert hb.time.time() >= 130
+        assert code == (1 if post else 2)  # fake scp leaves no NPZ
+    else:
+        assert code == 2 and started == []
+
+
 @pytest.mark.parametrize('h7_lines, expect, code, ran', [
     ([(50.0, H7_FW)], '45ec4cd', None, True),                         # matching id seen: runs go on
     ([(50.0, H7_FW)], 'a4041a8', 2, False),                           # another commit: stop before runs
