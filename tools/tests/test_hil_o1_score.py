@@ -100,13 +100,17 @@ def write_frame_log(path, task, k0=400, lifecycle=True, tail=T_LATE + 0.5, imu_d
     return pose[k0:], vel[k0:], wz[k0:], sch
 
 
-def test_truth_lagged_by_the_imu_delay_of_the_manifest(tmp_path):
-    """CODE 09/12 (Liam "Dung, sua di"): the scored pose and v_true are the plant state imu_delay_ms earlier
-    (manifest key; --truth-lag-ms overrides). Equal to evaluate_v7 on the shifted state; no key = no lag."""
+def test_truth_lag_default_zero_and_imu_option(tmp_path):
+    """CODE 09/12: default = no lag, the gate definition (Liam 09/12 at THESIS: one G5 definition, same instant as
+    the floor camera), even when the manifest has imu_delay_ms. truth_lag_ms='imu' (analysis only) takes the plant
+    state imu_delay_ms earlier: equal to evaluate_v7 on the shifted state; no manifest key = no lag."""
     p = str(tmp_path / 'run.npz')
     pose, vel, wz, sch = write_frame_log(p, 'O1-F08', imu_delay_ms=26)
-    out = H.score(p, 'O1-F08')
+    d0 = H.score(p, 'O1-F08')
+    assert d0['truth_lag_ms'] == 0 and d0['truth_lag_steps'] == 0
+    out = H.score(p, 'O1-F08', truth_lag_ms='imu')
     assert out['truth_lag_ms'] == 26 and out['truth_lag_steps'] == 26
+    assert H.score(p, 'O1-F08', truth_lag_ms='26')['truth_lag_steps'] == 26          # CLI string form
     full = np.column_stack([pose, vel, wz])
     lag = np.vstack([np.zeros((26, 6)), full[:-26]])            # the 26 steps before RUN: plant held at 0
     t = np.arange(len(pose)) * DT
@@ -118,7 +122,8 @@ def test_truth_lagged_by_the_imu_delay_of_the_manifest(tmp_path):
     assert out0['truth_lag_steps'] == 0 and out0['e_trk_max'] < out['e_trk_max']   # exact figure 8: lag adds error
     q = str(tmp_path / 'old.npz')
     write_frame_log(q, 'O1-F08')                                # frame log before a993f22: no key, no lag
-    assert H.score(q, 'O1-F08')['truth_lag_steps'] == 0
+    assert H.score(q, 'O1-F08', truth_lag_ms='imu')['truth_lag_steps'] == 0
+    assert d0['e_trk_max'] == pytest.approx(out0['e_trk_max'], abs=1e-12)            # default == explicit 0
 
 
 def test_frame_log_path_matches_evaluate_v7(tmp_path):

@@ -293,10 +293,14 @@ def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=Fals
         note = (f'HIL: t = 0 at the plant RUN step, run_active edge not mapped ({em["reason"]}): U_t not known, '
                 'G3, G5, G4 report only (G1, G2 decide, O1 3.5)')
     sl = slice(k0, len(state))
-    # Truth aligned with the IMU delay of the plant (CODE 09/12, Liam 09/12 at CODE "Dung, sua di"): the plant hands
-    # the firmware a body state imu_delay_ms old, so the pose and v_true the run is scored against are taken
-    # imu_delay_ms earlier (n = round(delay / period) plant steps; the first n steps repeat step 0).
-    lag_ms = float(manifest.get('imu_delay_ms', 0) or 0) if truth_lag_ms is None else float(truth_lag_ms)
+    # Truth lag (CODE 09/12). Default 0: the gate scores the true pose at the same instant as the floor camera does
+    # (Liam 09/12 at THESIS: pass/fail gates on HIL, floor and final check use one G5 definition, no lag). The option
+    # truth_lag_ms > 0, or 'imu' for imu_delay_ms of the manifest, takes pose and v_true that many ms earlier
+    # (n = round(delay / period) plant steps; the first n steps repeat step 0): analysis only, not a gate.
+    if truth_lag_ms == 'imu':
+        lag_ms = float(manifest.get('imu_delay_ms', 0) or 0)
+    else:
+        lag_ms = float(truth_lag_ms or 0)
     n_lag = int(round(lag_ms * 1e-3 / period))
     truth = state[:, 4:10]
     if n_lag > 0:
@@ -385,8 +389,9 @@ def main(argv=None) -> int:
     ap.add_argument('--gate-file-fake', action='store_true', help='accept a wholly FAKE gate file (tests, demo; GC6-14)')
     ap.add_argument('--pre-b81-15', action='store_true',
                     help='score a frame log from before the Pi plant-state check (development only, O1 3.5)')
-    ap.add_argument('--truth-lag-ms', type=float, default=None,
-                    help='lag of the scored truth (pose, v_true) in ms; default: imu_delay_ms of the frame-log manifest')
+    ap.add_argument('--truth-lag-ms', default='0',
+                    help="lag of the scored truth (pose, v_true) in ms, or 'imu' for imu_delay_ms of the frame-log "
+                         "manifest; default 0 (gate definition, same instant as the floor camera; analysis only otherwise)")
     a = ap.parse_args(argv)
     try:
         if (a.stage or a.campaign) and not a.gate_file:
