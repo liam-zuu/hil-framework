@@ -122,6 +122,8 @@ LINK_GAP_S = 0.15         # H7 ngừng mở gói khi age_ms > IBUS_LINK_TIMEOUT_
 MIN_ACTIVE_S = 0.2        # trước lần dừng phải có ≥ 0,2 s CS hoạt động (mép file không phải lần dừng)
 IBUS_PRE_S = 0.1          # iBUS phải đang phát trong 100 ms trước mốc
 MAIN_ENVS = ('esp32-s3-devkitc-1', 'ladrc')   # env chính (PID) và ladrc, AGV platformio.ini; không s06_load
+IBUS_WIN_S = 10.0         # cửa sổ dòng IBUS: của H7 (stm32h7 ibus_gen.h IBUS_GEN_WINDOW_US)
+PRINT_DELAY_S = 1.0       # cận trễ in H7 + VCP tới giờ PC, giả định như s06_h7_serial print_delay_max_ms [ĐỀ XUẤT CODE_S06]
 MOSI_SWA_BYTE = 20
 
 COLUMNS = ['part', 'rep', 'frames', 'bad_frames', 'p_max_ms', 'motor_off_count', 't_stop_ms', 'ok']
@@ -406,10 +408,12 @@ def h7_part(wins, t0, t1):
     span = wins[i0 + 1:post[0] + 1 if post else len(wins)]
     restart = next((i for i, w in enumerate(span) if w['t'] >= t1 and w['en'] > 0), None)
     res['post_restart'] = restart is not None
-    observed = span[:restart]
-    # With an incomplete span only attribute the first window if the preceding window was idle.
-    if not res['pre_empty'] and (not pre or not post or restart is not None):
-        observed = observed[1:]
+    # T12V4-2: lỗi chỉ quy cho lượt ở cửa sổ có thể chồng lượt theo giờ: cửa sổ in lúc t (giờ PC) phủ
+    # [t − IBUS_WIN_S − PRINT_DELAY_S, t]; bắt đầu chắc sau t1 thì không thuộc lượt, dù mất dòng báo lần bật
+    # của lượt kế. Trước t0 chưa rỗng thì bỏ mọi cửa sổ có thể chứa giờ trước t0 (không chỉ cửa sổ đầu).
+    observed = [w for w in span[:restart] if w['t'] - IBUS_WIN_S - PRINT_DELAY_S <= t1]
+    if not res['pre_empty']:
+        observed = [w for w in observed if w['t'] - IBUS_WIN_S - PRINT_DELAY_S >= t0]
     res['observed_p_max_ms'] = max((w['p_max_ms'] for w in observed if w['n']), default=None)
     res['observed_enables'] = sum(w['en'] for w in observed)
     prev = wins[i0] if pre else None
@@ -718,7 +722,10 @@ def stops_in(la, ch_cs, ch_en, ch_ibus, hz, ppm, baud_ppm):
 
 def part_d(a):
     session_checks = []
-    runs = read_session(a.session).get('runs', []) if os.path.isfile(os.path.join(a.session, 'session.json')) else []
+    sess = read_session(a.session) if os.path.isfile(os.path.join(a.session, 'session.json')) else {}
+    if not isinstance(sess, dict):                                  # T12V4-6
+        raise InputError('session.json: phải là object')
+    runs = sess.get('runs', [])
     if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
         raise InputError('session.json: runs phải là danh sách lượt con')
     if len(runs) > REPS_D:
@@ -747,12 +754,15 @@ def part_d(a):
         for s in stops_in(read_la(p), a.ch_cs, a.ch_en, a.ch_ibus, a.la_sample_hz, a.la_ppm, a.baud_ppm):
             s['file'] = os.path.basename(p)
             reps.append(s)
-    valid = [s for s in reps if s.get('valid')]
-    if len(valid) > REPS_D:
-        raise InputError(f'{len(valid)} lần dừng hợp lệ, N = {REPS_D}')
+    valid_all = [s for s in reps if s.get('valid')]
+    # T12V4-5: N định trước = 5 lần đầu theo thứ tự file --la rồi theo giờ; lần dư chỉ báo, không chấm,
+    # không làm mất lỗi của các lần định trước.
+    valid, extra = valid_all[:REPS_D], valid_all[REPS_D:]
     rows = [dict(part='d', rep=k, frames='', bad_frames='', p_max_ms='', motor_off_count='',
                  t_stop_ms=s['t_stop_ms'], ok=int(s['ok'])) for k, s in enumerate(valid, 1)]
-    if any(s['code'] == 1 for s in valid):
+    if any(r['reason'] == 'khong_du_dieu_kien' for r in session_checks):
+        code, why = 3, ['khong_du_dieu_kien']      # T12V4-4: đo sai cấu hình đã xác nhận, số đo giữ trong JSON
+    elif any(s['code'] == 1 for s in valid):
         code, why = 1, []
     elif (len(runs) < REPS_D or any(r['reason'] == 'thieu_bang_chung' for r in session_checks)
           or any(s['why'] for s in valid)):
@@ -763,7 +773,8 @@ def part_d(a):
         code, why = 3, ['chua_ket_luan']
     else:
         code, why = 0, []
-    return code, why, rows, dict(stops=reps, valid=len(valid), need=REPS_D, sample_hz=a.la_sample_hz,
+    return code, why, rows, dict(stops=reps, valid=len(valid), extra_valid=len(extra), need=REPS_D,
+                                 sample_hz=a.la_sample_hz,
                                  ppm=a.la_ppm, baud_ppm=a.baud_ppm, expect_esp32=a.expect_esp32,
                                  session_runs=session_checks)
 

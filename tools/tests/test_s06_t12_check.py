@@ -827,10 +827,60 @@ def test_t12v3_7_h7_at_limit_without_la(tmp_path, capsys):
     assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
 
 
-@pytest.mark.parametrize('count,delay,want', [(1, 0.08, 3), (1, 0.09, 1), (6, 0.06, 2)])
+@pytest.mark.parametrize('count,delay,want', [(1, 0.08, 3), (1, 0.09, 1), (6, 0.06, 0)])
 def test_t12v3_7_fixed_stop_count(tmp_path, capsys, count, delay, want):
     p = tmp_path / 'd.csv'
     stop_capture(p, n_stops=count, active_pulses=202, t_stop=delay)
     assert run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)[0] == want
     if want == 3:
         assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=khong_du_dieu_kien')
+
+
+# ── T12V4 (Sol vòng 4; Liam 09/12 "Sửa hẹp, dừng rà": Claude sửa, không Sol vòng 5) ──
+
+def test_t12v4_2_lost_restart_line_not_attributed(tmp_path, capsys):
+    """Lượt kết thúc ở t1; dòng báo lần bật của lượt kế bị mất; cửa sổ in sau t1 + 10 s + trễ in có 8,50 ms
+    (thuộc lượt kế) không được quy cho lượt: thiếu mép sau → mã 3, không phải 1."""
+    lines = h7_lines(6, post_empty=False)
+    t_last = lines[-1][0]
+    lines.append((t_last + 20, ibus_line(17, 1418, 8.50, 0, 5000 + 7 * 1418)))   # in lúc t1 + 15 s
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=lines, profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H'])
+    assert code == 3 and s['h7']['observed_p_max_ms'] == pytest.approx(7.09)
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+def test_t12v4_2_fault_inside_run_kept_without_edges(tmp_path):
+    """Mất mép trước (không có dòng trước t0, mất cửa sổ 1, 2) và không có mép sau: cửa sổ đầu còn đọc được
+    (cửa sổ 3) nằm chắc trong lượt có 8,50 ms vẫn ra mã 1 (bản 1784fe3 bỏ cửa sổ đầu, ra mã 3)."""
+    lines = h7_lines(6, pmax=8.50, post_empty=False)[3:]
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=lines, profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H'])
+    assert code == 1 and s['h7']['observed_p_max_ms'] == pytest.approx(8.50)
+
+
+def test_t12v4_4_wrong_config_overrides_late_en(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(t12, 'REPS_D', 2)
+    sd = kill_session(tmp_path)
+    update_json(sd / 'session.json', lambda s: [r.update(esp32_fw=[dict(FW, sha='badc0ffee123')]) for r in s['runs']])
+    p = tmp_path / 'stops.csv'
+    stop_capture(p, n_stops=2, active_pulses=202, t_stop=0.09)
+    code, s = run_part(tmp_path, ['d', '--session', str(sd), '--la', str(p)] + D_ARGS)
+    assert code == 3 and capsys.readouterr().out.strip().endswith('ma=3,ly_do=khong_du_dieu_kien')
+    assert all(st['code'] == 1 for st in s['stops'] if st.get('valid'))   # số đo vẫn giữ
+
+
+def test_t12v4_5_extra_stop_keeps_planned_fault(tmp_path):
+    late, ok = tmp_path / 'late.csv', tmp_path / 'ok.csv'
+    stop_capture(late, n_stops=1, active_pulses=202, t_stop=0.09)
+    stop_capture(ok, n_stops=5, active_pulses=202, t_stop=0.06)
+    code, s = run_part(tmp_path, ['d', '--la', str(late), '--la', str(ok)] + D_ARGS)
+    assert code == 1 and s['valid'] == 5 and s['extra_valid'] == 1
+
+
+def test_t12v4_6_session_not_object(tmp_path):
+    (tmp_path / 'session.json').write_text('[]', encoding='utf-8')
+    p = tmp_path / 'd.csv'
+    stop_capture(p, n_stops=1, active_pulses=202)
+    assert t12.main(['d', '--session', str(tmp_path), '--la', str(p)] + D_ARGS + EXPECT
+                    + ['--la-ppm', '0', '--out', str(tmp_path / 'o')]) == 2
