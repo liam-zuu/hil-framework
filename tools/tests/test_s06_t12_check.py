@@ -90,12 +90,14 @@ def short_limits(monkeypatch):
 
 def test_spec_numbers():
     src = open(os.path.join(ROOT, 'tools', 's06_t12_check.py'), encoding='utf-8').read()
-    for line in ('P_MAX_LIMIT_MS = 8.0', 'T_STOP_LIMIT_MS = 100.0', 'MIN_FRAMES_A = 1000', 'MIN_WIRE_S = 60.0',
+    for line in ('P_MAX_LIMIT_MS = 8.0', 'T_STOP_LIMIT_MS = 80.0', 'MIN_FRAMES_A = 1000', 'MIN_WIRE_S = 60.0',
                  'MIN_LONG_S = 30 * 60.0', 'REPS_D = 5'):
         assert line in src
 
 
 def run_part(tmp_path, argv, out='out'):
+    if argv[0] == 'b' and '--la' in argv and '--la-sample-hz' not in argv:
+        argv = argv + LA_RATE
     o = tmp_path / out
     code = t12.main(argv + ['--out', str(o)])
     return code, (json.load(open(o / f'T12_{argv[0]}_summary.json', encoding='utf-8')) if code != 2 else None)
@@ -193,7 +195,7 @@ def test_a_input_errors(tmp_path):
 
 def test_t12c16_rounding():
     assert t12.p_stats([0.1, 0.108])[1] == 8.0                 # 8.000000000002672 before rounding
-    assert t12.us_round((34.89136 - 34.79136) * 1e3) == 100.0
+    assert t12.ns_round((34.89136 - 34.79136) * 1e3) == 100.0
 
 
 # ── session folder for b, c ──
@@ -324,7 +326,10 @@ def test_t12c15_wire_capture_length_at_the_limit(tmp_path):
     sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
     for end, want in ((5.0, 0), (4.9, 3)):
         la = tmp_path / f'w{end}.csv'
-        write_la(la, {'Channel 0': ibus_stream(0.0, end - 0.004)}, end, t_start=0.0)
+        # Last packet ends exactly at 5 s (or 4.9 s) after the first start.
+        count = round(end / 0.007)
+        period = (end - t12.FRAME_S) / count
+        write_la(la, {'Channel 0': ibus_stream(0.001, 0.001 + end - 0.001, period=period)}, end + 0.002)
         code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(la), '--ch-ibus', 'Channel 0',
                                       '--session', str(sd)], out=f'o{end}')
         assert code == want, (end, s)
@@ -341,7 +346,7 @@ def test_t12c6_session_before_midnight_run_after(tmp_path, wire):
 
 # ── c ──
 C_DUR = 1800 + 5
-ESP_OK = [(T0 + 1, 'I (1) MOTOR: Motor enabled'), (T0 + C_DUR + 1.5, 'I (2) MOTOR: Motor disabled')]
+ESP_OK = [(T0 - 1, 'heartbeat'), (T0 + 1, 'I (1) MOTOR: Motor enabled'), (T0 + C_DUR + 1.5, 'I (2) MOTOR: Motor disabled')]
 
 
 @pytest.mark.parametrize('case,want', [
@@ -350,13 +355,13 @@ ESP_OK = [(T0 + 1, 'I (1) MOTOR: Motor enabled'), (T0 + C_DUR + 1.5, 'I (2) MOTO
     ('t12c8_serial_cut', 3), ('t12c17_no_raw', 3)])
 def test_c(tmp_path, case, want):
     dur = C_DUR if case != 'short' else 600
-    esp = list(ESP_OK) if case != 'short' else [ESP_OK[0], (T0 + 601.5, 'I (2) MOTOR: Motor disabled')]
+    esp = list(ESP_OK) if case != 'short' else [*ESP_OK[:2], (T0 + 601.5, 'I (2) MOTOR: Motor disabled')]
     kw = dict(esp_lines=esp)
     last_on = 1.0 + dur
     if case == 'udp_pair':
         kw['motor'] = ((0, 0), (1, 1), (2, 0), (3, 1), (4, 0))
     if case == 'serial_pair':
-        esp[1:1] = [(T0 + 900, 'I (3) MOTOR: Motor disabled'), (T0 + 900.01, 'I (4) MOTOR: Motor enabled')]
+        esp[2:2] = [(T0 + 900, 'I (3) MOTOR: Motor disabled'), (T0 + 900.01, 'I (4) MOTOR: Motor enabled')]
     if case == 't12c7_early_half_second':          # motor off 0.5 s before the Pi stops SWA, not back on
         kw['run_ends'] = [(500, last_on - 0.5)]
     if case == 't12c7_run_end_mid':                 # a 10 ms off-on pair seen only as a #run_end group
@@ -366,13 +371,13 @@ def test_c(tmp_path, case, want):
     if case == 't12c9_two_segments':                # two commanded on periods: not one long run (code 3 first)
         kw['swa_segments'] = [(1.0, 900.0), (901.0, 1.0 + dur)]
         kw['run_ends'] = [(300, 900.03), (500, last_on + 0.03)]
-        esp[1:1] = [(T0 + 900, 'I (3) MOTOR: Motor disabled'), (T0 + 901.02, 'I (4) MOTOR: Motor enabled')]
+        esp[2:2] = [(T0 + 900, 'I (3) MOTOR: Motor disabled'), (T0 + 901.02, 'I (4) MOTOR: Motor enabled')]
     if case == 't12c8_holes':
         kw['holes'] = 3
     if case == 't12c8_no_run_end':
         kw['run_ends'] = []
     if case == 't12c8_serial_cut':
-        kw['esp_lines'] = esp[:1]
+        kw['esp_lines'] = esp[:2]
     sd = make_session(tmp_path, 'T12C', dur, **kw)
     if case == 't12c17_no_raw':
         os.remove(sd / 'pi' / 'T12C.csv.raw.jsonl')
@@ -417,19 +422,21 @@ def test_t12c15_swa_duration_to_first_off_frame():
 
 # ── d ──
 def stop_capture(path, n_stops=1, t_stop=0.06, en_fall=True, ibus_keeps=False, en_low_before=False,
-                 en_up_after=None, no_ibus=False, quiet=3.0, cs_stuck_low_at=None):
+                 en_up_after=None, no_ibus=False, quiet=3.0, cs_stuck_low_at=None, active_pulses=1200, byte_offsets=()):
     """CS active 1.2 s (1 kHz pulses), then quiet; EN falls t_stop after the last CS rising edge; iBUS stops 45 ms
     after it (or keeps going); EN back to 1 after CS starts again."""
     cs, en, ib, t = [], [(-1e-6, 0 if en_low_before else 1)], [], 0.0
     for s in range(n_stops):
-        for k in range(1200):
+        for k in range(active_pulses):
             tk = t + k * 1e-3
             cs += [(tk, 0), (tk + 40e-6, 1)]
-        last = t + 1199e-3 + 40e-6
+        last = t + (active_pulses - 1) * 1e-3 + 40e-6
         if cs_stuck_low_at is not None:
             cs.append((last + cs_stuck_low_at, 0))
         if not no_ibus:
             ib += ibus_stream(t + 0.0005, last + (quiet - 0.5 if ibus_keeps else 0.045))
+        for offset in byte_offsets:
+            ib += uart_edges(last + offset, [0xff])
         if en_fall:
             en.append((last + t_stop, 0))
         if en_up_after is not None:
@@ -440,7 +447,8 @@ def stop_capture(path, n_stops=1, t_stop=0.06, en_fall=True, ibus_keeps=False, e
     write_la(path, {'CS': cs, 'EN': en, 'IBUS': ib}, t + (0.3 if cs_stuck_low_at is None else 0))
 
 
-D_ARGS = ['--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS']
+LA_RATE = ['--la-sample-hz', '10000000']
+D_ARGS = LA_RATE + ['--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS']
 
 
 def test_d_five_stops_pass(tmp_path):
@@ -449,7 +457,7 @@ def test_d_five_stops_pass(tmp_path):
     code, s = run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)
     assert code == 0, s
     assert s['valid'] == 5 and all(59 < x['t_stop_ms'] < 61 for x in s['stops'])
-    assert all(x['ibus_after_en'] == 0 for x in s['stops'])
+    assert all(x['ibus_after_deadline'] == 0 for x in s['stops'])
 
 
 def test_d_files_add_up(tmp_path):
@@ -474,7 +482,7 @@ def test_t12c14_same_file_twice_is_input_error(tmp_path):
     (dict(no_ibus=True), 3),                         # T12C-10: iBUS never ran
     (dict(en_up_after=0.01), 1),                     # T12C-12: EN back to 1 while the link is still lost
     (dict(t_stop=0.15, quiet=0.5), 1),               # T12C-13: a 0.5 s quiet is a link loss
-    (dict(cs_stuck_low_at=0.05, t_stop=0.14), 1),    # T12C-11: measured from the last complete transaction
+    (dict(cs_stuck_low_at=0.05, t_stop=0.14), 3),    # T12C-11: CS stayed low
 ])
 def test_d_faults(tmp_path, kw, want):
     p = tmp_path / 'd.csv'
@@ -482,3 +490,164 @@ def test_d_faults(tmp_path, kw, want):
     stop_capture(p, n_stops=n, **kw)
     code, s = run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)
     assert code == want, s
+
+
+def update_json(path, change):
+    data = json.loads(path.read_text(encoding='utf-8'))
+    change(data)
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+
+def test_t12c1_full_bad_checksums_at_both_margins(tmp_path):
+    path = tmp_path / 'edges.csv'
+    stream = ibus_stream(0.001, 0.891, frames=lambda i: frame(bad_sum=i in (0, 127)))
+    write_la(path, {'IBUS': stream}, 0.001 + 127 * 0.007 + t12.FRAME_S + 0.0001)
+    code, s = run_part(tmp_path, ['a', '--la', str(path), '--ch-ibus', 'IBUS', '--swa-expect', '2000'])
+    assert code == 1 and s['bad_kinds'] == {'tong_kiem': 2} and s['edge_frames_dropped'] == 0
+
+
+@pytest.mark.parametrize('missing', ['udp_prefix', 'serial_prefix'])
+def test_t12c8_missing_start_is_insufficient(tmp_path, capsys, missing):
+    motor = [(0, 1 if missing == 'udp_prefix' else 0), (1, 1), (2, 0)]
+    serial = ESP_OK[1:] if missing == 'serial_prefix' else ESP_OK
+    sd = make_session(tmp_path, 'C', C_DUR, motor=motor, esp_lines=serial)
+    assert run_part(tmp_path, ['c', '--session', str(sd), '--run', 'C'])[0] == 3
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+@pytest.mark.parametrize('motor,want', [([0, 1, 0], 0), ([0, 1, 0, 1, 0], 1),
+                                        ([1, 0], 3), ([0, 1], 3)])
+def test_c_wifi_without_laptop_serial(tmp_path, motor, want):
+    sd = make_session(tmp_path, 'C', C_DUR, motor=list(enumerate(motor)))
+    (sd / 'esp32_COM5.txt').unlink()
+    update_json(sd / 'session.json', lambda s: s.update(esp_port=None))
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'C'])
+    assert code == want and s['esp_source'] == 'wifi'
+    assert s['serial'] is None and not s['missing']
+
+
+def test_r2_1_only_accepted_footer_groups(tmp_path):
+    sd = make_session(tmp_path, 'C', C_DUR, esp_lines=ESP_OK, run_ends=[(501, 900), (900, C_DUR + 1.03)])
+    summary = sd / 'pi/C.csv.summary.json'
+    update_json(summary, lambda s: s['segments'][0]['run_end_groups'].pop(0))
+    update_json(summary, lambda s: s.update(src_ip='192.168.1.181'))
+    raw = sd / 'pi/C.csv.raw.jsonl'
+    packets = [dict(json.loads(line), ip='192.168.1.181') for line in raw.read_text().splitlines()]
+    packets.append(dict(packets[-1], ip='192.168.1.9', t_mono_ns=BASE_NS))
+    packets.append(dict(packets[-2], b64=base64.b64encode(b'#run_end,last_data_seq=900').decode(),
+                        t_mono_ns=BASE_NS))
+    raw.write_text(''.join(json.dumps(d) + '\n' for d in packets))
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'C'])
+    assert code == 0 and s['run_end'] == dict(groups=1, before_last_on=[], after_last_on=1)
+
+
+def test_r2_2_restart_after_t1_is_ambiguous(tmp_path, wire, capsys):
+    lines = h7_lines(8, en_at=(1, 8))
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=lines, profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H', '--la', str(wire), '--ch-ibus', 'Channel 0'])
+    assert code == 3 and s['h7']['post_restart'] and not s['h7']['covered']
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+def test_r2_3_idle_padding_does_not_count(tmp_path):
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
+    la = tmp_path / 'padded.csv'
+    write_la(la, {'IBUS': ibus_stream(1, 2)}, 60)
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H', '--la', str(la), '--ch-ibus', 'IBUS'])
+    assert code == 3 and 0.99 < s['wire']['capture_s'] < 1.01
+
+
+def test_b_h7_current_bench_without_la(tmp_path, capsys):
+    active = ('IBUS: win=97 on=1 frames=1258 P=7.00..7.09 ms n=1257 late=0 tgap=134 us en=1 total=96240 '
+              'swa=1257/1258 chg=1 now=1 off=0 offon=0 offcyc=259..38307')
+    lines = [(T0 - 0.2, ibus_line(96, 197, 7.09, 0, 94982, on=0)), (T0 + 10, active),
+             (T0 + 20, ibus_line(98, 0, 0, 0, 96240))]
+    sd = make_session(tmp_path, 'T2d', 12, h7_windows=lines, profile='heavy')
+    update_json(sd / 'session.json', lambda s: s.update(esp_port=None))
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'T2d'])
+    assert code == 3 and s['wire'] is None and not s['h7']['pre_empty']
+    assert (s['h7']['frames'], s['h7']['p_max_ms'], s['h7']['u_ms']) == (1258, 7.09, 0.1)
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+def test_r2_4_ambiguous_origin_is_input_error(tmp_path, capsys):
+    lines = [(T0, 'day 1'), (T0 + 3600, 'after midnight'), (T0 + 86400, 'day 2')]
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=lines, profile='heavy')
+    assert run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H'])[0] == 2
+    captured = capsys.readouterr()
+    assert 'hai ngày gốc' in captured.err and '#ket_qua' not in captured.out
+
+
+def test_r2_5_non_main_env_without_frames(tmp_path, capsys):
+    serial = [*ESP_OK[:2], (T0 + 50, 'Motor enabled'), ESP_OK[-1]]
+    sd = make_session(tmp_path, 'C', C_DUR, env='s06_load', esp_lines=serial)
+    (sd / 'frames/C_frames.npz').unlink()
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'C'])
+    assert code == 3 and s['motor_off_count'] == 1
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=khong_du_dieu_kien')
+
+
+@pytest.mark.parametrize('s06', ['heavy', None, []])
+def test_r2_7_s06_type_is_input_error(tmp_path, capsys, s06):
+    sd = make_session(tmp_path, 'H', B_DUR)
+    update_json(sd / 'session.json', lambda s: s['runs'][0].update(s06=s06))
+    assert run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H'])[0] == 2
+    assert '#ket_qua' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('p_h7,p_wire,want', [(7.89, 7.9998, 0), (7.90, 7, 3), (8.1, 7, 3),
+                                             (8.11, 7, 1), (7.09, 7.9999, 3), (7.09, 8.0001, 3),
+                                             (7.09, 8.0004, 1), (8.00, 8.0004, 1)])
+def test_r2_6_period_uncertainty(tmp_path, monkeypatch, capsys, p_h7, p_wire, want):
+    monkeypatch.setattr(t12, 'MIN_WIRE_S', 0.02)
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=h7_lines(6, pmax=p_h7), profile='heavy')
+    la = tmp_path / 'wire.csv'
+    write_la(la, {'IBUS': ibus_stream(0.001, 0.08, period=p_wire / 1e3)}, 0.09)
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H', '--la', str(la), '--ch-ibus', 'IBUS'])
+    assert code == want and s['wire']['p_max_ms'] == p_wire
+    assert s['wire']['u_ms'] == 0.0001 and s['h7']['u_ms'] == 0.1
+    if want == 3:
+        assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=chua_ket_luan')
+
+
+def test_r2_8_part_c_duration_and_serial_after_t1(tmp_path):
+    # 10 Hz: exactly 1800 s to the first off frame, 1799.9 s to the last on frame.
+    serial = [ESP_OK[0], ESP_OK[1], (T0 + 1801, 'Motor disabled'), (T0 + 1804, 'Motor enabled')]
+    sd = make_session(tmp_path, 'C', 1800, esp_lines=serial, swa_segments=[(1, 1800.9)])
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'C'])
+    assert code == 0 and s['swa_on_s'] == 1800 and s['serial']['enabled'] == 1
+
+
+@pytest.mark.parametrize('delay,want', [(0.0799998, 0), (0.0799999, 3), (0.08, 3), (0.0800001, 3), (0.0800004, 1)])
+def test_r2_6_r2_8_stop_uncertainty_and_short_activity(tmp_path, monkeypatch, capsys, delay, want):
+    monkeypatch.setattr(t12, 'REPS_D', 1)
+    path = tmp_path / 'stop.csv'
+    stop_capture(path, active_pulses=201, t_stop=delay)
+    code, s = run_part(tmp_path, ['d', '--la', str(path)] + D_ARGS)
+    assert code == want and s['valid'] == 1
+    assert s['stops'][0]['t_stop_ms'] == round(delay * 1000, 6) and s['stops'][0]['u_ms'] == 0.0001
+    if want == 3:
+        assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=chua_ket_luan')
+
+
+@pytest.mark.parametrize('offset,want', [(0.061, 0), (0.08 - 10 * BIT, 3), (0.07995, 1), (0.08, 1), (0.22, 1)])
+def test_t12c19_byte_until_end_of_quiet(tmp_path, monkeypatch, offset, want):
+    monkeypatch.setattr(t12, 'REPS_D', 1)
+    path = tmp_path / 'stop.csv'
+    stop_capture(path, t_stop=0.06, byte_offsets=[offset], active_pulses=250)
+    code, s = run_part(tmp_path, ['d', '--la', str(path)] + D_ARGS)
+    assert code == want and s['stops'][0]['ibus_after_deadline'] == int(want == 1)
+
+
+def test_t12c11_stuck_low_invalid_with_fast_en(tmp_path):
+    path = tmp_path / 'stop.csv'
+    stop_capture(path, n_stops=5, cs_stuck_low_at=0.05)
+    code, s = run_part(tmp_path, ['d', '--la', str(path)] + D_ARGS)
+    assert code == 3 and s['valid'] == 0 and all('cs_khong_nghi_cao' in r['why'] for r in s['stops'])
+
+
+@pytest.mark.parametrize('rate', [[], ['--la-sample-hz', '0'], ['--la-sample-hz', 'nan']])
+def test_timing_requires_positive_sample_rate(tmp_path, rate, capsys):
+    args = ['d', '--la', 'unused.csv', '--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS']
+    assert run_part(tmp_path, args + rate)[0] == 2
+    assert '--la-sample-hz' in capsys.readouterr().err
