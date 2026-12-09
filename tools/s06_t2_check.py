@@ -171,7 +171,8 @@ def clusters(miss_steps, gap):
     return out
 
 
-def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, period_us=PERIOD_US, score_s=None):
+def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, period_us=PERIOD_US, score_s=None,
+              *, window_us=None):
     a, meta = load(path)
     # C1-10: a row with NaN/Inf is lost data (every comparison with NaN is False, it would pass as "no miss")
     fin = np.all([np.isfinite(v) for v in a.values()], axis=0)
@@ -231,11 +232,18 @@ def check_run(path, min_scored_s=MIN_SCORED_S, cluster_gap=CLUSTER_GAP_STEPS, pe
     # schedule continuity
     dts = np.diff(ts)
     res['t_sched_step_bad'] = int(np.sum(np.abs(dts - period_us) > 1e-3))
-    # discard 10 s
-    keep = ts >= ts[0] + DISCARD_S * 1e6
+    # T9 anchors both edges on the Pi logger clock. The data-loss checks still cover the whole file.
+    window_short = False
+    if window_us is None:
+        keep = ts >= ts[0] + DISCARD_S * 1e6
+    else:
+        lo, hi = window_us
+        keep = (ts >= lo) & (ts <= hi)
+        window_short = ts[0] > lo or ts[-1] + period_us <= hi
+        if window_short:
+            res['notes'].append('step log does not cover the requested Pi time window')
     res['steps_discarded'] = int(np.sum(~keep))
     sc = np.nonzero(keep)[0]
-    window_short = False
     if score_s is not None:                                 # S6K-03: the first ceil(S / period) steps after 10 s
         want = int(math.ceil(round(score_s * 1e6 / period_us, 6)))
         window_short = len(sc) < want

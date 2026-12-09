@@ -47,7 +47,11 @@ from plant_interface import PlantInterface, MockPlant
 from mecanum_plant import MecanumPlant
 from imu_model import imu_from_plant
 import t4_imu_profile
+import t8_imu_profile
 from params import PARAMS
+
+# locked IMU sequences by frame time (--imu-profile): S06 T4 (4), S06 T8 type I (CODE_S06 04/12)
+IMU_PROFILES = {'t4': t4_imu_profile.sample, 't8': t8_imu_profile.sample}
 from rt_monitor import RTMonitor
 from s06_load_schedule import HeavyBlock
 from step_log import StepLog
@@ -147,7 +151,8 @@ class HILConfig:
     # IMU for the BNO085 emulator (G2): (gz, ax, ay, az, yaw) sent in every
     # frame instead of the plant values; None = plant values (MecanumPlant)
     imu_static:        Optional[tuple] = None
-    # S06 T4 (4): 't4' = locked IMU sequence of t4_imu_profile.py by frame time
+    # locked IMU sequence by frame time (IMU_PROFILES): 't4' = S06 T4 (4) t4_imu_profile.py,
+    # 't8' = S06 T8 type I t8_imu_profile.py
     imu_profile:       Optional[str]   = None
     # imu_model.ImuNoise (replay of the measured noise, L72) applied to the plant
     # IMU values every frame; None = noise-free plant values. Not applied to
@@ -635,8 +640,8 @@ class HILNode:
         """
         if self.cfg.imu_static is not None:
             imu = self.cfg.imu_static
-        elif self.cfg.imu_profile == 't4':
-            imu = t4_imu_profile.sample(self._step * self.cfg.period_us / 1e6)
+        elif self.cfg.imu_profile in IMU_PROFILES:
+            imu = IMU_PROFILES[self.cfg.imu_profile](self._step * self.cfg.period_us / 1e6)
         elif self._mecanum:
             self._imu_hist.append((state, self._prev_state))
             del self._imu_hist[:-(self._imu_delay_ms + 1)]
@@ -665,7 +670,7 @@ class HILNode:
         # so the scoring tools can tell a cut or partial log and which IMU source fed the MOSI.
         # imu_source: the source _imu_sample really uses, in its order of priority (S73, Codex Sol round 4)
         imu_source = ('static' if self.cfg.imu_static is not None else
-                      self.cfg.imu_profile if self.cfg.imu_profile == 't4' else
+                      self.cfg.imu_profile if self.cfg.imu_profile in IMU_PROFILES else
                       'plant' if self._mecanum else 'none')
         manifest = dict(step_first=0, step_last=n - 1, steps=n, period_us=self.cfg.period_us,
                         max_steps=self.cfg.max_steps, stop_reason=self._stop_reason,

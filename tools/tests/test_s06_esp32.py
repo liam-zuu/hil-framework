@@ -24,12 +24,13 @@ FIRST_SEQ = 101
 def make_run(tmp_path, dur_s=3, auto_end=1, drop_gyro=(), overwrite_gyro=(), drop_qseq=(), data_dup=False,
              no_run_end=False, pre_start_report=False, rx_end_delay_us=None, name="run",
              imu_init="imu_init=0,imu_init_ms=412", enc_short=0, s_temp=None, drop_e=(), resets=(),
-             relay_bad_end=0, run_stats=None, enc_reads=True, imu_from_us=0):
+             relay_bad_end=0, run_stats=None, enc_reads=True, imu_from_us=0, drop_imu=None):
     """Ghi esp32_events.txt, esp32_data.txt cho một lượt; trả thư mục. drop_e: eseq của dòng E mất trên
     đường UDP (ESP32 vẫn đọc); enc_short: ESP32 đọc ít lần hơn (nhịp đọc sai); resets: t_us của dòng R;
     relay_bad_end: relay_bad của dòng S cuối; run_stats: log_send_err_run của dòng #run_stats (None = không
     có trường này, firmware trước S37); enc_reads: dòng #run_stats có enc_reads_run = số lần ESP32 đọc (S41;
-    False = firmware trước S41)."""
+    False = firmware trước S41); drop_imu: (t_us đầu, t_us cuối) khoảng mất mọi dòng J/I (S6T8-15, lượt T8
+    mất IMU; qseq vẫn liên tục vì bỏ trước khi đánh số)."""
     t1 = T0 + dur_s * 1_000_000
     ev = []                                   # (t_us, dòng không có qseq, là text?)
     n_rep = dur_s * 1_000_000 // PERIOD
@@ -74,6 +75,8 @@ def make_run(tmp_path, dur_s=3, auto_end=1, drop_gyro=(), overwrite_gyro=(), dro
              ([f"enc_reads_run={(t1 - T0) // 1000 - enc_short}"] if enc_reads else [])
         if kv:
             ev.append((t1 + 1, "#run_stats," + ",".join(kv), True))
+    if drop_imu is not None:
+        ev = [e for e in ev if not (e[1].startswith(("J,", "I,")) and drop_imu[0] <= e[0] < drop_imu[1])]
     ev.sort(key=lambda x: x[0])
     lines, q = [], 0
     rx_base = 50_000_000
@@ -560,3 +563,31 @@ def test_s6k08_logger_first_scores_imu_from_the_first_report(tmp_path):
     assert items(res)["logger_first_imu_start_us"]["ok"] and res["imu_t0_us"] > T0 + 1_500_000
     late, _, _ = chk.check_run(make_run(tmp_path, dur_s=12, imu_from_us=11_000_000, name="late"), logger_first=True)
     assert late["status"] == "fail" and not items(late)["logger_first_imu_start_us"]["ok"]
+
+
+def test_s6t8_15_imu_loss_windows_and_gap_only_report(tmp_path):
+    """S6T8-15: lượt S06 T8 mất IMU có ~1 s không một dòng J/I giữa lượt (đúng hành vi T8 cần đo, T8 chấm
+    trước/sau bơm ở tools/s06_t8_check.py imu_loss). Không cờ: các mục thông lượng IMU liên tục (cửa sổ 1 s
+    của từng loại, hở gyro) hỏng → lượt fail; --imu-loss: các mục đó chỉ báo ("info") → lượt pass."""
+    d = make_run(tmp_path, drop_imu=(T0 + 1_500_000, T0 + 2_500_000))
+    res, _, _ = chk.check_run(d)
+    it = items(res)
+    assert res["status"] == "fail"
+    assert not it["imu_gyro_windows"]["ok"] and not it["imu_gyro_gap_max_us"]["ok"]
+    res, _, _ = chk.check_run(d, imu_loss=True)
+    it = items(res)
+    for k in ("imu_accel_windows", "imu_gyro_windows", "imu_game_rv_windows", "imu_gyro_gap_max_us"):
+        assert it[k]["category"] == "info" and not it[k]["ok"], k
+    assert res["status"] == "pass", [i for i in res["items"] if not i["ok"]]
+    assert chk.main([d, "--out", str(tmp_path / "a")]) == 1
+    assert chk.main([d, "--imu-loss", "--out", str(tmp_path / "b")]) == 0
+
+
+def test_s6t8_r2_3_imu_loss_print_info(tmp_path, capsys):
+    """S6T8-R2-3 (Sol vòng 2): lượt --imu-loss có mục 'info' không đạt -> báo in [CHỈ BÁO], không
+    in [KHÔNG] cho các mục imu_* (6bf979e: mọi mục hỏng đều in [KHÔNG])."""
+    d = make_run(tmp_path, drop_imu=(T0 + 1_500_000, T0 + 2_500_000))
+    assert chk.main([d, "--imu-loss"]) == 0
+    out = capsys.readouterr().out
+    assert "  [CHỈ BÁO] imu_gyro_windows" in out
+    assert "  [KHÔNG] imu_" not in out

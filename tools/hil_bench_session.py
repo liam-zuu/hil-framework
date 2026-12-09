@@ -61,7 +61,7 @@ Dừng Pi giữa lượt (B, cùng lời Liam; bài học run05 b3_kill: `pkill 
 `/proc/PID/cmdline` có `run_hil.py`, không dò theo chuỗi lệnh. Trước phiên và sau mỗi lượt kiểm trên Pi không còn
 `run_hil.py`, `agv_logger.py` (`pgrep -a python3`); còn thì dừng mã 2 và in PID.
 
-Lượt S06 (Liam 15/11, CODE_S06: "Mở rộng hil_bench_session", "Code cả hai"): `--s06 TÊN=PROFILE,GIÂY[,logger-first]`
+Lượt S06 (Liam 15/11, CODE_S06: "Mở rộng hil_bench_session", "Code cả hai"): `--s06 TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end]`
 cho một `--run` chạy `tools/s06_logger.py --esp32 IP --profile PROFILE --duration GIÂY --out <pi-dir>/TÊN_esp` thay
 `agv_logger.py` (IP = `--esp32-ip`, không có thì dòng `Got IP:` ESP32 in ở serial; không có nữa thì dừng mã 2). Mặc
 định plant trước, logger sau 2 s (mẫu `s06_run.sh` buổi thử 15/11); `logger-first`: logger trước, plant sau 4 s (T5,
@@ -71,7 +71,8 @@ thử: IMU ngừng, frame không phủ lượt). Sau lượt: scp `TÊN_esp/` v�
 không sạch. Không dùng cùng `--gain-query`. S06 T3 (thiết kế T3 mục 4.1; hồ sơ t3: Liam 17/11 CODE_S06 "Hồ sơ t3
 riêng (Recommended)"): lượt hồ sơ `t3` cần `--omega-schedule` (lịch `rpi5/t3_schedule.py`) và chạy `run_hil.py --marker
 t3`; lượt khác `--marker 10hz` (chân đánh dấu cho đồng hồ ESP32 ↔ Pi); thiếu `--marker` thì công cụ tự thêm, khác thì
-từ chối.
+từ chối. Tag `imu-loss` (S6T8-15, S06 T8): thông lượng IMU liên tục của `s06_esp32_check` chỉ báo, không chấm
+(lượt T8 mất IMU có cửa sổ 1 s không report là đúng).
 
 Không cổng ESP32 (Liam 02/12 ở CODE local_77ce588f: "Duyệt", rồi "làm luôn, vậy cũng tốt"; CODE_S06): mọi lượt HIL
 ESP32 DUT lấy nguồn 5V vỏ, không cắm USB (DUT nguồn USB laptop: 1,0–2,7 % dòng IMU trượt bit SPI4, nguồn vỏ 0 / 15 873;
@@ -82,6 +83,11 @@ reset DUT bằng Pi GPIO27 (W32, `hil_daemon.reset_panel`, cực máng hở, 0,2
 cần `--esp32-ip`, `--expect-esp32`, không `--no-logger`. Mọi lượt có log WiFi (cả khi có cổng): dòng IMU không thể
 (|az| > 15 m/s², |gz| > 6 rad/s) làm lượt không sạch (run05 c9c: 147 dòng mà trước đây vẫn báo SẠCH; 64 phiên
 CLOSED_LOOP sạch tới 01/12: |gz| lớn nhất 2,8 rad/s, |az| 9,81).
+
+Không cổng H7 (Liam 08/12 ở CODE_S06: "gọi devin sửa đi"; S6T9-R3-1, S6HD-R3-4): --h7-port none cho lượt CB5 gộp
+T2 có panel (H7 nguồn buck, đã rút ST-Link): không mở cổng H7, không có h7_*.txt; --expect-h7 không kiểm được
+trong phiên nên không chờ #fw; session.json ghi h7_port null và h7_check "H7 kiểm trước lượt: …", không ghi h7_fw
+(không giả đạt); lượt không chấm dòng H7. Mặc định (COM3) như cũ.
 
 Usage:
   python tools/hil_bench_session.py --out <thư mục lượt> --pi-dir '~/run14' --esp-port none --boot \
@@ -126,6 +132,7 @@ ESP_BAD = ('POWERON', 'IMU_INIT_FAIL', 'IMU FAIL STATE')
 # hit by an SPI4 1-bit slip, on the box 5 V 0 / 15 873). --esp-port none: no COM port, the DUT is reset by the Pi
 # GPIO27 wire (W32, open drain, hil_daemon.reset_panel), its id and state come from the WiFi log of each run
 NO_PORT = 'none'
+H7_BEFORE = 'H7 kiểm trước lượt'
 DUT_RESET_GPIO = 27                  # W32: Pi GPIO27 -> DUT EN (CODE_S06 run04 c2b, c2c, c8: 10/10 resets)
 DUT_RESET_LOW_S = 0.2                # as run04 c2b, c2c, c8
 DUT_RESET_OK = 'gpio27_reset done'
@@ -577,7 +584,7 @@ def logger_info(summary):
 
 
 class NoSerial:
-    """--esp-port none: no ESP32 port is opened; no lines."""
+    """--esp-port none / --h7-port none: no serial port is opened; no lines."""
     port = None
 
     def start(self):
@@ -692,13 +699,14 @@ def judge(dec_problems, h7, esp, swa=None, i8=False, man=None):
 
 
 def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='check', wifi_esp=False,
-                logger_first=False):
+                logger_first=False, imu_loss=False):
     """s06: an S06 run (--s06): the decoder also matches the H7 reports with the ESP32 events of
     pi/<name>_esp (match_esp32), and tools/s06_esp32_check.py judges that log; any code but 0 = not clean.
     wifi_esp (--esp-port none): the ESP32 checks come from the WiFi log of the run (wifi_esp_window).
     Every run with a WiFi CSV: a row with an impossible IMU value makes it not clean (imu_bad_rows).
     logger_first (S6K-08): the run opened the logger before the plant (`--s06 TÊN=…,logger-first`): the decoder and
-    s06_esp32_check score it from the first Pi frame / IMU report (≤ 10 s after #run_start), as Z8."""
+    s06_esp32_check score it from the first Pi frame / IMU report (≤ 10 s after #run_start), as Z8.
+    imu_loss (S6T8-15): S06 T8 --s06 TÊN=…,imu-loss: s06_esp32_check --imu-loss (thông lượng IMU chỉ báo)."""
     lf = {'logger_first': True} if logger_first else {}
     z = np.load(os.path.join(out, 'frames', f'{name}_frames.npz'))
     ev = os.path.join(out, 'pi', f'{name}_esp', 'esp32_events.txt')
@@ -713,7 +721,7 @@ def analyze_run(out, name, h7_lines=None, esp_lines=None, s06=False, check_sub='
         probs += dec.conditions(res)              # T3T-6: missing evidence (±1 s pad, TICK) is not clean either
         if not os.path.exists(ev):
             probs.append(f'lượt S06 không có pi/{name}_esp/esp32_events.txt')
-        c = s06_check(out, name, check_sub, **lf) if check_sub else 0
+        c = s06_check(out, name, check_sub, **lf, **({'imu_loss': True} if imu_loss else {})) if check_sub else 0
         if c != 0:
             probs.append(f's06_esp32_check mã {c} ({check_sub}/{name}/)')
     trk = tracking(z['t_send_ns'], z['mosi'], z['miso'])
@@ -788,6 +796,7 @@ def scp(host, remote, local_dir, recursive=False):
 # s06_run_lf.sh: logger first, plant 4 s after). Lesson of that run (NOTES.md mục 3): the plant must outlast the
 # ESP32 run, or the IMU stops and the frames do not cover the run (S38).
 S06_PROFILES = ('zero', 'heavy', 't6', 't3')     # t3: Liam 17/11 CODE_S06 "Hồ sơ t3 riêng (Recommended)"
+S06_TAGS = ('logger-first', 'no-auto-end', 'imu-loss')     # --s06 NAME=PROFILE,SECONDS[,tag ...]
 S06_LOGGER_AFTER_S = 2          # plant first: the logger starts this long after run_hil.py
 S06_PLANT_AFTER_S = 4           # logger first: run_hil.py starts this long after the logger
 S06_PLANT_MARGIN_S = 10         # [ĐỀ XUẤT CODE_S06]: --steps >= (logger --duration + this) x 1000
@@ -835,7 +844,12 @@ def steps_of(args: str):
 
 
 def plan_s06(specs, plan, gain_query=False):
-    """--s06 TÊN=PROFILE,GIÂY[,logger-first] -> {name: dict(profile, duration, logger_first, steps)}. Raises
+    """--s06 TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end][,imu-loss] -> {name: dict(profile, duration,
+    logger_first, steps, no_auto_end, imu_loss)}. no-auto-end (S06 T9, T2 run with the panel; Q6, CODE 04/12:
+    hil_bench_session starts it): s06_logger --no-auto-end, the ESP32 does not end the run by itself, the Pi
+    sends STOP at t_rx(#run_start) + the seconds (spec S06 line 135); key no_auto_end only with the tag.
+    imu-loss (S6T8-15, S06 T8): s06_esp32_check --imu-loss, the 1 s window without reports of the IMU loss is
+    reported, not scored; key imu_loss only with the tag, as no_auto_end. Raises
     ValueError on a run not in --run, a run given twice, a bad profile or duration, run_hil.py args without --steps
     or with fewer than (GIÂY + S06_PLANT_MARGIN_S) x 1000 steps (as run_hil.py's argparse reads them, T3T-9), or
     --gain-query (it reads the agv_logger UDP log)."""
@@ -844,10 +858,12 @@ def plan_s06(specs, plan, gain_query=False):
     for spec in specs:
         name, _, rest = spec.partition('=')
         parts = rest.split(',')
-        if name not in args_of or name in out or len(parts) not in (2, 3) or parts[0] not in S06_PROFILES \
-                or not parts[1].isdigit() or int(parts[1]) <= 0 or (len(parts) == 3 and parts[2] != 'logger-first'):
-            raise ValueError(f'--s06 không hợp lệ: {spec!r} (cần TÊN_LƯỢT=zero|heavy|t6|t3,GIÂY[,logger-first], '
-                             'mỗi lượt một lần, lượt có ở --run)')
+        tags = parts[2:]
+        if name not in args_of or name in out or len(parts) < 2 or parts[0] not in S06_PROFILES \
+                or not parts[1].isdigit() or int(parts[1]) <= 0 or len(set(tags)) != len(tags) \
+                or not set(tags) <= set(S06_TAGS):
+            raise ValueError(f'--s06 không hợp lệ: {spec!r} (cần TÊN_LƯỢT=zero|heavy|t6|t3,GIÂY[,logger-first][,no-auto-end]'
+                             '[,imu-loss], mỗi lượt một lần, lượt có ở --run)')
         dur = int(parts[1])
         steps = steps_of(args_of[name])
         need = (dur + S06_PLANT_MARGIN_S) * 1000
@@ -864,11 +880,13 @@ def plan_s06(specs, plan, gain_query=False):
             raise ValueError(f'--s06 {name}: hồ sơ {parts[0]} cần run_hil.py --marker {want}, có --marker {got}')
         if parts[0] == 't3' and not has_opt(args_of[name], '--omega-schedule'):
             raise ValueError(f'--s06 {name}: hồ sơ t3 cần run_hil.py --omega-schedule <T3_schedule.csv>')
-        if parts[0] == 't3' and len(parts) != 3:
+        if parts[0] == 't3' and 'logger-first' not in tags:
             # T3C-14 (Codex vòng 1): lịch T3 có bậc từ giây 1; plant trước thì bậc đầu chạy khi ESP32 chưa START
             raise ValueError(f'--s06 {name}: hồ sơ t3 cần logger-first (ESP32 bật ngắt PF3 trước bậc đầu)')
-        out[name] = dict(profile=parts[0], duration=dur, logger_first=len(parts) == 3, steps=steps,
-                         marker=want, add_marker=got is None)
+        out[name] = dict(profile=parts[0], duration=dur, logger_first='logger-first' in tags, steps=steps,
+                         marker=want, add_marker=got is None,
+                         **({'no_auto_end': True} if 'no-auto-end' in tags else {}),   # only when given: session.json of other runs unchanged
+                         **({'imu_loss': True} if 'imu-loss' in tags else {}))         # S6T8-15: same
     return out
 
 
@@ -886,6 +904,7 @@ def s06_run_cmd(pi_dir, name, args, s06, esp_ip, serial=None):
     logger reads the ESP32 log on that Pi serial port (AGV fix/s06-log-uart) instead of UDP 5005/5007."""
     outs = ' '.join(f'{pi_dir}/{name}{s}' for s in ('_esp', '_logger.txt', '_frames.npz'))
     ser = f' --serial {serial}' if serial else ''
+    nae = ' --no-auto-end' if s06.get('no_auto_end') else ''
     if s06.get('add_marker'):
         args = f'{args} --marker {s06["marker"]}'
     guard = (f'mkdir -p {pi_dir} || exit 2; for f in {outs}; do [ -e "$f" ] && {{ echo "s06_pi_exists=$f"; exit 2; }}; '
@@ -893,7 +912,7 @@ def s06_run_cmd(pi_dir, name, args, s06, esp_ip, serial=None):
     hil = (f'cd ~/hil-framework/rpi5 || exit 2; python3 run_hil.py {args} '
            f'--frame-log {pi_dir}/{name}_frames.npz & H=$!; echo $H > {pi_dir}/{name}.pid')
     log = (f'cd ~/hil-framework || exit 2; python3 tools/s06_logger.py --esp32 {esp_ip} --profile {s06["profile"]} '
-           f'--duration {s06["duration"]}{ser} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
+           f'--duration {s06["duration"]}{nae}{ser} --out {pi_dir}/{name}_esp > {pi_dir}/{name}_logger.txt 2>&1 & L=$!; '
            f'echo $L > {pi_dir}/{name}_logger.pid')
     if s06['logger_first']:
         return (f'{guard}{log}; sleep {S06_PLANT_AFTER_S}; {hil}; wait $H; RC=$?; '
@@ -923,10 +942,10 @@ def s06_cleanup_cmd(pi_dir, name):
             + one.format(f=f'{pi_dir}/{name}_logger.pid', s='s06_logger.py') + 'true')
 
 
-def s06_check(out, name, sub='check', logger_first=False):
+def s06_check(out, name, sub='check', logger_first=False, imu_loss=False):
     """tools/s06_esp32_check.py on pi/<name>_esp, output in <sub>/<name> (not inside the raw folder, NOTES.md
     mục 5; --analyze-only: check_analyze/, the session's check/ is kept). Returns its exit code (2 when the
-    folder is missing)."""
+    folder is missing). imu_loss (S6T8-15): --imu-loss của s06_esp32_check (lượt T8 mất IMU)."""
     d = os.path.join(out, 'pi', f'{name}_esp')
     if not os.path.isdir(d):
         return 2
@@ -935,7 +954,8 @@ def s06_check(out, name, sub='check', logger_first=False):
     o = os.path.join(out, sub, name)
     os.makedirs(o, exist_ok=True)
     with open(os.path.join(o, 'stdout.txt'), 'w' if sub != 'check' else 'x', encoding='utf-8') as f, contextlib.redirect_stdout(f):
-        return sec.main([d, '--out', o] + (['--logger-first'] if logger_first else []))
+        return sec.main([d, '--out', o] + (['--logger-first'] if logger_first else [])
+                        + (['--imu-loss'] if imu_loss else []))
 
 
 def run_cmd(pi_dir, name, args, logger, src_ip=None):
@@ -1109,6 +1129,7 @@ def bench(a):
         print(ex)
         return 2, []
     no_port = str(a.esp_port).lower() == NO_PORT
+    no_h7 = str(a.h7_port).lower() == NO_PORT
     if no_port and not (a.esp32_ip and a.expect_esp32 and not a.no_logger):
         # without the port the ESP32 is seen only through its WiFi log: the logger source, the firmware id and
         # the state checks (imu_init, motor_on) all need it
@@ -1118,6 +1139,9 @@ def bench(a):
     os.makedirs(os.path.join(a.out, 'frames'), exist_ok=True)
     sess = dict(started=datetime.datetime.now().isoformat(timespec='seconds'), host=a.host, pi_dir=a.pi_dir,
                 runs=[], argv=sys.argv, esp_port=None if no_port else a.esp_port)
+    if no_h7:
+        sess.update(h7_port=None, h7_check=f'{H7_BEFORE}: không mở cổng H7 (--h7-port none), phiên này không đọc #fw H7'
+                    + (f'; --expect-h7 {a.expect_h7} không kiểm ở đây' if a.expect_h7 else ''))
     rc, txt = ssh(a.host, 'cd ~/hil-framework && git status -sb | head -1 && git log -1 --format=%H', 30)
     if rc != 0:
         print(f'SSH tới Pi lỗi: {txt.strip()}')
@@ -1128,7 +1152,7 @@ def bench(a):
         print('DỪNG: trên Pi còn tiến trình của lần trước, dừng tay rồi chạy lại:\n  ' + '\n  '.join(left))
         return 2, []
     try:
-        h7 = SerialLog(a.h7_port, os.path.join(a.out, f'h7_{a.h7_port}.txt'))
+        h7 = NoSerial() if no_h7 else SerialLog(a.h7_port, os.path.join(a.out, f'h7_{a.h7_port}.txt'))
         esp = NoSerial() if no_port else SerialLog(a.esp_port, os.path.join(a.out, f'esp32_{a.esp_port}.txt'))
     except Exception as ex:                          # serial.SerialException, OSError
         print(f'không mở được cổng serial: {ex}')
@@ -1190,7 +1214,7 @@ def bench(a):
                 # has no I8 (or the Pi sent SWA on): stop before any run
                 print('DỪNG: ESP32 bật motor lúc --boot (H7 chưa có I8, hoặc Pi gửi SWA bật)')
                 return 2, []
-        if a.expect_h7:
+        if a.expect_h7 and not no_h7:
             # #fw H7 (Liam 09/11, CODE): the H7 prints its id at boot and every 10 s; wait for one line
             # before the first run, then the same rules as --expect-esp32
             t_w = time.time()
@@ -1202,6 +1226,8 @@ def bench(a):
             if bad:
                 print('DỪNG: ' + bad.replace('ESP32', 'H7'))
                 return 2, []
+        elif no_h7:
+            print(sess['h7_check'])
         for name, args, stop in plan:
             stop_rec = dict(kind=stop[0], after_s=stop[1]) if stop else None
             timer = _stop_later(a, name, stop[0], stop[1], stop_rec) if stop else None
@@ -1330,9 +1356,11 @@ def bench(a):
                 if code == 2:
                     break
                 continue
-            r = analyze_run(a.out, name, h7.since(t0, t1 + 1.0), None if no_port else esp.since(t0, t1 + 1.0),
+            r = analyze_run(a.out, name, None if no_h7 else h7.since(t0, t1 + 1.0),
+                            None if no_port else esp.since(t0, t1 + 1.0),
                             s06=name in s06, wifi_esp=no_port,
-                            **({'logger_first': True} if s06.get(name, {}).get('logger_first') else {}))
+                            **({'logger_first': True} if s06.get(name, {}).get('logger_first') else {}),
+                            **({'imu_loss': True} if s06.get(name, {}).get('imu_loss') else {}))
             r['ssh_exit'] = rc
             r['esp32_fw'] = run_fw
             r['h7_fw'] = fw_lines([s for _, s in h7.since(t0, t1 + 1.0)])
@@ -1420,7 +1448,8 @@ def analyze_only(a):
         # into chk_sub (the session's check/ kept), and the s06_logger exit code read again (T3T-7)
         wifi = sess is not None and 'esp_port' in sess and sess['esp_port'] is None      # --esp-port none session
         lf = {'logger_first': True} if (runs.get(n, {}).get('s06') or {}).get('logger_first') else {}
-        r = analyze_run(a.out, n, s06=True, check_sub=chk_sub, **lf) if 's06' in runs.get(n, {}) \
+        il = {'imu_loss': True} if (runs.get(n, {}).get('s06') or {}).get('imu_loss') else {}
+        r = analyze_run(a.out, n, s06=True, check_sub=chk_sub, **lf, **il) if 's06' in runs.get(n, {}) \
             else analyze_run(a.out, n, **({'wifi_esp': True} if wifi else {}))
         if 'boot' in runs.get(n, {}):                # R134C-10: a session made with --gain-query, checked again
             qb, qa = queries_of_run(a.out, n)        # from the saved answers (older sessions: no such record)
@@ -1467,17 +1496,21 @@ def main(argv=None):
     ap.add_argument('--out', required=True, help='thư mục lượt, ví dụ 05_DATA/results/CLOSED_LOOP/<ngày>_runNN')
     ap.add_argument('--host', default='liam-zuu@192.168.1.76')
     ap.add_argument('--pi-dir', default='~/bench', help="thư mục trên Pi (để trong nháy đơn: '~/run14')")
-    ap.add_argument('--h7-port', default='COM3')
+    ap.add_argument('--h7-port', default='COM3',
+                    help=f'cổng H7; "{NO_PORT}": không mở cổng H7 (CB5: H7 nguồn buck, đã rút ST-Link); '
+                         '--expect-h7 khi đó không kiểm trong phiên, session.json ghi h7_check "H7 kiểm trước lượt"')
     ap.add_argument('--esp-port', default='COM5',
                     help=f'cổng ESP32 DUT; "{NO_PORT}": không mở cổng (DUT nguồn 5V vỏ, không USB; reset bằng Pi '
                          f'GPIO{DUT_RESET_GPIO}, kiểm #fw/imu_init/motor_on qua log WiFi), cần --esp32-ip, --expect-esp32')
     ap.add_argument('--boot', action='store_true', help='--imu-static + reset ESP32 bằng RTS trước các lượt')
     ap.add_argument('--run', action='append', default=[], metavar='TÊN=ĐỐI_SỐ', help='đối số run_hil.py của một lượt')
     ap.add_argument('--no-logger', action='store_true', help='không chạy agv_logger trên Pi')
-    ap.add_argument('--s06', action='append', default=[], metavar='TÊN=PROFILE,GIÂY[,logger-first]',
+    ap.add_argument('--s06', action='append', default=[], metavar='TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end][,imu-loss]',
                     help='lượt S06: chạy tools/s06_logger.py (--profile, --duration) thay agv_logger; mặc định plant '
                          f'trước, logger sau {S06_LOGGER_AFTER_S} s; logger-first: logger trước, plant sau '
-                         f'{S06_PLANT_AFTER_S} s (T5); --steps của lượt ≥ (GIÂY + {S06_PLANT_MARGIN_S}) × 1000')
+                         f'{S06_PLANT_AFTER_S} s (T5); no-auto-end: ESP32 không tự kết thúc, Pi gửi STOP lúc #run_start + GIÂY (T9); '
+                         'imu-loss: thông lượng IMU liên tục chỉ báo, không chấm (T8, S6T8-15); '
+                         f'--steps của lượt ≥ (GIÂY + {S06_PLANT_MARGIN_S}) × 1000')
     ap.add_argument('--s06-serial', metavar='CỔNG_PI', default=None,
                     help='lượt S06: s06_logger đọc log ESP32 qua cổng serial này trên Pi (cáp CH343, firmware AGV '
                          'fix/s06-log-uart) thay UDP 5005/5007 (CODE 02/12 "A + C")')

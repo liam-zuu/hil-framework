@@ -1,0 +1,6 @@
+# hil-fault-schedule v1
+# Panel demo (CODE_PANEL 30/11). Levels as FAULT_C7/2026-11-17_run02 dist_0deg (design 2026-11-15 section 3 [rough calc];
+# Liam 17/11 "0 deg = heading at the start"); window 4-13 s (C7: 12 s to the end).
+# fwsim 30/11 (AGV 1882010, O1-F05, seed 0, max off the baseline path): PID 13 mm, LADRC 11 mm; the controller holds the path.
+id,fault,target,start_ms,end_ms,params
+DEMO-LOAD,load_dist,body,4000,13000,F0=2.5;rate=0.8;Fmax=1.5;sigma=1.6;seed=0;dir_deg=0

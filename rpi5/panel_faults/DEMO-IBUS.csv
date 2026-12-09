@@ -1,0 +1,5 @@
+# hil-fault-schedule v1
+# Panel demo (CODE_PANEL 30/11). 1000 ms iBUS loss as design 2026-11-15 sections 3, 7.3 (motors must go off, then on again).
+# Needs the H7 part (fault_schedule.IBUS_LOSS_H7): hil_daemon lists this test only once that is True.
+id,fault,target,start_ms,end_ms,params
+DEMO-IBUS,ibus_loss,ibus,4000,5000,

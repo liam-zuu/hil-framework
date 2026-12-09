@@ -706,3 +706,51 @@ def test_s6k08_logger_first_start_pad():
     assert '> 10 s' in dec.pad_check((10e6, 21e6), late, [dict(t_rx=21.6e6), dict(t_rx=22.1e6)], [], logger_first=True)
     short = np.arange(14e6, 20.5e6, 1000.0)                                   # the end pad is still asked
     assert 'frame Pi' in dec.pad_check(win, short, J, [], logger_first=True)
+
+
+def _rx_delay(path, us):
+    """Cộng `us` vào cột t_rx của mọi dòng esp32_events.txt (giờ Pi lúc logger nhận), t_us giữ nguyên."""
+    out = []
+    for raw in open(path, encoding='utf-8').read().splitlines():
+        t_rx, sep, line = raw.partition('\t')
+        out.append(f'{int(t_rx) + us}\t{line}' if sep else raw)
+    open(path, 'w', encoding='utf-8').write('\n'.join(out) + '\n')
+    return path
+
+
+def test_s6t8_16_shift_on_clock_when_udp_delayed(clean, tmp_path):
+    """S6T8-16: log ESP32 tới Pi trễ thêm 210 ms trên t_rx (vượt ESP_UDP_DELAY_MAX_US 200 ms): chọn shift
+    x256 theo t_rx không ghép nhóm nào dù bản đồ đồng hồ (t_pi_map qua clock_affine) khớp. decode
+    shift_on_clock=True chọn shift theo 't_pi_map' → ghép đủ; mặc định (t_rx) giữ hành vi cũ: không ghép."""
+    t, mosi, miso, seqs = clean
+    p = _rx_delay(esp32_file(tmp_path, seqs), 210_000)
+    res = dec.decode(t, mosi, miso, p, clock_affine=(0.0, 1.0), shift_on_clock=True)
+    m = res['esp32_match']
+    assert m['matched_spi'] == m['h7_scored'] > 0 and m['not_at_esp32_spi'] == 0
+    assert not any('ghép ESP32' in x for x in dec.problems(res))
+    res = dec.decode(t, mosi, miso, p, clock_affine=(0.0, 1.0))
+    m = res['esp32_match']
+    assert m['matched_spi'] == 0 and m['not_at_esp32_spi'] == m['h7_scored']
+    assert any('ghép ESP32' in x for x in dec.problems(res))
+
+
+def test_s6t8_18_decode_run_selects_one_of_two_runs(clean, tmp_path):
+    """S6T8-18 (phần bộ giải): file hai lượt (#run_start run=1 … run=2); decode(run=2) chọn mốc lượt 2 —
+    cửa sổ và khoảng ESP32 của lượt 2, report trong lượt 2 ghép đủ. Không truyền run: RunProblem như cũ."""
+    t, mosi, miso, seqs = clean
+    ji = open(esp32_file(tmp_path, seqs, marks=None), encoding='utf-8').read().splitlines()
+    marks = [f'{1_500_000}\t#run_start,run=1,first_data_seq=1,timestamp_us={1_500_000},qseq=1',
+             f'{10_000_000}\t#run_end,run=1,last_data_seq=9,timestamp_us={10_000_000},qseq=2',
+             f'{11_000_000}\t#run_start,run=2,first_data_seq=10,timestamp_us={11_000_000},qseq=3',
+             f'{18_500_000}\t#run_end,run=2,last_data_seq=19,timestamp_us={18_500_000},qseq=4']
+    p = tmp_path / 'two_runs_events.txt'
+    p.write_text('\n'.join(sorted(marks + ji, key=lambda x: int(x.split('\t')[0]))) + '\n', encoding='utf-8')
+    res = dec.decode(t, mosi, miso, str(p), run=2)
+    m = res['esp32_match']
+    assert res['esp32_run_esp_us'] == (11_000_000, 18_500_000)
+    assert m['window_pi_us'] == pytest.approx((11_000_000 - dec.UDP_MAX_US, 18_500_000))
+    sc = [r for r in res['_reports'] if r['scored']]
+    assert sc and m['matched_spi'] == m['h7_scored'] and m['not_at_esp32_spi'] == 0
+    assert m['esp32_without_h7'] == 0
+    with pytest.raises(dec.stm.RunProblem):
+        dec.decode(t, mosi, miso, str(p))

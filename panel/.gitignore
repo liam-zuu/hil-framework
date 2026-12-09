@@ -1,0 +1,4 @@
+# WiFi and OTA secrets of the panel (design 7, Liam 29/11): never in git; copy wifi_secrets.example.h
+src/wifi_secrets.h
+# render output for the reviewer (render_screens.py)
+test_host/ui_render/out_demo/

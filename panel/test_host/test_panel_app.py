@@ -10,12 +10,21 @@ import pytest
 from test_panel_c import FRAME_FN, CPanelClient, lib    # noqa: F401  (also puts rpi5/ on sys.path)
 import panel_proto as pp                                # noqa: E402
 from panel_link import FakeRun, PanelLink              # noqa: E402
+from test_panel_proto_v7 import seal                   # noqa: E402
 
 lib.app_host_new.restype, lib.app_host_new.argtypes = ct.c_void_p, [ct.c_void_p]
 lib.app_host_free.argtypes = [ct.c_void_p]
 lib.app_host_cursor.restype, lib.app_host_cursor.argtypes = ct.c_int, [ct.c_void_p]
 lib.app_host_msg.restype, lib.app_host_msg.argtypes = ct.c_char_p, [ct.c_void_p]
+lib.app_host_parser_stats.restype, lib.app_host_parser_stats.argtypes = None, [ct.c_void_p, ct.c_void_p]
+lib.app_start_allowed.restype, lib.app_start_allowed.argtypes = ct.c_bool, [ct.c_void_p, ct.c_int, ct.c_uint32]
+lib.app_start_profile.restype, lib.app_start_profile.argtypes = ct.c_int, [ct.c_void_p, ct.c_uint32]
+lib.app_proto_mismatch.restype, lib.app_proto_mismatch.argtypes = ct.c_bool, [ct.c_void_p, ct.c_uint32]
 lib.app_run.restype, lib.app_run.argtypes = ct.c_uint16, [ct.c_void_p]
+lib.app_host_ota_request.restype, lib.app_host_ota_request.argtypes = ct.c_bool, [ct.c_void_p]
+lib.app_home_n.restype, lib.app_home_n.argtypes = ct.c_int, [ct.c_void_p]
+lib.app_is_update.restype, lib.app_is_update.argtypes = ct.c_bool, [ct.c_void_p, ct.c_int]
+lib.app_is_pinmap.restype, lib.app_is_pinmap.argtypes = ct.c_bool, [ct.c_void_p, ct.c_int]
 lib.app_update.restype, lib.app_update.argtypes = None, [ct.c_void_p, ct.c_uint32]
 lib.app_screen.restype, lib.app_screen.argtypes = ct.c_int, [ct.c_void_p, ct.c_uint32]
 lib.app_buttons.restype, lib.app_buttons.argtypes = None, [ct.c_void_p, ct.c_uint8, ct.c_uint32]
@@ -25,7 +34,8 @@ lib.app_result.restype, lib.app_result.argtypes = ct.c_int, [ct.c_void_p]
 
 class AppView(ct.Structure):
     _fields_ = [('screen', ct.c_int), ('cursor', ct.c_uint8), ('sid', ct.c_uint32),
-                ('profiles_gen', ct.c_uint32), ('result_profile', ct.c_uint8), ('result_run', ct.c_uint16)]
+                ('profiles_gen', ct.c_uint32), ('result_profile', ct.c_uint8), ('result_run', ct.c_uint16),
+                ('start_reset', ct.c_bool), ('start_ok', ct.c_bool), ('pin_page', ct.c_uint8), ('pin_sel', ct.c_uint8)]
 
 
 lib.app_view.restype, lib.app_view.argtypes = AppView, [ct.c_void_p, ct.c_uint32]
@@ -34,7 +44,7 @@ lib.app_drawing.restype, lib.app_drawing.argtypes = None, [ct.c_void_p]
 NOT_VERIFIED, WAITING, FRESH = range(3)
 
 NAV, NAV_BACK, SELECT, START, STOP = 1, 2, 4, 8, 16
-NOLINK, HOME, RUN, RESULT, FAULT = range(5)
+NOLINK, HOME, RUN, RESULT, FAULT, PINMAP = range(6)
 
 
 class AppBench:
@@ -46,7 +56,7 @@ class AppBench:
         self.link = PanelLink(epoch, self.run, self._w, clock=self.clock)
         self.panel = CPanelClient(iter(range(0x700, 0x800)).__next__)
         self.app = lib.app_host_new(self.panel._c)
-        self.parser = lib.pp_host_parser_new(0b1110, 50)
+        self.parser = lib.pp_host_parser_new(0b111110, 50)
         self.drop = lambda f: False
         self._cb = FRAME_FN(self._frame)
 
@@ -71,6 +81,7 @@ class AppBench:
             data, self.wire = bytes(self.wire), bytearray()
             lib.pp_parser_feed(self.parser, data, len(data), self.t, self._cb, None)
             lib.pp_client_tick(self.panel._c, self.t)
+            lib.app_host_parser_stats(self.app, self.parser)
             lib.app_update(self.app, self.t)
             if draw:
                 self.draw()
@@ -125,6 +136,154 @@ def ready():
     b.step(150)
     assert b.screen == HOME and b.panel.profile_count == 3
     return b
+
+
+@pytest.fixture
+def reset_bench():
+    b = AppBench(names=('T0', 'RESET DUT'))
+    b.run.h7 = False
+    b.drop = lambda f: f[0] == pp.START_EXTRA
+    b.step(150)
+    b.press(NAV)
+    b.draw()
+    assert b.screen == HOME and b.cursor == 1 and b.panel.extra is None
+    return b
+
+
+def test_reset_start_uses_the_advertised_index_without_h7(reset_bench):
+    b = reset_bench
+    b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid, reset_index=1)))
+    assert not lib.app_ready(b.app, b.t)
+    assert lib.app_start_allowed(b.app, 1, b.t)
+    assert b.press(START) == [] and b.msg == 'Screen changing: press again'   # Sol PDS-7: not drawn yet
+    b.draw()
+    assert lib.app_start_profile(b.app, b.t) == 1
+    cmd, = map(pp.decode, b.press(START))
+    assert (cmd.cmd, cmd.arg) == (pp.CMD_START, 1)
+
+
+def test_reset_start_requires_a_live_link(reset_bench):
+    b = reset_bench
+    b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid, reset_index=1)))
+    b.t += pp.NO_LINK_MS
+    b.draw()
+    assert b.panel.sid and b.screen == NOLINK
+    assert not lib.app_start_allowed(b.app, 1, b.t) and b.press(START) == []
+
+
+@pytest.mark.parametrize(('index', 'foreign'), [(None, False), (pp.PROFILE_NONE, False),
+                                                (0, False), (1, True)])
+def test_start_without_h7_requires_current_extra_naming_this_entry(reset_bench, index, foreign):
+    b = reset_bench
+    if index is not None:
+        b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid + foreign, reset_index=index)))
+    assert not lib.app_start_allowed(b.app, 1, b.t)
+    assert b.press(START) == [] and 'NOT READY' in b.msg
+
+
+def test_reset_start_requires_the_profile_name(reset_bench):
+    b = reset_bench
+    b.inject(pp.encode_profile(b.panel.sid, 0, 3, 'T0'))  # changed list, only name 0 received
+    b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid, reset_index=1)))
+    b.draw()
+    assert not lib.app_start_allowed(b.app, 1, b.t)
+    assert b.press(START) == [] and 'not complete' in b.msg
+
+
+@pytest.mark.parametrize('note_before_ack', [False, True])
+def test_reset_answer_uses_extra_note_even_if_cursor_moved(reset_bench, note_before_ack):
+    b = reset_bench
+    extra = pp.Extra(sid=b.panel.sid, reset_index=1)
+    b.inject(pp.encode_extra(extra))
+    b.draw()
+    b.run.start = lambda index: pp.RES_FAILED
+    b.press(START)
+    extra.check_text = 'DUT reset: no wire'
+    if note_before_ack:
+        b.press(NAV)
+        b.inject(pp.encode_extra(extra))
+        assert b.msg != extra.check_text
+    b.step(10)
+    if not note_before_ack:
+        assert b.msg == 'START: FAILED (effect unknown)'
+        b.press(NAV)
+        _feed(b, pp.encode_extra(extra))
+    assert b.msg == extra.check_text
+
+
+def test_run_check_is_not_a_reset_note(reset_bench):
+    b = reset_bench
+    b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid, reset_index=1, flags=pp.X_CHECK_VALID,
+                                      check_run=1, check_code=pp.CHK_RUNNING, check_text='checking')))
+    b.draw()
+    b.run.start = lambda index: pp.RES_BUSY
+    b.press(START)
+    b.step(10)
+    assert b.msg == 'START: BUSY'
+
+
+def test_an_earlier_reset_note_never_relabels_a_new_answer_pds8(reset_bench):
+    # Sol PDS-8: reset 1 done, reset 2 fails before its own EXTRA arrives: the old note stays out
+    b = reset_bench
+    extra = pp.Extra(sid=b.panel.sid, reset_index=1, check_text='DUT reset done')
+    b.inject(pp.encode_extra(extra))
+    b.draw()
+    b.run.start = lambda index: pp.RES_FAILED
+    b.press(START)
+    b.step(10)
+    assert b.msg == 'START: FAILED (effect unknown)'
+    extra.check_text = 'DUT reset: no wire'
+    _feed(b, pp.encode_extra(extra))
+    assert b.msg == 'DUT reset: no wire'
+
+
+def test_extra_naming_the_cursor_entry_changes_the_view_pds7(reset_bench):
+    # Sol PDS-7: the START rule of the entry under the cursor is part of what was drawn
+    b = reset_bench
+    before = b.view()
+    assert not before.start_reset and not before.start_ok
+    b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid, reset_index=1)))
+    after = b.view()
+    assert after.start_reset and after.start_ok
+    assert not lib.app_view_same(ct.byref(before), ct.byref(after))
+    assert b.press(START) == [] and b.msg == 'Screen changing: press again'
+
+
+def test_refused_reset_press_does_not_relabel_a_normal_start_answer():
+    b = ready()
+    b.inject(pp.encode_extra(pp.Extra(sid=b.panel.sid, reset_index=1, check_text='DUT reset done')))
+    b.press(START)
+    b.press(NAV)
+    b.draw()
+    assert b.press(START) == []
+    b.step(10)
+    assert b.msg == 'START: OK'
+
+
+def test_proto_mismatch_only_on_no_link_within_window_from_last_growth():
+    b = AppBench()
+    b.drop = lambda f: True
+    status = bytearray(pp.encode_status(pp.Status())[:-2])
+    status[1] = 6
+    foreign = seal(status)
+    assert not lib.app_proto_mismatch(b.app, b.t)
+    b.wire += foreign
+    b.step()
+    assert b.screen == NOLINK and lib.app_proto_mismatch(b.app, b.t)
+    b.step(40)
+    b.wire += foreign
+    b.step()
+    last = b.t
+    b.step(49)
+    assert lib.app_proto_mismatch(b.app, last + pp.NO_LINK_MS - 1)
+    assert not lib.app_proto_mismatch(b.app, last + pp.NO_LINK_MS)
+    b.step()
+    assert not lib.app_proto_mismatch(b.app, b.t)
+    b.drop = lambda f: False
+    b.step(100)
+    b.wire += foreign
+    b.step()
+    assert b.screen == HOME and not lib.app_proto_mismatch(b.app, b.t)
 
 
 def test_stop_right_after_start_before_any_status_reaches_the_run_codex_p1():
@@ -246,6 +405,10 @@ def test_buttons_do_nothing_on_run_and_no_link_except_stop(ev):
     b = AppBench()
     b.step(1)
     assert b.screen == NOLINK and b.press(ev) == []         # frames of the press itself (Q7)
+    if ev == NAV:                                       # NAV on NO LINK opens the PIN MAP (Liam 30/11)
+        assert b.screen == PINMAP
+        b.press(STOP)
+        assert b.screen == NOLINK
     b.step(150)
     b.press(START)
     b.step(30)
@@ -745,24 +908,24 @@ def _led_over(b, ms):
     return out
 
 
-def test_link_led_fast_blink_before_the_link_is_up():
+def test_link_led_blinks_before_the_link_is_up():
     b = AppBench()
     b.step(1)
     assert b.screen == NOLINK
     t0 = 1000
-    got = [lib.app_link_led(b.app, t0 + k) for k in (0, 99, 100, 199, 200)]
-    assert got == [True, True, False, False, True]                      # 100 ms on, 100 ms off
+    got = [lib.app_link_led(b.app, t0 + k) for k in (0, 499, 500, 999, 1000)]
+    assert got == [True, True, False, False, True]                      # 500 ms on, 500 ms off
 
 
-def test_link_led_slow_blink_while_the_link_is_up():
+def test_link_led_steady_while_the_link_is_up():
+    # Liam 29/11: "cho nó sáng đều khi có link, còn nó chớp khi mất link"
     b = ready()
     samples = _led_over(b, 2000)
     assert b.screen != NOLINK
-    assert all(on == ((t // 500) % 2 == 0) for t, on in samples)       # 500 ms on, 500 ms off
-    assert any(on for _, on in samples) and not all(on for _, on in samples)
+    assert all(on for _, on in samples)
 
 
-def test_link_led_goes_fast_when_the_link_is_lost_and_slow_when_back():
+def test_link_led_blinks_when_the_link_is_lost_and_steady_when_back():
     b = ready()
     b.drop = lambda f: True                                             # the Pi goes silent
     for _ in range(300):
@@ -770,17 +933,17 @@ def test_link_led_goes_fast_when_the_link_is_lost_and_slow_when_back():
         if b.screen == NOLINK:
             break
     assert b.screen == NOLINK
-    samples = _led_over(b, 400)
+    samples = _led_over(b, 1200)
     assert b.screen == NOLINK
-    assert all(on == ((t // 100) % 2 == 0) for t, on in samples)
+    assert all(on == ((t // 500) % 2 == 0) for t, on in samples)
+    assert any(on for _, on in samples) and not all(on for _, on in samples)
     b.drop = lambda f: False
     for _ in range(300):
         b.step(1)
         if b.screen != NOLINK:
             break
     assert b.screen != NOLINK
-    t = b.t
-    assert lib.app_link_led(b.app, t) == ((t // 500) % 2 == 0)
+    assert all(on for _, on in _led_over(b, 1000))
 
 
 def test_link_led_is_about_the_rpi5_not_the_h7():
@@ -789,4 +952,186 @@ def test_link_led_is_about_the_rpi5_not_the_h7():
     b.step(150)
     assert b.screen == HOME and not lib.app_ready(b.app, b.t)
     samples = _led_over(b, 1000)
-    assert all(on == ((t // 500) % 2 == 0) for t, on in samples)       # still the slow blink
+    assert all(on for _, on in samples)                                 # still steady: H7 not counted
+
+
+
+# ---- UPDATE PANEL (Liam 29/11, design 7) -------------------------------------------------
+
+def _to_update(b):
+    for _ in range(3):
+        b.press(NAV)
+        b.draw()
+    assert b.cursor == 3 and lib.app_is_update(b.app, 3) and lib.app_home_n(b.app) == 5
+
+
+def test_update_panel_then_pin_map_end_the_home_list_and_nav_wraps_through_them():
+    b = ready()
+    _to_update(b)
+    b.press(NAV)
+    assert b.cursor == 4 and lib.app_is_pinmap(b.app, 4)
+    b.press(NAV)
+    assert b.cursor == 0
+    b.press(NAV_BACK)
+    assert b.cursor == 4
+
+
+def test_start_on_update_panel_asks_for_ota_and_sends_nothing_to_the_pi():
+    b = ready()
+    b.run.h7 = False                            # local: needs neither the H7 nor a test list entry
+    b.step(10)
+    _to_update(b)
+    assert lib.app_start_allowed(b.app, 3, b.t) and not lib.app_ready(b.app, b.t)
+    assert b.press(SELECT) == [] and b.msg == 'UPDATE PANEL: press START'
+    assert not lib.app_host_ota_request(b.app)
+    assert b.press(START) == [] and b.msg == 'Panel update: starting WiFi'
+    assert lib.app_host_ota_request(b.app)
+
+
+SELECT_HOLD = 32   # APP_EV_SELECT_HOLD (Liam 29/11: "Mở từ NO LINK")
+
+
+def test_select_hold_on_no_link_asks_for_ota_without_the_pi():
+    b = AppBench()
+    b.drop = lambda f: True                     # no RPi5 at all
+    b.step(10)
+    assert b.screen == NOLINK
+    assert b.press(SELECT) == [] and not lib.app_host_ota_request(b.app)    # the press alone: nothing
+    assert b.press(SELECT_HOLD) == [] and lib.app_host_ota_request(b.app)
+    assert b.msg == 'Panel update: starting WiFi'
+
+
+def test_select_hold_does_nothing_outside_no_link():
+    b = ready()
+    assert b.screen == HOME
+    assert b.press(SELECT_HOLD) == [] and not lib.app_host_ota_request(b.app)
+
+
+def test_stop_wins_over_select_hold_on_no_link():
+    b = AppBench()
+    b.drop = lambda f: True
+    b.step(10)
+    b.press(STOP | SELECT_HOLD)
+    assert not lib.app_host_ota_request(b.app)
+
+
+def test_update_panel_press_waits_for_the_drawn_cursor():
+    b = ready()
+    for _ in range(3):
+        b.press(NAV)
+    assert b.cursor == 3
+    assert b.press(START) == [] and not lib.app_host_ota_request(b.app)
+    assert b.msg in ('Cursor moved: press again', 'Screen changing: press again')
+
+
+# ---- PIN MAP (Liam 30/11 at CODE_HOPHIL and CODE_PANEL) ---------------------------------
+
+def _drawn_press(b, ev):
+    out = b.press(ev)
+    b.draw()
+    return out
+
+
+def test_pin_map_is_the_last_home_entry_and_opens_locally():
+    b = ready()
+    b.run.h7 = False                                     # local: needs neither the H7 nor a test
+    b.step(10)
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    assert b.cursor == 4 and lib.app_is_pinmap(b.app, 4) and lib.app_start_allowed(b.app, 4, b.t)
+    assert _drawn_press(b, SELECT) == [] and b.screen == PINMAP     # nothing sent to the Pi
+    v = b.view()
+    assert (v.screen, v.pin_page, v.pin_sel) == (PINMAP, 0, 0)
+    out = b.press(STOP)                                  # P1: STOP still goes to the Pi, and closes
+    assert [f[8] for f in out] == [pp.CMD_STOP] and b.screen == HOME
+
+
+def test_start_on_pin_map_entry_opens_it_too():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    assert _drawn_press(b, START) == [] and b.screen == PINMAP and not lib.app_host_ota_request(b.app)
+
+
+def test_nav_on_no_link_opens_pin_map_without_the_pi():
+    b = AppBench()
+    b.drop = lambda f: True                              # no RPi5 at all
+    b.step(10)
+    assert b.screen == NOLINK
+    _drawn_press(b, NAV)
+    assert b.screen == PINMAP
+    assert _drawn_press(b, SELECT_HOLD) == [] and not lib.app_host_ota_request(b.app)   # no OTA from the map
+    b.press(STOP)
+    assert b.screen == NOLINK
+
+
+def test_link_led_still_blinks_under_pin_map_on_no_link():
+    b = AppBench()
+    b.drop = lambda f: True
+    b.step(10)
+    _drawn_press(b, NAV)
+    assert b.screen == PINMAP
+    states = {lib.app_link_led(b.app, t) for t in range(b.t, b.t + 1000, 100)}
+    assert states == {True, False}
+
+
+def test_overview_pair_choice_waits_for_the_drawn_cursor_then_pages_wrap():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    _drawn_press(b, SELECT)
+    b.press(NAV)                                         # pair 1, not drawn yet
+    b.press(SELECT)
+    assert b.view().pin_page == 0 and b.msg == 'Cursor moved: press again'
+    b.draw()
+    _drawn_press(b, SELECT)
+    assert b.view().pin_page == 2                        # bars 2 + 4
+    _drawn_press(b, NAV)
+    assert b.view().pin_page == 3                        # bars 3 + 6
+    _drawn_press(b, NAV)
+    assert b.view().pin_page == 1                        # wraps to bars 1 + 5
+    _drawn_press(b, NAV_BACK)
+    assert b.view().pin_page == 3
+    _drawn_press(b, SELECT)                              # back to the overview, on that pair
+    v = b.view()
+    assert (v.pin_page, v.pin_sel) == (0, 2)
+    _drawn_press(b, NAV_BACK)
+    assert b.view().pin_sel == 1
+
+
+def test_page_change_not_drawn_takes_no_other_button():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    _drawn_press(b, SELECT)
+    _drawn_press(b, SELECT)                              # open pair 0 (drawn)
+    b.press(NAV)                                         # page 2, not drawn
+    b.press(NAV)
+    assert b.view().pin_page == 2 and b.msg == 'Screen changing: press again'
+
+
+def test_a_run_of_the_pi_closes_the_pin_map():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    _drawn_press(b, SELECT)
+    assert b.screen == PINMAP
+    assert b.run.start(0) == pp.RES_OK                   # e.g. START from the web page
+    b.step(80)
+    assert b.screen in (RUN, RESULT) and not b.view().pin_page
+    b.step(300)
+    assert b.screen == RESULT
+    _drawn_press(b, NAV)                                 # close the RESULT
+    b.step(2)
+    assert b.screen == HOME                              # the map stays closed after the run
+
+
+def test_cursor_on_a_local_entry_stays_on_it_when_the_list_changes():
+    b = ready()
+    for _ in range(4):
+        _drawn_press(b, NAV)
+    assert lib.app_is_pinmap(b.app, b.cursor)
+    f = pp.encode_profile(b.panel.sid, 0, 1, 'X')       # same session, list of one
+    lib.pp_client_on_frame(b.panel._c, f, len(f), b.t)
+    lib.app_update(b.app, b.t)
+    assert b.panel.profile_count == 1 and b.cursor == 2 and lib.app_is_pinmap(b.app, 2)

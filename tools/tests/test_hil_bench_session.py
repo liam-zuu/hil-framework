@@ -595,6 +595,25 @@ def test_s06_plan_parses_and_refuses():
     assert hb.plan_s06([], plan) == {}
 
 
+def test_s06_no_auto_end_tag_for_the_t9_panel_run():
+    """S06 T9 (Q6, CODE 04/12): the T2 run with the panel is started by hil_bench_session; the Pi ends it with STOP at
+    t_rx(#run_start) + the seconds: s06_logger --no-auto-end. Tags in any order, each once."""
+    plan = _plan('t9=--load-schedule s.csv --steps 620000')
+    for spec in ('t9=heavy,610,no-auto-end', 't9=heavy,610,logger-first,no-auto-end',
+                 't9=heavy,610,no-auto-end,logger-first'):
+        got = hb.plan_s06([spec], plan)['t9']
+        assert got['no_auto_end'] is True and got['logger_first'] == ('logger-first' in spec)
+    assert 'no_auto_end' not in hb.plan_s06(['t9=heavy,610'], plan)['t9']      # other runs: session.json as before
+    for spec in ('t9=heavy,610,no-auto-end,no-auto-end', 't9=heavy,610,auto-end', 't9=heavy,610,'):
+        with pytest.raises(ValueError):
+            hb.plan_s06([spec], plan)
+    s = hb.plan_s06(['t9=heavy,610,no-auto-end'], plan)['t9']
+    c = hb.s06_run_cmd('~/r', 't9', '--load-schedule s.csv --steps 620000', s, '10.0.0.2')
+    assert '--profile heavy --duration 610 --no-auto-end --out ~/r/t9_esp' in c
+    s = hb.plan_s06(['t9=heavy,610'], plan)['t9']
+    assert '--no-auto-end' not in hb.s06_run_cmd('~/r', 't9', '--steps 620000', s, '10.0.0.2')
+
+
 def test_s06_run_cmd_order_and_logger():
     s = dict(profile='heavy', duration=60, logger_first=False)
     c = hb.s06_run_cmd('~/r', 't2', '--steps 70000', s, '192.168.1.181')
@@ -1199,6 +1218,75 @@ def test_no_port_boot_resets_by_gpio27_and_opens_no_esp32_port(tmp_path, monkeyp
     assert opened == ['COM3', 'COM3'] and 'reset_panel(gpio=27, low_s=0.2)' in cmds[0] and 'wait $P' in cmds[0]
 
 
+def test_r3_1_h7_port_none_t2p_session_is_what_t9_reads(tmp_path, monkeypatch):
+    # S6T9-R3-1: the T2 panel run after the ST-Link is unplugged still goes through bench(), and the files it
+    # leaves are the files the T9 scorer ties together.
+    import hashlib
+    import json
+    import shlex
+
+    opened = []
+
+    class Ports(_FakeSerial):
+        def __init__(self, port, path):
+            opened.append(port)
+            super().__init__(port, path)
+
+    pi = '/home/liam-zuu/s06_x/T2p'
+    args = (f'--load-schedule /home/liam-zuu/s06_x/S06_load.csv --step-log {pi}/steps.csv --steps 625000 '
+            '--enc-ripple off')
+    reply = lambda c: (0, '## HEAD\nabc') if 'git' in c else (0, 'logger_exit=0')  # noqa: E731
+    a, calls, _ = _bench_env(monkeypatch, tmp_path, reply, out='T2p', pi_dir=pi, host='liam-zuu@pi',
+                             h7_port='none', esp_port='none', esp32_ip='192.168.1.181', expect_esp32='4b63f13',
+                             expect_h7='5ccbd4a', no_logger=False, run=[f'T2p={args}'],
+                             s06=['T2p=heavy,610,no-auto-end'], s06_serial='/dev/ttyX', gain_query=False)
+    monkeypatch.setattr(hb, 'SerialLog', Ports)
+    monkeypatch.setattr(hb, 'scp', lambda *x, **k: 0)
+    hb.bench(a)
+
+    assert opened == []
+    run_cmds = [c for c in calls if 'run_hil.py' in c and 's06_logger.py' in c]
+    assert len(run_cmds) == 1
+    run = run_cmds[0]
+    assert '--no-auto-end' in run and '--serial /dev/ttyX' in run
+    s = json.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
+    assert s['h7_port'] is None
+    assert s['h7_check'].startswith('H7 kiểm trước lượt') and '5ccbd4a' in s['h7_check']
+    assert 'h7_fw' not in s and s['h7_fw_all'] == []
+    assert not [p for p in os.listdir(a.out) if p.startswith('h7_') and p.endswith('.txt')]
+
+    import s06_t9_check as t9
+    argv = ['run_hil.py', *shlex.split(run.split('python3 run_hil.py ', 1)[1].split(' & H=$!', 1)[0])]
+    cap_dir = os.path.join(a.out, 'pi', 'T2p_esp')
+    os.makedirs(cap_dir, exist_ok=True)
+    steps_csv = os.path.join(a.out, 'pi', 'steps.csv')
+    csv_bytes = b'step,t_sched_us,t_start_us,t_done_us,t_end_us,miss\n0,1000,1001,1100,1101,0\n'
+    with open(steps_csv, 'wb') as f:
+        f.write(csv_bytes)
+    with open(steps_csv + '.json', 'w', encoding='utf-8') as f:
+        json.dump(dict(argv=argv, csv_sha256=hashlib.sha256(csv_bytes).hexdigest()), f)
+    t9.check_step_identity(str(steps_csv), str(cap_dir))
+
+
+def test_h7_port_default_still_opens_com_and_checks_fw(tmp_path, monkeypatch):
+    import json
+    opened = []
+
+    class Ports(_FakeSerial):
+        def __init__(self, port, path):
+            opened.append(port)
+            super().__init__(port, path)
+
+    a, _, _ = _bench_env(monkeypatch, tmp_path, run=['x=--test A-L1'], expect_h7='45ec4cd')
+    monkeypatch.setattr(hb, 'SerialLog', Ports)
+    _FakeSerial.lines = {'COM3': [(50.0, H7_FW)]}
+    hb.bench(a)
+    assert opened[0] == 'COM3'
+    s = json.load(open(os.path.join(a.out, 'session.json'), encoding='utf-8'))
+    assert 'h7_port' not in s and 'h7_check' not in s
+    assert s['h7_fw'] == [dict(sha='45ec4cd0aaaa', dirty=0, env='Debug')]
+
+
 def test_no_port_session_judged_again_from_the_wifi_log(tmp_path, monkeypatch):
     import json as _j
     out = tmp_path / 'o'
@@ -1237,3 +1325,56 @@ def test_s6k08_logger_first_reaches_the_decoder_and_esp32_check(tmp_path, monkey
     seen.clear()
     hb.analyze_run(str(out), 't5', s06=True, check_sub='check2')
     assert seen['dec'] == {} and '--logger-first' not in seen['argv']
+
+
+# ── S6T8-15: tag imu-loss của --s06 (lượt T8 mất IMU: thông lượng IMU liên tục chỉ báo, không chấm) ──
+
+def test_s6t8_15_plan_s06_imu_loss_tag():
+    plan = _plan('t8=--steps 40000')
+    got = hb.plan_s06(['t8=heavy,30,logger-first,imu-loss'], plan)['t8']
+    assert got['imu_loss'] is True and got['logger_first'] is True
+    assert 'imu_loss' not in hb.plan_s06(['t8=heavy,30'], plan)['t8']        # other runs: session.json as before
+    for spec in ('t8=heavy,30,imu-los', 't8=heavy,30,imu-loss,imu-loss', 't8=heavy,30,'):
+        with pytest.raises(ValueError):
+            hb.plan_s06([spec], plan)
+
+
+def test_s6t8_15_imu_loss_reaches_esp32_check(tmp_path, monkeypatch):
+    # S6T8-15: a --s06 TÊN=…,imu-loss run passes --imu-loss to s06_esp32_check; without the tag, no flag
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'pi' / 't8_esp').mkdir(parents=True)
+    (out / 'pi' / 't8_esp' / 'esp32_events.txt').write_text('')
+    t, mosi, miso = frames(n=10)
+    np.savez(out / 'frames' / 't8_frames.npz', t_send_ns=t, mosi=mosi, miso=miso)
+    seen = {}
+    monkeypatch.setattr(hb.dec, 'decode', lambda *x, **kw: dict(frames=dict(frames=10, miso_crc_bad=0,
+                                                                          empty_in_run=0, unanswered=0)))
+    monkeypatch.setattr(hb.dec, 'problems', lambda res: [])
+    monkeypatch.setattr(hb.dec, 'conditions', lambda res: [])
+    monkeypatch.setattr(hb, 'tracking', lambda *x: {})
+    import s06_esp32_check as sec
+    monkeypatch.setattr(sec, 'main', lambda argv: seen.setdefault('argv', argv) and 0)
+    assert hb.analyze_run(str(out), 't8', s06=True, imu_loss=True)['clean']
+    assert '--imu-loss' in seen['argv']
+    seen.clear()
+    hb.analyze_run(str(out), 't8', s06=True, check_sub='check2')
+    assert '--imu-loss' not in seen['argv']
+
+
+def test_s6t8_15_analyze_only_forwards_imu_loss(tmp_path, monkeypatch):
+    # S6T8-15: --analyze-only reads imu_loss from the s06 record of session.json, as logger_first
+    import json as _j
+    out = tmp_path / 'o'
+    (out / 'frames').mkdir(parents=True)
+    (out / 'frames' / 't8_frames.npz').write_bytes(b'')
+    (out / 'frames' / 'k1_frames.npz').write_bytes(b'')
+    (out / 'session.json').write_text(_j.dumps(dict(runs=[dict(name='t8', s06=dict(profile='heavy',
+                                                                                 imu_loss=True)),
+                                                        dict(name='k1')])), encoding='utf-8')
+    seen = {}
+    monkeypatch.setattr(hb, 'analyze_run', lambda o, n, *x, **kw: seen.update({n: kw}) or
+                        dict(name=n, clean=True, why=[]))
+    monkeypatch.setattr(hb, 'summary_line', lambda r: r['name'])
+    hb.analyze_only(SimpleNamespace(out=str(out)))
+    assert seen['t8']['imu_loss'] is True and 'imu_loss' not in seen['k1']

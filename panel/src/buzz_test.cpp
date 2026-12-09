@@ -70,10 +70,10 @@ void setup()
     Serial0.begin(115200);                      /* "UART" USB-C port: keyboard (Liam 05/11) */
     buttons_begin();
     xTaskCreatePinnedToCore(tool_task, "buzz_tool", 3072, nullptr, 3, nullptr, 0);
-    pinMode(PIN_TFT_BL, OUTPUT);
-    digitalWrite(PIN_TFT_BL, HIGH);
+    pinMode(PIN_GPIO7_UNUSED, OUTPUT);         /* not wired; held LOW (pins.h) */
+    digitalWrite(PIN_GPIO7_UNUSED, LOW);
     g_tft.init();
-    g_tft.setRotation(1);                       /* landscape 480x320 */
+    g_tft.setRotation(3);                       /* landscape 480x320, turned 180 deg (Liam 29/11: screen upside down as mounted) */
     g_tft.fillScreen(TFT_BLACK);
     g_tft.setTextColor(TFT_WHITE, TFT_BLACK);
     g_tft.setTextDatum(TC_DATUM);

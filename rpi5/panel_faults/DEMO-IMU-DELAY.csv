@@ -1,0 +1,6 @@
+# hil-fault-schedule v1
+# Panel demo (CODE_PANEL 30/11). Level d_ms=100 as FAULT_C7/2026-11-14_run01 imu_delay100 (fwsim, A-W1, 3000-5000).
+# Window 4-9 s of RUN like DEMO-GYRO, so the flag shows long enough on the panel.
+# fwsim 30/11 (AGV 1882010, O1-F05, seed 0, max off the baseline path): PID 76 mm, LADRC 75 mm; run complete.
+id,fault,target,start_ms,end_ms,params
+DEMO-IMU-DELAY,imu_delay,imu,4000,9000,d_ms=100
