@@ -266,8 +266,27 @@ def pi_period(t_send_ns, k_first, k_last, period_us):
     return out
 
 
+def perp_window(frames, a, period, k_lo, k_hi):
+    """S07 v5 P2 section 2 (iii): e_perp of the evaluator frames split at plant step k_lo (the first fault step) and
+    taken up to plant step k_hi (exclusive, the end of RUN). Frame time t is (k - a) x period (score), so the frame's
+    plant step is a + t / period. Times are in ms from step k_lo. rows_cover_end: the evaluator rows reach step
+    k_hi - 1; a completed run closes at its t_end (>= T_cmd), rows_end_gap_ms is the part of [k_lo, k_hi) after it."""
+    k = a + np.asarray(frames['t'], dtype=float) / period
+    e = np.asarray(frames['e_perp'], dtype=float)
+    eps = 1e-6
+    before, after = k < k_lo - eps, (k >= k_lo - eps) & (k < k_hi - eps)
+    over = np.flatnonzero(after & (e > o1_gate.D))
+    return dict(k_lo=int(k_lo), k_hi=int(k_hi), d_m=o1_gate.D,
+                pre_max_m=float(e[before].max()) if before.any() else None,
+                post_max_m=float(e[after].max()) if after.any() else None,
+                first_over_d_ms=float((k[over[0]] - k_lo) * period * 1e3) if len(over) else None,
+                crossing='vượt' if len(over) else ('không vượt' if after.any() else 'không có frame'),
+                n_after=int(after.sum()), rows_cover_end=bool(len(k) and k[-1] >= k_hi - 1 - eps),
+                rows_end_gap_ms=float(max(0.0, (k_hi - 1 - k[-1]) * period * 1e3)) if len(k) else None)
+
+
 def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=False, gate_file=None, stage='',
-          campaign='', gate_file_fake=False, truth_lag_ms=None):
+          campaign='', gate_file_fake=False, truth_lag_ms=None, perp_steps=None):
     if task not in FIG8 and task not in FINAL_SET:
         raise ValueError(f'task {task!r}: one of {tuple(FIG8) + FINAL_SET}')
     if task in FINAL_SET and not allow_final_set:
@@ -346,6 +365,8 @@ def score(path, task, allow_final_set=False, esp_log=None, allow_pre_b81_15=Fals
     out['gate_v3'] = o1_gate.gate(frames, out['completed'], v_cmd_max=v_max, wz_cmd_max=wz_max, u_t=u_t,
                                   decide=decide, status=out.get('status', ''), note=note, **extra)
     add_b81_3(out['gate_v3'], out, period)                               # B81-3 (module docstring)
+    if perp_steps is not None:                                           # S07 P2 (perp_window)
+        out['e_perp_window'] = perp_window(frames, a, period, *perp_steps)
     if gf is not None:
         out['gate_v3'] = gate_c8.apply_so_do(out['gate_v3'], gf.run_so_do(task, 'HIL', stage, campaign), task,
                                              gf.sha256)
