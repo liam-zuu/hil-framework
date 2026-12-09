@@ -1,0 +1,484 @@
+"""tools/s06_t12_check.py (S06 T12, iBUS of the H7) on synthetic Logic 2 raw CSV files and synthetic
+hil_bench_session folders: good captures pass, and each fault the spec row names (bad frame, P over 8 ms,
+iBUS restarted inside the run, motor off-on inside a long run, motor off early, EN not falling, too late or
+coming back, iBUS not stopping) is found; missing evidence gives code 3. Tests named t12c<n> are the counter-
+examples of Codex Sol round 1 (03_CODE/docs/review/2026-11-17_Tham_dinh_S06_T12_vong1.md)."""
+import base64
+import csv
+import datetime
+import json
+import os
+import shutil
+import sys
+
+import numpy as np
+import pytest
+
+HERE = os.path.dirname(__file__)
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
+sys.path[:0] = [HERE, os.path.join(ROOT, 'tools'), os.path.join(ROOT, 'rpi5')]
+import s06_t12_check as t12  # noqa: E402
+
+BIT = 1.0 / 115200
+
+
+def frame(swa=2000, swc=1000, mid=1500, bad_sum=False):
+    ch = [mid] * 14
+    ch[4], ch[6] = swc, swa
+    b = [0x20, 0x40]
+    for c in ch:
+        b += [c & 0xFF, c >> 8]
+    s = (0xFFFF - sum(b)) & 0xFFFF
+    if bad_sum:
+        s ^= 1
+    return b + [s & 0xFF, s >> 8]
+
+
+def uart_edges(t0, data, bad_stop_at=None, pause_after=None, pause=0.0):
+    """(time, level) changes of 8N1 bytes sent back to back from t0; optional idle pause after byte index."""
+    ev, t = [], t0
+    for k, byte in enumerate(data):
+        bits = [0] + [(byte >> i) & 1 for i in range(8)] + [0 if k == bad_stop_at else 1]
+        for i, lv in enumerate(bits):
+            ev.append((t + i * BIT, lv))
+        if k == bad_stop_at:                 # back to idle for one bit, so the next start bit has an edge
+            ev.append((t + 10 * BIT, 1))
+            t += BIT
+        t += 10 * BIT
+        if k == pause_after:
+            t += pause
+    return ev
+
+
+def write_la(path, channels, t_end, t_start=-1e-6):
+    """channels: {name: [(t, level)]}; every channel starts at 1 (an event at t_start sets another start)."""
+    names = list(channels)
+    events = sorted({round(t, 9) for evs in channels.values() for t, _ in evs if t >= t_start}
+                    | {round(t_start, 9), round(t_end, 9)})
+    state = {n: 1 for n in names}
+    idx = {n: 0 for n in names}
+    ev = {n: sorted(channels[n]) for n in names}
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['Time [s]'] + names)
+        for t in events:
+            for n in names:
+                while idx[n] < len(ev[n]) and round(ev[n][idx[n]][0], 9) <= t:
+                    state[n] = ev[n][idx[n]][1]
+                    idx[n] += 1
+            w.writerow([f'{t:.9f}'] + [state[n] for n in names])
+
+
+def ibus_stream(t0, t1, period=0.007, frames=None, gap_at=None, edges=None):
+    ev, t, k = [], t0, 0
+    while t < t1:
+        if gap_at is not None and abs(t - gap_at) < period / 2:
+            t += 0.012                       # one long gap: P = 12 ms
+        fr = frames(k) if frames else frame()
+        ev += (edges(k, t, fr) if edges else uart_edges(t, fr))
+        t += period
+        k += 1
+    return ev
+
+
+@pytest.fixture(autouse=True)
+def short_limits(monkeypatch):
+    """Smaller sizes so the synthetic captures stay small: 100 frames for (a), 5 s of wire for (b)."""
+    monkeypatch.setattr(t12, 'MIN_FRAMES_A', 100)
+    monkeypatch.setattr(t12, 'MIN_WIRE_S', 5.0)
+
+
+def test_spec_numbers():
+    src = open(os.path.join(ROOT, 'tools', 's06_t12_check.py'), encoding='utf-8').read()
+    for line in ('P_MAX_LIMIT_MS = 8.0', 'T_STOP_LIMIT_MS = 100.0', 'MIN_FRAMES_A = 1000', 'MIN_WIRE_S = 60.0',
+                 'MIN_LONG_S = 30 * 60.0', 'REPS_D = 5'):
+        assert line in src
+
+
+def run_part(tmp_path, argv, out='out'):
+    o = tmp_path / out
+    code = t12.main(argv + ['--out', str(o)])
+    return code, (json.load(open(o / f'T12_{argv[0]}_summary.json', encoding='utf-8')) if code != 2 else None)
+
+
+A = ['--ch-ibus', 'Channel 0', '--swa-expect', '2000']
+
+
+# ── a ──
+def test_a_good_frames_pass(tmp_path, capsys):
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.001, 0.9)}, 1.0)
+    code, s = run_part(tmp_path, ['a', '--la', str(p)] + A)
+    assert code == 0, s
+    assert s['frames'] >= 100 and s['bad_frames'] == 0 and s['edge_frames_dropped'] == 0
+    assert 6.9 < s['p_max_ms'] < 7.1
+    assert capsys.readouterr().out.strip().endswith('#ket_qua,ma=0')
+
+
+@pytest.mark.parametrize('kind', ['sum', 'swc', 'swa', 'mid', 'stop', 'short'])
+def test_a_bad_frame_found(tmp_path, kind):
+    def fr(k):
+        if k != 60:
+            return frame()
+        return dict(sum=frame(bad_sum=True), swc=frame(swc=1500), swa=frame(swa=1000), mid=frame(mid=1499),
+                    short=frame()[:31], stop=frame())[kind]
+    ev = ibus_stream(0.001, 0.9, frames=fr)
+    if kind == 'stop':                       # stop bit of byte 5 of frame 60 at 0
+        t_fr = 0.001 + 60 * 0.007
+        ev = [e for e in ev if not (t_fr <= e[0] < t_fr + 32 * 10 * BIT)] + uart_edges(t_fr, frame(), bad_stop_at=5)
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ev}, 1.0)
+    code, s = run_part(tmp_path, ['a', '--la', str(p)] + A)
+    assert code == 1, s
+    assert s['bad_frames'] >= 1
+
+
+def test_a_short_glitch_is_not_a_byte(tmp_path):
+    """A 1 µs low spike in the gap between two frames (shorter than half a bit) is not a start bit."""
+    t_g = 0.001 + 30 * 0.007 + 0.005
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.001, 0.9) + [(t_g, 0), (t_g + 1e-6, 1)]}, 1.0)
+    code, s = run_part(tmp_path, ['a', '--la', str(p)] + A)
+    assert code == 0 and s['bad_frames'] == 0, s
+
+
+def test_t12c1_bad_whole_edge_frames_are_scored(tmp_path):
+    """First and last frames are whole (well inside the file) but wrong: they count (old code dropped them)."""
+    def fr(k):
+        return frame(bad_sum=True) if k in (0, 127) else frame()
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.010, 0.9, frames=fr)}, 0.95)
+    code, s = run_part(tmp_path, ['a', '--la', str(p)] + A)
+    assert code == 1 and s['bad_frames'] == 2 and s['edge_frames_dropped'] == 0, s
+
+
+def test_t12c1_cut_edge_frames_dropped(tmp_path):
+    """A capture that starts inside a frame and ends inside one: the two cut frames are not counted as bad."""
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.001, 0.9)}, 0.001 + 127 * 0.007 + 0.0015, t_start=0.0025)
+    code, s = run_part(tmp_path, ['a', '--la', str(p)] + A)
+    assert code == 0 and s['edge_frames_dropped'] == 2, s
+
+
+def test_t12c2_byte_pause_inside_frame(tmp_path):
+    """16 bytes, a 3 ms pause (late tick), then the other 16: one good frame, not two bad halves."""
+    def e(k, t, fr):
+        return uart_edges(t, fr, pause_after=15 if k == 40 else None, pause=0.003)
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.001, 0.9, period=0.0075, edges=e)}, 1.0)
+    code, s = run_part(tmp_path, ['a', '--la', str(p)] + A)
+    assert code == 0 and s['bad_frames'] == 0 and s['byte_gap_max_ms'] > 2.9, s
+
+
+def test_a_few_frames_or_no_swa_is_code3(tmp_path):
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.001, 0.3)}, 0.4)
+    assert run_part(tmp_path, ['a', '--la', str(p)] + A)[0] == 3
+    p2 = tmp_path / 'a2.csv'
+    write_la(p2, {'Channel 0': ibus_stream(0.001, 0.9)}, 1.0)
+    assert run_part(tmp_path, ['a', '--la', str(p2), '--ch-ibus', 'Channel 0'], out='o2')[0] == 3
+
+
+def test_a_input_errors(tmp_path):
+    p = tmp_path / 'a.csv'
+    write_la(p, {'Channel 0': ibus_stream(0.001, 0.5)}, 0.6)
+    assert t12.main(['a', '--la', str(p), '--ch-ibus', 'Channel 3', '--out', str(tmp_path / 'o')]) == 2
+    bad = tmp_path / 'bad.csv'
+    bad.write_text('Time,Channel 0\n0,1\n1,1\n')
+    assert t12.main(['a', '--la', str(bad), '--ch-ibus', 'Channel 0', '--out', str(tmp_path / 'o')]) == 2
+    nan = tmp_path / 'nan.csv'                                  # T12C-18
+    nan.write_text('Time [s],Channel 0\n0,1\n0.5,1\nnan,1\n')
+    assert t12.main(['a', '--la', str(nan), '--ch-ibus', 'Channel 0', '--out', str(tmp_path / 'o')]) == 2
+
+
+def test_t12c16_rounding():
+    assert t12.p_stats([0.1, 0.108])[1] == 8.0                 # 8.000000000002672 before rounding
+    assert t12.us_round((34.89136 - 34.79136) * 1e3) == 100.0
+
+
+# ── session folder for b, c ──
+T0 = datetime.datetime(2026, 11, 20, 23, 50, 0).timestamp()      # the long run crosses midnight
+BASE_NS = 5_000_000_000_000                                      # Pi monotonic clock of the frame log
+
+
+def hhmmss(t):
+    return datetime.datetime.fromtimestamp(t).strftime('%H:%M:%S.%f')[:-3]
+
+
+def make_session(d, name, dur_s, h7_windows=(), esp_lines=(), motor=((0, 0), (1, 1), (2, 1), (3, 0)),
+                 run_ends=None, env='ladrc', swa_segments=None, profile=None, holes=0, t0=T0, extra_files=True):
+    """run_ends: [(last_data_seq, seconds after the frame log start the Pi got it)]; default one, 30 ms after the
+    last SWA-on frame."""
+    sd = d / 'sess'
+    (sd / 'frames').mkdir(parents=True)
+    (sd / 'pi').mkdir()
+    t1 = t0 + dur_s + 2
+    rec = dict(name=name, t0=t0, t1=t1, esp32_fw=[dict(sha='5bde4c5', dirty=0, env=env)])
+    if profile:
+        rec['s06'] = dict(profile=profile, duration=dur_s)
+    json.dump(dict(runs=[rec]), open(sd / 'session.json', 'w'))
+    with open(sd / 'h7_COM3.txt', 'w') as f:
+        for t, s in h7_windows:
+            f.write(f'{hhmmss(t)} > {s}\n')
+    with open(sd / 'esp32_COM5.txt', 'w') as f:
+        for t, s in esp_lines:
+            f.write(f'{hhmmss(t)} > {s}\n')
+    n = int((dur_s + 2) * 10)                 # 10 Hz is enough: the tool reads the SWA bit and the frame times
+    t_ns = BASE_NS + (np.arange(n) * 100_000_000).astype(np.int64)
+    mosi = np.zeros((n, 48), dtype=np.uint8)
+    segs = swa_segments or [(1.0, 1.0 + dur_s)]
+    for a, b in segs:
+        mosi[(t_ns >= BASE_NS + a * 1e9) & (t_ns <= BASE_NS + b * 1e9), 20] |= 1 << 3
+    np.savez(sd / 'frames' / f'{name}_frames.npz', t_send_ns=t_ns, mosi=mosi, miso=np.zeros((n, 48), np.uint8))
+    if not extra_files:
+        return sd
+    with open(sd / 'pi' / f'{name}.csv', 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['log_seq', 'timestamp_us', 'motor_on'])
+        for seq, m in motor:
+            w.writerow([seq, seq * 10_000, m])
+    ends = run_ends if run_ends is not None else [(500, segs[-1][1] + 0.03)]
+    with open(sd / 'pi' / f'{name}.csv.raw.jsonl', 'w') as f:
+        for L, ts in ends:
+            for c in range(3):
+                line = f'#run_end,seq={L + c + 1},last_data_seq={L},log_qdrop=0,log_send_err=0\n'
+                f.write(json.dumps(dict(t_mono_ns=int(BASE_NS + ts * 1e9) + c * 1000,
+                                        b64=base64.b64encode(line.encode()).decode())) + '\n')
+    json.dump(dict(status='closed', segments=[dict(seq_holes=holes, consistent=True,
+                                                   run_end_groups=[dict(last_data_seq=L) for L, _ in ends])]),
+              open(sd / 'pi' / f'{name}.csv.summary.json', 'w'))
+    return sd
+
+
+def ibus_line(win, frames, pmax, en, total, on=1):
+    p = f'7.01..{pmax:.2f}' if frames else '0.00..0.00'
+    return (f'IBUS: win={win} on={on if frames else 0} frames={frames} P={p} ms n={frames} '
+            f'late=0 tgap=150 us en={en} total={total} swa={frames}/{frames} chg=0 now=1')
+
+
+def h7_lines(n_win, pmax=7.09, en_at=(1,), skip=None, pre_frames=0, post_empty=True, t0=T0):
+    """Window lines: one before t0 (empty unless pre_frames), n_win busy windows, then an empty one after t1."""
+    out, total, w = [], 5000, 10
+    total += pre_frames
+    out.append((t0 - 3, ibus_line(w, pre_frames, 7.09, 0, total)))
+    for k in range(1, n_win + 1):
+        total += 1418
+        if skip != k:
+            out.append((t0 + 10 * k - 3, ibus_line(w + k, 1418, pmax if k == 3 else 7.09, int(k in en_at), total)))
+    if post_empty:
+        out.append((t0 + 10 * (n_win + 1) - 3, ibus_line(w + n_win + 1, 0, 0, 0, total)))
+    return out
+
+
+B_DUR = 60
+
+
+@pytest.fixture
+def wire(tmp_path):
+    la = tmp_path / 'w.csv'
+    write_la(la, {'Channel 0': ibus_stream(0.001, 6.0)}, 6.0)
+    return la
+
+
+@pytest.mark.parametrize('case,kw,want', [
+    ('ok', {}, 0), ('pmax', dict(pmax=8.2), 1), ('restart', dict(en_at=(1, 4)), 1), ('gap', dict(skip=4), 3),
+    ('t12c4_pre_busy', dict(pre_frames=200), 3), ('t12c4_no_post', dict(post_empty=False), 3)])
+def test_b_h7(tmp_path, wire, case, kw, want):
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=h7_lines(6, **kw), profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(wire), '--ch-ibus', 'Channel 0',
+                                  '--session', str(sd)])
+    assert code == want, (case, s)
+
+
+def test_b_no_la_or_not_heavy_is_code3(tmp_path, wire):
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
+    assert run_part(tmp_path, ['b', '--run', 'T2H', '--session', str(sd)])[0] == 3
+    d2 = tmp_path / 'light'
+    d2.mkdir()
+    sd2 = make_session(d2, 'T2H', B_DUR, h7_windows=h7_lines(6), profile='t3')     # T12C-21
+    assert run_part(d2, ['b', '--run', 'T2H', '--la', str(wire), '--ch-ibus', 'Channel 0', '--session', str(sd2)])[0] == 3
+
+
+def test_b_wire_gap_fails(tmp_path):
+    la = tmp_path / 'w.csv'
+    write_la(la, {'Channel 0': ibus_stream(0.001, 6.0, gap_at=3.0)}, 6.0)
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(la), '--ch-ibus', 'Channel 0', '--session', str(sd)])
+    assert code == 1 and s['wire']['p_max_ms'] > 8, s
+
+
+def test_t12c4_post_window_busy_is_code3(tmp_path, wire):
+    """The window printed after t1 still has frames (no empty window after the run): code 3, even though the
+    windows are continuous and every P is in range."""
+    lines = h7_lines(6)
+    t_post, _ = lines[-1]
+    lines[-1] = (t_post, ibus_line(17, 1418, 7.09, 0, 5000 + 7 * 1418))
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=lines, profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(wire), '--ch-ibus', 'Channel 0',
+                                  '--session', str(sd)])
+    assert code == 3 and s['h7']['post_empty'] is False, s
+
+
+def test_t12c15_wire_capture_length_at_the_limit(tmp_path):
+    """The capture is exactly 5 s (limit patched to 5 s): passes; 4.9 s: code 3."""
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
+    for end, want in ((5.0, 0), (4.9, 3)):
+        la = tmp_path / f'w{end}.csv'
+        write_la(la, {'Channel 0': ibus_stream(0.0, end - 0.004)}, end, t_start=0.0)
+        code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(la), '--ch-ibus', 'Channel 0',
+                                      '--session', str(sd)], out=f'o{end}')
+        assert code == want, (end, s)
+
+
+def test_t12c6_session_before_midnight_run_after(tmp_path, wire):
+    """The log starts on day D at 23:50, the run starts on D+1 at 00:10."""
+    t0 = datetime.datetime(2026, 11, 21, 0, 10, 0).timestamp()
+    early = [(T0, 'boot line')]
+    sd = make_session(tmp_path, 'T2H', B_DUR, h7_windows=early + h7_lines(6, t0=t0), profile='heavy', t0=t0)
+    code, s = run_part(tmp_path, ['b', '--run', 'T2H', '--la', str(wire), '--ch-ibus', 'Channel 0', '--session', str(sd)])
+    assert code == 0 and s['h7']['windows'] == 7, s
+
+
+# ── c ──
+C_DUR = 1800 + 5
+ESP_OK = [(T0 + 1, 'I (1) MOTOR: Motor enabled'), (T0 + C_DUR + 1.5, 'I (2) MOTOR: Motor disabled')]
+
+
+@pytest.mark.parametrize('case,want', [
+    ('ok', 0), ('udp_pair', 1), ('serial_pair', 1), ('t12c7_early_half_second', 1), ('t12c7_run_end_mid', 1),
+    ('short', 3), ('s06_load', 3), ('t12c9_two_segments', 3), ('t12c8_holes', 3), ('t12c8_no_run_end', 3),
+    ('t12c8_serial_cut', 3), ('t12c17_no_raw', 3)])
+def test_c(tmp_path, case, want):
+    dur = C_DUR if case != 'short' else 600
+    esp = list(ESP_OK) if case != 'short' else [ESP_OK[0], (T0 + 601.5, 'I (2) MOTOR: Motor disabled')]
+    kw = dict(esp_lines=esp)
+    last_on = 1.0 + dur
+    if case == 'udp_pair':
+        kw['motor'] = ((0, 0), (1, 1), (2, 0), (3, 1), (4, 0))
+    if case == 'serial_pair':
+        esp[1:1] = [(T0 + 900, 'I (3) MOTOR: Motor disabled'), (T0 + 900.01, 'I (4) MOTOR: Motor enabled')]
+    if case == 't12c7_early_half_second':          # motor off 0.5 s before the Pi stops SWA, not back on
+        kw['run_ends'] = [(500, last_on - 0.5)]
+    if case == 't12c7_run_end_mid':                 # a 10 ms off-on pair seen only as a #run_end group
+        kw['run_ends'] = [(300, 900.0), (500, last_on + 0.03)]
+    if case == 's06_load':
+        kw['env'] = 's06_load'
+    if case == 't12c9_two_segments':                # two commanded on periods: not one long run (code 3 first)
+        kw['swa_segments'] = [(1.0, 900.0), (901.0, 1.0 + dur)]
+        kw['run_ends'] = [(300, 900.03), (500, last_on + 0.03)]
+        esp[1:1] = [(T0 + 900, 'I (3) MOTOR: Motor disabled'), (T0 + 901.02, 'I (4) MOTOR: Motor enabled')]
+    if case == 't12c8_holes':
+        kw['holes'] = 3
+    if case == 't12c8_no_run_end':
+        kw['run_ends'] = []
+    if case == 't12c8_serial_cut':
+        kw['esp_lines'] = esp[:1]
+    sd = make_session(tmp_path, 'T12C', dur, **kw)
+    if case == 't12c17_no_raw':
+        os.remove(sd / 'pi' / 'T12C.csv.raw.jsonl')
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'T12C'])
+    assert code == want, (case, s)
+
+
+def test_c_no_main_envs_option(tmp_path):                  # T12C-20: the env list is not an option
+    with pytest.raises(SystemExit):
+        t12.main(['c', '--session', str(tmp_path), '--run', 'X', '--main-envs', 's06_load', '--out', str(tmp_path)])
+
+
+def test_t12c7_run_end_half_second_early_with_full_motor_log(tmp_path):
+    """The UDP motor log covers the whole run at 100 Hz (motor on for all but about 0.5 s of the SWA-on time), and
+    the Pi got the only #run_end group 0.5 s before the last SWA-on frame: motor off outside the command, code 1.
+    No end tolerance (T12C-7)."""
+    last_on = 1.0 + C_DUR
+    n_on = int(round((C_DUR - 0.5) * 100))
+    motor = [(0, 0)] + [(k, 1) for k in range(1, n_on + 1)] + [(n_on + 1, 0)]
+    sd = make_session(tmp_path, 'T12C', C_DUR, esp_lines=list(ESP_OK), motor=motor,
+                      run_ends=[(n_on, last_on - 0.5)])
+    with open(sd / 'pi' / 'T12C.csv.events.txt', 'w') as f:      # what the earlier tool read
+        f.write(f'#run_end,seq={n_on + 1},last_data_seq={n_on},log_qdrop=0,log_send_err=0\n')
+    code, s = run_part(tmp_path, ['c', '--session', str(sd), '--run', 'T12C'])
+    assert code == 1 and s['run_end']['before_last_on'] == [n_on], s
+
+
+def test_t12c18_bad_frame_log_shape_is_input_error(tmp_path):
+    sd = make_session(tmp_path, 'T12C', C_DUR, esp_lines=ESP_OK)
+    np.savez(sd / 'frames' / 'T12C_frames.npz', t_send_ns=np.arange(5), mosi=np.zeros((5, 20), np.uint8))
+    assert t12.main(['c', '--session', str(sd), '--run', 'T12C', '--out', str(tmp_path / 'o')]) == 2
+
+
+def test_t12c15_swa_duration_to_first_off_frame():
+    """1 kHz: SWA on from frame 1000 to 1800999 (last on), first off frame 1801000: 1800.000 s, not 1799.999."""
+    t = np.array([0, 1_000_000_000, 1_800_999_000_000, 1_801_000_000_000], dtype=np.int64)
+    mosi = np.zeros((4, 48), np.uint8)
+    mosi[1:3, 20] = 1 << 3
+    (a, last, off), = t12.swa_on_segments(t, mosi)
+    assert (off - a) / 1e9 == 1800.0
+
+
+# ── d ──
+def stop_capture(path, n_stops=1, t_stop=0.06, en_fall=True, ibus_keeps=False, en_low_before=False,
+                 en_up_after=None, no_ibus=False, quiet=3.0, cs_stuck_low_at=None):
+    """CS active 1.2 s (1 kHz pulses), then quiet; EN falls t_stop after the last CS rising edge; iBUS stops 45 ms
+    after it (or keeps going); EN back to 1 after CS starts again."""
+    cs, en, ib, t = [], [(-1e-6, 0 if en_low_before else 1)], [], 0.0
+    for s in range(n_stops):
+        for k in range(1200):
+            tk = t + k * 1e-3
+            cs += [(tk, 0), (tk + 40e-6, 1)]
+        last = t + 1199e-3 + 40e-6
+        if cs_stuck_low_at is not None:
+            cs.append((last + cs_stuck_low_at, 0))
+        if not no_ibus:
+            ib += ibus_stream(t + 0.0005, last + (quiet - 0.5 if ibus_keeps else 0.045))
+        if en_fall:
+            en.append((last + t_stop, 0))
+        if en_up_after is not None:
+            en.append((last + t_stop + en_up_after, 1))
+        t = last + quiet
+        if s + 1 < n_stops:
+            en.append((t + 0.1, 1))
+    write_la(path, {'CS': cs, 'EN': en, 'IBUS': ib}, t + (0.3 if cs_stuck_low_at is None else 0))
+
+
+D_ARGS = ['--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS']
+
+
+def test_d_five_stops_pass(tmp_path):
+    p = tmp_path / 'd.csv'
+    stop_capture(p, n_stops=5)
+    code, s = run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)
+    assert code == 0, s
+    assert s['valid'] == 5 and all(59 < x['t_stop_ms'] < 61 for x in s['stops'])
+    assert all(x['ibus_after_en'] == 0 for x in s['stops'])
+
+
+def test_d_files_add_up(tmp_path):
+    ps = []
+    for k in range(5):
+        p = tmp_path / f'd{k}.csv'
+        stop_capture(p, t_stop=0.06 + k * 0.001)
+        ps += ['--la', str(p)]
+    code, s = run_part(tmp_path, ['d'] + ps + D_ARGS)
+    assert code == 0 and s['valid'] == 5
+
+
+def test_t12c14_same_file_twice_is_input_error(tmp_path):
+    p = tmp_path / 'd.csv'
+    stop_capture(p)
+    assert t12.main(['d'] + ['--la', str(p)] * 5 + D_ARGS + ['--out', str(tmp_path / 'o')]) == 2
+
+
+@pytest.mark.parametrize('kw,want', [
+    (dict(t_stop=0.15), 1), (dict(en_fall=False), 1), (dict(ibus_keeps=True), 1), (dict(n_stops=4), 3),
+    (dict(en_low_before=True), 3),
+    (dict(no_ibus=True), 3),                         # T12C-10: iBUS never ran
+    (dict(en_up_after=0.01), 1),                     # T12C-12: EN back to 1 while the link is still lost
+    (dict(t_stop=0.15, quiet=0.5), 1),               # T12C-13: a 0.5 s quiet is a link loss
+    (dict(cs_stuck_low_at=0.05, t_stop=0.14), 1),    # T12C-11: measured from the last complete transaction
+])
+def test_d_faults(tmp_path, kw, want):
+    p = tmp_path / 'd.csv'
+    n = kw.pop('n_stops', 5)
+    stop_capture(p, n_stops=n, **kw)
+    code, s = run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)
+    assert code == want, s
