@@ -326,6 +326,26 @@ def test_hil_map_not_ok_gives_no_sender_t0(tmp_path):
     assert o['metric_reason'] == 'no_sender_t0 (no_map_file)'
 
 
+def test_hil_t0_certified_alone_gives_family_e_not_r(tmp_path):
+    """CODE_S02 09/12: map not ok (spread later in the window) but t0_ok: the sender t = 0 opens the window for family E;
+    family R stays empty with the map's reason."""
+    log = mk()
+    _write_log(tmp_path / 'r.csv', log)
+    (tmp_path / 'r_plant_map.json').write_text(json.dumps(dict(ok=False, reason='spread 2886 us > 2000 us', t0_ok=True,
+                                                               sender_t0_us=T0)), encoding='utf-8')
+    (tmp_path / 'runs.csv').write_text('run_id,platform,controller,test_id,speed_mps,rep,file\n'
+                                       'r,hil,PID,A-L2,0.5,1,r.csv\n', encoding='utf-8')
+    o = M.run_dir_metrics(str(tmp_path))[0]
+    assert o['t0_metric_method'] == 'sender' and math.isfinite(o['e_vx'])
+    assert o['r_reason'].startswith('map_spread') and math.isnan(o['e_p_rms'])
+    # t0_ok without a finite sender t = 0, or t0_ok not True: as before, no t = 0
+    for i, mj in enumerate((dict(ok=False, reason='x', t0_ok=True, sender_t0_us=None),
+                            dict(ok=False, reason='x', sender_t0_us=T0))):
+        (tmp_path / 'r_plant_map.json').write_text(json.dumps(mj), encoding='utf-8')
+        o = M.run_dir_metrics(str(tmp_path), f'm{i}.csv')[0]
+        assert o['metric_reason'] == 'no_sender_t0 (map_x)' and math.isnan(o['e_vx'])
+
+
 def test_column_info_of_step_columns():
     i = M.column_info('rise_s_true_seg2')
     assert i['family'] == 'R' and i['unit'] == 's' and i['kind'] == 'metric' and i['nonneg']

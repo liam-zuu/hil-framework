@@ -939,6 +939,11 @@ def _plant_inputs(d, r, path, platform):
             mj = json.load(f)
         if mj.get('ok') is not True:
             why = f"map_{mj.get('reason') or 'not_ok'}"
+            # t = 0 certified on its own (s02_plant_ticks t0_ok, CODE_S02 09/12): family E gets its window, family R
+            # stays empty (no plant rows)
+            s = mj.get('sender_t0_us')
+            if mj.get('t0_ok') is True and isinstance(s, (int, float)) and math.isfinite(float(s)):
+                return None, why, float(s), ''
             return None, why, None, why
         s = mj.get('sender_t0_us')
         sender = float(s) if isinstance(s, (int, float)) and math.isfinite(float(s)) else None

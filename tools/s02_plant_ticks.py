@@ -95,6 +95,12 @@ MAX_COMBOS = 25                       # offset combinations kept across wheels
 TRUST_FRAC = 0.25                     # an edge interval wider than this x the edge spacing ends the trusted edges
 TOL_US = 2.0                          # timer tick (1 us: the H7 compare fires within the tick) and rounding
 MAX_ITER = 30
+END_MARGIN_US = 1_000_000.0           # [ĐỀ XUẤT] end bound (CODE_S02 09/12, Liam 09/12 "lam het di ... cu sua di"):
+                                      # the last motor-on ESP32 line is read before the last applied frame + this.
+                                      # The DUT turns its motors off on SWA off (iBUS from the H7), which the Pi sends
+                                      # in the tail frames of the run (manifest swa_tail_complete); measured on the 34
+                                      # runs certified without it (S02 2026-12-02_run05): 10.5-28.5 ms before the last
+                                      # frame, so 1 s is ~35 x the largest seen
 PLANT_COLUMNS = ['timestamp_us', 'x', 'y', 'theta', 'vx_w', 'vy_w', 'vx_b', 'vy_b', 'wz', 'w1', 'w2', 'w3', 'w4']
 
 
@@ -567,10 +573,11 @@ def wide_windows(width_us, om32):
     return [(int(a), int(b), float(w[a, 0]), float(lim[a, b])) for a, b in zip(f, wh)]
 
 
-def certify(te_us, counts, apply_us, width_us, om32, t_window=None):
+def certify(te_us, counts, apply_us, width_us, om32, t_window=None, end_bound=None):
     """The set of maps s = a + b u (H7 us of an ESP32 time u in us) that agree with every count (module docstring).
     te_us (m,), counts (m, 4) of the motor-on ESP32 lines (NaN: not used); apply_us, width_us, om32 of the applied
     frames. t_window(a, b) -> (u0, u1): ESP32 times whose spread certifies (default the first and last line).
+    end_bound (u, s_max) or None: one more row, s(u) <= s_max (map_run: the last motor-on line, END_MARGIN_US).
     Returns dict ok, reason, a, b, spread_us, offsets (kept first-start offsets per wheel combination), n_rows,
     n_lines, n_iter, ext (u -> (min, max) of s over the set)."""
     te = np.asarray(te_us, dtype=float)
@@ -623,6 +630,8 @@ def certify(te_us, counts, apply_us, width_us, om32, t_window=None):
         starts.append(dict(c0=c0, j0=j0, j1=j1, S=S, W=W, first_change_max=max(e1, S + W) if hold else math.inf))
     uA, uB = te[0], te[-1]
     ms = MapSet(uA, uB, starts[0]['S'] - te[starts[0]['j1']])
+    if end_bound is not None:                     # (u, s_max): line read at ESP32 time u before H7 time s_max
+        ms.add(*ms.rows_le(np.array([float(end_bound[0])]), [float(end_bound[1])]))
     for st in starts:
         ms.add(*ms.rows_ge(te[[st['j1']]], [st['S'] - READ_US]))          # first changed line: read >= the start
         if math.isfinite(st['first_change_max']):
@@ -824,8 +833,17 @@ def map_run(frame_log, esp_log, test_id):
     with np.load(frame_log, allow_pickle=False) as z:
         has_true = 'mosi_true' in z.files
         t_recv = np.array(z['t_recv_ns']) if 't_recv_ns' in z.files else None
+        try:
+            manifest = json.loads(str(z['manifest'])) if 'manifest' in z.files else {}
+        except ValueError:
+            manifest = {}
     log = s02_metrics.load_log(esp_log)['_all']
     on = log['motor_on'] == 1
+    # end bound (END_MARGIN_US) only when the run ends with SWA off sent in full and the ESP32 log shows the motors off
+    # after its last motor-on line
+    ev = manifest.get('swa_events') or []
+    off_after = bool(on.any()) and bool(np.any(log['motor_on'][int(np.flatnonzero(on)[-1]) + 1:] == 0))
+    use_end = (manifest.get('swa_tail_complete') is True and bool(ev) and int(ev[-1][1]) == 0 and off_after)
     te_us = log['timestamp_us'][on]
     counts = np.stack([log[w] for w in WHEELS], axis=1)[on].astype(float)
     counts[counts == EM.LOG_CNT_INVALID] = np.nan
@@ -873,12 +891,16 @@ def map_run(frame_log, esp_log, test_id):
     def window(a, b):
         u0 = (s0 - a) / b
         return u0, u0 + T_us
-    cert = certify(te_us, counts, h7['apply_us'][applied], h7['width_us'][applied], om32, window)
+    ap_us = h7['apply_us'][applied]
+    end_bound = (float(te_us[-1]), float(ap_us[-1]) + END_MARGIN_US) if use_end and len(ap_us) else None
+    res['end_bound'] = None if end_bound is None else dict(u=end_bound[0], s_max=end_bound[1], margin_us=END_MARGIN_US)
+    cert = certify(te_us, counts, ap_us, h7['width_us'][applied], om32, window, end_bound)
     for k in ('reason', 'a', 'b', 'spread_us', 'offsets', 'n_rows', 'n_lines', 'n_iter', 'window_u'):
         if k in cert:
             res[k] = cert[k]
     res['h7_window_us'] = h7['window_us']
     res['n_not_applied'] = h7['n_not_applied']
+    res['t0_ok'] = False
     if cert['a'] is not None:
         a, b = cert['a'], cert['b']
         u0 = (s0 - a) / b
@@ -887,6 +909,10 @@ def map_run(frame_log, esp_log, test_id):
         # the spread of the map at t0 plus the send-time interval (S2M1-4, -5)
         res['sender_spread_us'] = float(e[1] - e[0]) + float(send_w)
         res['sender_frame'] = g
+        # t = 0 certified on its own (CODE_S02 09/12, Liam "lam het di"): it needs the map only at t0, so it holds when
+        # the spread there plus the send interval is <= SPREAD_MAX_US, even if the map is wider later in the window
+        # (family E then has its window; family R still needs ok)
+        res['t0_ok'] = bool(math.isfinite(res['sender_spread_us']) and res['sender_spread_us'] <= SPREAD_MAX_US)
     if not cert['ok']:
         return res, empty
     if res['sender_spread_us'] > SPREAD_MAX_US:

@@ -308,6 +308,26 @@ def test_harsh_windows_keep_the_truth_in_the_set(seed):
 
 
 @needs_gcc
+@pytest.mark.parametrize('seed,ppm', [(1, 0.0), (3, 900.0)])
+def test_end_bound_keeps_the_truth_and_never_widens(seed, ppm):
+    """CODE_S02 09/12: the end bound s(u_last) <= s_max is one more row: with s_max at or after the true time the set
+    still holds the true map and is no wider; with s_max before the true time the set no longer reaches the truth
+    there (so the row is used)."""
+    f = fake_run(seed, ppm)
+    base = certify(f)
+    u = float(f['te'][-1])
+    s_true = float(f['s_true'](np.array([u]))[0])
+    for extra in (0.0, 30.0, pt.END_MARGIN_US):
+        res = certify(f, end_bound=(u, s_true + extra))
+        assert res['ok'], res['reason']
+        check_truth(f, res)
+        assert max(res['spread_us']) <= max(base['spread_us']) + 1e-6
+    res = certify(f, end_bound=(u, s_true - 5000.0))
+    if res.get('ext') is not None:
+        assert res['ext'](u)[1] <= s_true - 5000.0 + 1e-6
+
+
+@needs_gcc
 def test_the_earlier_motion_leaves_nonzero_start_offsets():
     """The made-up runs do exercise |o| > 0 (else the offset search would not be tested)."""
     assert any(any(o != 0 for o in fake_run(seed)['o_true']) for seed in (1, 2, 3, 4))
