@@ -610,8 +610,11 @@ def test_every_fault_has_one_demo_and_a_banner_name():
         rows = fault_schedule.parse(path.read_text(encoding='utf-8'))
         assert len(rows) == 1 and rows[0].id == name and rows[0].start_ms == 4000
         faults.append(rows[0].fault)
-    assert sorted(faults) == sorted(fault_schedule.FAULTS) and len(faults) == 11
-    assert set(hd.FAULT_NAMES) == set(fault_schedule.FAULTS)
+    # every fault has its demo except the bench-only ones (NO_DEMO; Liam 09/12 at CODE: "Giữ 11 bài"): a new fault
+    # in fault_schedule.FAULTS fails here until it gets a demo or a NO_DEMO entry
+    assert set(hd.NO_DEMO) <= set(fault_schedule.FAULTS) and not set(hd.NO_DEMO) & set(faults)
+    assert sorted(faults) == sorted(set(fault_schedule.FAULTS) - set(hd.NO_DEMO)) and len(faults) == 11
+    assert set(hd.FAULT_NAMES) == set(faults)
     assert all(len(n) <= pp.NAME_LEN and n.isascii() for n in hd.DEMO_NAMES)
 
 

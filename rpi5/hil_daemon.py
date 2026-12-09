@@ -81,6 +81,9 @@ DEMO_NAMES = ('DEMO-ENC', 'DEMO-IMU', 'DEMO-IMU-DELAY', 'DEMO-GYRO', 'DEMO-IBUS'
 DEMO_NEEDS_IBUS_H7 = ('DEMO-IBUS',)
 # run_hil.py --mock refuses the others (IMU source, traction plant needed: Sol PDS-10, 28/11)
 DEMO_MOCK = ('DEMO-ENC',)
+# Faults of fault_schedule.FAULTS with no panel demo: bench only. The panel keeps its 11 demos (L184; Liam 09/12
+# at CODE local_4699e56d: "Giữ 11 bài"); gyro_bias (CODE 09/12) is not in fwsim either (fwsim/fault_run.py NOT_IN_FWSIM).
+NO_DEMO = ('gyro_bias',)
 # RUN banner text, English like the panel screens (Liam 28/11 at CODE_PANEL: "dùng tiếng anh full nhé")
 FAULT_NAMES = {'enc_loss': 'ENC LOSS', 'imu_loss': 'IMU LOSS', 'imu_delay': 'IMU DELAY', 'gyro_scale': 'GYRO SCALE',
                'ibus_loss': 'RC LOSS', 'wheel_jam': 'WHEEL JAM', 'mu_time': 'LOW GRIP', 'mu_zone': 'SLIP ZONE',
