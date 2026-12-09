@@ -1811,7 +1811,12 @@ def sens_after(a):
     comparison hashes (section 12) do not change."""
     out = a.out
     lock = json.load(open(os.path.join(out, 'lock.yaml'), encoding='utf-8'))
-    sel = hil_rows(read_csv(os.path.join(out, 'selected.csv')))
+    lan_thu = getattr(a, 'lan_thu', None)       # S04 section 6: x* is lan_thu 1; None keeps the latest send
+    sel = hil_rows(read_csv(os.path.join(out, 'selected.csv')), lan_thu)
+    if lan_thu is not None:
+        missing = sorted(set(lock['controllers']) - {s['controller'] for s in sel})
+        if missing:
+            sys.exit(f'--lan-thu {lan_thu}: no send_to_HIL row with that lan_thu for {missing} in selected.csv')
     d = os.path.join(out, SENS_AFTER_DIR)
     if os.path.isdir(d) and os.listdir(d):
         sys.exit(f'{d} already holds data')
@@ -1881,6 +1886,8 @@ def sens_after(a):
                        definitions=PLANT_VARIANTS_DEFS, entries=entries), f, indent=1, default=str)
     with open(os.path.join(d, 'notes.json'), 'w', encoding='utf-8') as f:
         json.dump(dict(tool_check=tc, report_only=True, variant='io_delay_ms', measured_io_delay_ms=measured,
+                       lan_thu_requested=lan_thu,
+                       lan_thu_used={s['controller']: int(s.get('lan_thu') or 1) for s in sel},
                        io_delay_ms_run=steps, rule=rule, baseline_io_delay_ms=GA_IO_DELAY_MS,
                        variants=['io_delay_ms'] + list(PLANT_VARIANTS), plant_variants=PLANT_VARIANTS_DEFS,
                        plant_basis=PLANT_BASIS,
@@ -1942,7 +1949,12 @@ def main():
     ap.add_argument('--io-delay-ms', type=float, default=None,
                     help='--phase sens_after only: measured loop delay of the HIL bench [ms] (S06); not a whole '
                          'number: both the rounding down and up are run; not given: 1 and 2 ms (S04 v6.8 section 6)')
+    ap.add_argument('--lan-thu', type=int, default=None,
+                    help='--phase sens_after only: run the send_to_HIL row with this lan_thu (1 = the GA solution '
+                         'x* of S04 section 6); not given: the latest lan_thu of each controller (as before)')
     a = ap.parse_args()
+    if a.lan_thu is not None and (a.phase != 'sens_after' or a.lan_thu < 1):
+        ap.error('--lan-thu belongs to --phase sens_after and must be >= 1')
     if a.jobs < 1:
         ap.error('--jobs must be >= 1')
     if a.phase == 'retry_hil' and (not a.controller or not a.failed_attempt or a.failed_attempt < 1):

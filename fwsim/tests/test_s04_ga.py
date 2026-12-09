@@ -5056,3 +5056,44 @@ def test_x5v2_1_post_reads_the_evals_of_the_source_level(tmp_path, monkeypatch, 
                                  evals_mod=lambda rows: [dict(r, budget_level=0) for r in rows])
     assert notes['notes']['PID determinism']['all_equal'] is True, notes['notes']['PID determinism']
     assert rc == 0 and notes['cho_liam'] == []
+
+
+@pytest.mark.parametrize('ph', ('trial', 'main', 'post', 'retry_hil'))
+def test_lan_thu_only_with_sens_after(tmp_path, monkeypatch, ph):
+    """S04 section 6 (Liam 10/12 at CODE: x*, add a flag): --lan-thu belongs to --phase sens_after only."""
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', ph, '--out', str(tmp_path / 'o'), '--lan-thu', '1'])
+    with pytest.raises(SystemExit):
+        s4.main()
+
+
+def test_lan_thu_must_be_positive(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['s04_ga.py', '--phase', 'sens_after', '--out', str(tmp_path / 'o'),
+                                      '--lan-thu', '0'])
+    with pytest.raises(SystemExit):
+        s4.main()
+
+
+def test_hil_rows_lan_thu_one_is_x_star_not_the_latest():
+    """--lan-thu 1 picks x* (the GA send, lan_thu 1); without it the latest send of each controller (as before)."""
+    rows = [dict(kind='send_to_HIL', controller='PID', lan_thu='1', f1='a'),
+            dict(kind='send_to_HIL', controller='PID', lan_thu='3', f1='c'),
+            dict(kind='send_to_HIL', controller='ADRC', lan_thu='1', f1='x'),
+            dict(kind='send_to_HIL', controller='ADRC', lan_thu='2', f1='y'),
+            dict(kind='pareto', controller='PID', lan_thu='', f1='p')]
+    assert sorted(r['f1'] for r in s4.hil_rows(rows, 1)) == ['a', 'x']
+    assert sorted(r['f1'] for r in s4.hil_rows(rows)) == ['c', 'y']
+
+
+def test_sens_after_lan_thu_missing_controller_stops(tmp_path, monkeypatch):
+    """--lan-thu N with no send row of that lan_thu for a locked controller stops before any simulation."""
+    out = tmp_path / 'o'
+    out.mkdir()
+    (out / 'lock.yaml').write_text(json.dumps(dict(controllers={'PID': {}, 'ADRC': {}}, common={})), encoding='utf-8')
+    with open(out / 'selected.csv', 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=['kind', 'controller', 'lan_thu'])
+        w.writeheader()
+        w.writerow(dict(kind='send_to_HIL', controller='PID', lan_thu='1'))
+        w.writerow(dict(kind='send_to_HIL', controller='ADRC', lan_thu='2'))
+    a = types.SimpleNamespace(out=str(out), lan_thu=1, dll='x', io_delay_ms=None)
+    with pytest.raises(SystemExit, match='no send_to_HIL row with that lan_thu'):
+        s4.sens_after(a)
