@@ -292,6 +292,22 @@ def fw_lines(lines):
     return out
 
 
+def wait_ibus_empty(h7, since, *, before):
+    """Wait up to 30 s (three H7 windows). Before SPI the latest window must be idle."""
+    from s06_t12_check import ibus_windows
+
+    if not before:
+        since = (int(since * 1000) + 1) / 1000  # SerialLog writes whole ms. Keep the printed time after t1.
+    deadline = time.monotonic() + 30
+    while True:
+        counts = [w['frames'] for w in ibus_windows(h7.since(since))]
+        if counts and (counts[-1] == 0 if before else 0 in counts):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 RUN_START_FW_RE = re.compile(r'#run_start,.*?fw=([0-9a-f]+|unknown),dirty=([01]),env=([A-Za-z0-9_\-]+)')
 
 
@@ -1130,6 +1146,10 @@ def bench(a):
         return 2, []
     no_port = str(a.esp_port).lower() == NO_PORT
     no_h7 = str(a.h7_port).lower() == NO_PORT
+    wait_empty = getattr(a, 'wait_ibus_empty', False)
+    if wait_empty and no_h7:
+        print('DỪNG: --wait-ibus-empty cần cổng H7')
+        return 2, []
     if no_port and not (a.esp32_ip and a.expect_esp32 and not a.no_logger):
         # without the port the ESP32 is seen only through its WiFi log: the logger source, the firmware id and
         # the state checks (imu_init, motor_on) all need it
@@ -1281,6 +1301,10 @@ def bench(a):
                             file=f'{name}_gain_ack.txt', applied=True, boot=ack.get('boot'), problem=abad, **gsrc)))
                         code = 2
                         break
+            if wait_empty and not wait_ibus_empty(h7, time.time(), before=True):
+                print(f'{name}: thiếu cửa sổ IBUS rỗng trước SPI')
+                code = 2
+                break
             t0 = time.time()                         # R134C-9: the run (and its --pi-stop / --pi-kill clock)
             if timer:                                # starts after the question before it
                 timer.start()
@@ -1341,6 +1365,9 @@ def bench(a):
             if stop_rec:
                 run_rec['pi_stop'] = stop_rec
             sess['runs'].append(run_rec)
+            if wait_empty and not wait_ibus_empty(h7, t1, before=False):
+                print(f'{name}: thiếu cửa sổ IBUS rỗng sau t1')
+                code = 2
             time.sleep(1.0)                          # last H7 lines of the run
             left = pi_leftovers(a.host)
             if left is None or left:                 # B: nothing of this run may stay on the Pi
@@ -1503,6 +1530,8 @@ def main(argv=None):
                     help=f'cổng ESP32 DUT; "{NO_PORT}": không mở cổng (DUT nguồn 5V vỏ, không USB; reset bằng Pi '
                          f'GPIO{DUT_RESET_GPIO}, kiểm #fw/imu_init/motor_on qua log WiFi), cần --esp32-ip, --expect-esp32')
     ap.add_argument('--boot', action='store_true', help='--imu-static + reset ESP32 bằng RTS trước các lượt')
+    ap.add_argument('--wait-ibus-empty', action='store_true',
+                    help='chờ cửa sổ IBUS frames=0 trước SPI và sau t1 của từng lượt (tối đa 30 s mỗi mép)')
     ap.add_argument('--run', action='append', default=[], metavar='TÊN=ĐỐI_SỐ', help='đối số run_hil.py của một lượt')
     ap.add_argument('--no-logger', action='store_true', help='không chạy agv_logger trên Pi')
     ap.add_argument('--s06', action='append', default=[], metavar='TÊN=PROFILE,GIÂY[,logger-first][,no-auto-end][,imu-loss]',

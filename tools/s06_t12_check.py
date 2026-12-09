@@ -24,12 +24,13 @@ Tên kênh đưa bằng `--ch-ibus`, `--ch-en`, `--ch-cs` (tên cột đúng nh�
      `P_max` cả lượt từ dòng `IBUS:` 10 s của H7 (log serial của hil_bench_session, giờ PC): phần chấm bắt đầu
      sau cửa sổ in cuối cùng trước `t0`, cửa sổ này phải rỗng (`frames=0`: iBUS tắt trước lượt), và kết thúc ở
      cửa sổ rỗng đầu tiên in sau `t1` (T12C-4); `win` liên tiếp, `total` cộng dồn khớp. Cửa sổ in sau t1 có lần
-     bật mới thì không tách được hai lượt (R2-2). Thiếu → mã 3. H7 không tính P qua một lần tắt iBUS
+     bật mới thì đuôi lượt thiếu bằng chứng (R2-2). Lỗi ở cửa sổ xác định được trước đó vẫn cho mã 1. H7 không tính P qua một lần tắt iBUS
      (`ibus_gen.c`: `p_valid` = 0 khi tắt), nên hơn một lần bật (`en`) trong phần
      chấm → khoảng hở không có trong `P_max` → mã 1 (T12C-5). `P_max` trên dây: mọi đầu gói liền nhau của CSV
      thô (`--la`), cần ≥ 60 s từ đầu gói đầu tới hết byte cuối gói cuối giữ lại. Thiếu LA vẫn báo số đo H7.
      Việc file logic analyzer thuộc đúng lượt đó công cụ không kiểm được: người đo ghi vào `meta.yaml`.
-  c  Lượt dài (spec T12 (c)): binary chính (env trong `MAIN_ENVS`, đọc `#fw` UDP của lượt trong `session.json`),
+  c  Lượt dài (spec T12 (c)): #fw trong session.json của lượt phải có SHA 12 chữ số hex khớp --expect-esp32,
+     dirty=0 và env trong MAIN_ENVS.
      SWA Pi gửi bật liền ≥ 30 phút (MOSI byte 20 bit 3, frame log; thời gian tới frame đầu tiên đã tắt). Lần tắt
      ngoài lệnh (T12C-7) lấy số đếm lớn nhất từ các nguồn của phiên: (1) nhóm `#run_end` mà Pi **nhận**
      không muộn hơn frame cuối còn SWA bật: `pi/<lượt>.csv.raw.jsonl` (`t_mono_ns`, agv_logger) và `t_send_ns`
@@ -40,6 +41,7 @@ Tên kênh đưa bằng `--ch-ibus`, `--ch-en`, `--ch-cs` (tên cột đúng nh�
      − 1; (3) log UDP (`pi/<lượt>.csv`): số lần `motor_on` 1 → 0 mà sau đó lại 1. Bằng chứng phủ cả lượt (T12C-8):
      summary logger `closed`, một đoạn, `seq_holes` = 0 (logger đã chừa chỗ footer, nên nhóm `#run_end` mất cả
      3 bản vẫn thành lỗ), `consistent`; thấy nhóm footer sau frame bật cuối và CSV có mức 0 trước lần bật đầu.
+     Pi phải nhận được dòng UDP motor_on=0 đầu tiên trước hoặc đúng giờ gửi frame SWA bật đầu tiên.
      Với serial laptop, cần dòng trước t0 và thấy cả Motor enabled/disabled trong lượt. Với `esp_port: null`
      (binary chính, agv_logger), lấy lần bật và lần tắt cuối trên WiFi như wifi_esp_window của hil_bench_session.
      Thứ tự (T12C-9): lượt không đủ điều kiện → mã 3; có lần tắt ngoài lệnh → mã 1; thiếu bằng chứng
@@ -50,22 +52,26 @@ Tên kênh đưa bằng `--ch-ibus`, `--ch-en`, `--ch-cs` (tên cột đúng nh�
      `IBUS_PRE_S` trước mốc (T12C-10). EN phải xuống trong khoảng lặng, `t_stop_ms` = cạnh xuống − mốc ≤ 80 ms,
      giữ 0 tới hết khoảng lặng (T12C-12). Từ mốc + 80 ms tới hết khoảng lặng phải hết byte iBUS, kể cả byte
      đang phát (T12C-19, cách i; cuối byte = cạnh start + 10 bit ở 115200 baud, so hạn theo cùng luật §4).
-     Cần 5 lần hợp lệ (nhiều file `--la` được, file trùng SHA-256 bị từ chối, T12C-14).
+     Start thiếu mẫu stop bit ở cuối capture sau hạn làm thiếu bằng chứng. Cần đúng 5 lần dừng hợp lệ
+     và 5 lượt con trong session.json. Mỗi lượt con cần #fw như (c) và pi_stop.kind=kill, pi_stop.ssh_exit=0.
+     NPZ có thể thiếu sau kill. Nhiều file --la được, file trùng SHA-256 bị từ chối (T12C-14).
 
 Căn cứ số: 8 ms, 80 ms, ≥ 1 000 gói, 60 s, 30 phút, 5 lần: spec S06 T12 v3.5. Với P_max và t_stop, §4:
-khoảng [x − u, x + u] chứa ngưỡng (kể cả đầu mút) → mã 3 chua_ket_luan. Trên dây, u = một chu kỳ lấy mẫu
-(1000 / --la-sample-hz, ms): mỗi cạnh thật nằm giữa hai mẫu kề nhau, hiệu hai mốc lệch tối đa một chu kỳ.
-Dùng tốc độ digital của capture, cùng tốc độ cho mọi file (d); CSV chỉ ghi cạnh. H7 dùng u = 0,1 ms, một
+khoảng [x − u, x + u] chứa ngưỡng (kể cả đầu mút) → mã 3 chua_ket_luan khi đủ bằng chứng. Trên dây,
+u = 1000/f + |x|·ppm·1e-6 (ms). f là tốc độ lấy mẫu digital. --la-ppm là cận sai số timebase của máy đo.
+Cuối byte suy ra có thêm u_UART = (10·1000/115200)·r/(1−r) ms, với r = --baud-ppm·1e-6 là cận sai số
+tương đối của baud phát. Baud thấp nhất cho thời lượng byte dài nhất. Người đo nhập cận có căn cứ cho
+thiết bị đã dùng. Các CSV của (d) dùng chung f và các cận sai số. H7 dùng u = 0,1 ms, một
 bước TIM6 theo spec (b), lấy cận bảo thủ dù P in hai chữ số thập phân. Đây là ước lượng do độ phân giải.
 Giữ thời gian đo đến ns để khử sai số float (R2-6). `SYNC_GAP_S`, `RX_TIMEOUT_S`, `LINK_GAP_S`, `MIN_ACTIVE_S`,
 `IBUS_PRE_S`, quy tắc "iBUS dừng" và `MAIN_ENVS` là [ĐỀ XUẤT CODE_S06].
 
 Usage:
-  python tools/s06_t12_check.py a --la ibus.csv --ch-ibus "Channel 0" --swa-expect 2000 --out <thư mục>
-  python tools/s06_t12_check.py b --session <thư mục buổi> --run T2H --la ibus60s.csv --la-sample-hz <Hz> --ch-ibus "Channel 0" --out ..
-  python tools/s06_t12_check.py c --session <thư mục buổi> --run T12C --out <thư mục>
-  python tools/s06_t12_check.py d --la stop1.csv [--la stop2.csv ...] --ch-ibus "Channel 0" --ch-en "Channel 1"
-         --ch-cs "Channel 2" --la-sample-hz <Hz> --out <thư mục>
+  python tools/s06_t12_check.py a --la ibus.csv --la-ppm <ppm> --ch-ibus IBUS --swa-expect 2000 --out <thư mục>
+  python tools/s06_t12_check.py b --session <phiên> --run T2H --la ibus60s.csv --la-sample-hz <Hz> --la-ppm <ppm> --ch-ibus IBUS --out ..
+  python tools/s06_t12_check.py c --session <phiên> --run T12C --expect-esp32 <sha> --out <thư mục>
+  python tools/s06_t12_check.py d --session <phiên> --expect-esp32 <sha> --la stop.csv --ch-ibus IBUS --ch-en EN
+         --ch-cs CS --la-sample-hz <Hz> --la-ppm <ppm> --baud-ppm <ppm UART> --out <thư mục>
 Mã thoát: 0 đạt; 1 không đạt; 3 chưa đủ điều kiện hay thiếu bằng chứng (dòng `#ket_qua,ma=3,ly_do=..`);
 2 lỗi đầu vào (không in `#ket_qua`).
 """
@@ -89,7 +95,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, '..', 'rpi5')]
 import s06_stream as stm  # noqa: E402
-from agv_logger import parse_run_end  # noqa: E402
+import agv_logger  # noqa: E402
 from protocol import CMD_SWA_ON  # noqa: E402
 
 # ── spec S06 T12 ──
@@ -135,6 +141,10 @@ def upper_limit_code(value_ms, u_ms, limit_ms):
     if abs(delta) <= u_ms:
         return 3
     return int(delta > 0)
+
+
+def la_uncertainty_ms(x_ms, hz, ppm):
+    return 1000 / hz + abs(x_ms) * ppm * 1e-6
 
 
 # ── Logic 2 raw CSV ──
@@ -200,24 +210,23 @@ def edges(ch, to_level):
 
 
 def uart_decode(ch, baud=BAUD):
-    """UART 8N1, LSB trước, không đảo: [(giờ cạnh start, byte, stop bit đúng)]. Byte có điểm lấy mẫu sau giờ
-    cuối file thì bỏ (bị cắt ở mép)."""
+    """UART 8N1 → (các byte đã lấy mẫu stop bit, cạnh start còn thiếu mẫu ở cuối capture)."""
     ts, lv, t_end, _ = ch
     T = 1.0 / baud
     out, nxt = [], -np.inf
     for t0 in edges(ch, 0):
         if t0 < nxt:
             continue
-        if t0 + 9.5 * T > t_end:
-            break
-        if level_at(ch, t0 + 0.5 * T) != 0:      # xung nhiễu ngắn hơn nửa bit: không phải start
+        if t0 + 0.5 * T <= t_end and level_at(ch, t0 + 0.5 * T) != 0:
             continue
+        if t0 + 9.5 * T > t_end:
+            return out, t0
         b = 0
         for k in range(8):
             b |= level_at(ch, t0 + (1.5 + k) * T) << k
         out.append((t0, b, level_at(ch, t0 + 9.5 * T) == 1))
         nxt = t0 + 9.5 * T
-    return out
+    return out, None
 
 
 def group_frames(bytes_):
@@ -267,7 +276,8 @@ def wire_frames(la, ch_name, swa_expect=None):
     if high_fraction(ch) < 0.5:
         raise InputError(f'kênh {ch_name!r} ở mức 0 quá nửa thời gian: UART nghỉ ở mức 1 (dây, cực tính?)')
     t_end, t_beg = ch[2], ch[3]
-    frs = group_frames(uart_decode(ch))
+    decoded, _ = uart_decode(ch)
+    frs = group_frames(decoded)
     res = [(f[0][0], frame_faults(f, swa_expect), f) for f in frs]
     dropped = 0
     if res and len(res[0][2]) < FRAME_LEN and res[0][0] - t_beg < FRAME_S:                       # T12C-1: có thể bị cắt ở đầu
@@ -296,11 +306,16 @@ class Missing(Exception):
     """Một file bằng chứng của buổi không có (T12C-17): mã 3 thieu_bang_chung, không phải lỗi đầu vào."""
 
 
-def session_run(sdir, name):
+def read_session(sdir):
     p = os.path.join(sdir, 'session.json')
     if not os.path.exists(p):
         raise InputError(f'không có {p}')
-    sess = json.load(open(p, encoding='utf-8'))
+    with open(p, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def session_run(sdir, name):
+    sess = read_session(sdir)
     runs = [r for r in sess.get('runs', []) if r.get('name') == name]
     if len(runs) != 1:
         raise InputError(f'session.json: lượt {name!r} có {len(runs)} bản ghi, cần 1')
@@ -310,6 +325,20 @@ def session_run(sdir, name):
     if not all(isinstance(r.get(k), (int, float)) and math.isfinite(r[k]) for k in ('t0', 't1')):
         raise InputError(f'lượt {name!r} thiếu t0/t1')
     return sess, r
+
+
+def firmware_reason(run, expect):
+    fws = run.get('esp32_fw') or []
+    if not fws or any(not isinstance(f, dict) or not {'sha', 'dirty', 'env'} <= f.keys() for f in fws):
+        return 'thieu_bang_chung'
+    if len(fws) == 1:
+        f = fws[0]
+        sha = f['sha']
+        # The board prints 12 digits. The ledger may hold a shorter prefix or the full commit.
+        if (isinstance(sha, str) and re.fullmatch('[0-9a-fA-F]{12}', sha) and sha.lower().startswith(expect.lower()[:12])
+                and type(f['dirty']) is int and f['dirty'] == 0 and f['env'] in MAIN_ENVS):
+            return None
+    return 'khong_du_dieu_kien'
 
 
 def serial_lines(path, t_ref):
@@ -370,19 +399,22 @@ def h7_part(wins, t0, t1):
     res = dict(windows=0, frames=0, p_max_ms=None, p_min_ms=None, late=0, tgap_max_us=None, enables=0,
                gaps=[], pre_empty=None, post_empty=None, covered=False)
     pre = [i for i, w in enumerate(wins) if w['t'] <= t0]
-    if not pre:
-        return res
-    i0 = pre[-1]
-    res['pre_empty'] = wins[i0]['frames'] == 0
+    i0 = pre[-1] if pre else -1
+    res['pre_empty'] = bool(pre) and wins[i0]['frames'] == 0
     post = [i for i in range(i0 + 1, len(wins)) if wins[i]['t'] >= t1 and wins[i]['frames'] == 0]
     res['post_empty'] = bool(post)
-    if not post:
-        return res
-    span = wins[i0 + 1:post[0] + 1]
-    res['post_restart'] = any(w['t'] >= t1 and w['en'] > 0 for w in span)
-    prev = wins[i0]
+    span = wins[i0 + 1:post[0] + 1 if post else len(wins)]
+    restart = next((i for i, w in enumerate(span) if w['t'] >= t1 and w['en'] > 0), None)
+    res['post_restart'] = restart is not None
+    observed = span[:restart]
+    # With an incomplete span only attribute the first window if the preceding window was idle.
+    if not res['pre_empty'] and (not pre or not post or restart is not None):
+        observed = observed[1:]
+    res['observed_p_max_ms'] = max((w['p_max_ms'] for w in observed if w['n']), default=None)
+    res['observed_enables'] = sum(w['en'] for w in observed)
+    prev = wins[i0] if pre else None
     for w in span:
-        if w['win'] != prev['win'] + 1 or w['total'] != prev['total'] + w['frames']:
+        if prev and (w['win'] != prev['win'] + 1 or w['total'] != prev['total'] + w['frames']):
             res['gaps'].append(dict(after_win=prev['win'], win=w['win']))
         prev = w
     withp = [w for w in span if w['n'] > 0]
@@ -391,7 +423,7 @@ def h7_part(wins, t0, t1):
                p_max_ms=max((w['p_max_ms'] for w in withp), default=None),
                p_min_ms=min((w['p_min_ms'] for w in withp), default=None),
                tgap_max_us=max((w['tgap_us'] for w in span), default=None),
-               covered=res['pre_empty'] and not res['post_restart'])
+               covered=res['pre_empty'] and res['post_empty'] and not res['post_restart'])
     return res
 
 
@@ -433,25 +465,35 @@ def udp_motor(csv_path):
                 off_before_on=any_on and motor[0] == 0, off_after_on=any_on and motor[-1] == 0)
 
 
-def run_end_times(raw_path, groups, src_ip):
-    """Giờ Pi nhận sớm nhất theo nhóm footer của summary; raw còn chứa datagram bị logger loại."""
-    out = {}
+def udp_receive_times(raw_path, summary):
+    """Replay the logger's source/schema checks and final segment placement, retaining Pi receive ns."""
+    core = agv_logger.LoggerCore(strict=summary.get('mode') == 'strict', src_ip=summary.get('src_ip'))
+    first_off_ns, footer_ns = None, {}
     with open(raw_path, encoding='utf-8') as f:
         for s in f:
             if not s.strip():
                 continue
             d = json.loads(s)
-            if src_ip and d.get('ip') != src_ip:
-                continue
-            data = base64.b64decode(d['b64'])
-            if not data.startswith((b'#run_end', b'\xef\xbb\xbf#run_end')):
-                continue
-            line = data.decode('utf-8-sig', errors='replace').rstrip('\r\n')
-            footer = parse_run_end(line)
-            if footer and footer['last_data_seq'] in groups:
-                seq = footer['last_data_seq']
-                out[seq] = min(out.get(seq, d['t_mono_ns']), d['t_mono_ns'])
-    return out
+            rx = d['t_mono_ns']
+            kind, payload = core.feed_datagram(base64.b64decode(d['b64']), d.get('ip'), rx // 1000)
+            if kind == 'data' and first_off_ns is None and payload[agv_logger.COL['motor_on']].strip() == '0':
+                first_off_ns = rx
+            if kind == 'dut_event' and payload.startswith('#run_end,'):
+                # Logger groups by receive µs. Keep ns for the comparison to the Pi frame.
+                observation = core.footer_obs[-1]
+                footer_ns.setdefault(observation, rx)
+            core.events.clear()
+    groups = {(s['segment'], g['last_data_seq']) for s in summary.get('segments') or []
+              for g in s.get('run_end_groups') or []}
+    ends = {}
+    assigned, _, _ = core.assign_footers(with_rx=True)
+    for segment, observations in assigned.items():
+        for observation in observations:
+            key = (segment, observation[1])
+            if key in groups:
+                rx = footer_ns[observation]
+                ends[key] = min(ends.get(key, rx), rx)
+    return first_off_ns, groups, ends
 
 
 def logger_cover(summary):
@@ -503,27 +545,28 @@ def part_b(a):
     h7_p = h7['p_max_ms']
     h7['u_ms'] = H7_P_UNCERTAINTY_MS
     h7_code = None if h7_p is None else upper_limit_code(h7_p, h7['u_ms'], P_MAX_LIMIT_MS)
+    observed_p = h7.get('observed_p_max_ms')
+    h7_fault = (observed_p is not None and upper_limit_code(observed_p, h7['u_ms'], P_MAX_LIMIT_MS) == 1
+                or h7.get('observed_enables', 0) > 1)
     wire = wire_code = None
     if a.la:
         fr, _, gap, span = wire_frames(read_la(a.la[0]), a.ch_ibus)
         p_min, p_max = p_stats([f[0] for f in fr])
-        u_ms = 1000 / a.la_sample_hz
+        u_ms = la_uncertainty_ms(p_max, a.la_sample_hz, a.la_ppm) if p_max is not None else None
         wire = dict(frames=len(fr), capture_s=span, p_min_ms=p_min, p_max_ms=p_max,
-                    byte_gap_max_ms=ns_round(gap * 1e3), sample_hz=a.la_sample_hz, u_ms=u_ms)
+                    byte_gap_max_ms=ns_round(gap * 1e3), sample_hz=a.la_sample_hz, ppm=a.la_ppm, u_ms=u_ms)
         if p_max is not None:
             wire_code = upper_limit_code(p_max, u_ms, P_MAX_LIMIT_MS)
     if profile != 'heavy':
         code, why = 3, ['khong_du_dieu_kien']
-    elif wire_code == 1 or (not h7.get('post_restart') and (h7_code == 1 or h7['enables'] > 1)):
+    elif wire_code == 1 or h7_fault:
         code, why = 1, []
     elif wire is not None and (wire_code is None or wire['capture_s'] < MIN_WIRE_S):
         code, why = 3, ['khong_du_dieu_kien']
-    elif not h7['covered'] or h7['gaps'] or h7_code is None:
+    elif wire is None or not h7['covered'] or h7['gaps'] or h7_code is None:
         code, why = 3, ['thieu_bang_chung']
     elif 3 in (wire_code, h7_code):
         code, why = 3, ['chua_ket_luan']
-    elif wire is None:
-        code, why = 3, ['thieu_bang_chung']
     else:
         code, why = 0, []
     vals = [x for x in (h7_p, wire and wire['p_max_ms']) if x is not None]
@@ -536,8 +579,10 @@ def part_c(a):
     sess, r = session_run(a.session, a.run)
     wifi_only = 'esp_port' in sess and sess['esp_port'] is None
     t0, t1 = r['t0'], r['t1']
-    envs = sorted({str(f.get('env')) for f in (r.get('esp32_fw') or [])})
-    out = dict(run=a.run, envs=envs, esp_source='wifi' if wifi_only else 'wifi+serial', missing=[])
+    fws = r.get('esp32_fw') or []
+    envs = sorted({str(f.get('env')) for f in fws if isinstance(f, dict)})
+    out = dict(run=a.run, envs=envs, esp32_fw=fws, expect_esp32=a.expect_esp32,
+               esp_source='wifi' if wifi_only else 'wifi+serial', missing=[])
     seg = early = None
     try:
         with np.load(need(os.path.join(a.session, 'frames', f'{a.run}_frames.npz'))) as z:
@@ -554,13 +599,15 @@ def part_c(a):
     try:
         summ = json.load(open(need(os.path.join(a.session, 'pi', f'{a.run}.csv.summary.json')), encoding='utf-8'))
         cover = logger_cover(summ)
-        groups = {g.get('last_data_seq') for s in summ.get('segments') or [] for g in s.get('run_end_groups') or []}
-        ends = run_end_times(need(os.path.join(a.session, 'pi', f'{a.run}.csv.raw.jsonl')), groups, summ.get('src_ip'))
+        first_off, groups, ends = udp_receive_times(need(os.path.join(a.session, 'pi', f'{a.run}.csv.raw.jsonl')), summ)
         if groups - set(ends):
             cover.append(f'nhóm #run_end không có trong file thô: {sorted(groups - set(ends))}')
         if seg is not None and len(seg) == 1:
             last_on = seg[0][1]
-            early = sorted(L for L, t in ends.items() if t <= last_on)
+            out.update(first_udp_off_ns=first_off, first_swa_on_ns=seg[0][0])
+            if first_off is None or first_off > seg[0][0]:
+                cover.append('thiếu dòng UDP motor_on=0 nhận trước hoặc đúng frame SWA bật đầu')
+            early = sorted(L for (_, L), t in ends.items() if t <= last_on)
             n_cmd = sum(1 for t in ends.values() if t > last_on)
         out['run_end'] = dict(groups=len(ends), before_last_on=early, after_last_on=n_cmd)
     except Missing as exc:
@@ -585,11 +632,13 @@ def part_c(a):
     out['serial'] = ser
     off = max(len(early or []), max(ser['enabled'] - 1, 0) if ser else 0, udp['off_inside'] if udp else 0)
     out['motor_off_count'] = off
-    env_ok = len(envs) == 1 and envs[0] in MAIN_ENVS
+    fw_reason = firmware_reason(r, a.expect_esp32)
     motor_covered = udp is not None and udp['off_before_on'] and (
         udp['off_after_on'] if wifi_only else ser and ser['before_t0'] and ser['enabled'] and ser['disabled'])
     evidence = not out['missing'] and not cover and n_cmd and motor_covered
-    if not env_ok or (seg is not None and (len(seg) != 1 or out['swa_on_s'] < MIN_LONG_S)):
+    if fw_reason:
+        code, why = 3, [fw_reason]
+    elif seg is not None and (len(seg) != 1 or out['swa_on_s'] < MIN_LONG_S):
         code, why = 3, ['khong_du_dieu_kien']
     elif off:
         code, why = 1, []
@@ -602,13 +651,16 @@ def part_c(a):
     return code, why, [row], out
 
 
-def stops_in(la, ch_cs, ch_en, ch_ibus, u_ms):
+def stops_in(la, ch_cs, ch_en, ch_ibus, hz, ppm, baud_ppm):
     cs, en, ib = channel(la, ch_cs), channel(la, ch_en), channel(la, ch_ibus)
     t_end = cs[2]
     cs_t = [float(x) for x in cs[0][1:]]
     rises = edges(cs, 1)
     en_up, en_dn = edges(en, 1), edges(en, 0)
-    ib_bytes = [x[0] for x in uart_decode(ib)]
+    decoded, cut_start = uart_decode(ib)
+    ib_bytes = [x[0] for x in decoded]
+    byte_ms = 10_000 / BAUD
+    uart_u_ms = byte_ms * baud_ppm / (1_000_000 - baud_ppm)
     out, start = [], cs_t[0] if cs_t else None
     for i, t in enumerate(cs_t):
         nxt = cs_t[i + 1] if i + 1 < len(cs_t) else None
@@ -622,7 +674,7 @@ def stops_in(la, ch_cs, ch_en, ch_ibus, u_ms):
         k = bisect.bisect_right(rises, t) - 1
         mark = rises[k] if k >= 0 else None
         rec = dict(t_mark_s=mark, cs_idle=level_at(cs, t) == 1, observed_ms=ns_round((quiet_to - t) * 1e3),
-                   t_stop_ms=None, u_ms=u_ms, en_up_again=None, ibus_after_deadline=None, why=[], valid=False)
+                   t_stop_ms=None, u_ms=None, en_up_again=None, ibus_after_deadline=None, why=[], valid=False, ok=False)
         if not rec['cs_idle']:
             rec['why'].append('cs_khong_nghi_cao')
         if mark is None:
@@ -636,19 +688,26 @@ def stops_in(la, ch_cs, ch_en, ch_ibus, u_ms):
         if not rec['ibus_before']:
             rec['why'].append('ibus_khong_phat_truoc_moc')
         rec['valid'] = not rec['why']
-        byte_ends_ms = [ns_round((b - mark + 10.0 / BAUD) * 1e3) for b in ib_bytes if mark < b < quiet_to]
+        byte_ends_ms = [ns_round((b - mark) * 1e3 + byte_ms) for b in ib_bytes if mark < b < quiet_to]
         rec['last_byte_end_ms'] = max(byte_ends_ms, default=None)
-        byte_codes = [upper_limit_code(end, u_ms, T_STOP_LIMIT_MS) for end in byte_ends_ms]
+        rec['last_byte_u_ms'] = (la_uncertainty_ms(rec['last_byte_end_ms'], hz, ppm) + uart_u_ms
+                                 if byte_ends_ms else None)
+        byte_codes = [upper_limit_code(end, la_uncertainty_ms(end, hz, ppm) + uart_u_ms, T_STOP_LIMIT_MS)
+                      for end in byte_ends_ms]
         rec['ibus_after_deadline'] = byte_codes.count(1)
         falls = [x for x in en_dn if mark < x < quiet_to]
         if falls:
             rec['t_stop_ms'] = ns_round((falls[0] - mark) * 1e3)
+            rec['u_ms'] = la_uncertainty_ms(rec['t_stop_ms'], hz, ppm)
             rec['en_up_again'] = any(falls[0] < x < quiet_to for x in en_up)
         if rec['valid']:
-            en_code = upper_limit_code(rec['t_stop_ms'], u_ms, T_STOP_LIMIT_MS) if falls else 1
+            en_code = upper_limit_code(rec['t_stop_ms'], rec['u_ms'], T_STOP_LIMIT_MS) if falls else 1
+            if cut_start is not None and mark + T_STOP_LIMIT_MS / 1e3 <= cut_start <= quiet_to:
+                rec['why'].append('ibus_start_bi_cat')
+                rec['cut_start_s'] = cut_start
             if en_code == 1 or rec['en_up_again'] or rec['ibus_after_deadline']:
                 rec['code'] = 1
-            elif en_code == 3 or 3 in byte_codes:
+            elif rec['why'] or en_code == 3 or 3 in byte_codes:
                 rec['code'] = 3
             else:
                 rec['code'] = 0
@@ -658,6 +717,25 @@ def stops_in(la, ch_cs, ch_en, ch_ibus, u_ms):
 
 
 def part_d(a):
+    session_checks = []
+    runs = read_session(a.session).get('runs', []) if os.path.isfile(os.path.join(a.session, 'session.json')) else []
+    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+        raise InputError('session.json: runs phải là danh sách lượt con')
+    if len(runs) > REPS_D:
+        raise InputError(f'session.json: {len(runs)} lượt con, N = {REPS_D}')
+    names = set()
+    for run in runs:
+        name = run.get('name')
+        if not name or name in names:
+            raise InputError('session.json: lượt con thiếu tên hoặc trùng tên')
+        names.add(name)
+        stop = run.get('pi_stop') or {}
+        if not isinstance(stop, dict):
+            raise InputError(f'{name}: pi_stop phải là object')
+        why = firmware_reason(run, a.expect_esp32)
+        if not why and (stop.get('kind') != 'kill' or type(stop.get('ssh_exit')) is not int or stop['ssh_exit'] != 0):
+            why = 'thieu_bang_chung' if not {'kind', 'ssh_exit'} <= stop.keys() else 'khong_du_dieu_kien'
+        session_checks.append(dict(name=name, esp32_fw=run.get('esp32_fw'), pi_stop=stop, reason=why))
     hashes = {}
     for p in a.la:
         h = hashlib.sha256(open(p, 'rb').read()).hexdigest()
@@ -666,21 +744,28 @@ def part_d(a):
         hashes[h] = p
     reps = []
     for p in a.la:
-        for s in stops_in(read_la(p), a.ch_cs, a.ch_en, a.ch_ibus, 1000 / a.la_sample_hz):
+        for s in stops_in(read_la(p), a.ch_cs, a.ch_en, a.ch_ibus, a.la_sample_hz, a.la_ppm, a.baud_ppm):
             s['file'] = os.path.basename(p)
             reps.append(s)
     valid = [s for s in reps if s.get('valid')]
+    if len(valid) > REPS_D:
+        raise InputError(f'{len(valid)} lần dừng hợp lệ, N = {REPS_D}')
     rows = [dict(part='d', rep=k, frames='', bad_frames='', p_max_ms='', motor_off_count='',
                  t_stop_ms=s['t_stop_ms'], ok=int(s['ok'])) for k, s in enumerate(valid, 1)]
     if any(s['code'] == 1 for s in valid):
         code, why = 1, []
+    elif (len(runs) < REPS_D or any(r['reason'] == 'thieu_bang_chung' for r in session_checks)
+          or any(s['why'] for s in valid)):
+        code, why = 3, ['thieu_bang_chung']
+    elif len(valid) < REPS_D or any(r['reason'] for r in session_checks):
+        code, why = 3, ['khong_du_dieu_kien']
     elif any(s['code'] == 3 for s in valid):
         code, why = 3, ['chua_ket_luan']
-    elif len(valid) < REPS_D:
-        code, why = 3, ['khong_du_dieu_kien']
     else:
         code, why = 0, []
-    return code, why, rows, dict(stops=reps, valid=len(valid), need=REPS_D, sample_hz=a.la_sample_hz)
+    return code, why, rows, dict(stops=reps, valid=len(valid), need=REPS_D, sample_hz=a.la_sample_hz,
+                                 ppm=a.la_ppm, baud_ppm=a.baud_ppm, expect_esp32=a.expect_esp32,
+                                 session_runs=session_checks)
 
 
 def write_csv(path, rows):
@@ -695,6 +780,9 @@ def main(argv=None) -> int:
     ap.add_argument('part', choices=('a', 'b', 'c', 'd'))
     ap.add_argument('--la', action='append', default=[], help='CSV thô Logic 2 (d: lặp lại được)')
     ap.add_argument('--la-sample-hz', type=float, help='tốc độ lấy mẫu digital thực của Logic 2, Hz (b với LA, d)')
+    ap.add_argument('--la-ppm', type=float, help='cận sai số timebase của LA, ppm (mọi --la)')
+    ap.add_argument('--baud-ppm', type=float, help='cận sai số baud của UART phát so với 115200, ppm (d)')
+    ap.add_argument('--expect-esp32', help='commit ESP32 trong sổ lượt (c, d)')
     ap.add_argument('--ch-ibus', help='tên cột kênh iBUS trong CSV')
     ap.add_argument('--ch-en', help='tên cột kênh EN (GPIO45)')
     ap.add_argument('--ch-cs', help='tên cột kênh CS SPI1')
@@ -703,13 +791,26 @@ def main(argv=None) -> int:
     ap.add_argument('--run', help='tên lượt (--run/--s06 TÊN của hil_bench_session)')
     ap.add_argument('--out', required=True)
     a = ap.parse_args(argv)
-    need_args = dict(a=('la', 'ch_ibus'), b=('session', 'run'), c=('session', 'run'),
-                     d=('la', 'ch_ibus', 'ch_en', 'ch_cs'))
+    need_args = dict(a=('la', 'ch_ibus'), b=('session', 'run'), c=('session', 'run', 'expect_esp32'),
+                     d=('la', 'ch_ibus', 'ch_en', 'ch_cs', 'session', 'expect_esp32'))
     miss = [k for k in need_args[a.part] if not getattr(a, k)]
     if a.part == 'b' and a.la and not a.ch_ibus:
         miss.append('ch_ibus')
     if a.la and a.part in ('b', 'd') and a.la_sample_hz is None:
         miss.append('la_sample_hz')
+    if a.la and a.la_ppm is None:
+        miss.append('la_ppm')
+    if a.part == 'd' and a.baud_ppm is None:
+        miss.append('baud_ppm')
+    if a.la_ppm is not None and not (math.isfinite(a.la_ppm) and a.la_ppm >= 0):
+        print('lỗi đầu vào: --la-ppm phải hữu hạn và không âm', file=sys.stderr)
+        return 2
+    if a.baud_ppm is not None and not 0 <= a.baud_ppm < 1_000_000:
+        print('lỗi đầu vào: cần 0 <= --baud-ppm < 1000000', file=sys.stderr)
+        return 2
+    if a.expect_esp32 and not re.fullmatch('[0-9a-fA-F]{1,40}', a.expect_esp32):
+        print('lỗi đầu vào: --expect-esp32 phải là SHA hoặc tiền tố SHA hex', file=sys.stderr)
+        return 2
     if a.la_sample_hz is not None and not (math.isfinite(a.la_sample_hz) and a.la_sample_hz > 0):
         print('lỗi đầu vào: --la-sample-hz phải hữu hạn và dương', file=sys.stderr)
         return 2

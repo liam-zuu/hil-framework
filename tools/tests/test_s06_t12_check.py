@@ -18,8 +18,11 @@ HERE = os.path.dirname(__file__)
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 sys.path[:0] = [HERE, os.path.join(ROOT, 'tools'), os.path.join(ROOT, 'rpi5')]
 import s06_t12_check as t12  # noqa: E402
+import agv_logger as logger  # noqa: E402
 
 BIT = 1.0 / 115200
+FW = dict(sha='f8bd538abcde', dirty=0, env='ladrc')
+EXPECT = ['--expect-esp32', 'f8bd538']
 
 
 def frame(swa=2000, swc=1000, mid=1500, bad_sum=False):
@@ -96,6 +99,12 @@ def test_spec_numbers():
 
 
 def run_part(tmp_path, argv, out='out'):
+    if '--la' in argv and '--la-ppm' not in argv:
+        argv = argv + ['--la-ppm', '0']  # exact synthetic clock
+    if argv[0] in ('c', 'd') and '--expect-esp32' not in argv:
+        argv = argv + EXPECT
+    if argv[0] == 'd' and '--session' not in argv:
+        argv = argv + ['--session', str(kill_session(tmp_path))]
     if argv[0] == 'b' and '--la' in argv and '--la-sample-hz' not in argv:
         argv = argv + LA_RATE
     o = tmp_path / out
@@ -184,13 +193,13 @@ def test_a_few_frames_or_no_swa_is_code3(tmp_path):
 def test_a_input_errors(tmp_path):
     p = tmp_path / 'a.csv'
     write_la(p, {'Channel 0': ibus_stream(0.001, 0.5)}, 0.6)
-    assert t12.main(['a', '--la', str(p), '--ch-ibus', 'Channel 3', '--out', str(tmp_path / 'o')]) == 2
+    assert run_part(tmp_path, ['a', '--la', str(p), '--ch-ibus', 'Channel 3'])[0] == 2
     bad = tmp_path / 'bad.csv'
     bad.write_text('Time,Channel 0\n0,1\n1,1\n')
-    assert t12.main(['a', '--la', str(bad), '--ch-ibus', 'Channel 0', '--out', str(tmp_path / 'o')]) == 2
+    assert run_part(tmp_path, ['a', '--la', str(bad), '--ch-ibus', 'Channel 0'])[0] == 2
     nan = tmp_path / 'nan.csv'                                  # T12C-18
     nan.write_text('Time [s],Channel 0\n0,1\n0.5,1\nnan,1\n')
-    assert t12.main(['a', '--la', str(nan), '--ch-ibus', 'Channel 0', '--out', str(tmp_path / 'o')]) == 2
+    assert run_part(tmp_path, ['a', '--la', str(nan), '--ch-ibus', 'Channel 0'])[0] == 2
 
 
 def test_t12c16_rounding():
@@ -207,6 +216,17 @@ def hhmmss(t):
     return datetime.datetime.fromtimestamp(t).strftime('%H:%M:%S.%f')[:-3]
 
 
+def data_line(seq, ts_us, motor):
+    fields = ['0'] * len(logger.COLUMNS)
+    for key, value in (('timestamp_us', ts_us), ('log_seq', seq), ('motor_on', motor)):
+        fields[logger.COL[key]] = str(value)
+    return ','.join(fields)
+
+
+def raw_packet(line, ns):
+    return dict(ip='192.168.1.181', t_mono_ns=ns, b64=base64.b64encode(line.encode()).decode())
+
+
 def make_session(d, name, dur_s, h7_windows=(), esp_lines=(), motor=((0, 0), (1, 1), (2, 1), (3, 0)),
                  run_ends=None, env='ladrc', swa_segments=None, profile=None, holes=0, t0=T0, extra_files=True):
     """run_ends: [(last_data_seq, seconds after the frame log start the Pi got it)]; default one, 30 ms after the
@@ -215,7 +235,7 @@ def make_session(d, name, dur_s, h7_windows=(), esp_lines=(), motor=((0, 0), (1,
     (sd / 'frames').mkdir(parents=True)
     (sd / 'pi').mkdir()
     t1 = t0 + dur_s + 2
-    rec = dict(name=name, t0=t0, t1=t1, esp32_fw=[dict(sha='5bde4c5', dirty=0, env=env)])
+    rec = dict(name=name, t0=t0, t1=t1, esp32_fw=[dict(FW, env=env)])
     if profile:
         rec['s06'] = dict(profile=profile, duration=dur_s)
     json.dump(dict(runs=[rec]), open(sd / 'session.json', 'w'))
@@ -241,12 +261,14 @@ def make_session(d, name, dur_s, h7_windows=(), esp_lines=(), motor=((0, 0), (1,
             w.writerow([seq, seq * 10_000, m])
     ends = run_ends if run_ends is not None else [(500, segs[-1][1] + 0.03)]
     with open(sd / 'pi' / f'{name}.csv.raw.jsonl', 'w') as f:
+        f.write(json.dumps(raw_packet(data_line(0, 0, motor[0][1]), BASE_NS)) + '\n')
         for L, ts in ends:
+            rx = int(BASE_NS + ts * 1e9)
+            f.write(json.dumps(raw_packet(data_line(L, int(ts * 1e6), 1), rx)) + '\n')
             for c in range(3):
                 line = f'#run_end,seq={L + c + 1},last_data_seq={L},log_qdrop=0,log_send_err=0\n'
-                f.write(json.dumps(dict(t_mono_ns=int(BASE_NS + ts * 1e9) + c * 1000,
-                                        b64=base64.b64encode(line.encode()).decode())) + '\n')
-    json.dump(dict(status='closed', segments=[dict(seq_holes=holes, consistent=True,
+                f.write(json.dumps(raw_packet(line, rx + c * 1000)) + '\n')
+    json.dump(dict(status='closed', mode='strict', src_ip='192.168.1.181', segments=[dict(segment=0, seq_holes=holes, consistent=True,
                                                    run_end_groups=[dict(last_data_seq=L) for L, _ in ends])]),
               open(sd / 'pi' / f'{name}.csv.summary.json', 'w'))
     return sd
@@ -408,7 +430,7 @@ def test_t12c7_run_end_half_second_early_with_full_motor_log(tmp_path):
 def test_t12c18_bad_frame_log_shape_is_input_error(tmp_path):
     sd = make_session(tmp_path, 'T12C', C_DUR, esp_lines=ESP_OK)
     np.savez(sd / 'frames' / 'T12C_frames.npz', t_send_ns=np.arange(5), mosi=np.zeros((5, 20), np.uint8))
-    assert t12.main(['c', '--session', str(sd), '--run', 'T12C', '--out', str(tmp_path / 'o')]) == 2
+    assert run_part(tmp_path, ['c', '--session', str(sd), '--run', 'T12C'])[0] == 2
 
 
 def test_t12c15_swa_duration_to_first_off_frame():
@@ -448,7 +470,13 @@ def stop_capture(path, n_stops=1, t_stop=0.06, en_fall=True, ibus_keeps=False, e
 
 
 LA_RATE = ['--la-sample-hz', '10000000']
-D_ARGS = LA_RATE + ['--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS']
+D_ARGS = LA_RATE + ['--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS', '--baud-ppm', '0']
+
+
+def kill_session(path):
+    runs = [dict(name=f'D{i}', esp32_fw=[FW], pi_stop=dict(kind='kill', ssh_exit=0)) for i in range(t12.REPS_D)]
+    (path / 'session.json').write_text(json.dumps(dict(runs=runs)), encoding='utf-8')
+    return path
 
 
 def test_d_five_stops_pass(tmp_path):
@@ -473,7 +501,7 @@ def test_d_files_add_up(tmp_path):
 def test_t12c14_same_file_twice_is_input_error(tmp_path):
     p = tmp_path / 'd.csv'
     stop_capture(p)
-    assert t12.main(['d'] + ['--la', str(p)] * 5 + D_ARGS + ['--out', str(tmp_path / 'o')]) == 2
+    assert run_part(tmp_path, ['d'] + ['--la', str(p)] * 5 + D_ARGS)[0] == 2
 
 
 @pytest.mark.parametrize('kw,want', [
@@ -651,3 +679,158 @@ def test_timing_requires_positive_sample_rate(tmp_path, rate, capsys):
     args = ['d', '--la', 'unused.csv', '--ch-ibus', 'IBUS', '--ch-en', 'EN', '--ch-cs', 'CS']
     assert run_part(tmp_path, args + rate)[0] == 2
     assert '--la-sample-hz' in capsys.readouterr().err
+
+
+def wifi_run(tmp_path, first_off_ns, discarded_seq=None):
+    motor = [(898, 0), (899, 1), (900, 0)]
+    sd = make_session(tmp_path, 'C', C_DUR, motor=motor)
+    update_json(sd / 'session.json', lambda s: s.update(esp_port=None))
+    end_ns = BASE_NS + (C_DUR + 2) * 10**9
+    rows = []
+    for (seq, on), rx in zip(motor, (first_off_ns, first_off_ns + 10**7, end_ns)):
+        rows.append(raw_packet(data_line(seq, (rx - BASE_NS) // 1000, on), rx))
+    footer = '#run_end,seq={},last_data_seq=900,log_qdrop=0,log_send_err=0'
+    if discarded_seq:
+        rows.insert(2, raw_packet(footer.format(discarded_seq), first_off_ns + 2 * 10**7))
+    rows.append(raw_packet(footer.format(901), end_ns + 100))
+    core = logger.LoggerCore(strict=True, src_ip=rows[0]['ip'])
+    for row in rows:
+        core.feed_datagram(base64.b64decode(row['b64']), row['ip'], row['t_mono_ns'] // 1000)
+    summary = dict(core.summary(), status='closed')
+    (sd / 'pi/C.csv.raw.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    (sd / 'pi/C.csv.summary.json').write_text(json.dumps(summary))
+    return sd, summary
+
+
+@pytest.mark.parametrize('offset_ns,want', [(10**9, 0), (10**9 + 1, 3), (900 * 10**9, 3)])
+def test_t12v3_1_wifi_zero_arrival_vs_first_swa(tmp_path, capsys, offset_ns, want):
+    sd, _ = wifi_run(tmp_path, BASE_NS + offset_ns)
+    code, s = run_part(tmp_path, ['c', '--run', 'C', '--session', str(sd)])
+    assert code == want and s['udp']['off_before_on']
+    if want == 3:
+        assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+@pytest.mark.parametrize('discarded_seq', [902, 901])
+def test_t12v3_8_footer_assigned_by_receive_clock(tmp_path, discarded_seq):
+    sd, summary = wifi_run(tmp_path, BASE_NS, discarded_seq)
+    assert summary['run_end_unassigned'] == [dict(seq=discarded_seq, last_data_seq=900, candidates=[])]
+    assert summary['segments'][0]['run_end_groups'][0]['footer_seqs'] == [901]
+    code, s = run_part(tmp_path, ['c', '--run', 'C', '--session', str(sd)])
+    assert code == 0 and s['run_end'] == dict(groups=1, before_last_on=[], after_last_on=1)
+
+
+@pytest.mark.parametrize('inside,bad_tail,want', [(8.50, False, 1), (7.09, True, 3)])
+def test_t12v3_3_restart_only_observed_windows(tmp_path, capsys, inside, bad_tail, want):
+    lines = h7_lines(8, pmax=inside, en_at=(1, 8))
+    if bad_tail:
+        t, line = lines[-2]
+        lines[-2] = (t, line.replace('..7.09', '..8.50'))
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=lines, profile='heavy')
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H'])
+    assert code == want and s['h7']['post_restart']
+    if want == 3:
+        assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+@pytest.mark.parametrize('part', ['c', 'd'])
+@pytest.mark.parametrize('fw,reason', [
+    ([dict(FW, sha='badc0ffee123')], 'khong_du_dieu_kien'), ([dict(FW, dirty=1)], 'khong_du_dieu_kien'),
+    ([dict(FW, sha='f8bd538')], 'khong_du_dieu_kien'), ([dict(FW, env='s06_load')], 'khong_du_dieu_kien'),
+    ([], 'thieu_bang_chung'),
+])
+def test_t12v3_4_check_per_run_fw(tmp_path, monkeypatch, capsys, part, fw, reason):
+    if part == 'c':
+        sd = make_session(tmp_path, 'C', C_DUR, esp_lines=ESP_OK)
+        args = ['--run', 'C']
+    else:
+        monkeypatch.setattr(t12, 'REPS_D', 2)
+        sd = kill_session(tmp_path)
+        p = tmp_path / 'stops.csv'
+        stop_capture(p, n_stops=2, active_pulses=202)
+        args = ['--la', str(p)] + D_ARGS
+    update_json(sd / 'session.json', lambda s: s['runs'][-1].update(esp32_fw=fw))
+    code, _ = run_part(tmp_path, [part, '--session', str(sd)] + args)
+    assert code == 3 and capsys.readouterr().out.strip().endswith('ly_do=' + reason)
+
+
+@pytest.mark.parametrize('stop,want', [(dict(kind='kill', ssh_exit=0), 0), (dict(kind='stop', ssh_exit=0), 3),
+                                       (dict(kind='kill', ssh_exit=1), 3), ({}, 3)])
+def test_t12v3_4_kill_without_npz(tmp_path, monkeypatch, stop, want):
+    monkeypatch.setattr(t12, 'REPS_D', 2)
+    sd = kill_session(tmp_path)
+    update_json(sd / 'session.json', lambda s: s['runs'][-1].update(pi_stop=stop))
+    p = tmp_path / 'stops.csv'
+    stop_capture(p, n_stops=2, active_pulses=202)
+    assert run_part(tmp_path, ['d', '--session', str(sd), '--la', str(p)] + D_ARGS)[0] == want
+
+
+def test_t12v3_4_missing_child_with_complete_capture(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(t12, 'REPS_D', 2)
+    sd = kill_session(tmp_path)
+    update_json(sd / 'session.json', lambda s: s['runs'].pop())
+    p = tmp_path / 'stops.csv'
+    stop_capture(p, n_stops=2, active_pulses=202)
+    assert run_part(tmp_path, ['d', '--session', str(sd), '--la', str(p)] + D_ARGS)[0] == 3
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+def test_t12v3_5_wire_timebase(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(t12, 'MIN_WIRE_S', 0.02)
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=h7_lines(6), profile='heavy')
+    p = tmp_path / 'wire.csv'
+    write_la(p, {'IBUS': ibus_stream(0.001, 0.08, period=0.0079996)}, 0.09)
+    code, s = run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H', '--la', str(p), '--ch-ibus', 'IBUS',
+                                  '--la-ppm', '50'])
+    assert code == 3 and s['wire']['u_ms'] == pytest.approx(0.0001 + 7.9996 * 50e-6)
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=chua_ket_luan')
+
+
+@pytest.mark.parametrize('delay,offset,ppm,baud_ppm', [
+    (0.079998, 0.06, 50, 0), (0.060, 0.079999 - 10 * BIT, 0, 20000)])
+def test_t12v3_5_stop_timebase_and_uart(tmp_path, monkeypatch, capsys, delay, offset, ppm, baud_ppm):
+    monkeypatch.setattr(t12, 'REPS_D', 1)
+    p = tmp_path / 'd.csv'
+    stop_capture(p, active_pulses=202, t_stop=delay, byte_offsets=[offset])
+    code, s = run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS[:-1] + [str(baud_ppm), '--la-ppm', str(ppm)])
+    assert code == 3 and capsys.readouterr().out.strip().endswith('ma=3,ly_do=chua_ket_luan')
+    stop = s['stops'][0]
+    assert stop['u_ms'] == pytest.approx(0.0001 + 1000 * delay * ppm * 1e-6)
+    assert stop['last_byte_u_ms'] == pytest.approx(0.0001 + stop['last_byte_end_ms'] * ppm * 1e-6
+                                                   + 10_000 / 115200 * baud_ppm / (1e6 - baud_ppm))
+
+
+@pytest.mark.parametrize('part', ['a', 'b', 'd'])
+def test_t12v3_5_la_requires_ppm(tmp_path, capsys, part):
+    args = [part, '--la', 'unused.csv', '--session', str(tmp_path), '--run', 'H'] + D_ARGS + EXPECT
+    assert t12.main(args + ['--out', str(tmp_path)]) == 2
+    assert '--la-ppm' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('delay,want', [(0.06, 3), (0.09, 1)])
+def test_t12v3_6_cut_start_after_deadline(tmp_path, capsys, delay, want):
+    p = tmp_path / 'd.csv'
+    stop_capture(p, n_stops=5, active_pulses=202, t_stop=delay)
+    lines = p.read_text().splitlines()
+    t_end = float(lines[-1].split(',')[0])
+    lines[-1:] = [f'{t_end - 20e-6:.9f},1,0,0', f'{t_end:.9f},1,0,0']
+    p.write_text('\n'.join(lines) + '\n')
+    code, s = run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)
+    assert code == want and s['stops'][-1]['code'] == want
+    if want == 3:
+        assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+def test_t12v3_7_h7_at_limit_without_la(tmp_path, capsys):
+    sd = make_session(tmp_path, 'H', B_DUR, h7_windows=h7_lines(6, pmax=8), profile='heavy')
+    assert run_part(tmp_path, ['b', '--session', str(sd), '--run', 'H'])[0] == 3
+    assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=thieu_bang_chung')
+
+
+@pytest.mark.parametrize('count,delay,want', [(1, 0.08, 3), (1, 0.09, 1), (6, 0.06, 2)])
+def test_t12v3_7_fixed_stop_count(tmp_path, capsys, count, delay, want):
+    p = tmp_path / 'd.csv'
+    stop_capture(p, n_stops=count, active_pulses=202, t_stop=delay)
+    assert run_part(tmp_path, ['d', '--la', str(p)] + D_ARGS)[0] == want
+    if want == 3:
+        assert capsys.readouterr().out.strip().endswith('ma=3,ly_do=khong_du_dieu_kien')
