@@ -193,10 +193,11 @@ B_LIMIT = 0.006                  # (b): 0,6 % (spec dòng 125, khóa §3), khôn
 B_WINDOW_US = 60e6               # (b): cửa sổ 60 s
 WRAP = 256                       # quay vòng 255 → 0 = ≥ 257 phần tử = ≥ 256 bước +1 liền nhau (TS-7)
 STAT_FIELDS = ('first', 'last', 'n', 'lost', 'bytes_lost', 'drained', 'out_err')   # v2 STAT, Z19
-SPEC = 'S06 v3.7 (TS-6, TS-7, TS-9, TS-11–TS-14, TS-17, TS-19) T7; khóa 06_SPECS/2026-12-04_S06_T7_khac_biet_khai_bao.md'
+SPEC = 'S06 v3.7 (TS-6, TS-7, TS-9, TS-11–TS-14, TS-17, TS-19, TS-20) T7; khóa 06_SPECS/2026-12-04_S06_T7_khac_biet_khai_bao.md'
 RATE_PPM = -2240                 # khóa D4 TS-13: tốc độ nhịp H7 (bno_emu.c:78–82, :409)
 D3_EMPTY_US, D3_TOL_US = 10000, 100   # khóa D3 TS-13: bàn hạ INT rỗng mỗi 10 000 µs, ngưỡng ±100
-INT_TIMEOUT_US = 10000               # khóa D3 TS-17: H7 nhả INT sau 10 ms không được đọc (bno_emu.c:544–548)
+D3_AFTER_DELAY_US = 9700             # khóa D3 TS-20: INT rỗng kế ngay sau đọc trễ lúc INT đã nhả ≥ 9,7 ms
+INT_TIMEOUT_US = 10000              # khóa D3 TS-17: H7 nhả INT sau 10 ms không được đọc (bno_emu.c:544–548)
 DECL_ACCEL_HZ_BY_SET = {50000: 32.03, 10000: 128.04}   # khóa D4 cột chip: accel xe theo chu kỳ đặt
 WRITE_TIMEOUT = 0xFFFE           # MK_WRITE_DONE: tác vụ ghi chưa xong trong hạn (S6T7-16)
 COLD_UPTIME_SLACK_MS = 2000      # S6T7-13: slack host_uptime_ms so up_ms (ngưỡng công cụ, giữ, Sol vòng 3: hợp lý)
@@ -630,7 +631,8 @@ class Analysis:
         self.trans = sorted((r for r in R if r['type'] in (T_RD, T_WR)), key=lambda r: r['t'])
         self.ints_t = sorted(self.ints, key=lambda r: r['t'])
         self.int_t = [r['t'] for r in self.ints_t]
-        self.wr_k = sorted(w['k'] for w in self.writes if not w['fail'])
+        self.tr_idx = {r['k']: i for i, r in enumerate(self.trans)}    # TS-20
+        self.wr_k =sorted(w['k'] for w in self.writes if not w['fail'])
         self.delay_seg = self._delay_segments()
         self._classify_resets()
         self._adverts()
@@ -908,14 +910,38 @@ class Analysis:
             prev_end = r['t'] + r['a']
         return bad, delays
 
-    def d3_empty(self, phase):
+    def after_delay_released(self, r):
+        """TS-20 (khóa D3, D19): lần đọc rỗng r là lần đọc rỗng ĐẦU TIÊN sau một lần đọc trễ (F_DELAYED, có dữ
+        liệu, không FAIL) mà INT đã nhả trong lúc host chờ — không cờ INT_LOW lúc CS, hoặc ≥ 2 cạnh INT trong
+        khoảng chờ (H7 nhả rồi hạ lại, D19). Giữa lần đọc trễ và r chỉ có lần đọc FAIL; giao dịch khác → False."""
+        i = self.tr_idx.get(r['k'])
+        if i is None:
+            return False
+        j = i - 1
+        while j >= 0 and self.trans[j]['type'] == T_RD and self.trans[j]['flags'] & F_FAIL:
+            j -= 1
+        if j < 0:
+            return False
+        d = self.trans[j]
+        if d['type'] != T_RD or not d['flags'] & F_DELAYED or (d['b'] & 0x7FFF) == 0 or d['flags'] & F_FAIL:
+            return False
+        if not d['flags'] & F_INT_LOW:
+            return True
+        prev_end = (self.trans[j - 1]['t'] + self.trans[j - 1]['a']) if j >= 1 else -math.inf
+        j0 = bisect.bisect_right(self.int_t, prev_end)
+        j1 = bisect.bisect_left(self.int_t, d['t'])
+        return sum(1 for q in range(j0, j1) if self.ints_t[q]['k'] < d['k']) >= 2
+
+    def d3_empty(self, phase, with_dl=False):
         """D3 (S6T7-10, TS-13): số lần đọc rỗng (len 0) của kịch bản và danh sách (g, retry) của mỗi lần
         ghép được cạnh INT: g = cạnh INT của lần đọc rỗng (INT cuối k < đọc, t ≤ CS, sau END giao dịch
         trước) − max(cạnh INT trước nó, CS-low của giao dịch trước); retry = cạnh INT liền trước nằm sau
         CS giao dịch trước (INT nhả rồi dò lại).
         TS-17 (D3): giao dịch trước là lần đọc trễ (F_DELAYED) thực hiện lúc INT đã nhả (không cờ INT_LOW) và
         cạnh INT trước nằm trước CS của nó → H7 tính INT rỗng kế từ lúc nhả, không từ CS đó (bno_emu.c:544–556):
-        g = cạnh INT của lần đọc rỗng − (cạnh INT trước + INT_TIMEOUT_US)."""
+        g = cạnh INT của lần đọc rỗng − (cạnh INT trước + INT_TIMEOUT_US).
+        TS-20: with_dl=True → mỗi phần tử thêm cờ dl = after_delay_released (INT rỗng kế ngay sau một lần đọc
+        trễ lúc INT đã nhả: cận dưới D3_AFTER_DELAY_US thay cho D3_EMPTY_US − D3_TOL_US)."""
         n, pairs = 0, []
         prev = None
         for r in self.trans:
@@ -929,9 +955,10 @@ class Analysis:
                     late_released = (prev is not None and prev['type'] == T_RD and prev['flags'] & F_DELAYED
                                      and not prev['flags'] & F_INT_LOW and -math.inf < prev_int < prev_cs)
                     if late_released:
-                        pairs.append((self.ints_t[j]['t'] - (prev_int + INT_TIMEOUT_US), False))
+                        p = (self.ints_t[j]['t'] - (prev_int + INT_TIMEOUT_US), False)
                     else:
-                        pairs.append((self.ints_t[j]['t'] - max(prev_int, prev_cs), prev_int > prev_cs))
+                        p = (self.ints_t[j]['t'] - max(prev_int, prev_cs), prev_int > prev_cs)
+                    pairs.append(p + (self.after_delay_released(r),) if with_dl else p)
             prev = r
         return n, pairs
 
@@ -1473,7 +1500,22 @@ def s3_order(run, A, cost=None):
                  and not p['cont'] and not p['fail'] and fc_ok(A, p, rid)), None)
             ds, dts, reps_after = [], [], []
             early = False
-            if fc is not None:
+            # TS-20 (khóa §3): phía xe, FC của lệnh này mất theo D12 — kênh 2 hụt seq giữa gói kênh 2 cuối trước
+            # WR và gói kênh 2 đầu sau WR, số gói hụt ≤ số lần ghi xen giữa, và có lần ghi cờ INT_LOW (chip đang
+            # có gói chờ) trong khoảng đó → chấm WR → report chu kỳ mới, mốc FC thay bằng lần ghi INT_LOW đầu đó
+            fc_d12 = None
+            if fc is None and wr is not None and run.side == 'xe':
+                c2 = [p for p in A.packets if p['chan'] == CH_CONTROL and not p['cont'] and not p['fail']]
+                bef = next((p for p in reversed(c2) if p['k'] < wr['k']), None)
+                aft = next((p for p in c2 if wr['k'] < p['k'] < end_k), None)
+                if bef is not None and aft is not None:
+                    lost2 = (aft['seq'] - bef['seq'] - 1) % WRAP
+                    w_low = [w for w in A.writes if wr['k'] < w['k'] < aft['k'] and not w['fail']
+                             and w['flags'] & F_INT_LOW]
+                    if 0 < lost2 <= A.writes_between(wr['k'], aft['k']) and w_low:
+                        fc_d12 = w_low[0]
+            fc_ref = fc if fc is not None else fc_d12
+            if fc_ref is not None:
                 reps = [r for r in A.reports if r['kind'] == kind and r['phase'] == 'S3'
                         and r['k'] < end_k]
                 pend_k = pending_read_k(A, wr, run.side)
@@ -1482,9 +1524,9 @@ def s3_order(run, A, cost=None):
                     return r['k'] > _w and r['k'] != _p
 
                 early = any(is_new(b['t'] - a['t']) for a, b in zip(reps, reps[1:])
-                            if src_after_fd(a) and src_after_fd(b) and b['k'] < fc['k'])
+                            if src_after_fd(a) and src_after_fd(b) and b['k'] < fc_ref['k'])
                 for a, b in zip(reps, reps[1:]):
-                    if b['k'] > fc['k']:
+                    if b['k'] > fc_ref['k']:
                         # TS-17 (D12): cặp report mà F5 không xét vì lần ghi của host làm mất report ở giữa
                         # (hụt ≤ số lần ghi xen giữa) trải hơn một chu kỳ — không phải mẫu của luật 'mọi khoảng
                         # đúng một chu kỳ' (None), vẫn giữ trong dãy tính chu kỳ trung bình
@@ -1500,7 +1542,7 @@ def s3_order(run, A, cost=None):
             pm = period_match(A, steady, run.side, kind, new, cost, p3) if len(steady) >= 2 else None
             # TS-17 (khóa §3, D17): 'MỌI khoảng sau đều đúng một chu kỳ mới' chỉ áp cho gyro và game RV; accel
             # chỉ cần chu kỳ trung bình khớp (pm)
-            order_ok = wr is not None and fc is not None and exp_new is not None and not early \
+            order_ok = wr is not None and fc_ref is not None and exp_new is not None and not early \
                 and first_new is not None and (kind == 'accel' or all(x is not False for x in ds[first_new:]))                 and pm is not None
             ok = order_ok and pm['ok']
             # §4: thứ tự đúng nhưng tần số đo phía xe so số khai báo D4 có khoảng bất định chứa ngưỡng 0,6 %
@@ -1512,7 +1554,10 @@ def s3_order(run, A, cost=None):
                 note = 'không đủ khoảng sau khoảng mới đầu để đo chu kỳ mới'
             if chua:
                 note = 'khoảng bất định chứa ngưỡng 0,6 % (D4 phía xe, §4)'
+            if fc_d12 is not None:
+                note = (note + '; ' if note else '') + f'TS-20: FC mất theo D12 (lần ghi INT_LOW k={fc_d12["k"]})'
             out.append(dict(change=j, kind=kind, old_us=old, new_us=new, write=wr is not None, fc=fc is not None,
+                            fc_mat_d12=fc_d12 is not None,
                             early=early, new_period=first_new is not None, ok=ok, chua_ket_luan=chua,
                             t_cmd_to_new_ms=t_ms,
                             mean_new_us=round(pm['mean_us'], 3) if pm and pm['mean_us'] is not None else None,
@@ -1869,7 +1914,10 @@ def check(runs, out_dir=None, trace_cost=None):
                 # lần đọc rỗng tới cạnh INT/CS-low trước đó phải ≥ 10 000 − 100 µs (TS-13 chỉ khóa cận dưới;
                 # khoảng không dò lại > 10 100 µs chỉ báo); S1 bắt buộc có lần đọc rỗng. Xe: chip chỉ hạ INT
                 # khi có gói.
-                n_d3, pairs_d3 = A.d3_empty(name)
+                # TS-20: INT rỗng kế ngay sau đọc trễ lúc INT đã nhả: cận dưới D3_AFTER_DELAY_US (9,7 ms)
+                n_d3, trip_d3 = A.d3_empty(name, with_dl=True)
+                pairs_d3 = [(g, r_) for g, r_, _ in trip_d3]
+                n_dl = sum(1 for *_, dl in trip_d3 if dl)
                 if side == 'ban':
                     if n_d3 == 0:
                         if name == 'S1':
@@ -1881,17 +1929,21 @@ def check(runs, out_dir=None, trace_cost=None):
                         sc.add(side, run.name, 'D3_INT_rong', 'khong_du_dieu_kien',
                                f'{n_d3} lần đọc rỗng, không ghép được cạnh INT')
                     else:
-                        bad = [g for g, r_ in pairs_d3 if g < D3_EMPTY_US - D3_TOL_US]
+                        bad = [g for g, r_, dl in trip_d3
+                               if g < (D3_AFTER_DELAY_US if dl else D3_EMPTY_US - D3_TOL_US)]
                         slow = [g for g, r_ in pairs_d3 if not r_ and g > D3_EMPTY_US + D3_TOL_US]
                         if bad:
                             sc.add(side, run.name, 'D3_INT_rong', 'khong_dat',
                                    f'{n_d3} lần đọc rỗng, {len(bad)} khoảng INT rỗng < '
                                    f'{D3_EMPTY_US - D3_TOL_US} µs, đầu tiên {bad[0]} µs (khai báo mỗi '
-                                   f'{D3_EMPTY_US} µs, cận dưới D3 TS-13)')
+                                   f'{D3_EMPTY_US} µs, cận dưới D3 TS-13; ngay sau đọc trễ lúc INT đã nhả '
+                                   f'{D3_AFTER_DELAY_US} µs, TS-20)')
                         else:
                             sc.add(side, run.name, 'D3_INT_rong', 'dat',
                                    f'{n_d3} lần đọc rỗng, mọi khoảng INT rỗng ≥ {D3_EMPTY_US - D3_TOL_US} µs '
                                    f'(cận dưới D3 TS-13)' +
+                                   (f'; {n_dl} khoảng ngay sau đọc trễ lúc INT đã nhả xét cận {D3_AFTER_DELAY_US} µs '
+                                    f'(TS-20), nhỏ nhất {min(g for g, _, dl in trip_d3 if dl)} µs' if n_dl else '') +
                                    (f'; chỉ báo: {len(slow)} khoảng không dò lại > {D3_EMPTY_US + D3_TOL_US} µs, '
                                     f'lớn nhất {max(slow)} µs' if slow else ''))
                 elif n_d3 == 0:
@@ -2147,6 +2199,10 @@ def check(runs, out_dir=None, trace_cost=None):
                     if not bv or any(not c for c in cvals):
                         sc.add('ban', run.name, 'S5_INT_doc_tre', 'khong_du_dieu_kien',
                                f'bàn {bv}, xe {cvals}')
+                    elif bv == ('tha_thu_lai',) and all(c == ('nha',) for c in cvals):
+                        # TS-20 D19: bàn nhả INT sau 10 ms rồi hạ lại (≥ 2 cạnh), chip nhả một lần — khác biệt khai báo
+                        sc.add('ban', run.name, 'S5_INT_doc_tre', 'dat',
+                               f'khác biệt khai báo D19 (TS-20): bàn {bv}, xe {cvals[0]}')
                     elif not any(bv == c for c in cvals):
                         sc.add('ban', run.name, 'S5_INT_doc_tre', 'khong_dat', f'bàn {bv} | xe {cvals}')
                     elif len({repr(c) for c in cvals}) > 1:
