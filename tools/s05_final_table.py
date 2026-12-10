@@ -559,7 +559,7 @@ def load_runs(dataset, score_name, esp32_name, gain_ack_name='gain_ack.txt', ini
             if info['platform'] != 'real':
                 raise ValueError('--plan-dir needs the floor plan')
             tun, attempts, logged = kc.final_rows(dataset, info)
-            _, errors, _, stopped_k, item_of = kc.replay_checked(plan, attempts, tun, info, logged)
+            _, errors, _, stopped_k, item_of = kc.replay_checked(plan, attempts, tun, info, logged, lenient=True)
             errors += kc.route_problems(plan, attempts, item_of, dataset, stopped_k)
             if errors:
                 raise ValueError('\n'.join(errors))

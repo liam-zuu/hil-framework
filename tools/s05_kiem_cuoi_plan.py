@@ -502,7 +502,9 @@ def floor_book(plan, history, logged, choosing=None):
     return book, urgent
 
 
-def replay_floor(plan, rows, logged, choosing=None):
+def replay_floor(plan, rows, logged, choosing=None, lenient=False):
+    # lenient (final table only, Liam 10/12 KC-XE): the wait barrier and a replaced run not (yet) lost at replay
+    # time are not problems; next/check on the floor keep the strict checks.
     by_order = {p['order']: p for p in plan}
     history, item_of, problems = [], {}, []
     for r in rows:
@@ -520,7 +522,10 @@ def replay_floor(plan, rows, logged, choosing=None):
                 problems.append(f'{uid}: replaces_run_uid {ref} is not a planned run of cell {cell}')
                 continue
             if book.state[item['order']] != 'lost':
-                problems.append(f'{uid}: {ref} is not waiting for a replacement')
+                # Liam 10/12 (KC-XE): a replacement of a run screened lost on the floor stays valid when that
+                # screening was recorded later or re-screened khong_hong after an L174 re-score (lenient).
+                if not lenient:
+                    problems.append(f'{uid}: {ref} is not waiting for a replacement')
             elif ref != book.lost_uid[item['order']]:
                 problems.append(f'{uid}: replaces_run_uid {ref} is not the last lost run of its item '
                                 f'(order {item["order"]}): that is {book.lost_uid[item["order"]]}')
@@ -539,7 +544,11 @@ def replay_floor(plan, rows, logged, choosing=None):
                 why = f'expected order {choices[0]["order"]}'
             else:
                 why = 'cho cham ' + ', '.join(waiting) if waiting else 'cell stopped or plan finished'
-            problems.append(f'{uid}: session {r["session_id"]} runs order {item["order"]}: {why}; plan order broken')
+            # Liam 10/12 (KC-XE): the floor ran on while runs waited for scoring/screening ("cho xong het di roi
+            # chay luon"); a run whose only fault is that wait barrier keeps its planned item (no problem).
+            if not lenient or choices or not waiting:
+                problems.append(f'{uid}: session {r["session_id"]} runs order {item["order"]}: {why}; '
+                                'plan order broken')
         item_of[uid] = item['order']
         history.append((item, r))
     fin, urgent = floor_book(plan, history, logged, choosing)
@@ -570,10 +579,10 @@ def floor_stopped(ds, session):
     return floor_book(items, history, logged, choosing_at(ds, session))[0].stopped
 
 
-def replay_checked(plan, rows, tun, info, logged=None):
+def replay_checked(plan, rows, tun, info, logged=None, lenient=False):
     """replay, and the stopped cells it found compared with rq3_log._final_stops (both must give the same set)."""
     if info['platform'] == 'real':
-        book, _, problems, item_of = replay_floor(plan, rows, logged or {})
+        book, _, problems, item_of = replay_floor(plan, rows, logged or {}, lenient=lenient)
         state, lost_uid, stopped = book.state, book.lost_uid, book.stopped
         if any(r['run_outcome'] == 'cho_cham' for r in rows):
             return state, problems, lost_uid, stopped, item_of   # rq3_log counts graded runs only; cho cham reported
