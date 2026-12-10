@@ -122,6 +122,16 @@ thay các điểm tương ứng ở trên, phần còn lại giữ nguyên):
   F2  gói nối tiếp (bit 15 độ dài) ghép vào gói trước cùng kênh rồi mới tách; phần sau của gói bị lần ghi
       của host cắt (D12) không tách, không tính lỗi; gói nối tiếp không có gói đầu và không có lần ghi → lỗi.
 
+TS-19 (khóa 10/12/2026, D18 và "cách chấm các luật TS-17" (i)–(v) ở khóa §3):
+  D18 thứ tự lệnh host sau reset CHÂN giữa chừng (S4, sau mốc MK_RESET_REQ) là khác biệt khai báo: đoạn chữ ký
+      F1 mở bằng ('RST', 'pin') của S4 chỉ so tập lệnh (có đếm), không so thứ tự; đoạn sau lệnh reset host và
+      reset khởi tạo của S1/S2 vẫn so có thứ tự.
+  (i)  D12 chỉ miễn khi số gói hụt ≤ số lần ghi xen giữa (đếm mod 256: 254 → 0 qua một lần ghi là quay vòng hụt
+       một gói); seq về 0 ngoài reset vẫn là vi phạm. (ii)–(iv) như mô tả TS-17 ở trên.
+  (v)  vết ngắn hơn thời lượng xét 60 s → 'không đủ điều kiện' (mã 3), không chấm 'không đạt': chu kỳ trung
+       bình accel (kích thích thoi_luong_60s, D4_accel_xe) chỉ đo khi vết có ≥ 60 s chạy liên tục = giao của
+       đoạn 'đều' dài nhất của gyro và của game RV, và đo trên report accel nằm trong khoảng đó.
+
 Giới hạn: (S6T7-06) chép tay một frames.npz khác vào đường dẫn collector đang chờ trước khi collector băm
   là thao tác ngoài quy trình (frames.npz do run_hil.py --frame-log trên Pi ghi), công cụ không phát hiện;
   (S6T7-13) phía xe, bấm EN thay cho tắt/bật công tắc nguồn cũng báo rst=1 (POWERON) nên được đếm là lượt
@@ -183,7 +193,7 @@ B_LIMIT = 0.006                  # (b): 0,6 % (spec dòng 125, khóa §3), khôn
 B_WINDOW_US = 60e6               # (b): cửa sổ 60 s
 WRAP = 256                       # quay vòng 255 → 0 = ≥ 257 phần tử = ≥ 256 bước +1 liền nhau (TS-7)
 STAT_FIELDS = ('first', 'last', 'n', 'lost', 'bytes_lost', 'drained', 'out_err')   # v2 STAT, Z19
-SPEC = 'S06 v3.7 (TS-6, TS-7, TS-9, TS-11–TS-14, TS-17) T7; khóa 06_SPECS/2026-12-04_S06_T7_khac_biet_khai_bao.md'
+SPEC = 'S06 v3.7 (TS-6, TS-7, TS-9, TS-11–TS-14, TS-17, TS-19) T7; khóa 06_SPECS/2026-12-04_S06_T7_khac_biet_khai_bao.md'
 RATE_PPM = -2240                 # khóa D4 TS-13: tốc độ nhịp H7 (bno_emu.c:78–82, :409)
 D3_EMPTY_US, D3_TOL_US = 10000, 100   # khóa D3 TS-13: bàn hạ INT rỗng mỗi 10 000 µs, ngưỡng ±100
 INT_TIMEOUT_US = 10000               # khóa D3 TS-17: H7 nhả INT sau 10 ms không được đọc (bno_emu.c:544–548)
@@ -967,7 +977,15 @@ class Analysis:
                 sub = pl[1] if typ in (SET_FEATURE, GET_FEATURE_REQ) and len(pl) > 1 else None
                 cur.append(('H', r['d'][2], typ, sub))
         segs.append(cur)
-        return tuple(tuple(seg) for seg in segs if seg)
+        # TS-19 (D18): sau reset chân giữa chừng (S4) thứ tự lệnh host là khác biệt khai báo — đoạn đó chỉ so
+        # tập lệnh (sắp lại, vẫn đếm từng lệnh); các đoạn khác giữ thứ tự
+        out = []
+        for seg in segs:
+            if phase == 'S4' and seg and seg[0] == ('RST', 'pin'):
+                seg = seg[:1] + sorted(seg[1:], key=repr)
+            if seg:
+                out.append(tuple(seg))
+        return tuple(out)
 
 
 # ── 4. kiểm từng lượt cho một kịch bản ───────────────────────────────────────────────────────────
@@ -1027,6 +1045,39 @@ def win60(rr, p3):
     if rr[-1]['t'] < t0 + B_WINDOW_US:
         return None
     return [r for r in rr[i:] if r['t'] <= t0 + B_WINDOW_US]
+
+
+def set_period(A, phase, rid, k0):
+    """Chu kỳ host đặt cho report rid = interval của ghi FD <rid> không FAIL cuối trong kịch bản trước bản ghi
+    k0 (MK_INIT_DONE); 0 khi không có."""
+    wrs = [w for w in A.writes if w['phase'] == phase and w['k'] < k0
+           and w['chan'] == CH_CONTROL and not w['fail']
+           and w['payload'][:2] == bytes([SET_FEATURE, rid]) and len(w['payload']) >= 9]
+    return u32le(wrs[-1]['payload'], 5) if wrs else 0
+
+
+def accel_window(A, run, phase, k0, p3):
+    """TS-17 D17 + TS-19 (v): dãy report accel để đo chu kỳ trung bình 60 s, hay None khi vết không đủ thời
+    lượng xét. Vết 'đủ' khi có ≥ 60 s chạy liên tục: giao của đoạn 'đều' dài nhất (deu_range theo chu kỳ host
+    đặt) của gyro và của game RV dài ≥ 60 s; cửa sổ = win60 trên report accel nằm trong khoảng giao đó (vết
+    ngừng giữa chừng hay ngắn hơn 60 s → None → 'không đủ điều kiện', không phải 'không đạt')."""
+    spans = []
+    for kind in ('gyro', 'game_rv'):
+        set_us = set_period(A, phase, KIND_ID[kind], k0)
+        exp = exp_period(run.side, kind, set_us) if set_us else None
+        if exp is None:
+            return None
+        rr = [r for r in A.reports if r['phase'] == phase and r['kind'] == kind and r['k'] > k0]
+        i0, i1 = deu_range([r['t'] for r in rr], exp)
+        if i1 - i0 < 2:
+            return None
+        spans.append((rr[i0]['t'], rr[i1 - 1]['t']))
+    lo, hi = max(a for a, _ in spans), min(b for _, b in spans)
+    if hi - lo < B_WINDOW_US:
+        return None
+    acc = [r for r in A.reports if r['phase'] == phase and r['kind'] == 'accel' and r['k'] > k0
+           and lo <= r['t'] <= hi]
+    return win60(acc, p3)
 
 
 def prev_input_end(A):
@@ -1128,10 +1179,7 @@ def stimuli(run, A, phase, f4c, f5c, ws=None, cost=None, und=None):
         ok_deu, chua = True, False
         p3 = prev_input_end(A)
         for rid, (kind, _, _) in RPT.items():
-            wrs = [w for w in A.writes if w['phase'] == phase and w['k'] < k0
-                   and w['chan'] == CH_CONTROL and not w['fail']
-                   and w['payload'][:2] == bytes([SET_FEATURE, rid]) and len(w['payload']) >= 9]
-            set_us = u32le(wrs[-1]['payload'], 5) if wrs else 0
+            set_us = set_period(A, phase, rid, k0)
             exp = exp_period(run.side, kind, set_us) if set_us else None
             if exp is None:
                 ok_deu = False
@@ -1139,8 +1187,8 @@ def stimuli(run, A, phase, f4c, f5c, ws=None, cost=None, und=None):
             rr = [r for r in A.reports if r['phase'] == phase and r['kind'] == kind and r['k'] > k0]
             if kind == 'accel':
                 # TS-17 (khóa §3, D17): luật 'đều' chỉ áp cho gyro và game RV; accel xét chu kỳ trung bình
-                # trên cửa sổ 60 s như F8
-                seg = win60(rr, p3)
+                # trên cửa sổ 60 s như F8; TS-19 (v): chỉ đo khi vết có ≥ 60 s chạy liên tục
+                seg = accel_window(A, run, phase, k0, p3)
                 if seg is None or len(seg) < 2:
                     ok_deu = False
                     continue
@@ -1909,8 +1957,8 @@ def check(runs, out_dir=None, trace_cost=None):
                         # số ± bất định đo so 0,6 %, khoảng bất định chứa ngưỡng → chưa kết luận
                         # TS-17 (khóa §3, D17): accel xét tần số trung bình trên cửa sổ 60 s như F8, không còn
                         # lấy đoạn 'đều' dài nhất (khoảng lệch của accel đã khai báo)
-                        rr = [r for r in A.reports if r['phase'] == name and r['kind'] == 'accel' and r['k'] > k0]
-                        seg = win60(rr, prev_input_end(A)) if decl else None
+                        # TS-19 (v): vết ngắn hơn 60 s chạy liên tục → không đủ điều kiện, không chấm không đạt
+                        seg = accel_window(A, run, name, k0, prev_input_end(A)) if decl else None
                         pm = period_match(A, seg, 'xe', 'accel', run.period_us,
                                           trace_cost_frac(trace_cost, env)) \
                             if seg is not None and len(seg) >= 2 else None
@@ -1922,7 +1970,8 @@ def check(runs, out_dir=None, trace_cost=None):
                                               if pm['verdict'] == 'chua_ket_luan' else ')'))
                         else:
                             sc.add(side, run.name, 'D4_accel_xe', 'khong_du_dieu_kien',
-                                   'thiếu report accel trải đủ cửa sổ 60 s' if decl else
+                                   'vết không có 60 s chạy liên tục (gyro, game RV đều) để đo tần số accel '
+                                   '(TS-19 (v))' if decl else
                                    f'không có tần số khai báo D4 cho chu kỳ {run.period_us}')
                     else:
                         pr_a = next((x for x in pr if x['report'] == 'accel'), None)

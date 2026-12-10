@@ -219,8 +219,13 @@ class Trace:
         if counts:
             self.lines.append(f'TRACE COUNTS phase={ph} valid=1 A=1 G=1 R=1')
 
-    def boot_sequence(self, prod_req=True):
-        """Sau reset: advertisement, reset complete; host hỏi product ID; bật 3 report."""
+    def boot_sequence(self, prod_req=True, prod_last=False):
+        """Sau reset: advertisement, reset complete; host hỏi product ID; bật 3 report. prod_last (TS-19 D18):
+        bật 3 report trước rồi mới hỏi product ID."""
+        if prod_last:
+            self.boot_sequence(prod_req=False)
+            self.prod_id()
+            return
         extra = tlv(0x80, b'3.7.2\0') if self.side == 'xe' else b''          # D8: TLV khác
         adv = advert(self.lengths(), extra, self.o.get('channels'))         # TS-17 D8: tên kênh được miễn
         if self.real():
@@ -237,16 +242,19 @@ class Trace:
         self.chip(0, adv)
         self.chip(1, b'\x01')
         if prod_req:
-            self.write(2, bytes([0xF9, 0x00]))
-            entries = [bytes([0xF8, 1 if self.side == 'ban' else 4, 3, 2]) + struct.pack(
-                '<III', (90000000 if self.side == 'ban' else 10003606) + j, 1 if self.side == 'ban' else 37 + j, 0)
-                for j in range(4)]                                             # D1: nội dung product ID
-            if self.side == 'ban':
-                self.chip(2, b''.join(entries))                                # D10: một gói
-            else:
-                for e in entries:
-                    self.chip(2, e)
+            self.prod_id()
         self.enable_all(self.cur_period)
+
+    def prod_id(self):
+        self.write(2, bytes([0xF9, 0x00]))
+        entries = [bytes([0xF8, 1 if self.side == 'ban' else 4, 3, 2]) + struct.pack(
+            '<III', (90000000 if self.side == 'ban' else 10003606) + j, 1 if self.side == 'ban' else 37 + j, 0)
+            for j in range(4)]                                                 # D1: nội dung product ID
+        if self.side == 'ban':
+            self.chip(2, b''.join(entries))                                    # D10: một gói
+        else:
+            for e in entries:
+                self.chip(2, e)
 
     def enable_all(self, period):
         rids = (0x02, 0x01, 0x08) if self.o.get('swap_fd') else RIDS     # S6T7-05: thứ tự ghi có nghĩa
@@ -406,7 +414,8 @@ def make_run(side, env, opt=None, cold=False, j=0):
     tr.rec(4, tr.t)
     tr.t += 200_000
     tr.reset_seqs()
-    tr.boot_sequence()
+    # TS-19 D18: s4_pin = 'prod_last' (bật report rồi mới hỏi product ID) / 'no_prod' (không hỏi product ID)
+    tr.boot_sequence(prod_req=opt.get('s4_pin') != 'no_prod', prod_last=opt.get('s4_pin') == 'prod_last')
     tr.mark(4, 0)
     tr.run_reports(4e6)
     if not opt.get('no_host_reset'):
@@ -417,7 +426,7 @@ def make_run(side, env, opt=None, cold=False, j=0):
                 tr.chip(2, bytes([0xFC, rid]) + bytes(15))
         tr.t += 50_000
         tr.reset_seqs()
-        tr.boot_sequence()
+        tr.boot_sequence(prod_last=opt.get('s4_host') == 'prod_last')
         tr.mark(7, 0)
     tr.run_reports(4e6)
     tr.end('S4')
@@ -1188,17 +1197,20 @@ def test_s6t7_03_d7_ca_hai_di_tiep_la_khong_dat(tmp_path, base, f3_ok, capsys):
     assert any('F4_F5_tai_reset' in x for x in s['scenarios']['S4']['khong_dat'])
 
 
-def test_s6t7_04_vet_xe_ngung_giua_chung(tmp_path, base, f3_ok, capsys):
-    # vết xe ngừng 20 s giữa S2: không có đoạn report gyro / game RV đều trải đủ 60 s → thiếu kích thích.
-    # TS-17 (D17): accel không còn xét 'đều' mà xét tần số trung bình trên cửa sổ 60 s — cửa sổ có lỗ 20 s nên
-    # tần số đo lệch hẳn số khai báo D4 → D4_accel_xe không đạt (trước TS-17: không đủ điều kiện, mã 3)
+@pytest.mark.parametrize('opt', [dict(boot_pause=True), dict(boot_s=30.0)])
+def test_s6t7_04_vet_xe_ngung_giua_chung(tmp_path, base, f3_ok, capsys, opt):
+    # vết xe ngừng 20 s giữa S2 (hay chỉ dài 30 s): không có đoạn report gyro / game RV đều trải đủ 60 s → thiếu
+    # kích thích. TS-17 (D17) + TS-19 (v): accel xét tần số trung bình 60 s, nhưng vết ngắn hơn thời lượng xét
+    # (không có 60 s chạy liên tục) thì D4_accel_xe 'không đủ điều kiện' — mã 3, không chấm 'không đạt'
     def ch(side, env, j):
         if side == 'xe' and env == 'imu_trace_100' and j == 0:
-            return make_run(side, env, dict(boot_pause=True), cold=True, j=j)
+            return make_run(side, env, opt, cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
-    assert code == 1
+    assert code == 3, text
     assert any('thoi_luong_60s' in x for x in s['scenarios']['S2']['chua_du'])
-    assert any('D4_accel_xe' in x for x in s['scenarios']['S2']['khong_dat'])
+    assert not s['scenarios']['S2']['khong_dat']
+    r = _kiem(tmp_path, 'S2', 'D4_accel_xe', 'xe_imu_trace_100_0')
+    assert [x['status'] for x in r] == ['khong_du_dieu_kien'], r
 
 
 def test_s6t7_05_ts17_chu_ky_chi_gom_goi_host_yeu_cau():
@@ -1752,7 +1764,8 @@ def test_ts17_xe_that_reset_chan_chay_lai_sau_tmo(tmp_path):
     cross = {(x['reset'], x['nth'], x['key']): x['behaviour'] for x in h4 + h5 if x['cross']}
     assert cross == {('pin', 0, key): 've_0' for key in ('kenh0', 'kenh3', 'accel', 'gyro', 'game_rv')}
     assert not [x for x in h4 + h5 if x['behaviour'] != 've_0']
-    assert A.control_signature('S4') == ((('RST', 'pin'), ('H', 2, 0xFD, 1), ('H', 2, 0xF9, None),
+    # TS-19 D18: đoạn sau reset chân của S4 chỉ so tập lệnh (vết thật: FD1, F9, FD2, FD8) → chữ ký đã sắp lại
+    assert A.control_signature('S4') == ((('RST', 'pin'), ('H', 2, 0xF9, None), ('H', 2, 0xFD, 1),
                                           ('H', 2, 0xFD, 2), ('H', 2, 0xFD, 8)),)
     # đối chứng: reset TMO sau khi report đã chạy lại không thuộc chuỗi khởi tạo → là phần tử riêng của chữ ký
     lines, _ = make_run('xe', 'imu_trace_20', dict(tmo_reset=True), j=0)
@@ -1953,3 +1966,46 @@ def test_ts17_cau_bao_khoi_dong_nguoi_neu_host_uptime(tmp_path, base, f3_ok, cap
     assert code == 3
     row = next(x for x in s['scenarios']['S1']['chua_du'] if 'khoi_tao_tu_bat_nguon' in x)
     assert 'host_uptime_ms ≤ up_ms + 2000 ms' in row and 'host_uptime_ms=24058.6, up_ms=1200' in row
+
+
+# ── TS-19 (khóa 10/12/2026: D18, cách chấm (i)–(v)) ──
+
+def test_ts19_d18_thu_tu_lenh_sau_reset_chan_khong_xet(tmp_path, base, f3_ok, capsys):
+    # D18: sau reset chân của S4 bàn bật 3 report rồi mới hỏi product ID (FD1, FD2, FD8, F9), xe hỏi trước
+    # (F9, FD1, FD2, FD8) → khác biệt khai báo, F1 đạt. Base (34cefe8) hỏng: F1_chuoi_kenh_0_2 không đạt
+    def ch(side, env, j):
+        if side == 'ban':
+            return make_run(side, env, dict(s4_pin='prod_last'), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
+
+
+@pytest.mark.parametrize('opt', [dict(s4_host='prod_last'),      # sau lệnh reset HOST thứ tự vẫn so như cũ
+                                 dict(s4_pin='no_prod')])        # sau reset chân vẫn so TẬP lệnh: thiếu F9
+def test_ts19_d18_chi_mien_thu_tu_sau_reset_chan(tmp_path, base, f3_ok, capsys, opt):
+    def ch(side, env, j):
+        if side == 'ban':
+            return make_run(side, env, opt, cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1, text
+    assert any('F1_chuoi_kenh_0_2' in x for x in s['scenarios']['S4']['khong_dat'])
+
+
+def test_ts19_i_quay_vong_hut_mot_goi_khac_ve_0():
+    # (i): D12 đếm số gói hụt mod 256 — 254 → 0 qua một lần ghi là quay vòng hụt đúng gói 255 (miễn); 253 → 0
+    # qua một lần ghi hụt 2 gói, 6 → 0 là về 0 ngoài reset: đều vẫn là vi phạm
+    def chan3_bad(seqs):
+        tr = Trace('xe', 50000, {})
+        tr.begin('S3')
+        tr.chip(0, advert(LEN))
+        for n, sq in enumerate(seqs):
+            if n == 2:
+                tr.write(2, bytes([0xFD, 0x02, 0, 0, 0]) + struct.pack('<I', 50000) + bytes(8))
+            tr.cseq[3] = sq
+            tr.chip(3, b'\xFB' + bytes(4) + tr.report(0x02))
+        r = types.SimpleNamespace(p=t7.parse_raw(tr.lines), side='xe', env='imu_trace_20', period_us=50000)
+        t7.Run._build(r)
+        return [(x['prev'], x['cur']) for x in t7.Analysis(r).f4()[0]]
+    assert chan3_bad([253, 254, 0, 1]) == []
+    assert chan3_bad([252, 253, 0, 1]) == [(253, 0)]
+    assert chan3_bad([5, 6, 0, 1]) == [(6, 0)]
