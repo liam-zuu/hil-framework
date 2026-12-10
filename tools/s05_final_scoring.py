@@ -221,10 +221,10 @@ def make_route(row, route, reason, primary, gate_file, fast, compare, ds):
             if reason == 'doi_chung_K' and lost:
                 raise ValueError(f'{uid}: duong nhanh mat dau: --ly-do mat_dau (day_du), khong phai doi_chung_K; '
                                  'cap nay khong vao doi chung K (S05 4.3 (2))')
-            # S05 v3.81 (Liam 10/12 at CODE_KIEMCUOI 'bo'; THESIS 'Ghi v3.81'): a K run the fast route lost
-            # (hong_he_do) is not scored by the full chain; it keeps the fast route (K_dat).
-            if route == 'nhanh' and ((lost and not k_task) or (near and not lost)):
-                raise ValueError(f'{uid}: day_du required ({"mat_dau" if lost else "sat_nguong"})')
+            # S05 v3.81 (Liam 10/12 at CODE_KIEMCUOI 'bo'; THESIS 'Ghi v3.81'): a K run the fast route lost keeps
+            # the fast route. Liam 10/12 at CODE_KIEMCUOI (car finals): "nhung luot sat nguong khong can cham day du
+            # ... khong con thoi gian de cham day du bat ki ban nao nua" - near-threshold and lost F runs too keep
+            # the fast route; day_du stays possible.
             if reason == 'sat_nguong' and not near:
                 raise ValueError(f'{uid}: fast H0 is outside sat_nguong')
             if reason == 'mat_dau' and not lost:

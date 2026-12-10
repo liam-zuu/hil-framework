@@ -533,8 +533,8 @@ def test_floor_block_pid_then_ladrc(floor, capsys):
             g = R.floor_gate(R.fake_gate(e_trk=threshold, gate_file=f.gf, level=item['trajectory']))
             p = fast_nut(run[1], item['trajectory'],
                          dict(gate_v3=g, outcome=g['outcome_decide']))
-            assert f.grade(run, 'F', '--gate-json', p, '--outcome', g['outcome_decide']) == 2
-            # Leave this scored file pending until the end of the PID sub-block.
+            # Leave this scored file pending until the end of the PID sub-block (since Liam 10/12 the fast route
+            # would also accept it; the full chain stays possible, which this flow exercises).
         else:
             assert f.grade(run) == 0
         if i == 14:
@@ -624,11 +624,12 @@ def test_fast_loss_and_near_full_exception(floor):
     item = next(p for p in f.items if p['trajectory'] in R.FIG8)
     run = f.close(item)
     p = fast_nut(run[1], item['trajectory'], dict(t1_kind='loi_theo_doi'))
-    assert f.grade(run, 'F', '--gate-json', p) == 2
+    # Liam 10/12 (car finals): no full chain any more; a lost F run keeps the fast route. sat_nguong still needs
+    # a near-threshold fast node.
     assert f.grade(run, 'sat_nguong', '--diem-nhanh', p) == 2
-    assert f.grade(run, 'mat_dau', '--diem-nhanh', p) == 0
+    assert f.grade(run, 'F', '--gate-json', p) == 0
     row, = R.read_rows(f.root / R.TUNING)
-    assert row['run_outcome'] == 'dat'
+    assert row['run_uid'] == run[0]
 
 
 def test_floor_replay_wait_barrier_and_last_loss(tmp_path):

@@ -577,6 +577,7 @@ SCREEN_LOST, SCREEN_OK = 'hong', 'khong_hong'
 FLOOR_ATTEMPT = '_attempt_no'           # in-memory marks of floor final rows (never log columns): run order,
 FLOOR_SCREEN = '_sang_loc'              # the screening of the run,
 FLOOR_HISTORY = '_lich_su'              # a run after the sample of its item (S05 4.6 v3.59)
+FLOOR_EVER_LOST = '_tung_hong'          # screened lost by an earlier row (re-screened later, sang-loc --lam-lai)
 
 
 def floor_final(row):
@@ -670,12 +671,19 @@ def screens(ds):
     return out
 
 
+def ever_lost(ds):
+    """Runs any screening row (earlier rows included) found lost: a replacement run for them stays valid after a
+    re-screening (sang-loc --lam-lai) turned them khong_hong (Liam 10/12, KC-XE L174)."""
+    return {x['run_uid'] for x in read_rows(os.path.join(ds, FINAL_SCREEN)) if x.get('sang_loc') == SCREEN_LOST}
+
+
 def floor_pending(ds):
     """The floor finals waiting for their primary score, as rows (run_outcome cho_cham) with run order and screening."""
-    scr = screens(ds)
+    scr, ever = screens(ds), ever_lost(ds)
     return {p['row']['run_uid']: dict(p['row'], run_outcome='cho_cham', **{
         FLOOR_ATTEMPT: str(p.get('attempt_no', '')),
-        FLOOR_SCREEN: scr.get(p['row']['run_uid'], {}).get('sang_loc', '')}) for p in pending_runs(ds)}
+        FLOOR_SCREEN: scr.get(p['row']['run_uid'], {}).get('sang_loc', ''),
+        FLOOR_EVER_LOST: p['row']['run_uid'] in ever}) for p in pending_runs(ds)}
 
 
 def sang_loc(ds, run_uid, fast_file, hong=None, fail_cause='', lam_lai=False):
@@ -3791,13 +3799,13 @@ def _floor_order(tun: List[dict], ds: str) -> List[dict]:
     """Run order (attempt_no of FINAL_ROUTE) and screening (FINAL_SCREEN) attached to the floor final rows
     (in-memory marks, guarded by FLOOR_ATTEMPT not in r: rows already ordered keep theirs)."""
     routes = {e['run_uid']: e for e in read_rows(os.path.join(ds, FINAL_ROUTE))}
-    scr = screens(ds)
+    scr, ever = screens(ds), ever_lost(ds)
     out = []
     for r in tun:
         uid = r.get('run_uid')
         if floor_final(r) and (uid in routes or uid in scr) and FLOOR_ATTEMPT not in r:
             r = dict(r, **{FLOOR_ATTEMPT: routes.get(uid, {}).get('attempt_no', ''),
-                           FLOOR_SCREEN: scr.get(uid, {}).get('sang_loc', '')})
+                           FLOOR_SCREEN: scr.get(uid, {}).get('sang_loc', ''), FLOOR_EVER_LOST: uid in ever})
         out.append(r)
     return out
 
@@ -4108,7 +4116,8 @@ def end(ds: str, outcome: str, completed: Optional[int] = None, e_perp_max: Opti
             # S05 4.6 v3.59: run order, screening and history of the floor finals, this run included; a replacement
             # may name a run still waiting for its primary score that the fast route screened lost
             mark = {FLOOR_ATTEMPT: str(run.get('attempt_no', '')),
-                    FLOOR_SCREEN: screens(ds).get(row['run_uid'], {}).get('sang_loc', '')}
+                    FLOOR_SCREEN: screens(ds).get(row['run_uid'], {}).get('sang_loc', ''),
+                    FLOOR_EVER_LOST: row['run_uid'] in ever_lost(ds)}
             # KC2-1: the log as it will be, this run included, in run order with the pending runs in place —
             # a run after a stop this row completes is retro, not an error (mark_retro_stops).
             projected = mark_retro_stops(checked[:-1] + [dict(row, **mark)], floor_pending(ds))
@@ -4787,7 +4796,8 @@ def _check_replacements(tun: List[dict], pending: Optional[dict] = None) -> None
         old = by_uid.get(ref) or pending.get(ref)
         floor = (old is not None and floor_final(r) and floor_final(old) and bool(r.get(FLOOR_ATTEMPT))
                  and bool(old.get(FLOOR_ATTEMPT)))
-        if not old or not (old.get('run_outcome') == 'hong_he_do' or (floor and old.get(FLOOR_SCREEN) == SCREEN_LOST)):
+        if not old or not (old.get('run_outcome') == 'hong_he_do' or (floor and (old.get(FLOOR_SCREEN) == SCREEN_LOST
+                                                                                 or old.get(FLOOR_EVER_LOST)))):
             raise LogError(f"{r.get('run_uid')}: replaces_run_uid {ref} is not a hong_he_do run (§4.7)")
         diff = [k for k, a, b in zip(_SAME_CONDITION, final_key(old), final_key(r)) if a != b]
         if diff:
