@@ -228,74 +228,60 @@ def test_k_grid_uses_middle_node(tmp_path):
     assert fast_facts(score, tmp_path / 'grid.json', gf) == (False, True)
 
 
-def test_k_evidence_and_fallback(floor, capsys):
-    from s05_final_scoring import comparison
+def test_v380_k_takes_the_fast_route(floor, capsys):
+    """S05 v3.80 (Liam 10/12 at THESIS): K1, K2 of every block take the primary score from the fast route like F
+    (nhanh, K_dat); the K block 1 control (doi_chung_K, --file-so) and luat_lui are refused; an old record
+    carrying one of them is flagged by route_problems."""
     f = floor
     first = next(p for p in f.items if p['trajectory'].startswith('O1-K'))
     later = next(p for p in f.items if p['cell'] == first['cell'] and p['rep'] == 2)
     a, b = f.close(first), f.close(first)       # K block 1 and, same cell, the first attempt of its block 2 item
-    pair = a[1] / 'so.json'
     nut_a = a[1] / 'nhanh/cham/mot_nut/nut.json'
-    # S2: K of blocks 2-5 waits for the K control of block 1; a floor K run is graded with the plan
+    pair = a[1] / 'so.json'
+    so_file(pair, dau_vao=so_inputs(a[1]))
+    assert exit_code(f.grade, a, 'doi_chung_K') == 2                      # not a reason any more (argparse)
+    assert exit_code(f.grade, a, 'doi_chung_K', '--file-so', pair, '--diem-nhanh', nut_a) == 2
+    assert exit_code(f.grade, a, 'luat_lui') == 2
+    assert f.grade(a, 'K_dat', '--file-so', pair) == 2                     # no comparison file any more
+    assert f.grade(a, 'K_dat') == 0                                         # block 1: fast route
     capsys.readouterr()
-    assert f.grade(b, 'luat_lui') == 2 and 'chua quyet' in capsys.readouterr().err
-    assert f.cli('cham', '--run-uid', b[0], '--outcome', 'dat', '--gate-file', f.gp, '--gate-file-fake', '--gate-json',
-                 b[1] / 'score.json', '--duong-cham', 'day_du', '--ly-do', 'luat_lui') == 2
-    # K block 1: the full chain, and a judged pair needs its comparison file (KC1-6/7: with --diem-nhanh, the fast
-    # node it compared, and the file's dau_vao checked against this run)
-    assert f.grade(a, 'K_dat') == 2 and f.grade(a, 'doi_chung_K') == 2
-    pair.write_text(json.dumps(dict(K2=dict(dat=True), K3=None, dat=True, dau_vao=so_inputs(a[1]))))
-    assert f.grade(a, 'doi_chung_K', '--file-so', pair, '--diem-nhanh', nut_a) == 2
-    # Q1 (a): c7_nhanh passes 2.11 mm on 5 % of U (2.122 mm), S05 4.3 (2) fails it on 2.1 mm. The failing pair
-    # decides the control 'truot' at once; block 2-5 then takes luat_lui.
-    so_file(pair, m=0.0021218831251085617, deg=0.15988747040821782, v_m=0.00211, dau_vao=so_inputs(a[1]))
-    assert f.grade(a, 'doi_chung_K', '--file-so', pair, '--diem-nhanh', nut_a) == 0
-    rec = next(x for x in R.read_rows(f.root / R.FINAL_ROUTE) if x['run_uid'] == a[0])
-    assert rec['so_dat'] == 'false' and '0.0021218831' in rec['so_nguong'] and 'dat file true' in rec['so_nguong']
-    assert f.grade(b, 'K_dat') == 2
-    assert f.grade(b, 'luat_lui') == 0
+    assert exit_code(f.grade, b, 'luat_lui') == 2
+    assert f.grade(b, 'K_dat') == 0                                         # block 2 needs no K control
     rows = R.read_rows(f.root / R.TUNING)
     mapping = {a[0]: first['order'], b[0]: later['order']}
-    check = lambda rs=rows: plan.route_problems([first, later], rs, mapping, f.root)
-    assert not check()
-    # Same valid records, wrong plan reps. The plan, including the replacement pointer, decides the block.
-    assert plan.route_problems([first, later], rows, {**mapping, b[0]: first['order']}, f.root)
-    assert plan.route_problems(f.items, rows, mapping, f.root) == []          # truot needs no other item
-    routes = R.read_rows(f.root / R.FINAL_ROUTE)
-    def write():
-        R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
-    so_file(pair, dau_vao=so_inputs(a[1]))
-    _, dat, note = comparison(pair)
-    routes[0].update(so_dat=dat, so_sha256=R.sha256_file(pair), so_nguong=note)
-    write()
-    assert plan.route_problems(f.items, rows, mapping, f.root)      # passing pair, 11 items left: not decided
-    assert check()                                  # plan [first, later]: control 'dat', luat_lui flagged
-    # A valid nhanh record takes the fast node as primary (KC1-9): the tuning row of b is made to match it here.
-    nut_b = b[1] / 'nhanh/cham/mot_nut/nut.json'
-    rows_b = [dict(r, gate_json_sha256=R.sha256_file(nut_b)) if r['run_uid'] == b[0] else r for r in rows]
-    routes[1].update(gate_json=str(nut_b.resolve()), gate_json_sha256=R.sha256_file(nut_b),
-                     duong_cham='nhanh', ly_do='K_dat', diem_nhanh=str(nut_b.resolve()),
-                     nhanh_sha256=R.sha256_file(nut_b))
-    write()
-    assert not check(rows_b)
-    graded = routes[0]['cham_luc']
-    routes[0]['cham_luc'] = '9999'                  # comparisons finished later cannot license a fast primary
-    write()
-    assert check(rows_b)
-    # mat_dau takes a fast node that lost the car (KC1-9): write one for a, the record keeps its sha.
-    lost_a = fast_nut(a[1], first['trajectory'], dict(outcome='hong_he_do', t1_kind='loi_theo_doi'))
-    routes[0].update(cham_luc=graded, ly_do='mat_dau', file_so='', so_dat='', so_sha256='', so_nguong='',
-                     diem_nhanh=str(lost_a.resolve()), nhanh_sha256=R.sha256_file(lost_a))
-    write()
-    assert check(rows_b)                            # zero comparable pairs: 'truot', K_dat flagged
-    routes[1].update(gate_json=str((b[1] / 'score.json').resolve()),
-                     gate_json_sha256=R.sha256_file(b[1] / 'score.json'),
-                     duong_cham='day_du', ly_do='luat_lui', diem_nhanh='', nhanh_sha256='')
-    write()
-    assert not check()
-    routes[0]['gate_json_sha256'] = ''
-    write()
-    assert check()
+    assert plan.route_problems([first, later], rows, mapping, f.root) == []
+    recs = R.read_rows(f.root / R.FINAL_ROUTE)
+    assert [(r['duong_cham'], r['ly_do'], r['file_so']) for r in recs] == [('nhanh', 'K_dat', '')] * 2
+    # A record written before v3.80 (doi_chung_K on the full chain) is flagged, so the run is graded again.
+    recs[0].update(duong_cham='day_du', ly_do='doi_chung_K', gate_json=str((a[1] / 'score.json').resolve()),
+                   gate_json_sha256=R.sha256_file(a[1] / 'score.json'))
+    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, recs)
+    rows_a = [dict(r, gate_json_sha256=R.sha256_file(a[1] / 'score.json')) if r['run_uid'] == a[0] else r
+              for r in rows]
+    assert any(a[0] in x for x in plan.route_problems([first, later], rows_a, mapping, f.root))
+    # Near threshold and tracking loss still go to the full chain, as for F.
+    lost = fast_nut(b[1], first['trajectory'], dict(outcome='hong_he_do', t1_kind='loi_theo_doi'))
+    assert scoring_route_reason(b, lost, first['trajectory'], f.gf) == 'mat_dau'
+
+
+def exit_code(fn, *args):
+    """The CLI code of fn(*args): its return value, or the code of an argparse SystemExit."""
+    try:
+        return fn(*args)
+    except SystemExit as exc:
+        return exc.code
+
+
+def scoring_route_reason(run, nut, task, gf):
+    """make_route on a K row with a fast node that lost the car: nhanh/K_dat refused, day_du/mat_dau accepted."""
+    import s05_final_scoring as scoring
+    uid, d = run
+    row = dict(run_uid=uid, trajectory=task, results_dir=str(d), gate_json_sha256=R.sha256_file(nut))
+    with pytest.raises(ValueError, match='day_du required'):
+        scoring.make_route(row, 'nhanh', 'K_dat', str(nut), gf, '', '', str(d))
+    row['gate_json_sha256'] = R.sha256_file(d / 'score.json')
+    scoring.make_route(row, 'day_du', 'mat_dau', str(d / 'score.json'), gf, str(nut), '', str(d))
+    return 'mat_dau'
 
 
 @pytest.mark.parametrize('v_m,v_deg,file_dat,spec_dat', [
@@ -417,13 +403,16 @@ def test_screening_keeps_the_floor_moving(floor, capsys):
         assert f'luot moi: order {item["order"]},' in out_next(0)
         run = runs[item['order']] = f.close(item)
         if item is ks[0]:
-            hong = dict(outcome='hong_he_do')                            # KC1-8: the verdict is the node's
+            # KC1-8: the verdict is the node's; a tracking loss, so the full chain may still score it (mat_dau)
+            hong = dict(outcome='hong_he_do', t1_kind='loi_theo_doi')
             assert f.screen(run, '--hong-he-do', node=hong) == 2         # a loss needs its cause
             assert f.screen(run, '--hong-he-do', '--fail-cause', 'camera', node=hong) == 0
             assert f.screen(run) == 2                                   # one screening per run
         elif item is ks[-1]:
             pass                                                        # left unscreened for now
         elif item in ks:
+            if item is ks[1]:                   # lost only at the primary score: a fast node with a gap, verdict dat
+                fast_nut(run[1], item['trajectory'], dict(t1_kind='khoang_trong'))
             assert f.screen(run) == 0
         else:
             assert f.grade(run) == 0
@@ -438,17 +427,16 @@ def test_screening_keeps_the_floor_moving(floor, capsys):
     assert 'luot moi: order 16,' in out_next(0)
     assert plan.cmd_check(f.root, f.root) == 1                          # cho cham
     # The primary scores come later: the replacement first, then the run the fast route lost, which it keeps.
-    for run in [r1, o] + [runs[p['order']] for p in ks[2:]]:
-        nut = run[1] / 'nhanh/cham/mot_nut/nut.json'
-        so_file(run[1] / 'so.json', dau_vao=so_inputs(run[1]))
-        assert f.grade(run, 'doi_chung_K', '--file-so', run[1] / 'so.json', '--diem-nhanh', nut) == 0
+    # The replacement is graded first (fast route, S05 v3.80); then the full chain scores the run the fast route
+    # lost by tracking (mat_dau), which keeps it as the sample: the replacement becomes history.
+    for run in [r1] + [runs[p['order']] for p in ks[2:]]:
+        assert f.grade(run, 'K_dat') == 0
+    assert f.grade(o, 'mat_dau', '--diem-nhanh', o[1] / 'nhanh/cham/mot_nut/nut.json') == 0
     marks = {r['run_uid']: r for r in R.apply_after(R.read_rows(f.root / R.TUNING), f.root)}
     assert marks[r1[0]].get(R.FLOOR_HISTORY) and not marks[o[0]].get(R.FLOOR_HISTORY)
     # Screened khong_hong but the primary score finds it lost: replaced first in a later session.
     k1 = runs[ks[1]['order']]
-    assert f.cli('cham', '--run-uid', k1[0], '--outcome', 'hong_he_do', '--fail-cause', 'camera', '--gate-file', f.gp,
-                 '--gate-file-fake', '--gate-json', k1[1] / 'score.json', '--duong-cham', 'day_du', '--ly-do',
-                 'doi_chung_K', '--plan-dir', f.root) == 0
+    assert _grade_late_loss(f, k1, k1[1] / 'nhanh/cham/mot_nut/nut.json') == 0
     out = out_next(0, 'S2')                                         # a session-dependent answer (KC1-2)
     assert f'replaces_run_uid {k1[0]}' in out and 'order 16' not in out
     capsys.readouterr()
@@ -538,10 +526,7 @@ def test_floor_block_pid_then_ladrc(floor, capsys):
             assert f.cli('cham', '--run-uid', run[0], '--outcome', 'hong_he_do', '--fail-cause', 'camera',
                          '--duong-cham', 'nhanh', '--ly-do', 'F') == 0
         elif is_k:
-            pair = run[1] / 'so.json'
-            so_file(pair, dau_vao=so_inputs(run[1]))
-            assert f.grade(run, 'doi_chung_K', '--file-so', pair,
-                           '--diem-nhanh', run[1] / 'nhanh/cham/mot_nut/nut.json') == 0
+            assert f.grade(run, 'K_dat') == 0                                 # S05 v3.80: fast route like F
         elif near_run is None:
             near_run = run
             threshold = f.gf.data['dieu_2b']['thresholds']['g2']
@@ -682,11 +667,8 @@ def test_kc1_2_next_needs_the_session_when_a_loss_came_late(floor, capsys):
     for p in f.items:                                                    # the plan order decides: run it first
         if int(p['order']) < int(item['order']):
             assert f.screen(f.close(p)) == 0
-    run = f.close(item)
-    assert f.screen(run) == 0                                                  # khong_hong on the fast route
-    assert f.cli('cham', '--run-uid', run[0], '--outcome', 'hong_he_do', '--fail-cause', 'camera',
-                 '--gate-file', f.gp, '--gate-file-fake', '--gate-json', run[1] / 'score.json',
-                 '--duong-cham', 'day_du', '--ly-do', 'doi_chung_K', '--plan-dir', f.root) == 0
+    run, nut = _close_screened(f, item, late=True)                             # khong_hong on the fast route
+    assert _grade_late_loss(f, run, nut) == 0
     capsys.readouterr()
     assert plan.cmd_next(f.root, f.root) == 2
     assert '--session' in capsys.readouterr().out
@@ -721,8 +703,8 @@ def test_kc1_3_confirmed_losses_stop_the_cell(floor, capsys):
     assert 'khong thu du luot' not in capsys.readouterr().out
     for run in runs:
         assert f.cli('cham', '--run-uid', run[0], '--outcome', 'hong_he_do', '--fail-cause', 'he_do',
-                     '--gate-file', f.gp, '--gate-file-fake', '--gate-json', run[1] / 'score.json',
-                     '--duong-cham', 'day_du', '--ly-do', 'doi_chung_K', '--plan-dir', f.root) == 0
+                     '--gate-file', f.gp, '--gate-file-fake', '--gate-json', run[1] / 'nhanh/cham/mot_nut/nut.json',
+                     '--duong-cham', 'nhanh', '--ly-do', 'K_dat', '--plan-dir', f.root) == 0
     capsys.readouterr()
     plan.cmd_check(f.root, f.root)
     assert f"khong thu du luot: {item['cell']}" in capsys.readouterr().out
@@ -739,11 +721,11 @@ def test_kc1_3_the_in_session_loss_keeps_its_replacement(floor, capsys):
         r = f.close(p)
         if p is item:
             run = r
-            assert f.screen(run, node=dict(outcome='hong_he_do', fail_cause='he_do')) == 0
+            assert f.screen(run, node=dict(outcome='hong_he_do', fail_cause='he_do', t1_kind='loi_theo_doi')) == 0
             nut = run[1] / 'nhanh/cham/mot_nut/nut.json'
             assert f.cli('cham', '--run-uid', run[0], '--outcome', 'dat', '--gate-file', f.gp,
                          '--gate-file-fake', '--gate-json', run[1] / 'score.json', '--duong-cham', 'day_du',
-                         '--ly-do', 'doi_chung_K', '--diem-nhanh', nut, '--plan-dir', f.root) == 0
+                         '--ly-do', 'mat_dau', '--diem-nhanh', nut, '--plan-dir', f.root) == 0
     capsys.readouterr()
     assert plan.cmd_next(f.root, f.root, 'S') == 0
     out = capsys.readouterr().out
@@ -817,60 +799,6 @@ def test_kc1_6_k_control_counts_every_graded_pair():
     # The replacement still waiting leaves the item unknown.
     pending = [(control[0], 'dat', 'doi_chung_K', True), (control[0], 'cho_cham', '', None)]
     assert plan.k_control(items, *book(pending + ok[1:])) is None
-
-
-def test_kc1_6_doi_chung_k_without_a_pair_needs_a_fast_loss(floor):
-    """KC1-6: a judged block-1 K run without its c7_nhanh so file is allowed only with --diem-nhanh a fast
-    output hong_he_do NOT by tracking loss — not by screened hong alone, not by a tracking loss."""
-    f = floor
-    ks = [p for p in f.items if p['trajectory'].startswith('O1-K') and p['rep'] == 1]
-    run = f.close(ks[0])
-
-    def grade(uid, d, *extra):
-        return f.cli('cham', '--run-uid', uid, '--outcome', 'dat', '--gate-file', f.gp, '--gate-file-fake',
-                     '--gate-json', d / 'score.json', '--duong-cham', 'day_du', '--ly-do', 'doi_chung_K',
-                     '--plan-dir', f.root, *extra)
-
-    assert f.screen(run, node=dict(outcome='hong_he_do', fail_cause='he_do')) == 0
-    assert grade(run[0], run[1]) == 2                                        # screened hong is not evidence
-    nut = run[1] / 'nhanh/cham/mot_nut/nut.json'
-    assert grade(run[0], run[1], '--diem-nhanh', nut) == 0                   # the fast route's own loss
-    run2 = f.close(ks[1])
-    lost = fast_nut(run2[1], ks[1]['trajectory'], dict(outcome='hong_he_do', t1_kind='loi_theo_doi'))
-    assert grade(run2[0], run2[1], '--diem-nhanh', lost) == 2                # a tracking loss is mat_dau
-    run3 = f.close(ks[2])
-    kl = run3[1] / 'nhanh/cham/ket_luan_nhanh.json'
-    rep = json.loads(kl.read_text())
-    rep['loi'] = 'FAKE stopped before a node'
-    del rep['sha256']['mot_nut']
-    kl.write_text(json.dumps(rep))
-    assert grade(run3[0], run3[1], '--diem-nhanh', kl) == 0                  # a route stopped before a node
-
-
-def test_kc1_7_the_comparison_file_belongs_to_its_run(floor, capsys):
-    """KC1-7: --file-so is the c7_nhanh so of THIS run: dau_vao names the fast ket_luan and the full-chain node
-    of the run; another run's file is refused at cham and flagged at check."""
-    f = floor
-    ks = [p for p in f.items if p['trajectory'].startswith('O1-K') and p['rep'] == 1]
-    a, b = f.close(ks[0]), f.close(ks[1])
-    so_a, so_b = a[1] / 'so.json', b[1] / 'so.json'
-    so_file(so_a, dau_vao=so_inputs(a[1]))
-    so_file(so_b, dau_vao=so_inputs(b[1]))
-
-    def grade_a(so):
-        return f.cli('cham', '--run-uid', a[0], '--outcome', 'dat', '--gate-file', f.gp, '--gate-file-fake',
-                     '--gate-json', a[1] / 'score.json', '--duong-cham', 'day_du', '--ly-do', 'doi_chung_K',
-                     '--file-so', so, '--diem-nhanh', a[1] / 'nhanh/cham/mot_nut/nut.json',
-                     '--plan-dir', f.root)
-
-    assert grade_a(so_b) == 2                                                # the pair of run B, not of run A
-    assert grade_a(so_a) == 0
-    routes = R.read_rows(f.root / R.FINAL_ROUTE)
-    routes[0]['file_so'] = str(so_b.resolve())
-    R._write_all(str(f.root / R.FINAL_ROUTE), R.ROUTE_COLS, routes)
-    capsys.readouterr()
-    assert plan.cmd_check(f.root, f.root) == 1
-    assert a[0] in capsys.readouterr().out
 
 
 def test_kc1_8_the_screening_reads_the_fast_verdict(floor):
@@ -977,10 +905,9 @@ def test_kc1_12_negative_cases(floor, capsys):
     assert f.cli('cham', '--run-uid', run[0], '--outcome', 'dat', '--gate-file', f.gp, '--gate-file-fake',
                  '--gate-json', run[1] / 'score.json', '--duong-cham', 'day_du', '--ly-do', 'mat_dau',
                  '--plan-dir', f.root) == 2                                  # mat_dau without fast evidence
+    nut = fast_nut(run[1], item['trajectory'], dict(t1_kind='khoang_trong'))
     assert f.screen(run) == 0                                                # khong_hong on the fast route
-    assert f.cli('cham', '--run-uid', run[0], '--outcome', 'hong_he_do', '--fail-cause', 'he_do',
-                 '--gate-file', f.gp, '--gate-file-fake', '--gate-json', run[1] / 'score.json',
-                 '--duong-cham', 'day_du', '--ly-do', 'doi_chung_K', '--plan-dir', f.root) == 0
+    assert _grade_late_loss(f, run, nut) == 0
     f.close(item, run[0])               # the loss was not yet known at this begin (same session): flagged
     capsys.readouterr()
     assert plan.cmd_check(f.root, f.root) == 1
@@ -1028,7 +955,7 @@ def test_l4_kc1_6_tracking_loss_refuses_doi_chung_k_with_file_so(floor, capsys):
                      '--gate-json', d / 'score.json', '--duong-cham', 'day_du', '--ly-do', reason,
                      '--diem-nhanh', nut, '--plan-dir', f.root, *extra)
 
-    assert grade('doi_chung_K', '--file-so', so) == 2                        # a lost node is no pair
+    assert exit_code(grade, 'doi_chung_K', '--file-so', so) == 2             # S05 v3.80: not a reason any more
     assert [p['row']['run_uid'] for p in R.pending_runs(f.root)] == [uid]
     assert grade('mat_dau') == 0
     # A record hand-edited to doi_chung_K + file_so is caught the same way (route_problems re-runs make_route).

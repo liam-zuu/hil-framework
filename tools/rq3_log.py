@@ -22,13 +22,13 @@ Commands (the operator types them while working; every time stamp is the PC cloc
                                          close final/HW and keep the capture in rq3_cho_cham until graded
                                          (D, the two queries, the gain ACK and the ESP32 CSV + .events.txt must
                                          exist: a pending run is graded from this capture alone)
-  cham   --run-uid S:N --outcome ... --duong-cham nhanh|day_du --ly-do F|doi_chung_K|K_dat|luat_lui|mat_dau|sat_nguong
-         [--gate-json H0 --gate-file C --diem-nhanh FAST_H0 --file-so K2_K3a.json]
+  cham   --run-uid S:N --outcome ... --duong-cham nhanh|day_du --ly-do F|K_dat|mat_dau|sat_nguong
+         [--gate-json H0 --gate-file C --diem-nhanh FAST_H0]   (S05 v3.80: K like F, no K control)
                                          append the complete tuning row and its m7_duong_cham.csv record
                                          --diem-nhanh is the fast H0 score used to select sat_nguong
                                          give the same route options to end when grading a floor final immediately
-                                         a K run needs --plan-dir (its block); K of blocks 2-5 waits until the K
-                                         control of block 1 is decided (S05 4.3 (2), (3))
+                                         a K run needs --plan-dir (its plan item); every K block takes the fast
+                                         route like F (S05 v3.80)
   sang-loc --run-uid S:N --gate-json FAST_H0 [--hong-he-do] [--fail-cause X]
                                          S05 4.6 v3.59: the in-session fast screening of a run waiting for cham
                                          (m7_sang_loc.csv); the verdict comes from the fast output itself
@@ -5687,9 +5687,9 @@ def main(argv=None) -> int:
         p.add_argument('--fail-cause', default='')
         p.add_argument('--notes', default='')
         p.add_argument('--duong-cham', choices=('nhanh', 'day_du'), default='')
-        p.add_argument('--ly-do', choices=('F', 'doi_chung_K', 'K_dat', 'luat_lui', 'mat_dau', 'sat_nguong'), default='')
+        p.add_argument('--ly-do', choices=('F', 'K_dat', 'mat_dau', 'sat_nguong'), default='')   # S05 v3.80
         p.add_argument('--diem-nhanh', default='', help='fast H0 node/grid score for the near-threshold decision')
-        p.add_argument('--file-so', default='', help='c7_nhanh so result (K2 and K3a)')
+        p.add_argument('--file-so', default='', help='refused since S05 v3.80 (the K block 1 control is gone)')
         p.add_argument('--plan-dir', default='', help='folder of ke_hoach.csv (s05_kiem_cuoi_plan): needed for a '
                        'floor final K run (its block, S05 4.3 (1)-(3))')
     m = sub.add_parser('machine')

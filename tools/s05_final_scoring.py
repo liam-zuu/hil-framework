@@ -169,9 +169,9 @@ def comparison(path):
 def make_route(row, route, reason, primary, gate_file, fast, compare, ds):
     uid = row['run_uid']
     k_task = row['trajectory'] in ('O1-K1', 'O1-K2')
+    # S05 v3.80 (Liam 10/12 at THESIS): K1, K2 of every block take the fast route like F (reason K_dat); near
+    # threshold and tracking loss go to day_du as for F. The K block 1 control (doi_chung_K) and luat_lui are gone.
     allowed = {'nhanh': {'K_dat' if k_task else 'F'}, 'day_du': {'sat_nguong', 'mat_dau'}}
-    if k_task:
-        allowed['day_du'].update(('doi_chung_K', 'luat_lui'))
     if reason not in allowed.get(route, ()):
         raise ValueError(f'{uid}: duong cham / ly do {route!r}, {reason!r} for {row["trajectory"]}')
     rd = Path(row.get('results_dir') or '.')

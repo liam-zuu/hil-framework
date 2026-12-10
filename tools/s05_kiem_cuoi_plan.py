@@ -589,8 +589,12 @@ def replay_checked(plan, rows, tun, info, logged=None):
     return state, problems, lost_uid, stopped, item_of
 
 
+K_REASONS = ('K_dat', 'sat_nguong', 'mat_dau')     # S05 v3.80: the reasons a floor K run may carry
+
+
 def k_control(plan, rows, item_of, routes, stopped=(), before=None):
-    """S05 4.3 (2), (3): the K control of block 1 over EVERY run of its 12 items (item_of includes replacements
+    """Not used since S05 v3.80 (the K block 1 control is gone); kept for the history of runs graded before it.
+    S05 4.3 (2), (3): the K control of block 1 over EVERY run of its 12 items (item_of includes replacements
     and history runs), in run order. Returns 'dat', 'truot' or None (not decided yet). A run pending, without a
     route or graded after `before` leaves its item unknown; every graded run with its comparison file (file_so)
     gives a pair (so_dat). An item is settled when nothing is unknown and some run of it is not LOST (a sample
@@ -640,10 +644,9 @@ def fast_lost(e):
 
 
 def k_grading_problem(run_dir, ds, run, ly_do, outcome, file_so, diem_nhanh=''):
-    """S2 (reviewer 06/12): cham of a floor K run. Block 1: day_du (doi_chung_K or mat_dau), a judged doi_chung_K run
-    with its c7_nhanh so file; without it, only a fast output hong_he_do NOT by tracking loss (--diem-nhanh) —
-    a tracking loss is mat_dau. Blocks 2-5: refused while the K control is not decided (k_control); then luat_lui
-    after 'truot', not luat_lui after 'dat'. '' when the run may be written."""
+    """cham of a floor K run. S05 v3.80 (Liam 10/12 at THESIS): every block takes the fast route like F
+    (nhanh/K_dat; sat_nguong and mat_dau via day_du, checked by s05_final_scoring.make_route); the K block 1
+    control and luat_lui are gone. The run must still be an item of the floor plan. '' when it may be written."""
     info, plan = load_plan(run_dir)
     if info['platform'] != 'real':
         return f'--plan-dir {run_dir}: not the floor plan'
@@ -655,26 +658,9 @@ def k_grading_problem(run_dir, ds, run, ly_do, outcome, file_so, diem_nhanh=''):
     item = next((p for p in plan if p['order'] == item_of.get(uid)), None)
     if item is None:
         return f'{uid}: no item of {run_dir}/{PLAN_CSV} for this run'
-    me = next(r for r in rows if r['run_uid'] == uid)
-    if int(item['rep']) == 1:
-        if ly_do not in ('doi_chung_K', 'mat_dau'):
-            return f'{uid}: K khoi 1 (order {item["order"]}): so chinh tu chuoi day du (day_du, doi_chung_K / mat_dau)'
-        if ly_do == 'doi_chung_K':
-            import s05_final_scoring as scoring
-            f = scoring.fast_source(diem_nhanh) if diem_nhanh else None
-            if f is not None and f['kind'] == 'nut' and scoring.lost_track(f['data']):
-                return f'{uid}: duong nhanh mat dau: --ly-do mat_dau, khong phai doi_chung_K'
-            if outcome in VALID and not file_so and not fast_loss_no_track(f):
-                return (f'{uid}: K khoi 1 da phan: --file-so (c7_nhanh so, K2 + K3a), tru khi --diem-nhanh la '
-                        'dau ra duong nhanh hong_he_do khong do mat dau')
-        return ''
-    routes = {e['run_uid']: e for e in R.read_rows(os.path.join(ds, R.FINAL_ROUTE))}
-    decided = k_control(plan, rows, item_of, routes, book.stopped)
-    if decided is None:
-        return (f'{uid}: K khoi {item["rep"]}: doi chung K khoi 1 chua quyet; cho du 12 muc K khoi 1 co so chinh '
-                '(va file so) roi moi cham (S05 4.3 (2), (3))')
-    if (decided == 'truot') != (ly_do == 'luat_lui'):
-        return f'{uid}: doi chung K khoi 1 {decided}: ly do {ly_do} sai (truot -> luat_lui; dat -> K_dat, sat_nguong, mat_dau)'
+    if ly_do not in K_REASONS:
+        return (f'{uid}: K (S05 v3.80, khoi {item["rep"]}): so chinh tu duong nhanh (nhanh, K_dat); '
+                f'sat nguong / mat dau qua day_du; ly do {ly_do!r} khong con dung')
     return ''
 
 
@@ -683,13 +669,11 @@ def route_problems(plan, rows, item_of, ds, stopped=()):
     import s05_final_scoring as scoring
 
     by_order = {p['order']: p for p in plan}
-    control_orders = {p['order'] for p in plan if int(p['rep']) == 1 and p['trajectory'].startswith('O1-K')}
     entries = R.read_rows(os.path.join(ds, R.FINAL_ROUTE))
     routes = {e['run_uid']: e for e in entries}
     problems = []
     if len(entries) != len(routes):
         problems.append(f'{R.FINAL_ROUTE}: duplicate run_uid')
-    later = []
     gates = {}
     for r in rows:
         uid = r['run_uid']
@@ -713,33 +697,11 @@ def route_problems(plan, rows, item_of, ds, stopped=()):
         except (R.LogError, OSError, ValueError, KeyError, TypeError) as exc:
             problems.append(f'{uid}: {exc}')
             continue
-        if not r['trajectory'].startswith('O1-K'):
-            continue
-        if item['order'] in control_orders:
-            if (e['duong_cham'] != 'day_du' or not r.get('gate_json_sha256')
-                    or e['ly_do'] not in ('doi_chung_K', 'mat_dau')):
-                problems.append(f'{uid}: K block 1 needs the full H0 score (day_du)')
-            elif e['ly_do'] == 'doi_chung_K' and r['run_outcome'] in VALID and not e['file_so']:
-                try:
-                    f = scoring.fast_source(e['diem_nhanh']) if e['diem_nhanh'] else None
-                    if f is not None and f['sha'] != e['nhanh_sha256']:
-                        f = None
-                    if not fast_loss_no_track(f):
-                        raise ValueError('not a fast output hong_he_do without tracking loss')
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    problems.append(f'{uid}: K block 1 judged without its c7_nhanh so file: --diem-nhanh {exc} '
-                                    '(S05 4.3 (2))')
-        else:
-            later.append((uid, e))
-    for uid, e in later:
-        # Comparisons finished later cannot retroactively license a fast primary.
-        decided = k_control(plan, rows, item_of, routes, stopped, before=e['cham_luc'])
-        if decided is None:
-            problems.append(f'{uid}: K block 2-5 graded before the K control of block 1 was decided')
-        elif decided == 'truot' and e['ly_do'] != 'luat_lui':
-            problems.append(f'{uid}: K block 2-5 needs day_du (luat_lui); K block 1 not passed')
-        elif decided == 'dat' and e['ly_do'] not in ('K_dat', 'sat_nguong', 'mat_dau'):
-            problems.append(f'{uid}: K block 1 passed; check primary route')
+        # S05 v3.80: every K block like F (make_route checks route and reason); an old control or fallback
+        # reason recorded before v3.80 is reported so that the run is graded again.
+        if r['trajectory'].startswith('O1-K') and e['ly_do'] not in K_REASONS:
+            problems.append(f'{uid}: K ly do {e["ly_do"]!r} khong con dung tu S05 v3.80 (nhanh/K_dat, '
+                            'day_du/sat_nguong, day_du/mat_dau)')
     return problems
 
 
@@ -867,24 +829,7 @@ def cmd_check(run_dir, ds):
     confirmed = stopped                    # HIL: the book is the confirmed set (no in-session screening)
     if info['platform'] == 'real':
         problems += route_problems(plan, rows, item_of, ds, stopped)
-        routes = {e['run_uid']: e for e in R.read_rows(os.path.join(ds, R.FINAL_ROUTE))}
-        control = {p['order'] for p in plan if int(p['rep']) == 1 and p['trajectory'].startswith('O1-K')}
-        lost = [u for u, order in item_of.items() if order in control and routes.get(u, {}).get('ly_do') == 'mat_dau']
-        print(f'K khoi 1 mat dau: {len(lost)}', ', '.join(lost))
-        import s05_final_scoring as scoring
-        no_pair = []
-        for u, order in item_of.items():
-            e = routes.get(u)
-            if order not in control or not e or e['file_so'] or not e['diem_nhanh']:
-                continue
-            try:
-                f = scoring.fast_source(e['diem_nhanh'])
-            except (OSError, ValueError):
-                continue
-            if f is not None and f['sha'] == e['nhanh_sha256'] and fast_loss_no_track(f):
-                no_pair.append(u)
-        print(f'K khoi 1 duong nhanh hong_he_do khong do mat dau (khong co cap so): {len(no_pair)}',
-              ', '.join(no_pair))
+        # S05 v3.80: no K block 1 control, so the two K block 1 counts printed here before are gone.
         try:                                # KC1-3: 'khong thu du luot' and the counts on confirmed losses only
             confirmed = stopped_cells(tun, info, R.floor_pending(ds))
         except R.LogError as exc:

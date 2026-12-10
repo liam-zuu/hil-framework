@@ -1009,7 +1009,7 @@ def test_x3v4_2_round5_session_paths(tmp_path, layout, name, task):
     if plat == 'HW':
         import s05_kiem_cuoi_plan as kc
         import gate_c8
-        from test_s05_final_floor import fast_nut, so_file, so_inputs
+        from test_s05_final_floor import fast_nut
         owner = row['campaign']
         sets = {o: dict(gain_set_id=o + '/G1', gain_file='gain_init_PID.json', gain_sha256='')
                 for o in kc.OWNERS}
@@ -1026,31 +1026,25 @@ def test_x3v4_2_round5_session_paths(tmp_path, layout, name, task):
                                          gate_v3=rl.floor_gate(rl.fake_gate(gate_file=gf, level=task)))))
         nut = fast_nut(d, task)
         args += ['--gate-file', gp, '--gate-file-fake', '--plan-dir', ds]
-        if layout == 'floor':
-            args += ['--duong-cham', 'nhanh', '--ly-do', 'F']
-            args[args.index('--gate-json') + 1] = str(nut)
-        else:
-            # A K run of block 1 judged doi_chung_K: the full chain, its fast node and the comparison file.
-            pair = d / 'so.json'
-            so_file(pair, dau_vao=so_inputs(d))
-            args += ['--duong-cham', 'day_du', '--ly-do', 'doi_chung_K', '--file-so', str(pair),
-                     '--diem-nhanh', str(nut)]
+        # S05 v3.80: a K run takes the fast route like F (reason K_dat); the K block 1 control is gone.
+        args += ['--duong-cham', 'nhanh', '--ly-do', 'F' if layout == 'floor' else 'K_dat']
+        args[args.index('--gate-json') + 1] = str(nut)
     assert rl.main(args) == 2
     assert rl.main(args + ['--gain-ack', ack_name]) == 0
     saved, = rl.read_rows(str(tmp_path / rl.TUNING))
     assert (saved['esp32_log'], saved['gain_ack_file']) == (csv_name, ack_name)
     if plat == 'HW':
         rl.so_h(ds, saved['run_uid'], rl.fake_score_final(str(d), .5, h0_name=(
-            'nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json')))
+            'nhanh/cham/mot_nut/nut.json' if layout != 'bench' else 'score.json')))
     assert rl.summary(ds, gate_file=gf)
-    assert LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json',
+    assert LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout != 'bench' else 'score.json',
               **gate_kw)[0][0]['values']['tv_duty'] is not None
     # The successful default copy cannot replace the missing ACK actually logged for the run.
     (d / ack_name).rename(d / 'gain_ack.txt')
     with pytest.raises(rl.LogError, match=name + '_gain_ack'):
         rl.summary(ds, gate_file=gf)
     with pytest.raises(ValueError, match=name + '_gain_ack'):
-        LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout == 'floor' else 'score.json', **gate_kw)
+        LR(ds, score_name='nhanh/cham/mot_nut/nut.json' if layout != 'bench' else 'score.json', **gate_kw)
 
 
 def test_x3v4_2_round5_legacy_names(tmp_path):
