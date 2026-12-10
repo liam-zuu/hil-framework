@@ -29,10 +29,13 @@ def tlv(tag, val):
     return bytes([tag, len(val)]) + val
 
 
-def advert(lengths, extra=b''):
+F1_TU_PHAT = bytes.fromhex('F1008400000001') + bytes(9)    # TS-17 D15: gói F1 chip thật tự phát sau reset (16 byte)
+
+
+def advert(lengths, extra=b'', channels=None):
     a = bytearray(b'\x00')
     guid = None
-    for ch, app, name in CHANNELS:
+    for ch, app, name in (channels or CHANNELS):
         g = 0 if ch == 0 else 1 if ch == 1 else 2
         if g != guid:
             a += tlv(1, struct.pack('<I', g))
@@ -59,6 +62,7 @@ class Trace:
         self.first = None
         self.next_due = {}
         self.last_cs = 0
+        self.n_kind, self.gap_done = {}, set()
 
     def rec(self, typ, t, a=0, b=0, flags=0, data=b''):
         d = (data + bytes(12))[:12] if typ in (2, 3) else b''
@@ -99,6 +103,26 @@ class Trace:
         if self.o.get('zero_at_reset', True):
             self.cseq = [0] * 6
             self.rseq = {r: 0 for r in RIDS}
+
+    def real(self):
+        """TS-17: phía xe mang hành vi chip thật với thư viện host hiện tại (D12–D15)."""
+        return self.side == 'xe' and bool(self.o.get('real_chip'))
+
+    def lose(self, rids):
+        """D12: gói input đang chờ bị đẩy ra MISO trong lần ghi của host — host không thấy, số thứ tự vẫn tăng."""
+        for r in rids:
+            self.rseq[r] = (self.rseq[r] + 1) % 256
+        self.cseq[3] = (self.cseq[3] + 1) % 256
+
+    def gap(self, rid):
+        """TS-17 D17 / đối chứng: opt gaps = [(kịch bản, id, n)] — report thứ n của loại đó trong kịch bản đến
+        muộn một chu kỳ (bỏ một nhịp, số thứ tự không nhảy). True khi phải bỏ nhịp này."""
+        key = (self.cur, rid, self.n_kind.get(rid, 0))
+        if key in [tuple(g) for g in self.o.get('gaps', ())] and key not in self.gap_done:
+            self.gap_done.add(key)
+            return True
+        self.n_kind[rid] = self.n_kind.get(rid, 0) + 1
+        return False
 
     def report(self, rid):
         seq = self.rseq[rid]
@@ -154,10 +178,16 @@ class Trace:
             pa = P / (adiv or (1.6015 if P == 50000 else 1.2804))         # D4: 32,03/128,04 Hz khai báo
             while min(ta, tg) < t_end:
                 if ta <= tg:
+                    if self.gap(0x01):
+                        ta += pa
+                        continue
                     self.t = max(self.t, int(ta))
                     self.input_packet((0x01,), delayed=False)
                     ta += pa
                 else:
+                    if self.gap(0x02):
+                        tg += gp or P
+                        continue
                     self.t = max(self.t, int(tg))
                     self.input_packet((0x02, 0x08), delayed=delayed_n > 0)
                     delayed_n -= 1
@@ -176,6 +206,7 @@ class Trace:
 
     def begin(self, ph):
         self.cur, self.n_pk = ph, 0
+        self.n_kind = {}
         self.phase_recs, self.first = 0, None
         self.lines.append(f'TRACE BEGIN phase={ph} stream=1 cap=4096 pool=49152 rec_bytes=32')
 
@@ -191,7 +222,19 @@ class Trace:
     def boot_sequence(self, prod_req=True):
         """Sau reset: advertisement, reset complete; host hỏi product ID; bật 3 report."""
         extra = tlv(0x80, b'3.7.2\0') if self.side == 'xe' else b''          # D8: TLV khác
-        self.chip(0, advert(self.lengths(), extra))
+        adv = advert(self.lengths(), extra, self.o.get('channels'))         # TS-17 D8: tên kênh được miễn
+        if self.real():
+            # TS-17 D14, D15: sau reset chip gửi advertisement, gói F1 tự phát, Reset Complete rồi im (không hạ
+            # INT khi rảnh); thư viện chờ INT 500 ms, hết hạn (TMO) thì tự reset chip thêm một lần
+            self.chip(0, adv)
+            self.chip(2, F1_TU_PHAT)
+            self.chip(1, b'\x01')
+            self.t += 494_000
+            self.rec(5, self.t)
+            self.rec(4, self.t + 4)
+            self.t += 200_000
+            self.reset_seqs()
+        self.chip(0, adv)
         self.chip(1, b'\x01')
         if prod_req:
             self.write(2, bytes([0xF9, 0x00]))
@@ -369,6 +412,9 @@ def make_run(side, env, opt=None, cold=False, j=0):
     if not opt.get('no_host_reset'):
         tr.mark(12)
         tr.write(1, b'\x01')
+        if tr.real():
+            for rid in (0x08, 0x01, 0x02):               # TS-17 D15: còn 3 gói FC rồi mới khởi động lại
+                tr.chip(2, bytes([0xFC, rid]) + bytes(15))
         tr.t += 50_000
         tr.reset_seqs()
         tr.boot_sequence()
@@ -395,7 +441,8 @@ def make_run(side, env, opt=None, cold=False, j=0):
                 # R4-1: mốc MK_WRITE_IDLE nhưng lúc ghi chip có gói chờ (cạnh INT + INT_LOW, gói chờ giao trước
                 # 0xFC) → trạng thái chứng minh 'có gói chờ' (TS-12), không phải 'rảnh'
                 tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)
-            tr.chip(2, fc2)
+            if not tr.real():                            # TS-17 D13: chip thật không trả FC khi không đổi gì
+                tr.chip(2, fc2)
             tr.mark(13, 1)
         tr.run_reports(300_000)
         if opt.get('pend_empty_int'):                                 # S6T7-02: cạnh INT là INT rỗng (D3)
@@ -407,7 +454,9 @@ def make_run(side, env, opt=None, cold=False, j=0):
         tr.mark(9, 0xFFFF if hold_fail else 0)
         if not hold_fail:
             tr.write(2, fd, need_int=False)
-            if not opt.get('pend_drop'):
+            if tr.real():
+                tr.lose((0x02, 0x08))                                    # TS-17 D12: gói chờ mất, D13: không FC
+            elif not opt.get('pend_drop'):
                 tr.input_packet((0x02, 0x08) if side == 'xe' else RIDS)  # gói chờ vẫn giao, thứ tự liền
                 tr.chip(2, fc2)                                          # S6T7-02: bỏ cả hai = gói chờ mất
             tr.mark(13, 0xFFFE if opt.get('wr_timeout') else 1)          # S6T7-16: tác vụ ghi hết hạn
@@ -1140,24 +1189,27 @@ def test_s6t7_03_d7_ca_hai_di_tiep_la_khong_dat(tmp_path, base, f3_ok, capsys):
 
 
 def test_s6t7_04_vet_xe_ngung_giua_chung(tmp_path, base, f3_ok, capsys):
-    # vết xe ngừng 20 s giữa S2: không có đoạn report đều trải đủ 60 s → thiếu kích thích
+    # vết xe ngừng 20 s giữa S2: không có đoạn report gyro / game RV đều trải đủ 60 s → thiếu kích thích.
+    # TS-17 (D17): accel không còn xét 'đều' mà xét tần số trung bình trên cửa sổ 60 s — cửa sổ có lỗ 20 s nên
+    # tần số đo lệch hẳn số khai báo D4 → D4_accel_xe không đạt (trước TS-17: không đủ điều kiện, mã 3)
     def ch(side, env, j):
         if side == 'xe' and env == 'imu_trace_100' and j == 0:
             return make_run(side, env, dict(boot_pause=True), cold=True, j=j)
     code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
-    assert code == 3
+    assert code == 1
     assert any('thoi_luong_60s' in x for x in s['scenarios']['S2']['chua_du'])
+    assert any('D4_accel_xe' in x for x in s['scenarios']['S2']['khong_dat'])
 
 
-def test_s6t7_05_goi_hai_fc_khac_goi_mot_fc():
-    # D10: gói kênh 2 gom nhiều phản hồi khác nhau phải là một phần tử mang cấu trúc mảnh
-    L = {0xFC: 17, 0xF8: 16}
-    p1 = bytes([0xFC, 2]) + bytes(15)
-    p2 = p1 + bytes([0xFC, 1]) + bytes(15)
-    assert t7.Analysis._chan2_items(None, p1, L) != t7.Analysis._chan2_items(None, p2, L)
-    f8 = bytes([0xF8, 1]) + bytes(14)                          # L[0xF8] = 16
-    items = t7.Analysis._chan2_items(None, f8 * 4, L)
-    assert len(items) == 4 and all(x[2] == 0xF8 for x in items)
+def test_s6t7_05_ts17_chu_ky_chi_gom_goi_host_yeu_cau():
+    # TS-17 (thay test D10 '_chan2_items' của vòng 3): chữ ký F1 chỉ gồm reset được yêu cầu và lần ghi của host;
+    # gói chip (bàn: 4 phản hồi product ID một gói, xe: bốn gói — D10; phản hồi 0xFC — D11, D15) không vào chữ ký
+    want = ((('RST', 'pin'), ('H', 2, 0xF9, None), ('H', 2, 0xFD, 1), ('H', 2, 0xFD, 2), ('H', 2, 0xFD, 8)),)
+    for side in ('ban', 'xe'):
+        lines, _ = make_run(side, 'imu_trace_20', j=0)
+        r = types.SimpleNamespace(p=t7.parse_raw(lines), side=side, env='imu_trace_20', period_us=50000)
+        t7.Run._build(r)
+        assert t7.Analysis(r).control_signature('S1') == want
 
 
 def test_s6t7_06_frames_sha_khac_meta(tmp_path, base, f3_ok, capsys):
@@ -1628,3 +1680,276 @@ def test_v6_r5_1_xe_goi_da_cho_luc_ghi_la_lich_cu(tmp_path, base, f3_ok, capsys,
     assert code == ma, text
     r = _kiem(tmp_path, 'S3', 'S3_thu_tu', 'xe_imu_trace_20_0')
     assert [x['status'] for x in r] == ['dat' if ma == 0 else 'khong_dat'], r
+
+
+# ── TS-17 (khóa sửa 10/12/2026 theo chip thật; mọi test có dấu "base hỏng" phải sai trên ed13b59) ──
+# Trích vết thật của lượt 05_DATA/results/S06/2026-12-10a_T7 nằm ở tools/tests/data/s06_t7/ (dòng R/B nguyên văn).
+
+DATA_T7 = os.path.join(HERE, 'data', 's06_t7')
+
+
+def _real(name, side, phase_of, drop=()):
+    """Analysis trên một trích vết thật: phase_of(i) → tên kịch bản của bản ghi i; drop = các i bỏ đi.
+    Trả (run, A, k_of) với k_of[i] = chỉ số k của bản ghi i."""
+    out = [f'TRACE READY v2 period_us=50000 alt_us=10000 boot_s=65 cap=4096 pool=49152 fw=aa7e0e5a3797 dirty=0 '
+           f'env=imu_trace_20 rst=1 up_ms=36 start=go elf={ELF}']
+    cur = None
+    with open(os.path.join(DATA_T7, name), encoding='utf-8') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            i = int(line.split(',', 2)[1])
+            if i in drop:
+                continue
+            if phase_of(i) != cur:
+                cur = phase_of(i)
+                out.append(f'TRACE BEGIN phase={cur} stream=1 cap=4096 pool=49152 rec_bytes=32')
+            out.append(line)
+    p = t7.parse_raw(out)
+    assert p['bad_lines'] == 0
+    r = types.SimpleNamespace(p=p, side=side, env='imu_trace_20', period_us=50000)
+    t7.Run._build(r)
+    return r, t7.Analysis(r), {x['i']: x['k'] for x in r.recs}
+
+
+def test_ts17_xe_that_khoi_tao_d12_d14(tmp_path):
+    # vết thật xe_1b S1 (i 0–70): reset chân, hai reset TMO của thư viện (D14), bốn lần ghi đều rơi lúc chip có
+    # gói chờ (D12: gói kênh 3 seq 1 mất ở lần ghi i=36; gói F1 kênh 2 bị lần ghi 6 byte i=16 cắt, phần sau
+    # là gói nối tiếp i=18). Base hỏng: F4/F5 'chip thật vi phạm' ở i=38, F4_F5_reset 'khac' kênh 2
+    run, A, k = _real('xe_1b_S1_init.txt', 'xe', lambda i: 'S1')
+    assert [e['kind'] for e in A.resets] == ['pin', 'tmo', 'tmo']
+    assert all(e['root'] is A.resets[0] for e in A.resets)
+    b4, h4, _ = A.f4()
+    b5, h5, _ = A.f5()
+    assert b4 == [] and b5 == []
+    assert any(x['k'] == k[38] and x['why'] == 'D12' and (x['prev'], x['cur']) == (0, 2) for x in A.skips['F4'])
+    assert any(x['k'] == k[38] and x['why'] == 'D12' and x['key'] == 'accel' for x in A.skips['F5'])
+    assert not [x for x in h4 + h5 if x['behaviour'] != 've_0']
+    assert not [x for x in h4 + h5 if x['cross']]              # không có gói nào trước reset gốc: không có gì để so
+    assert A.f2_bad == [] and A.f6_f9('S1')[0] == []
+    # F1: chỉ gói do host yêu cầu, reset TMO trong chuỗi không cắt đoạn
+    assert A.control_signature('S1') == ((('RST', 'pin'), ('H', 2, 0xF9, None), ('H', 2, 0xFD, 1),
+                                          ('H', 2, 0xFD, 2), ('H', 2, 0xFD, 8)),)
+    # đối chứng: bỏ lần ghi i=36 (và cạnh INT của nó) thì cú nhảy 0 → 2 không còn lần ghi xen giữa → vi phạm
+    run, A, k = _real('xe_1b_S1_init.txt', 'xe', lambda i: 'S1', drop={35, 36})
+    b4, _, _ = A.f4()
+    b5, _, _ = A.f5()
+    assert [(x['key'], x['prev'], x['cur']) for x in b4] == [('kenh3', 0, 2)]
+    assert [(x['key'], x['prev'], x['cur']) for x in b5] == [('accel', 0, 2)]
+
+
+def test_ts17_xe_that_reset_chan_chay_lai_sau_tmo(tmp_path):
+    # vết thật xe_1b S4 (i 38176–38232): reset chân được yêu cầu, 494 ms sau thư viện tự reset (TMO), report
+    # chỉ chạy lại sau reset đó (D14). Base hỏng: F1_chay_lai_sau_reset thiếu cả 3 loại; hành vi tại reset
+    # gán cho 'tmo' nên phía xe None ở khóa ('pin', 0, …)
+    run, A, k = _real('xe_1b_S4_pin.txt', 'xe', lambda i: 'S1' if i < 1000 else 'S4')
+    assert [(e['kind'], e['confirmed']) for e in A.resets] == [('pin', True), ('tmo', True)]
+    assert A.resets[1]['root'] is A.resets[0]
+    assert t7.s4_resume(A) == [dict(reset='pin', nth=0, rc=True, tmo=1, ok=True, missing=[])]
+    _, h4, _ = A.f4()
+    _, h5, _ = A.f5()
+    cross = {(x['reset'], x['nth'], x['key']): x['behaviour'] for x in h4 + h5 if x['cross']}
+    assert cross == {('pin', 0, key): 've_0' for key in ('kenh0', 'kenh3', 'accel', 'gyro', 'game_rv')}
+    assert not [x for x in h4 + h5 if x['behaviour'] != 've_0']
+    assert A.control_signature('S4') == ((('RST', 'pin'), ('H', 2, 0xFD, 1), ('H', 2, 0xF9, None),
+                                          ('H', 2, 0xFD, 2), ('H', 2, 0xFD, 8)),)
+    # đối chứng: reset TMO sau khi report đã chạy lại không thuộc chuỗi khởi tạo → là phần tử riêng của chữ ký
+    lines, _ = make_run('xe', 'imu_trace_20', dict(tmo_reset=True), j=0)
+    r = types.SimpleNamespace(p=t7.parse_raw(lines), side='xe', env='imu_trace_20', period_us=50000)
+    t7.Run._build(r)
+    A2 = t7.Analysis(r)
+    ev = next(e for e in A2.resets if e['kind'] == 'tmo')
+    assert ev['root'] is ev and ('RST', 'tmo') in [seg[0] for seg in A2.control_signature('S4')]
+
+
+def test_ts17_xe_that_reset_host_d15_ff_goi_cat(tmp_path):
+    # vết thật xe_1b S4 (i 38760–38800, 38990–39049): lệnh reset 5 byte cắt gói gyro đang chờ (phần sau là gói
+    # nối tiếp i=38780, D12), chip còn gửi 3 gói FC rồi mới khởi động lại (D15), lúc khởi động lại host đọc ra
+    # FF FF FF FF cờ FAIL (không phải gói), rồi reset TMO (D14). Base hỏng: F2 'report 0x14 thiếu 2 byte',
+    # F6 có lần đọc FF, F4 'kênh 255', kênh 2 8 → 0 không qua reset, hành vi 'tiep'/'khac' tại reset host
+    run, A, k = _real('xe_1b_S4_host.txt', 'xe', lambda i: 'S1' if i < 1000 else 'S4')
+    assert len(A.ff_reads) == 14 and not [p for p in A.packets if p['chan'] == 255]
+    assert A.cut == [('S4', k[38780], 18)] and A.f2_bad == []
+    host = next(e for e in A.resets if e['kind'] == 'host')
+    assert host['eff_k'] == k[39009] - 0.5 and next(e for e in A.resets if e['kind'] == 'tmo')['root'] is host
+    b4, h4, _ = A.f4()
+    b5, h5, _ = A.f5()
+    assert b4 == [] and b5 == []
+    assert any(x['k'] == k[38780] and x['why'] == 'D12' for x in A.skips['F4'])       # kênh 3: 26 → 28
+    cross = {(x['reset'], x['nth'], x['key']): x['behaviour'] for x in h4 + h5 if x['cross']}
+    assert cross == {('host', 0, key): 've_0' for key in ('kenh0', 'kenh2', 'kenh3', 'accel', 'gyro', 'game_rv')}
+    assert A.f6_f9('S4')[0] == []
+    assert t7.s4_resume(A) == [dict(reset='host', nth=0, rc=True, tmo=1, ok=True, missing=[])]
+
+
+def test_ts17_xe_that_s5_doc_tre_d16_ghi_khong_doi_d13(tmp_path):
+    # vết thật xe_1b S5: 50 lần đọc trễ 20 ms đều ra FF FF FF FF, rồi một gói gom 197 byte, seq report hụt
+    # 18–32 (D16); lần ghi FD 02 lúc có gói chờ (i=40600) lặp đúng cấu hình của lần ghi i=39032 nên chip không
+    # trả FC (D13) và gói gyro đang chờ mất (D12). Base hỏng: F4 'kênh 255', F5 nhảy 201 → 233, F7 'sai 1'
+    ph = lambda i: 'S1' if i < 1000 else 'S4' if i < 39600 else 'S5'
+    run, A, k = _real('xe_1b_S5.txt', 'xe', ph)
+    assert A.delay_seg == [(k[39893], k[40599])]
+    b4, _, _ = A.f4()
+    b5, _, _ = A.f5()
+    assert b4 == [] and b5 == []
+    # (chỗ nối hai mảnh trích i=40010 → 40590 cũng nằm trong đoạn đọc trễ [mốc 5; mốc ghi kế] nên không xét)
+    d16 = {(x['key'], x['prev'], x['cur']) for x in A.skips['F5'] if x['why'] == 'D16'}
+    assert {('accel', 201, 233), ('gyro', 122, 140), ('game_rv', 121, 140)} <= d16
+    assert any(x['why'] == 'D12' and x['k'] == k[40602] for x in A.skips['F4'])       # kênh 3: 217 → 219
+    assert A.f6_f9('S5')[0] == []
+    ws = t7.write_stimuli(A, 'S5', 'xe')
+    assert [(x['code'], x['proven'], x['changes'], x['resp_ok'], x['fault']) for x in ws] == \
+        [(t7.MK_WRITE_PEND, 'co_goi_cho', False, False, False)]
+    assert t7.f7_bad(ws, 'xe') == []
+    assert t7.f7_bad(ws, 'ban') == ws                     # bàn luôn phải trả 0xFC (D13 cột bàn)
+    # đối chứng: không có lần ghi FD 02 nào trước (bỏ i=39032) → lần ghi là ĐỔI cấu hình → xe cũng cần 0xFC
+    run, A, k = _real('xe_1b_S5.txt', 'xe', ph, drop={39032})
+    ws = t7.write_stimuli(A, 'S5', 'xe')
+    assert ws[0]['changes'] and t7.f7_bad(ws, 'xe') == ws
+    # đối chứng D16: cú nhảy seq report ngoài đoạn đọc trễ (bỏ mốc MK_HOST_DELAY i=39893) vẫn là vi phạm
+    run, A, k = _real('xe_1b_S5.txt', 'xe', ph, drop={39893})
+    assert A.delay_seg == []
+    assert {('accel', 201, 233), ('gyro', 122, 140), ('game_rv', 121, 140)} <=         {(x['key'], x['prev'], x['cur']) for x in A.f5()[0]}
+
+
+def test_ts17_ban_that_d3_sau_doc_tre(tmp_path):
+    # vết thật ban_1 S5 (i 33660–33700): lần đọc trễ 20 ms rơi lúc H7 đã nhả INT; INT rỗng kế cách lúc nhả 10 ms
+    # tức cách CS của lần đọc trễ chưa tới 10 ms (9 776 µs ở i=33676). Base hỏng: D3 'khoảng INT rỗng < 9900'
+    run, A, k = _real('ban_1_S5_doc_tre.txt', 'ban', lambda i: 'S1' if i < 1000 else 'S5')
+    n, pairs = A.d3_empty('S5')
+    assert n >= 10 and len(pairs) >= 10
+    assert min(g for g, _ in pairs) >= t7.D3_EMPTY_US - t7.D3_TOL_US
+    # đối chứng: cùng vết, bỏ cờ F_DELAYED (lần đọc thường, không thuộc vế mới của D3) → khoảng 9 776 µs lộ ra
+    for r in run.recs:
+        r['flags'] &= ~t7.F_DELAYED
+    A2 = t7.Analysis(run)
+    old = [g for g, _ in A2.d3_empty('S5')[1]]
+    assert 9776 in old and min(old) < t7.D3_EMPTY_US - t7.D3_TOL_US
+
+
+def test_ts17_goi_noi_tiep_ghep_roi_moi_tach():
+    # F2 (mục D): gói input 29 byte bị đọc thành hai lần — 14 byte đầu rồi gói nối tiếp (bit 15) mang 15 byte
+    # còn lại, không có lần ghi nào ở giữa → ghép lại rồi tách: đủ 2 report, không lỗi. Base hỏng: mỗi mảnh
+    # tách riêng → 'thiếu byte' và 'ID lạ'
+    tr = Trace('ban', 50000, {})
+    tr.begin('S1')
+    tr.chip(0, advert(LEN))
+    full = b'\xFB' + bytes(4) + tr.report(0x01) + tr.report(0x02)            # 5 + 10 + 10 byte
+    tr.rec(1, tr.t)
+    tr.rec(2, tr.t + 40, 60, 14, 1, bytes([14, 0, 3, 0]) + full[:10])
+    tr.rec(1, tr.t + 200)
+    tr.rec(2, tr.t + 240, 60, 19, 1, bytes([19, 0x80, 3, 1]) + full[10:])
+    r = types.SimpleNamespace(p=t7.parse_raw(tr.lines), side='ban', env='imu_trace_20', period_us=50000)
+    t7.Run._build(r)
+    A = t7.Analysis(r)
+    assert A.f2_bad == [] and A.cut == []
+    assert [(x['kind'], x['seq'], x['k']) for x in A.reports] == [('accel', 0, 5), ('gyro', 0, 5)]
+    # gói nối tiếp không có gói đầu và không có lần ghi của host nào trước nó → vẫn là lỗi F2
+    tr = Trace('ban', 50000, {})
+    tr.begin('S1')
+    tr.chip(0, advert(LEN))
+    tr.rec(1, tr.t)
+    tr.rec(2, tr.t + 40, 60, 19, 1, bytes([19, 0x80, 3, 0]) + full[10:])
+    r = types.SimpleNamespace(p=t7.parse_raw(tr.lines), side='ban', env='imu_trace_20', period_us=50000)
+    t7.Run._build(r)
+    assert [x[2] for x in t7.Analysis(r).f2_bad] == ['gói nối tiếp không có gói đầu trong vết']
+
+
+def test_ts17_d12_khong_mien_ve_0_hay_nhay_lon():
+    # D12 chỉ miễn số phần tử hụt ≤ số lần ghi xen giữa: một lần ghi của host mà seq kênh 3 nhảy 3 (hụt 2) hay
+    # về 0 vẫn là vi phạm ("về 0 chỉ tại reset hợp lệ" còn nguyên)
+    def chan3_bad(seqs):
+        tr = Trace('xe', 50000, {})
+        tr.begin('S3')
+        tr.chip(0, advert(LEN))
+        for n, sq in enumerate(seqs):
+            if n == 2:
+                tr.write(2, bytes([0xFD, 0x02, 0, 0, 0]) + struct.pack('<I', 50000) + bytes(8))
+            tr.cseq[3] = sq
+            tr.chip(3, b'\xFB' + bytes(4) + tr.report(0x02))
+        r = types.SimpleNamespace(p=t7.parse_raw(tr.lines), side='xe', env='imu_trace_20', period_us=50000)
+        t7.Run._build(r)
+        return [(x['prev'], x['cur']) for x in t7.Analysis(r).f4()[0]]
+    assert chan3_bad([5, 6, 8, 9]) == []                     # hụt 1 qua 1 lần ghi: D12
+    assert chan3_bad([5, 6, 9, 10]) == [(6, 9)]              # hụt 2 qua 1 lần ghi
+    assert chan3_bad([5, 6, 0, 1]) == [(6, 0)]               # về 0 không qua reset
+
+
+def test_ts17_f6_khong_xet_lan_doc_fail():
+    # F6: lần đọc FAIL (ở đây header hợp lệ nhưng thân lỗi) không có cạnh INT mới trước nó không bị tính;
+    # lần đọc có gói hợp lệ không có cạnh INT mới vẫn bị tính
+    tr = Trace('xe', 50000, {})
+    tr.begin('S1')
+    tr.chip(0, advert(LEN))
+    pl = b'\xFB' + bytes(4) + tr.report(0x02)
+    tr.chip(3, pl)
+    tr.rec(2, tr.t, 60, 19, 1 | 2, bytes([19, 0, 3, 1]) + bytes(8))          # FAIL, không INT trước
+    tr.t += 200
+    tr.rec(2, tr.t, 60, 19, 1, bytes([19, 0, 3, 2]) + pl)                    # hợp lệ, không INT trước
+    r = types.SimpleNamespace(p=t7.parse_raw(tr.lines), side='xe', env='imu_trace_20', period_us=50000)
+    t7.Run._build(r)
+    assert t7.Analysis(r).f6_f9('S1')[0] == [r.recs[-1]['k']]
+
+
+REAL_CHIP_CHANNELS = [(0, 'SHTP', 'control'), (1, 'executable', 'device'), (2, 'sensorhub', 'control'),
+                      (3, 'sensorhub', 'inputNormal'), (4, 'sensorhub', 'inputWake'), (5, 'sensorhub', 'inputGyroRv')]
+
+
+def test_ts17_cap_vet_chip_that_dat(tmp_path, base, f3_ok, capsys):
+    # phía xe mang các khác biệt TS-17 của chip thật: tên kênh 0 khác (D8), gói F1 tự phát và reset TMO sau mỗi
+    # reset (D14, D15), 3 gói FC sau lệnh reset host (D15), accel bỏ một nhịp ở S1 và S3 (D17), S5 không trả FC
+    # cho lần ghi không đổi gì (D13) và mất gói đang chờ lúc ghi (D12) → cả cặp vẫn đạt. Base hỏng: mã 1
+    def ch(side, env, j):
+        if side == 'xe':
+            return make_run(side, env, dict(real_chip=True, channels=REAL_CHIP_CHANNELS,
+                                            gaps=[('S1', 0x01, 800), ('S2', 0x01, 800), ('S3', 0x01, 1000)]),
+                            cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 0, text
+    kiem = list(csv.DictReader(open(tmp_path / 'out' / 'T7_kiem.csv', encoding='utf-8')))
+    r = [x for x in kiem if x['scenario'] == 'S4' and x['field'] == 'F1_chay_lai_sau_reset' and x['side'] == 'xe']
+    assert r and all(x['status'] == 'dat' for x in r)
+    r = [x for x in kiem if x['scenario'] == 'S5' and x['field'] == 'F5' and x['side'] == 'xe']
+    assert r and all(x['status'] == 'dat' and 'D12' in x['detail'] for x in r)
+
+
+def test_ts17_d17_chi_accel_duoc_mien_nhip_deu(tmp_path, base, f3_ok, capsys):
+    # gyro + game RV của xe bỏ một nhịp giữa S1 → không có đoạn 'đều' 60 s (luật còn nguyên cho gyro, game RV);
+    # ở S3 → 'mọi khoảng đúng một chu kỳ' không đạt
+    def ch(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(gaps=[('S1', 0x02, 600)]), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3, text
+    assert any('thoi_luong_60s' in x and 'xe_imu_trace_20_0' in x for x in s['scenarios']['S1']['chua_du'])
+
+    def ch2(side, env, j):
+        if side == 'xe' and env == 'imu_trace_20' and j == 0:
+            return make_run(side, env, dict(gaps=[('S3', 0x02, 1000)]), cold=True, j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch2), capsys)
+    assert code == 1, text
+    assert any('S3_thu_tu' in x and 'xe_imu_trace_20_0' in x for x in s['scenarios']['S3']['khong_dat'])
+
+
+def test_ts17_d8_bang_kenh_la_so_kenh(tmp_path, base, f3_ok, capsys):
+    # D8: bàn thiếu kênh 5 trong advertisement → bảng kênh (tập số kênh) khác xe → không đạt; khác tên kênh thì
+    # không sao (test_ts17_cap_vet_chip_that_dat)
+    def ch(side, env, j):
+        if side == 'ban':
+            return make_run(side, env, dict(channels=CHANNELS[:5]), cold=cold_of(env, j), j=j)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 1
+    assert any('F2_advertisement' in x for x in s['scenarios']['S1']['khong_dat'])
+
+
+def test_ts17_cau_bao_khoi_dong_nguoi_neu_host_uptime(tmp_path, base, f3_ok, capsys):
+    # mục D: câu báo khoi_tao_tu_bat_nguon phía bàn nêu điều kiện host_uptime_ms và giá trị đã thấy
+    def ch(side, env, j):
+        lines, meta = base[1][(side, env, j)]
+        if side == 'ban':
+            return lines, dict(meta, host_uptime_ms=24058.6)
+    code, text, s = run_cli(tmp_path, build_dirs(tmp_path, base, ch), capsys)
+    assert code == 3
+    row = next(x for x in s['scenarios']['S1']['chua_du'] if 'khoi_tao_tu_bat_nguon' in x)
+    assert 'host_uptime_ms ≤ up_ms + 2000 ms' in row and 'host_uptime_ms=24058.6, up_ms=1200' in row
