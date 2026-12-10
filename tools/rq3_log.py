@@ -662,10 +662,10 @@ def finish_pending(ds, run, path):
 
 
 def screens(ds):
+    # A later row of a run is a re-screening (sang-loc --lam-lai, after its fast output was re-scored, e.g. L174)
+    # and replaces the earlier one; the earlier rows stay in the file as history.
     out = {}
     for x in read_rows(os.path.join(ds, FINAL_SCREEN)):
-        if x['run_uid'] in out:
-            raise LogError(f'{FINAL_SCREEN}: two rows for {x["run_uid"]}')
         out[x['run_uid']] = x
     return out
 
@@ -678,7 +678,7 @@ def floor_pending(ds):
         FLOOR_SCREEN: scr.get(p['row']['run_uid'], {}).get('sang_loc', '')}) for p in pending_runs(ds)}
 
 
-def sang_loc(ds, run_uid, fast_file, hong=None, fail_cause=''):
+def sang_loc(ds, run_uid, fast_file, hong=None, fail_cause='', lam_lai=False):
     """S05 4.6 v3.59: a floor final waiting for its primary score (full chain) is screened in the session with its
     fast output (the node its ket_luan_nhanh.json names, or the ket_luan of a route stopped before a node): the
     verdict comes from that file — hong when the node outcome is hong_he_do or the route stopped (a run lost to
@@ -690,8 +690,11 @@ def sang_loc(ds, run_uid, fast_file, hong=None, fail_cause=''):
     run = json.loads(p.read_text(encoding='utf-8'))
     if 'result' in run:
         raise LogError(f'{run_uid}: already scored; run cham again to finish writing it')
-    if run_uid in screens(ds):
-        raise LogError(f'{FINAL_SCREEN}: {run_uid} already screened (one row per run)')
+    if run_uid in screens(ds) and not lam_lai:
+        raise LogError(f'{FINAL_SCREEN}: {run_uid} already screened (one row per run; --lam-lai re-screens '
+                       'after the fast output was re-scored)')
+    if lam_lai and run_uid not in screens(ds):
+        raise LogError(f'--lam-lai: {run_uid} was not screened before')
     if fail_cause == FAIL_SO_H:
         raise LogError(f'--fail-cause {FAIL_SO_H} is given by the clip H comparison (so-h) only')
     rd = run['capture'].get('results_dir', '')
@@ -5674,6 +5677,8 @@ def main(argv=None) -> int:
     sl.add_argument('--hong-he-do', action='store_true', help='cross-check only: the fast output must show a '
                     'run lost to the measurement')
     sl.add_argument('--fail-cause', default='', help='needed when the fast output has no fail_cause of its own')
+    sl.add_argument('--lam-lai', action='store_true', help='re-screen a run whose fast output was re-scored '
+                    '(the new row replaces the earlier one; Liam 10/12 KC-XE L174)')
     for p in (e, c):
         p.add_argument('--completed', type=int, choices=(0, 1))
         p.add_argument('--e-perp-max', type=float)
@@ -5799,7 +5804,7 @@ def main(argv=None) -> int:
             row = defer_end(ds, a.results_dir, a.esp32_log, a.gain_ack, a.query_before, a.query_after, a.notes)
             print('cho cham', row['run_uid'])
         elif a.cmd == 'sang-loc':
-            r = sang_loc(ds, a.run_uid, a.gate_json, True if a.hong_he_do else None, a.fail_cause)
+            r = sang_loc(ds, a.run_uid, a.gate_json, True if a.hong_he_do else None, a.fail_cause, a.lam_lai)
             print('sang loc', r['run_uid'], r['sang_loc'], r['fail_cause'] or '-')
         elif a.cmd in ('end', 'cham'):
             boots = {}

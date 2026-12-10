@@ -259,9 +259,9 @@ def test_v380_k_takes_the_fast_route(floor, capsys):
     rows_a = [dict(r, gate_json_sha256=R.sha256_file(a[1] / 'score.json')) if r['run_uid'] == a[0] else r
               for r in rows]
     assert any(a[0] in x for x in plan.route_problems([first, later], rows_a, mapping, f.root))
-    # Near threshold and tracking loss still go to the full chain, as for F.
+    # S05 v3.81: a K run the fast route lost keeps the fast route (no full chain); day_du/mat_dau still accepted.
     lost = fast_nut(b[1], first['trajectory'], dict(outcome='hong_he_do', t1_kind='loi_theo_doi'))
-    assert scoring_route_reason(b, lost, first['trajectory'], f.gf) == 'mat_dau'
+    assert scoring_route_reason(b, lost, first['trajectory'], f.gf) == 'nhanh+mat_dau'
 
 
 def exit_code(fn, *args):
@@ -273,15 +273,15 @@ def exit_code(fn, *args):
 
 
 def scoring_route_reason(run, nut, task, gf):
-    """make_route on a K row with a fast node that lost the car: nhanh/K_dat refused, day_du/mat_dau accepted."""
+    """make_route on a K row with a fast node that lost the car: nhanh/K_dat accepted (S05 v3.81), day_du/mat_dau
+    accepted."""
     import s05_final_scoring as scoring
     uid, d = run
     row = dict(run_uid=uid, trajectory=task, results_dir=str(d), gate_json_sha256=R.sha256_file(nut))
-    with pytest.raises(ValueError, match='day_du required'):
-        scoring.make_route(row, 'nhanh', 'K_dat', str(nut), gf, '', '', str(d))
+    scoring.make_route(row, 'nhanh', 'K_dat', str(nut), gf, '', '', str(d))
     row['gate_json_sha256'] = R.sha256_file(d / 'score.json')
     scoring.make_route(row, 'day_du', 'mat_dau', str(d / 'score.json'), gf, str(nut), '', str(d))
-    return 'mat_dau'
+    return 'nhanh+mat_dau'
 
 
 @pytest.mark.parametrize('v_m,v_deg,file_dat,spec_dat', [
